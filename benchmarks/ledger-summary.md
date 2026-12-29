@@ -105,13 +105,18 @@ The entry points and the reachability rules are those of blood-fallow.
 Two independent AI reviewers judged each finding in a seeded random sample of the held-out projects.
 A third judged the disagreements. Ranges are exact 95% Clopper-Pearson intervals and leave out `unsure`.
 Each row describes the rule at the sampled commit. `Now` is the number of findings in this measurement.
+A rule without a sample had no held-out findings to judge, or nobody reviewed them yet. Its precision is unknown.
+`Findings` and the agreement describe the full sample, also when a project leaves the held-out set later.
 
 | Rule | Commit | Findings | Now | Sampled | Real | Noise | Unsure | Precision | First two agree |
 |---|---|---|---|---|---|---|---|---|---|
+| `unused-dependency` | - | - | 0 | 0 | 0 | 0 | 0 | n/a | - |
+| `test-only-dependency` | - | - | 0 | 0 | 0 | 0 | 0 | n/a | - |
 | `circular-dependency` | `b2f3d1258bdf` | 5 | 0 | 5 | 0 | 5 | 0 | 0.0% (0.0 to 52.2) | 5/5 |
 | `code-duplication` | `b2f3d1258bdf` | 146 | 146 | 30 | 27 | 3 | 0 | 90.0% (73.5 to 97.9) | 30/30 |
 | `large-function` | `b2f3d1258bdf` | 172 | 172 | 30 | 27 | 3 | 0 | 90.0% (73.5 to 97.9) | 30/30 |
 | `complexity` | `b2f3d1258bdf` | 488 | 488 | 30 | 30 | 0 | 0 | 100.0% (88.4 to 100.0) | 30/30 |
+| `boundary-violation` | - | - | 0 | 0 | 0 | 0 | 0 | n/a | - |
 
 - Noise in `circular-dependency`: edge-from-embedded-text-or-comment (1)
 - Noise in `circular-dependency`: no-reference-behind-edge (4)

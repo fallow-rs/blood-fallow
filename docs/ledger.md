@@ -106,8 +106,8 @@ pass and restores `package.lock` afterward so the checkout stays clean.
 Use `--keep-performance` to keep the recorded performance samples, for example on another platform.
 The summary then names the commit and platform of the samples.
 
-The `Ledger` workflow measures the corpus each week, and on each release commit. It fails if the findings
-are not equal to the ledger. Run the same check with a measurement from `measure --out <file>`:
+The `Ledger` workflow measures the corpus each week, and on each release commit. It first runs `blood test`
+and `blood lint --dead` on blood-fallow. It fails if the findings are not equal to the ledger. Run the same check with a measurement from `measure --out <file>`:
 
 ```sh
 node scripts/ledger.mjs compare --with <file>
@@ -128,8 +128,19 @@ node scripts/ledger.mjs record --sample samples/complexity.json --verdicts a.jso
    A `noise` verdict needs a `class` and a `reason`.
 3. A third reviewer judges only the disagreements. `record` stops until those verdicts are present.
 
-A rule that fails a run by default needs 80% precision over 30 judged findings, or over all of them
-when there are fewer. This applies to `unused-dependency`.
+`check` applies a floor to the rules that fail a run by default. Held-out precision must be 80% or more.
+
+- `unused-dependency` and `boundary-violation` each need 30 judged held-out findings, or all of them
+  when there are fewer.
+  `measure` stores the IDs of these findings, and only a verdict for one of them at the
+  same project commit counts.
+  `check` fails when findings exist without a review.
+  Findings with the verdict `unsure` do not count.
+- The compiler judges each finding of `dead-public`, `dead-private` and `unused-file`. Each rule has its own floor.
+- A `parse-error` in a held-out project always fails, because the compiler accepts these projects.
+
+The summary has a row for each sampled rule. A rule without a judged held-out sample has no precision (`n/a`).
+`measure` and `record` also write results below the floor, and `check` then fails.
 
 A review shows whether a rule is noisy. To correct the rule, find and reproduce the cause in a
 `tuning` project or in a new test. If you need the held-out code for that, retire the project first.

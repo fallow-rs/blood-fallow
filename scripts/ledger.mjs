@@ -7,7 +7,8 @@
  *   record   add the verdicts of the reviewers to the ledger
  *   compare  fail when a measurement has other findings than the ledger
  *   summary  write benchmarks/ledger-summary.md from benchmarks/ledger.json
- *   check    fail when the ledger is invalid, transitions reverse, or summary is stale
+ *   check    fail when the ledger is invalid, precision is below the floor, transitions reverse,
+ *            or summary is stale
  *   retire   move a corpus project one-way from held_out to tuning
  *
  * See docs/ledger.md.
@@ -15,6 +16,7 @@
 
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -47,20 +49,28 @@ import {
 import {
   SAMPLED_RULES,
   buildRow,
+  floorErrors,
   heldOutCounts,
   precisionErrors,
   precisionLines,
+  reviewIdErrors,
+  reviewIds,
   seededSample,
 } from "./ledger/precision.mjs";
 
 const ledgerErrors = (ledger) => [
   ...coreErrors(ledger),
   ...precisionErrors(ledger.rule_precision ?? [], ledger.corpus ?? {}),
+  ...reviewIdErrors(ledger.rules_inventory, ledger.corpus ?? {}),
 ];
 const renderSummary = (ledger) =>
   renderCore(
     ledger,
-    precisionLines(ledger.rule_precision, heldOutCounts(ledger.rules_inventory, ledger.corpus)),
+    precisionLines(
+      ledger.rule_precision,
+      heldOutCounts(ledger.rules_inventory, ledger.corpus),
+      ledger.corpus,
+    ),
   );
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -183,7 +193,9 @@ const runCompilerOracle = (dir, project, cacheDir, prepared) => {
         );
       }
       if (!parsed || !Array.isArray(parsed.dead?.dead) || !Array.isArray(parsed.dead?.test_only)) {
-        fail(`${project.repo}: blood lint --dead --json has no lists of dead definitions`);
+        fail(
+          `${project.repo}: blood lint --dead --json has no lists of dead definitions: ${parsed?.message ?? "no message"}`,
+        );
       }
       return parsed.dead;
     };
@@ -338,8 +350,9 @@ const cmdMeasure = (argv) => {
     fail(`binary not found: ${bin}. Build with: blood build --release -o blood-fallow`);
   const corpusDir = resolve(values["corpus-dir"]);
   const cacheDir = join(corpusDir, "_blood_cache");
-  // Blood refuses a cache that a group can write.
-  mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+  // Blood refuses a cache folder that the group can write to.
+  mkdirSync(cacheDir, { recursive: true });
+  chmodSync(cacheDir, 0o700);
   const runs = Number.parseInt(values.runs, 10);
   if (!Number.isInteger(runs) || runs < 1) fail("--runs must be a positive integer");
 
@@ -411,6 +424,7 @@ const cmdMeasure = (argv) => {
     // 1. Default full combined run (rules inventory + file/line counts)
     const fullReport = runFallow(bin, dir, [], false);
     const metrics = fullReport.health?.metrics ?? {};
+    const ids = project.role === "held_out" ? reviewIds(fullReport) : {};
     const files = metrics.total_files ?? 0;
     const lines = metrics.lines ?? 0;
 
@@ -423,6 +437,7 @@ const cmdMeasure = (argv) => {
       health_score: fullReport.health?.score ?? null,
       health_grade: fullReport.health?.grade ?? null,
       rules: countByRule(fullReport),
+      ...(Object.keys(ids).length > 0 ? { review_ids: ids } : {}),
     });
 
     // 2. Compiler oracle dead-code comparison
@@ -541,7 +556,10 @@ const cmdSample = (argv) => {
     const dir = join(resolve(values["corpus-dir"]), project);
     ensureCheckout(dir, pin);
     for (const finding of runFallow(resolve(values.bin), dir, []).findings) {
-      byRule.get(finding.rule)?.push({ project, ...finding });
+      const found = byRule.get(finding.rule);
+      // One verdict covers all findings with the same ID.
+      if (found?.some((f) => f.project === project && f.id === finding.id)) continue;
+      found?.push({ project, commit: pin.commit, ...finding });
     }
   }
   mkdirSync(values.out, { recursive: true });
@@ -555,8 +573,9 @@ const cmdSample = (argv) => {
       sampled_on: new Date().toISOString().slice(0, 10),
       population: findings.length,
       findings: seededSample(findings, size, `${values.seed}:${rule}`).map(
-        ({ project, id, message, location, related_locations }) => ({
+        ({ project, commit, id, message, location, related_locations }) => ({
           project,
+          commit,
           id,
           message,
           location,
@@ -594,8 +613,10 @@ const cmdRecord = (argv) => {
   ].toSorted((a, b) => SAMPLED_RULES.indexOf(a.rule) - SAMPLED_RULES.indexOf(b.rule));
   const errors = ledgerErrors(ledger);
   if (errors.length > 0) fail(`ledger is invalid:\n- ${errors.join("\n- ")}`);
+  const summary = renderSummary(ledger);
+  mkdirSync(dirname(values.summary), { recursive: true });
   writeJson(values.ledger, ledger);
-  writeFileSync(values.summary, renderSummary(ledger));
+  writeFileSync(values.summary, summary);
   console.log(`recorded ${result.row.samples.length} verdicts for ${sample.rule}`);
 };
 
@@ -649,6 +670,8 @@ const cmdCheck = (argv) => {
   });
   const ledger = readJson(values.ledger);
   const errors = ledgerErrors(ledger);
+  const valid = errors.length === 0;
+  if (valid) errors.push(...floorErrors(ledger));
 
   if (values.base) {
     const resolved = git(REPO_ROOT, [
@@ -675,15 +698,11 @@ const cmdCheck = (argv) => {
     }
   }
 
-  // The summary of an invalid ledger has no meaning, and a malformed one cannot be rendered.
-  const expectedSummary = errors.length > 0 ? null : renderSummary(ledger);
-  if (expectedSummary === null) {
-    errors.push("the summary was not checked");
-  } else if (!existsSync(values.summary)) {
+  if (!existsSync(values.summary)) {
     errors.push(`${values.summary} is missing; run \`node scripts/ledger.mjs summary\``);
-  } else {
+  } else if (valid) {
     const actualSummary = readFileSync(values.summary, "utf8");
-    if (actualSummary !== expectedSummary) {
+    if (actualSummary !== renderSummary(ledger)) {
       errors.push(`${values.summary} is stale; run \`node scripts/ledger.mjs summary\``);
     }
   }
