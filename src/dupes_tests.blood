@@ -1,0 +1,414 @@
+namespace fallow.dupes
+
+priv fn file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent("/p/$path") ?? "/p")?
+    std.sys.write_text("/p/$path", text)?
+}
+
+priv fn invoke(args: Vec<str>, code: u8) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    file("package.blood", "Package { name: \"app\" }")?
+    provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let argv: Vec<str> = ["--root", "/p", "-f", "json"]
+        for a in args { argv.push(a.clone()) }
+        assert fallow.cli.command(argv) == code
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        let doc = std.json.Cursor.new(text)
+        assert doc.field("protocol_version")?.as_u64()? == 1
+        assert doc.field("exit_code")?.as_u64()? == code.to_u64()
+        text
+    }
+}
+
+priv fn issues(args: Vec<str>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = invoke(args, 0)?
+    std.json.Cursor.new(text).field("total_issues")?.as_u64()?
+}
+
+priv const FIRST: str = """
+    pub fn first(a: u64, b: u64) -> u64 {
+        let sum = a + b
+        let product = sum * a
+        let value = product + b
+        value + sum
+    }
+    """
+
+priv const SECOND: str = """
+    pub fn second(x: u64, y: u64) -> u64 {
+        let total = x + y
+        let scaled = total * x
+        let result = scaled + y
+        result + total
+    }
+    """
+
+priv const STRUCTURAL: [str; 5] = ["duplication", "--mode", "structural", "--min-tokens", "30"]
+
+test "structural copies require a one-to-one name map in each block" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        file("a.blood", FIRST)?
+        file("b.blood", SECOND)?
+        let args = [s.clone() for s in STRUCTURAL]
+        assert issues(["duplication", "--mode", "exact", "--min-tokens", "30"])? == 0
+        assert issues(args)? == 1
+        file("b.blood", SECOND.replace("total * x", "total * y"))?
+        assert issues(args)? == 0
+        assert issues(["duplication", "--mode", "loose", "--min-tokens", "30"])? == 1
+        file("b.blood", SECOND.replace("x + y", "x + x"))?
+        assert issues(args)? == 0
+        file("c.blood", SECOND)?
+        assert issues(args)? == 1
+    }
+}
+
+test "structural copies preserve free names, fields and literal values" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        file("a.blood", FIRST.replace("sum * a", "scale(sum.part, 12) * a"))?
+        let args = [s.clone() for s in STRUCTURAL]
+        let right = SECOND.replace("total * x", "scale(total.part, 12) * x")
+        file("b.blood", right)?
+        assert issues(args)? == 1
+        for (old, new) in [("scale(", "round("), (".part", ".total"), ("12", "13")] {
+            file("b.blood", right.replace(old, new))?
+            assert issues(args)? == 0
+        }
+    }
+}
+
+test "the filters apply to whole groups before the health calculation" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        file("left/a.blood", FIRST)?
+        file("left/b.blood", FIRST.replace("first", "second"))?
+        assert issues(["duplication", "--min-tokens=30"])? == 1
+        assert issues(["duplication", "--min-tokens=30", "--min-occurrences", "3"])? == 0
+        assert issues(["duplication", "--min-tokens=30", "--skip-local"])? == 0
+        let hidden = invoke(["health", "--min-tokens=30", "--skip-local"], 0)?
+        assert std.json.Cursor.new(hidden).field("health")?.field("metrics")?.field("duplicated_lines")?.as_u64()? == 0
+        file("right/c.blood", FIRST.replace("first", "third"))?
+        let kept = invoke(["duplication", "--min-tokens=30", "--min-occurrences=3", "--skip-local", "--fail-on-findings"], 1)?
+        let copies = std.json.Cursor.new(kept).field("findings")?.index(0)?.field("related_locations")?
+        assert copies.index(0)?.field("path")?.as_str()? == "left/b.blood"
+        assert copies.index(1)?.field("path")?.as_str()? == "right/c.blood"
+    }
+}
+
+test "the duplication config sets the mode and filters and the command can override them" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        file("a.blood", FIRST)?
+        file("b.blood", SECOND)?
+        file("blood-fallow.json", """
+            {"duplication":{"mode":"structural","minTokens":30,"minOccurrences":3,"skipLocal":true,"near":true}}
+            """)?
+        assert issues(["duplication", "--min-occurrences=2"])? == 0
+        file("sub/c.blood", SECOND.replace("second", "third"))?
+        let text = invoke(["duplication"], 0)?
+        assert text.contains("\"near_clone_groups\"")
+        assert std.json.Cursor.new(text).field("total_issues")?.as_u64()? == 1
+        assert issues(["duplication", "--mode=exact"])? == 0
+        assert issues(["duplication", "--min-occurrences=4"])? == 0
+    }
+}
+
+test "the minimum number of copies is two" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        file("a.blood", FIRST)?
+        for args in [["--near=no"], ["--skip-local=true"], ["--min-occurrences=1"]] {
+            let _ = invoke([args[0].clone()], 2)?
+        }
+        file("blood-fallow.json", "{\"duplication\":{\"minOccurrences\":1}}")?
+        let _ = invoke(["duplication"], 2)?
+    }
+}
+
+priv const CALC: str = """
+    pub fn calc(n: u64) -> u64 {
+        let a = n * 2
+        let b = a + n
+        let c = b / 3
+        let d = if c > 10 { c - 1 } else { c }
+        let e = std.num.max(d, a)
+        let f = (a + e) * (d + b)
+        let g = f % 100
+        let h = g + 4
+        if h == n { return 0 }
+        std.num.min(h, b) + e
+    }
+    """
+
+test "near matches describe functions and leave findings, gates and health intact" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        file("a.blood", CALC)?
+        let edited = CALC.replace("calc", "other").replace("let f", "assert e > 0\n    let f")
+        file("sub/b.blood", edited)?
+        file("sub/c_tests.blood", CALC)?
+        let before = invoke(["--min-tokens=80", "--skip-local", "--fail-on-findings"], 0)?
+        assert !before.contains("near_clone_groups")
+        let after = invoke(["--min-tokens=80", "--near", "--skip-local", "--fail-on-findings"], 0)?
+        let doc = std.json.Cursor.new(after)
+        let group = doc.field("near_clone_groups")?.index(0)?
+        let score = group.field("similarity")?.as_f64()?
+        assert score >= 0.8 && score < 1.0
+        assert group.field("instances")?.index(0)?.field("file")?.as_str()? == "a.blood"
+        assert group.field("instances")?.index(1)?.field("file")?.as_str()? == "sub/b.blood"
+        assert !after.contains("c_tests.blood")
+        assert doc.field("total_issues")?.as_u64()? == 0
+        assert doc.field("gate_outcomes")?.field("duplication")?.field("observed")?.as_u64()? == 0
+        assert doc.field("health")?.field("score")?.as_f64()? == std.json.Cursor.new(before).field("health")?.field("score")?.as_f64()?
+        let hidden = invoke(["duplication", "--near", "--min-occurrences=3"], 0)?
+        assert hidden.contains("\"near_clone_groups\":[]")
+    }
+}
+
+test "the name map starts at the copied block and follows names inside strings" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        file("a.blood", FIRST.replace("let sum", "check(a)\n    let sum").replace("let product", "log(\"sum: $$sum\")\n    let product"))?
+        let right = SECOND.replace("let total", "check_pair(x, y)\n    let total").replace("let scaled", "log(\"sum: $$total\")\n    let scaled")
+        file("b.blood", right)?
+        let args: Vec<str> = ["duplication", "--mode=structural", "--min-tokens=25", "--min-lines=4"]
+        assert issues(args)? == 1
+        file("b.blood", right.replace("$$total", "$$y"))?
+        assert issues(args)? == 0
+        file("b.blood", right.replace("sum:", "value:"))?
+        assert issues(args)? == 0
+    }
+}
+
+test "loop variables and tuples stay local to their block" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let left = """
+            pub fn one(pairs: Vec<(u64, u64)>) -> u64 {
+                let sum: u64 = 0
+                for (a, b) in pairs {
+                    sum += a * b
+                }
+                sum + a()
+            }
+            """
+        let right = left.replace("one(", "two(").replace("a, b", "x, y").replace("a * b", "x * y")
+        file("a.blood", left)?
+        file("b.blood", right)?
+        // Require the last line too. The loop alone is a valid copy in both cases.
+        let args: Vec<str> = ["duplication", "--mode=structural", "--min-tokens=30", "--min-lines=7"]
+        assert issues(args)? == 1
+        file("b.blood", right.replace("a()", "x()"))?
+        assert issues(args)? == 0
+    }
+}
+
+test "near matches stay within one function and honor directory and line limits" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        file("a.blood", CALC)?
+        file("b.blood", CALC.replace("calc", "next").replace("let f", "assert e > 0\n    let f"))?
+        let local = invoke(["duplication", "--near", "--skip-local"], 0)?
+        assert local.contains("\"near_clone_groups\":[]")
+        let tall = invoke(["duplication", "--near", "--min-lines=20"], 0)?
+        assert tall.contains("\"near_clone_groups\":[]")
+        let parts = CALC.replace("let f", "d\n}\npub fn rest() -> u64 {\n    let f")
+        file("b.blood", parts)?
+        let split = invoke(["duplication", "--near", "--min-tokens=80"], 0)?
+        assert split.contains("\"near_clone_groups\":[]")
+    }
+}
+
+test "match payloads and closure parameters can change but variant names cannot" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let left = """
+            pub fn one(x: Option<u64>) -> u64 {
+                match x {
+                    .Some(amount) => {
+                        let doubled = amount * 2
+                        doubled + amount
+                    }
+                    .None => 0
+                }
+            }
+            """
+        file("a.blood", left)?
+        let args: Vec<str> = ["duplication", "--mode=structural", "--min-tokens=30", "--min-lines=9"]
+        file("b.blood", left.replace("one(", "two(").replace("amount", "value"))?
+        assert issues(args)? == 1
+        file("b.blood", left.replace("one(", "two(").replace(".None", ".Other"))?
+        assert issues(args)? == 0
+        let closure = """
+            pub fn one(xs: Vec<u64>) -> u64 {
+                let v = xs.fold(0) { a, b =>
+                    let sum = a + b
+                    sum + a
+                }
+                v * 3
+            }
+            """
+        file("a.blood", closure)?
+        file("b.blood", closure.replace("one(", "two(").replace("a, b", "x, y").replace("a + b", "x + y").replace("+ a", "+ x"))?
+        assert issues(["duplication", "--mode=structural", "--min-tokens=30", "--min-lines=7"])? == 1
+    }
+}
+
+test "the minimum applies to the common block even when two copies share extra tokens" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        file("a.blood", FIRST)?
+        file("b.blood", FIRST)?
+        file("c.blood", SECOND)?
+        let args: Vec<str> = ["duplication", "--mode=structural", "--min-tokens=28", "--min-lines=5", "--min-occurrences=3"]
+        assert issues(args)? == 1
+        file("b.blood", FIRST.replace("first", "other"))?
+        file("c.blood", SECOND.replace("result + total", "result - total"))?
+        assert issues(args)? == 1
+    }
+}
+
+@overflow(wrap)
+priv fn direct(hashes: Vec<u64>, distance: Vec<u64>, start: u64, size: u64) -> u64 {
+    let h: u64 = 0
+    for i in start..start + size {
+        if hashes[i] == 0 { return 0 }
+        h = h * BASE + hashes[i]
+        if distance[i] <= i - start { h += distance[i] }
+    }
+    std.num.max(h, 1)
+}
+
+test "each rolling hash equals a fresh hash with a new name map" {
+    let hashes: Vec<u64> = [LOCAL, 9, LOCAL, LOCAL, 11, LOCAL, LOCAL, LOCAL, 0, LOCAL, 8, LOCAL]
+    let distance: Vec<u64> = [0, 0, 0, 3, 0, 3, 3, 1, 0, 0, 0, 2]
+    for size in 1..=hashes.len() {
+        let w = windows(hashes, size, distance)
+        assert w.len() == hashes.len() - size + 1
+        for i in 0..w.len() { assert w[i] == direct(hashes, distance, i, size) }
+    }
+    assert windows(hashes, std.u64.MAX, distance).is_empty()
+}
+
+test "structural mode keeps longer copies after a short prefix or a name conflict" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let body = """
+            pub fn one(p: u64, q: u64) -> u64 {
+                let a = p + q
+                let b = a * 3 + a
+                let c = b - a + b
+                let d = c + b * 7
+                let e = d * 7 + c
+                let f = e - p
+                let g = f * 9 + e
+                let h = g - 2 + f
+                h * g
+            }
+            """
+        let args: Vec<str> = ["duplication", "--mode=structural", "--min-tokens=30", "--min-lines=8"]
+        file("a.blood", body)?
+        file("b.blood", body.replace("one(", "two(").replace("e - p", "e - q"))?
+        assert issues(args)? == 1
+        file("a.blood", body.replace("c + b * 7", "c + b - 1"))?
+        file("b.blood", body.replace("one(", "two("))?
+        file("c.blood", body.replace("one(", "three("))?
+        assert issues(args)? == 1
+        file("d.blood", body.replace("one(", "four("))?
+        let result = invoke(["duplication", "--min-tokens=30", "--min-occurrences=3"], 0)?
+        assert result.contains("\"line\":1,\"end_line\":11")
+    }
+}
+
+test "a pattern does not rename types, constants or the next statement" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let code = """
+            pub fn one(k: Thing) -> u64 {
+                let ok = k is .None
+                do_work(ok)
+                if k is Color.Red { log(k) }
+                let Color { size, .. } = k
+                match k { .Some(n) if n > LOW => size }
+            }
+            """
+        file("a.blood", code)?
+        for (old, new) in [("do_work", "other"), ("Color.Red", "Shade.Red"), ("Color {", "Shade {"), ("LOW", "HIGH")] {
+            file("b.blood", code.replace("one(", "two(").replace(old, new))?
+            assert issues(["duplication", "--mode=structural", "--min-tokens=25", "--min-lines=7"])? == 0
+        }
+    }
+}
+
+test "a comprehension introduces a local before its declaration and does not change a field name" {
+    let code = "fn one(v: Vec<u64>) { let r = [a * 2 + a for a in v]\n let p = Point { v, r } }"
+    let ts = fallow.lex.lex(code).tokens
+    let links = Vec.filled<u64>(ts.len(), std.u64.MAX)
+    locals(code, ts, mut links.items.slice_mut(0, ts.len()))
+    let uses = [links[i] for i in 0..ts.len() if fallow.syntax.text_of(code, ts[i]) == "a"]
+    assert uses == [0, 4, 2]
+    let refs = [links[i] for i in 0..ts.len() if fallow.syntax.text_of(code, ts[i]) == "v"]
+    assert refs[1] > 0 && refs[1] < std.u64.MAX && refs[2] == std.u64.MAX
+}
+
+test "interpolation code does not add to the token count" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let body = "pub fn one(v: u64) -> u64 {\n let r = v\n log(\"$$v $$v $$v $$v $$v $$v\")\n r\n}"
+        file("a.blood", body)?
+        file("b.blood", body.replace("one(", "two("))?
+        assert issues(["duplication", "--mode=structural", "--min-tokens=23"])? == 0
+    }
+}
+
+test "near matches honor exclusions and omit functions that a counted group covers" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        file("a.blood", CALC)?
+        file("b.blood", CALC.replace("calc", "next"))?
+        let args: Vec<str> = ["duplication", "--near"]
+        let exact = invoke(args, 0)?
+        assert exact.contains("\"near_clone_groups\":[]") && exact.contains("\"rule\":\"code-duplication\"")
+        file("b.blood", CALC.replace("calc", "next").replace("let f", "assert e > 0\n    let f"))?
+        let visible = invoke(args, 0)?
+        let groups = std.json.Cursor.new(visible).field("near_clone_groups")?.decode<Vec<NearGroup>>()?
+        assert groups.len() == 1
+        let fresh = introduced(.Some(groups.clone()), .Some(groups.clone())) ?? groups
+        assert fresh.is_empty()
+        for config in ["{\"ignore\":[\"b.blood\"]}", "{\"rules\":{\"code-duplication\":\"off\"}}"] {
+            file("blood-fallow.json", config)?
+            assert invoke(args, 0)?.contains("\"near_clone_groups\":[]")
+        }
+        file("blood-fallow.json", "{}")?
+        assert invoke(["duplication", "--near", "--skip-rules=code-duplication"], 0)?.contains("\"near_clone_groups\":[]")
+        file("a.blood", "// fallow-ignore-file code-duplication\n$CALC")?
+        assert invoke(args, 0)?.contains("\"near_clone_groups\":[]")
+    }
+}
+
+test "the binder scan leaves guards, constants and members intact" {
+    let source = "fn read(v: Item) { match v { .Some(n) if n > LOW => n\n .None => v.count } }"
+    let ts = fallow.lex.lex(source).tokens
+    let names = binders(source, ts)
+    for i in 1..ts.len() {
+        let w = fallow.syntax.text_of(source, ts[i])
+        if w == "LOW" || w == "None" { assert names[i] is .None }
+        if w == "count" { assert !reference(source, ts, i) }
+    }
+    let code = ".Some(pair) => { pair }"
+    let tokens = fallow.lex.lex(code).tokens
+    let scopes = Vec.filled<Scope>(tokens.len(), .None)
+    arrow(code, tokens, 5, mut scopes)
+    assert scopes[3] is .Body
+    assert scopes[1] is .None
+}
+
+test "tuple comprehension names refer to the result expression" {
+    let code = "[b + a for (a, b) in pairs]"
+    let ts = fallow.lex.lex(code).tokens
+    let names = Vec.filled<Scope>(ts.len(), .None)
+    pattern(code, ts, 5, .Body, mut names)
+    let links = Vec.filled<u64>(ts.len(), std.u64.MAX)
+    comprehension(code, ts, 0, mut names, mut links.items.slice_mut(0, ts.len()))
+    assert links[1] == 0 && links[3] == 0
+    assert links[6] == 3 && links[8] == 7
+    assert links[11] == std.u64.MAX
+}
+
+test "each operation with a body is a separate near candidate" {
+    let source = fallow.facts.Source {
+        path: "item.blood", package: 0, in_test: false, intact: true
+        text: "impl Show for Item {\n fn first() { log(1) }\n fn second() { log(2) }\n}\ntrait Other { fn third() }"
+    }
+    let facts = fallow.facts.read(source, false, false)
+    let config = fallow.config.Config { duplication: fallow.config.Duplication { minTokens: 5, minLines: 1 } }
+    let items = candidates([facts], [source], config)
+    assert items.len() == 2
+    assert items[0].instance.start_line == 2 && items[0].instance.end_line == 2
+    assert items[1].instance.start_line == 3 && items[1].instance.end_line == 3
+}

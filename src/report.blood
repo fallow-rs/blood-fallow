@@ -79,6 +79,13 @@ priv fn human(r: fallow.analysis.Report, all: bool, title: str) -> str {
         out.push("  fix: ${rules[rule_of(rules, rule)].fix}\n")
         i = end
     }
+    if r.near_clone_groups is .Some(groups) && !groups.is_empty() {
+        out.push("\nNear matches (advisory)\n")
+        for group in groups {
+            let places = ["${p.file}:${p.start_line}-${p.end_line}" for p in group.instances]
+            out.push("  ${std.text.join(places, ", ")}\n")
+        }
+    }
     if r.view is .Some(v) { out.push(v.human(all)) }
     if r.findings.is_empty() && !has(r, "complexity") { return out }
     let bad = errors(r.findings)
@@ -144,8 +151,9 @@ pub fn findings_json(items: Vec<fallow.finding.Finding>, sections: Option<fallow
 
 priv fn json(r: fallow.analysis.Report, kind: str, enforced: bool, fail_on_findings: bool, exit_code: u8) -> str {
     let checks = [quote(c) for c in r.checks]
+    let near = if r.near_clone_groups is .Some(groups) { ",\"near_clone_groups\":${std.json.encode(groups)}" } else { "" }
     let sections = if r.view is .Some(v) { v.json() } else { "" }
-    "{$HEADER,\"kind\":${quote(kind)},\"exit_code\":$exit_code,\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${r.findings.len()}${health_json(r)}$sections,\"findings\":${findings_json(shown(r), r.view)},\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
+    "{$HEADER,\"kind\":${quote(kind)},\"exit_code\":$exit_code,\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${r.findings.len()}${health_json(r)}$sections,\"findings\":${findings_json(shown(r), r.view)}$near,\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
 }
 
 pub fn failure(format: Format, message: str) -> str {

@@ -33,6 +33,9 @@ struct Options {
     mode_set: bool
     min_tokens: Option<u64>
     min_lines: Option<u64>
+    min_occurrences: Option<u64> = .None
+    skip_local: bool = false
+    near: bool = false
     max_cyclomatic: Option<u64>
     max_cognitive: Option<u64>
     report_only: bool
@@ -53,7 +56,7 @@ priv const HELP: str = """
     commands:
       dead-code         unused code, unused files, and dependency hygiene
       architecture      namespace cycles and boundary rules
-      duplication       exact and loose code duplication
+      duplication       exact, structural, and loose code duplication
       health            complexity, file scores, Git hotspots, refactoring targets, and coverage gaps
       audit             findings introduced since --changed-since / --base
       trace SYMBOL      callers, callees, and reachability
@@ -87,9 +90,12 @@ priv const HELP: str = """
           --baseline FILE         leave out the findings in FILE (dead-code only in bare mode)
           --save-baseline FILE    write the current findings to FILE (dead-code only in bare mode)
           --no-baseline           ignore baseline configured in blood-fallow.json
-          --mode MODE             duplication mode: exact or loose
+          --mode MODE             duplication mode: exact, structural, or loose
           --min-tokens N          minimum token count for a clone group
           --min-lines N           minimum line count for a clone group
+          --min-occurrences N     minimum copies per group (default: 2)
+          --skip-local            show only groups that span directories
+          --near                  show similar functions as advice
           --max-cyclomatic N      maximum cyclomatic complexity before reporting
           --max-cognitive N       maximum cognitive complexity before reporting
           --max-crap N            maximum CRAP score before reporting (default: 30, 0 turns it off)
@@ -354,6 +360,18 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
                 set_once("--min-lines", o.min_lines.is_some())?
                 o.min_lines = .Some(parse_u64(a, take_value(a, inline, args, mut i, false)?)?)
             }
+            "--min-occurrences" => {
+                set_once(a, o.min_occurrences.is_some())?
+                o.min_occurrences = .Some(parse_u64(a, take_value(a, inline, args, mut i, false)?)?)
+            }
+            "--skip-local" => {
+                forbid_value(a, inline)?
+                o.skip_local = true
+            }
+            "--near" => {
+                forbid_value(a, inline)?
+                o.near = true
+            }
             "--max-cyclomatic" => {
                 set_once("--max-cyclomatic", o.max_cyclomatic.is_some())?
                 o.max_cyclomatic = .Some(parse_u64(a, take_value(a, inline, args, mut i, false)?)?)
@@ -489,6 +507,9 @@ priv fn settings(o: Options) -> fallow.config.Config needs { std.sys.Fs } fails 
     if o.mode_set { c.duplication.mode = o.mode.clone() }
     if o.min_tokens is .Some(n) { c.duplication.minTokens = n }
     if o.min_lines is .Some(n) { c.duplication.minLines = n }
+    if o.min_occurrences is .Some(n) { c.duplication.minOccurrences = n }
+    if o.skip_local { c.duplication.skipLocal = true }
+    if o.near { c.duplication.near = true }
     if o.max_cyclomatic is .Some(n) { c.health.maxCyclomatic = n }
     if o.max_cognitive is .Some(n) { c.health.maxCognitive = n }
     if o.health.max_crap is .Some(n) { c.health.maxCrap = n }
@@ -620,7 +641,11 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
     let c = settings(o)?
     let r = fallow.analysis.run(o.root, c, selected, o.only_rules_set, o.only_rules, o.skip_rules)?
-    if audit { subtract(mut r, fallow.audit.base_ids(o.root, o.changed_since, c, r.checks)?, false) }
+    if audit {
+        let base = fallow.audit.base_report(o.root, o.changed_since, c, r.checks)?
+        subtract(mut r, [f.id.clone() for f in base.findings], false)
+        r.near_clone_groups = fallow.dupes.introduced(r.near_clone_groups, base.near_clone_groups)
+    }
     let dead_only_baseline = o.command == "combined"
     if o.save_baseline_set { save_baseline(o.save_baseline, r.findings, dead_only_baseline)? }
     if !audit && !o.save_baseline_set { apply_baseline(o, c, mut r)? }
