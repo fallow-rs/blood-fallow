@@ -21,7 +21,7 @@ After the publication, `release-published.yml` checks the title and the body. Re
 
 ## Prepare the release commit
 
-Merge nothing else to `main` from the merge of the release commit until the tag push.
+Merge nothing else to `main` from the merge of the release commit until the tag push. The Dependabot automation stops by itself in that time.
 
 1. Make a branch from the newest `main`: `git switch -c chore/release-vX.Y.Z`.
 2. Run `node scripts/changelog-fragments.mjs collect`.
