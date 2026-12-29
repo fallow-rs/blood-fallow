@@ -118,13 +118,14 @@ node scripts/ledger.mjs record --sample samples/complexity.json --verdicts a.jso
 
 `check` applies a floor to the rules that fail a run by default. Held-out precision must be 80% or more.
 
-- `unused-dependency` needs 30 judged held-out findings, or all of them when there are fewer.
-  `measure` stores the IDs of these findings, and only a verdict for one of them counts.
+- `unused-dependency` and `boundary-violation` each need 30 judged held-out findings, or all of them
+  when there are fewer.
+  `measure` stores the IDs of these findings, and only a verdict for one of them at the
+  same project commit counts.
   `check` fails when findings exist without a review.
   Findings with the verdict `unsure` do not count.
 - The compiler judges each finding of `dead-public`, `dead-private` and `unused-file`. Each rule has its own floor.
 - A `parse-error` in a held-out project always fails, because the compiler accepts these projects.
-- `boundary-violation` has no floor, because it reports only what a configuration forbids.
 
 The summary has a row for each sampled rule. A rule without a judged held-out sample has no precision (`n/a`).
 `measure` and `record` also write results below the floor, and `check` then fails.

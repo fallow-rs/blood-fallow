@@ -82,6 +82,7 @@ A rule without a sample had no held-out findings to judge, or nobody reviewed th
 | `code-duplication` | `b2f3d1258bdf` | 146 | 146 | 30 | 27 | 3 | 0 | 90.0% (73.5 to 97.9) | 30/30 |
 | `large-function` | `b2f3d1258bdf` | 172 | 172 | 30 | 27 | 3 | 0 | 90.0% (73.5 to 97.9) | 30/30 |
 | `complexity` | `b2f3d1258bdf` | 488 | 488 | 30 | 30 | 0 | 0 | 100.0% (88.4 to 100.0) | 30/30 |
+| `boundary-violation` | - | - | 0 | 0 | 0 | 0 | 0 | n/a | - |
 
 - Noise in `circular-dependency`: edge-from-embedded-text-or-comment (1)
 - Noise in `circular-dependency`: no-reference-behind-edge (4)

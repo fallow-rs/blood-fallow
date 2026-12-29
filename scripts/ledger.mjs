@@ -53,6 +53,7 @@ import {
   heldOutCounts,
   precisionErrors,
   precisionLines,
+  reviewIdErrors,
   reviewIds,
   seededSample,
 } from "./ledger/precision.mjs";
@@ -60,6 +61,7 @@ import {
 const ledgerErrors = (ledger) => [
   ...coreErrors(ledger),
   ...precisionErrors(ledger.rule_precision ?? [], ledger.corpus ?? {}),
+  ...reviewIdErrors(ledger.rules_inventory, ledger.corpus ?? {}),
 ];
 const renderSummary = (ledger) =>
   renderCore(
@@ -501,7 +503,10 @@ const cmdSample = (argv) => {
     const dir = join(resolve(values["corpus-dir"]), project);
     ensureCheckout(dir, pin);
     for (const finding of runFallow(resolve(values.bin), dir, []).findings) {
-      byRule.get(finding.rule)?.push({ project, ...finding });
+      const found = byRule.get(finding.rule);
+      // One verdict covers all findings with the same ID.
+      if (found?.some((f) => f.project === project && f.id === finding.id)) continue;
+      found?.push({ project, commit: pin.commit, ...finding });
     }
   }
   mkdirSync(values.out, { recursive: true });
@@ -515,8 +520,9 @@ const cmdSample = (argv) => {
       sampled_on: new Date().toISOString().slice(0, 10),
       population: findings.length,
       findings: seededSample(findings, size, `${values.seed}:${rule}`).map(
-        ({ project, id, message, location, related_locations }) => ({
+        ({ project, commit, id, message, location, related_locations }) => ({
           project,
+          commit,
           id,
           message,
           location,
@@ -555,6 +561,7 @@ const cmdRecord = (argv) => {
   const errors = ledgerErrors(ledger);
   if (errors.length > 0) fail(`ledger is invalid:\n- ${errors.join("\n- ")}`);
   const summary = renderSummary(ledger);
+  mkdirSync(dirname(values.summary), { recursive: true });
   writeJson(values.ledger, ledger);
   writeFileSync(values.summary, summary);
   console.log(`recorded ${result.row.samples.length} verdicts for ${sample.rule}`);

@@ -101,13 +101,14 @@ describe("ledger CLI", () => {
           population: 3,
           findings: [1, 2, 3].map((n) => ({
             project: "demo",
+            commit: "1".repeat(40),
             id: `f${n}`,
             location: { path: "package.blood", line: n },
           })),
         }),
       );
       const paths = ["--ledger", ledgerPath, "--summary", summaryPath];
-      const record = (verdict) =>
+      const record = (verdict, options = paths) =>
         runCli([
           "record",
           "--sample",
@@ -116,7 +117,7 @@ describe("ledger CLI", () => {
           review("a.json", verdict),
           "--verdicts",
           review("b.json", verdict),
-          ...paths,
+          ...options,
         ]);
       const noise = record("noise");
       assert.equal(noise.status, 0, noise.stderr);
@@ -125,6 +126,11 @@ describe("ledger CLI", () => {
       assert.match(low.stderr, /precision 0\.0% is below 80%/);
       const real = record("real");
       assert.equal(real.status, 0, real.stderr);
+      // `record` also creates the folder of the summary.
+      const newSummary = join(dir, "new", "summary.md");
+      const moved = record("real", ["--ledger", ledgerPath, "--summary", newSummary]);
+      assert.equal(moved.status, 0, moved.stderr);
+      assert.equal(readFileSync(newSummary, "utf8"), readFileSync(summaryPath, "utf8"));
       const passed = runCli(["check", ...paths]);
       assert.equal(passed.status, 0, passed.stderr);
 
@@ -135,6 +141,18 @@ describe("ledger CLI", () => {
         [
           { rules_inventory: [{ project: "demo", role: "held_out", rules: { complexity: -2 } }] },
           /rule counts must be non-negative integers/,
+        ],
+        [
+          {
+            dead_code: {
+              ...ledger.dead_code,
+              projects: ledger.dead_code.projects.map((row) => ({
+                ...row,
+                dead: { ...row.dead, false_positives: 1, false_positive_items: [null] },
+              })),
+            },
+          },
+          /entry needs a dead-code rule/,
         ],
       ]) {
         writeFileSync(invalidPath, JSON.stringify({ ...ledger, ...change }));
@@ -177,6 +195,7 @@ describe("ledger CLI", () => {
       assert.equal(ret.status, 0, ret.stderr);
       const updated = JSON.parse(readFileSync(ledgerPath, "utf8"));
       assert.equal(updated.corpus.demo.role, "tuning");
+      assert.equal(updated.rules_inventory[0].review_ids, undefined);
 
       const ok2 = runCli(["check", "--ledger", ledgerPath, "--summary", summaryPath]);
       assert.equal(ok2.status, 0, ok2.stderr);

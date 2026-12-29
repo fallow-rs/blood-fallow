@@ -12,10 +12,11 @@ export const SAMPLED_RULES = [
   "code-duplication",
   "large-function",
   "complexity",
+  "boundary-violation",
 ];
 
 /** Sampled rules with the default severity `error`. The compiler judges the other error rules. */
-const ERROR_RULES = ["unused-dependency"];
+const ERROR_RULES = ["unused-dependency", "boundary-violation"];
 const COMPILER_ERROR_RULES = ["dead-public", "dead-private"];
 const VERDICTS = new Set(["real", "noise", "unsure"]);
 const MIN_JUDGED = 30;
@@ -85,6 +86,7 @@ export const buildRow = (sample, reviews) => {
     const winner = votes.find((v) => votes.filter((o) => o.verdict === v.verdict).length > 1);
     return {
       project: finding.project,
+      ...(finding.commit ? { commit: finding.commit } : {}),
       id: finding.id,
       path: finding.location.path,
       line: finding.location.line,
@@ -165,6 +167,31 @@ export const reviewIds = (report) => {
   );
 };
 
+/**
+ * Checks that the inventory has an ID for each held-out finding that needs a review. Two findings
+ * can share an ID, for example when two boundary rules forbid the same use.
+ */
+export const reviewIdErrors = (inventory, corpus) => {
+  if (!Array.isArray(inventory)) return [];
+  return inventory.flatMap((row) => {
+    const where = `rules_inventory ${row?.project ?? "(unknown)"}`;
+    const all = row?.review_ids ?? {};
+    if (corpus[row?.project]?.role !== "held_out") {
+      return Object.keys(all).length > 0
+        ? [`${where}: only a held-out project has review_ids`]
+        : [];
+    }
+    return ERROR_RULES.filter((rule) => {
+      const ids = all[rule] ?? [];
+      return !(
+        Array.isArray(ids) &&
+        ids.every((id) => typeof id === "string" && id !== "") &&
+        ids.length === (row.rules?.[rule] ?? 0)
+      );
+    }).map((rule) => `${where}: review_ids need an ID for each ${rule} finding`);
+  });
+};
+
 /** Held-out findings for each rule in the latest inventory. */
 export const heldOutCounts = (inventory, corpus) => {
   const counts = new Map();
@@ -206,12 +233,17 @@ export const floorErrors = (ledger) => {
     if (findings === 0) continue;
     const where = `rule_precision ${rule}`;
     const reviewed = ledger.rule_precision?.find((row) => row.rule === rule);
-    const samples = heldOutSamples(reviewed, corpus).filter((s) =>
-      rows.get(s.project)?.review_ids?.[rule]?.includes(s.id),
+    const current = new Set(
+      heldOut.flatMap((project) =>
+        (rows.get(project)?.review_ids?.[rule] ?? []).map((id) => keyOf({ project, id })),
+      ),
+    );
+    const samples = heldOutSamples(reviewed, corpus).filter(
+      (s) => s.commit === corpus[s.project].commit && current.has(keyOf(s)),
     );
     const real = countOf(samples, "real");
     const judged = real + countOf(samples, "noise");
-    const needed = Math.min(MIN_JUDGED, findings);
+    const needed = Math.min(MIN_JUDGED, current.size || findings);
     if (judged < needed) {
       errors.push(
         `${where}: ${findings} held-out findings need ${needed} judged samples, not ${judged}`,
@@ -236,13 +268,11 @@ export const floorErrors = (ledger) => {
     ),
   );
   // The compiler accepts each oracle project, so each parse error is wrong.
-  errors.push(
-    ...belowFloor(
-      "dead_code parse-error",
-      0,
-      sum((row) => row.parse_errors),
-    ),
+  const parseErrors = Math.max(
+    now.get("parse-error") ?? 0,
+    sum((row) => row.parse_errors),
   );
+  errors.push(...belowFloor("parse-error", 0, parseErrors));
   return errors;
 };
 

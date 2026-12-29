@@ -6,18 +6,21 @@ import {
   heldOutCounts,
   precisionErrors,
   precisionLines,
+  reviewIdErrors,
   reviewIds,
   SAMPLED_RULES,
   seededSample,
 } from "./precision.mjs";
 
+const COMMIT = "3".repeat(40);
 const finding = (n) => ({
   project: "alpha",
+  commit: COMMIT,
   id: `f${n}`,
   location: { path: "src/a.blood", line: n },
 });
 const many = (n) => Array.from({ length: n }, (_, i) => finding(i));
-const corpus = { alpha: { role: "held_out", oracle: true } };
+const corpus = { alpha: { role: "held_out", oracle: true, commit: COMMIT } };
 const deadRow = (project, tp = [0, 0], wrong = [], file = [0, 0], parseErrors = 0) => ({
   project,
   parse_errors: parseErrors,
@@ -147,6 +150,44 @@ describe("rule precision", () => {
     assert.match(floorErrors(ledger).join(), /not 0/);
   });
 
+  it("does not accept a verdict for another commit of the project", () => {
+    const verdicts = review(["real"]);
+    const { row } = buildRow(sampleOf(1, "unused-dependency"), [verdicts, verdicts]);
+    const ledger = ledgerOf([row], 1);
+    ledger.corpus = { alpha: { ...corpus.alpha, commit: "4".repeat(40) } };
+    assert.match(floorErrors(ledger).join(), /not 0/);
+  });
+
+  it("checks the review IDs of each project against its counts", () => {
+    const errorsOf = (row, pins = corpus) => reviewIdErrors([row], pins).join();
+    const row = inventoryRow("alpha", 2);
+    const withIds = (ids) => ({ ...row, review_ids: { "unused-dependency": ids } });
+    assert.equal(errorsOf(row), "");
+    assert.equal(errorsOf({ project: "alpha", rules: {} }), "");
+    for (const ids of [undefined, [], ["a"], ["a", 1], { a: 1 }]) {
+      assert.match(errorsOf(withIds(ids)), /an ID for each unused-dependency finding/);
+    }
+    assert.match(errorsOf({ ...row, rules: {} }), /an ID for each/);
+    assert.match(errorsOf(row, { alpha: { role: "tuning" } }), /only a held-out project/);
+  });
+
+  it("needs one verdict for two findings with the same ID", () => {
+    const verdicts = review(["real"]);
+    const { row } = buildRow(sampleOf(1, "unused-dependency"), [verdicts, verdicts]);
+    const ledger = ledgerOf([row], 2);
+    ledger.rules_inventory[0].review_ids["unused-dependency"] = ["f0", "f0"];
+    assert.deepEqual(reviewIdErrors(ledger.rules_inventory, corpus), []);
+    assert.deepEqual(floorErrors(ledger), []);
+  });
+
+  it("applies the floor to boundary violations and to parse errors of the full check", () => {
+    const ledger = ledgerOf([], 0);
+    ledger.rules_inventory[0].rules = { "boundary-violation": 1, "parse-error": 1 };
+    const text = floorErrors(ledger).join("\n");
+    assert.match(text, /boundary-violation: 1 held-out findings need 1 judged samples, not 0/);
+    assert.match(text, /parse-error: .*0\.0% is below 80%/);
+  });
+
   it("lists the IDs of findings that need a review", () => {
     const findings = [
       { rule: "unused-dependency", id: "b" },
@@ -181,7 +222,7 @@ describe("rule precision", () => {
     const retired = { alpha: { role: "tuning" } };
     const now = new Map([["unused-dependency", 5]]);
     const ledger = ledgerOf([row], 5);
-    ledger.corpus = { ...retired, beta: { role: "held_out", oracle: true } };
+    ledger.corpus = { ...retired, beta: { role: "held_out", oracle: true, commit: COMMIT } };
     ledger.rules_inventory = [inventoryRow("beta", 5)];
     assert.match(floorErrors(ledger).join(), /not 0/);
     assert.match(
