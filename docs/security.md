@@ -46,7 +46,8 @@ baseline there.
 
 ## Measured precision
 
-The rules were fixed before the measurement. The target for a default rule is 90% on code that did
+The rules were fixed before the measurement. A later review changed `cleartext-transport`,
+and a second run gave the same findings for the default rules. The target for a default rule is 90% on code that did
 not shape the rules. The measurement used Blood 0.0.26 and two sets of projects:
 
 - the ten `held_out` projects in `benchmarks/ledger.json`, at their pinned commits (884 files)

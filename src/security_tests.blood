@@ -173,6 +173,8 @@ test "ffi-overgrant compares ffi.symbols with the C names" {
         assert manifest(rule, text, code)? == 0
         assert manifest(rule, text, "pub extern service C {\n fn abs(a: i32) -> i32\n}")? == 1
         assert manifest(rule, text, "pub fn main() {}")? == 2
+        // The rule had 79% precision, so only `--candidates` shows it.
+        assert seen(["security"])?.is_empty()
     }
 }
 
