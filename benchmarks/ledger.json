@@ -2320,7 +2320,7 @@
   ],
   "dead_code_type_aware": {
     "tool": {
-      "commit": "cefbb6c013e379f04b3c3e4683e0fbce86c64069",
+      "commit": "5113e9956947217fc0d963f988e71659590fb470",
       "blood_version": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
       "platform": "linux-x64",
       "measured_on": "2026-12-29"
@@ -2436,6 +2436,10 @@
           "compiler": 9,
           "reported_definitions": 9,
           "true_positives_direct": 9,
+          "true_positives_by_rule": {
+            "dead-public": 9,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -2472,6 +2476,10 @@
           "compiler": 154,
           "reported_definitions": 101,
           "true_positives_direct": 101,
+          "true_positives_by_rule": {
+            "dead-public": 88,
+            "dead-private": 13
+          },
           "covered_by_unused_file": 50,
           "false_positives": 0,
           "false_negatives": 3,
@@ -2550,6 +2558,10 @@
           "compiler": 331,
           "reported_definitions": 318,
           "true_positives_direct": 318,
+          "true_positives_by_rule": {
+            "dead-public": 295,
+            "dead-private": 23
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 13,
@@ -2608,6 +2620,10 @@
           "compiler": 2,
           "reported_definitions": 2,
           "true_positives_direct": 2,
+          "true_positives_by_rule": {
+            "dead-public": 2,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -2646,6 +2662,10 @@
           "compiler": 16,
           "reported_definitions": 13,
           "true_positives_direct": 13,
+          "true_positives_by_rule": {
+            "dead-public": 13,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 3,
@@ -2684,6 +2704,10 @@
           "compiler": 2,
           "reported_definitions": 2,
           "true_positives_direct": 2,
+          "true_positives_by_rule": {
+            "dead-public": 1,
+            "dead-private": 1
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -2720,6 +2744,10 @@
           "compiler": 12,
           "reported_definitions": 12,
           "true_positives_direct": 12,
+          "true_positives_by_rule": {
+            "dead-public": 12,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -2756,6 +2784,10 @@
           "compiler": 0,
           "reported_definitions": 0,
           "true_positives_direct": 0,
+          "true_positives_by_rule": {
+            "dead-public": 0,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -2792,6 +2824,10 @@
           "compiler": 1,
           "reported_definitions": 0,
           "true_positives_direct": 0,
+          "true_positives_by_rule": {
+            "dead-public": 0,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 1,
@@ -2830,6 +2866,10 @@
           "compiler": 0,
           "reported_definitions": 0,
           "true_positives_direct": 0,
+          "true_positives_by_rule": {
+            "dead-public": 0,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -2866,6 +2906,10 @@
           "compiler": 0,
           "reported_definitions": 0,
           "true_positives_direct": 0,
+          "true_positives_by_rule": {
+            "dead-public": 0,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -2902,6 +2946,10 @@
           "compiler": 0,
           "reported_definitions": 0,
           "true_positives_direct": 0,
+          "true_positives_by_rule": {
+            "dead-public": 0,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -2938,6 +2986,10 @@
           "compiler": 0,
           "reported_definitions": 0,
           "true_positives_direct": 0,
+          "true_positives_by_rule": {
+            "dead-public": 0,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -2974,6 +3026,10 @@
           "compiler": 2,
           "reported_definitions": 2,
           "true_positives_direct": 2,
+          "true_positives_by_rule": {
+            "dead-public": 2,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -3024,6 +3080,10 @@
           "compiler": 0,
           "reported_definitions": 0,
           "true_positives_direct": 0,
+          "true_positives_by_rule": {
+            "dead-public": 0,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,
@@ -3060,6 +3120,10 @@
           "compiler": 0,
           "reported_definitions": 0,
           "true_positives_direct": 0,
+          "true_positives_by_rule": {
+            "dead-public": 0,
+            "dead-private": 0
+          },
           "covered_by_unused_file": 0,
           "false_positives": 0,
           "false_negatives": 0,

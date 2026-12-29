@@ -46,7 +46,7 @@ Held-out missed dead items by kind: fn (97), struct (19), enum (5), const (4), s
 
 ## Dead code with `--type-aware`
 
-Measured on 2026-12-29 with `blood-fallow` commit `cefbb6c013e3` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
+Measured on 2026-12-29 with `blood-fallow` commit `5113e9956947` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
 The Blood compiler resolves the method calls here, so the oracle is not independent for those calls.
 The entry points and the reachability rules are those of blood-fallow.
 
