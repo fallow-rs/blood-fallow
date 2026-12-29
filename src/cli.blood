@@ -38,6 +38,9 @@ struct Options {
     ci: bool
     all: bool
     health: fallow.health.view.Options
+    dry_run: bool
+    plan: str
+    plan_set: bool
 }
 
 priv const HELP: str = """
@@ -58,6 +61,7 @@ priv const HELP: str = """
       inspect --file PATH        definitions, references, complexity, and findings
       inspect --symbol SYMBOL    the same details for one definition
       guard FILE...     boundary rules and violations for each file
+      fix               remove dead definitions, dependencies, and stale suppressions
       explain RULE...   the meaning of one or more rules and their fixes
 
     When no command is given, blood-fallow runs dead-code, architecture, duplication,
@@ -70,8 +74,8 @@ priv const HELP: str = """
       -q, --quiet                 suppress progress output
           --only-analyses LIST    run only these analyses (dead-code, architecture, duplication, health)
           --skip-analyses LIST    skip these analyses
-          --only-rules LIST       report only these rules or groups (standalone analyses only)
-          --skip-rules LIST       exclude these rules or groups (standalone analyses only)
+          --only-rules LIST       report only these rules or groups (standalone analyses and fix)
+          --skip-rules LIST       exclude these rules or groups (standalone analyses and fix)
           --changed-since REF     git base ref for audit (alias: --base, default: origin/main)
           --baseline FILE         leave out the findings in FILE (dead-code only in bare mode)
           --save-baseline FILE    write the current findings to FILE (dead-code only in bare mode)
@@ -83,6 +87,8 @@ priv const HELP: str = """
           --max-cognitive N       maximum cognitive complexity before reporting
           --max-crap N            maximum CRAP score before reporting (default: 30, 0 turns it off)
           --coverage FILE         LCOV report for CRAP scores, relative to the project root (not for audit)
+          --dry-run               show the edits of fix and change no files
+          --plan FILE             apply an approved JSON preview of fix (- reads stdin)
           --report-only           print findings and gate verdicts without failing
           --fail-on-findings      promote warnings and fail on any finding
           --ci                    equivalent to --format sarif --fail-on-findings --quiet
@@ -204,7 +210,7 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
         changed_since: "origin/main", changed_since_set: false
         baseline: "", baseline_set: false, save_baseline: "", save_baseline_set: false, no_baseline: false
         mode: "", mode_set: false, min_tokens: .None, min_lines: .None, max_cyclomatic: .None, max_cognitive: .None
-        report_only: false, fail_on_findings: false, ci: false, all: false, health: fallow.health.view.Options {}
+        report_only: false, fail_on_findings: false, ci: false, all: false, dry_run: false, plan: "", plan_set: false, health: fallow.health.view.Options {}
     }
     let i: u64 = 0
     while i < args.len() {
@@ -239,6 +245,15 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
             "--all" => {
                 forbid_value(a, inline)?
                 o.all = true
+            }
+            "--dry-run" => {
+                forbid_value(a, inline)?
+                o.dry_run = true
+            }
+            "--plan" => {
+                set_once("--plan", o.plan_set)?
+                o.plan = take_value(a, inline, args, mut i, false)?
+                o.plan_set = true
             }
             "--help" | "-h" => {
                 forbid_value(a, inline)?
@@ -449,6 +464,7 @@ priv fn run_analyses(o: Options) -> Vec<str> {
     out
 }
 
+/// The configuration of the project, with the limits from the command line.
 priv fn settings(o: Options) -> fallow.config.Config needs { std.sys.Fs } fails { fallow.project.Problem } {
     let c = fallow.config.load(o.root, o.config)?
     if o.mode_set { c.duplication.mode = o.mode.clone() }
@@ -496,13 +512,59 @@ priv fn coverage_path(o: Options, c: fallow.config.Config) -> str {
     if path.is_empty() || path.starts_with("/") { path } else { fallow.project.join(o.root, path) }
 }
 
+priv fn check_fix_options(o: Options) fails { fallow.project.Problem } {
+    if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
+    if o.dry_run && o.plan_set { fail problem("`--dry-run` and `--plan` cannot be combined") }
+    if !(o.format is .Human | .Json) { fail problem("`fix` supports only the formats human and json") }
+    if o.only_analyses_set || o.skip_analyses_set { fail problem("`fix` runs all analyses; use `--only-rules` or `--skip-rules`") }
+    if o.changed_since_set || o.baseline_set || o.save_baseline_set || o.no_baseline { fail problem("`fix` does not support `--changed-since` and baselines") }
+    if o.report_only || o.fail_on_findings || o.ci { fail problem("`fix` has no gate; remove `--report-only`, `--fail-on-findings`, or `--ci`") }
+    for name in o.only_rules { if !fallow.fix.is_fixable(name) { fail problem("`fix` cannot edit `$name` findings") } }
+    for name in o.skip_rules { if !fallow.fix.is_fixable(name) { fail problem("`fix` cannot edit `$name` findings") } }
+}
+
+/// Shows the preview on stderr and reads the answer from stdin.
+priv fn confirm(p: fallow.fix.Plan) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes("${fallow.report.render_fix(p, .Human, true)}\nApply these edits? [y/N] ")?
+    let input = std.bytes.Bytes.new()
+    let answer = ""
+    while answer.len() < 1024 && !answer.contains("\n") {
+        if std.sys.Stdio.read_in(mut input)? == 0 { break }
+        answer = std.text.from_utf8_lossy(input)
+    }
+    let word = answer.trim()
+    word == "y" || word == "Y" || word == "yes"
+}
+
+/// Runs `fix`. Without a terminal, only an approved preview can change files.
+priv fn fix(o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    check_fix_options(o)?
+    if !o.dry_run && !o.plan_set && !std.sys.Stdio.is_tty(0) {
+        fail problem("without a terminal, `fix` needs an approved preview; run `blood-fallow fix --dry-run --format json > plan.json`, review it, and run `blood-fallow fix --plan plan.json`")
+    }
+    let analyses: Vec<str> = [a.clone() for a in fallow.analysis.ANALYSES]
+    let c = settings(o)?
+    let plan = fallow.analysis.run(o.root, c, analyses, o.only_rules_set, o.only_rules, o.skip_rules)?.plan
+    plan.policy = fallow.fix.policy(o.root, o.only_rules_set, o.only_rules, o.skip_rules, c)
+    if o.dry_run { return fallow.report.render_fix(plan, o.format, true) }
+    if o.plan_set {
+        fallow.apply.approve(o.plan, o.root, plan)?
+    } else if !plan.files.is_empty() {
+        if !confirm(plan)? { fail problem("cancelled; no files were changed") }
+    }
+    fallow.apply.write(o.root, plan)?
+    fallow.report.render_fix(plan, o.format, false)
+}
+
 /// Runs the command. Returns the text for stdout and the exit code.
-priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
+priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     if o.command == "help" { return (HELP.clone(), 0) }
     if o.command == "version" { return ("blood-fallow ${fallow.report.VERSION}\n", 0) }
     if o.command != "health" && o.health.exclusive() is .Some(flag) { fail problem("`$flag` applies only to `health`") }
+    if o.command != "fix" && (o.dry_run || o.plan_set) { fail problem("`--dry-run` and `--plan` are only supported by `fix`") }
     if fallow.lookup.request(o.command, o.operands, o.query)? is .Some(q) { return (lookup(o, q)?, 0) }
     if o.command == "explain" { return (explain(o.operands, o.format)?, 0) }
+    if o.command == "fix" { return (fix(o)?, 0) }
     let audit = o.command == "audit"
     let standalone = is_analysis(o.command)
     if o.command != "combined" && !audit && !standalone {

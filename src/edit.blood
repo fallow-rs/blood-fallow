@@ -1,0 +1,188 @@
+/// Byte edits of one text.
+namespace fallow.edit
+
+/// Replaces the bytes from `start` up to `end`.
+@derive(std.Json)
+pub struct Edit { pub start: u64, pub end: u64, pub replacement: str }
+
+/// The bytes from `lo` up to `hi`.
+@derive(Copy, Eq)
+pub struct Span { pub lo: u64, pub hi: u64 }
+
+/// SHA-256 in hexadecimal digits.
+pub fn content_hash(content: [u8]) -> str {
+    let digest = std.crypto.sha256(content)
+    let bytes: Vec<u8> = []
+    for i in 0..32 { bytes.push(digest[i]) }
+    std.text.to_hex(bytes)
+}
+
+pub fn line_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+/// The index after the line break that ends the line of `at`.
+pub fn line_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) != '\n' { i += 1 }
+    std.num.min(i + 1, text.len())
+}
+
+pub fn is_blank(text: str, s: Span) -> bool {
+    for i in s.lo..s.hi {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+    }
+    true
+}
+
+pub fn newline(text: str) -> str { if text.contains("\r\n") { "\r\n" } else { "\n" } }
+
+/// The full lines of `s`, when they hold no other code. A comment after `s` goes with it.
+pub fn full_lines(text: str, comments: [fallow.lex.Comment], s: Span) -> Option<Span> {
+    let lo = line_start(text, s.lo)
+    if !is_blank(text, Span { lo, hi: s.lo }) { return .None }
+    let hi = line_end(text, s.hi)
+    let rest = Span { lo: s.hi, hi }
+    if is_blank(text, rest) { return .Some(Span { lo, hi }) }
+    for c in comments {
+        if c.lo < s.hi || c.lo >= hi { continue }
+        // This comment is about the next line.
+        if text[c.lo..c.hi].starts_with("// fallow-ignore") { return .None }
+        return if is_blank(text, Span { lo: s.hi, hi: c.lo }) { .Some(Span { lo, hi }) } else { .None }
+    }
+    .None
+}
+
+/// A comment such as `// === Types ===` belongs to more than one definition.
+priv fn is_banner(comment: str) -> bool {
+    let i: u64 = 0
+    while i < comment.len() && (comment.byte(i) == '/' || comment.byte(i) == ' ') { i += 1 }
+    if i + 3 > comment.len() { return false }
+    let c = comment.byte(i)
+    let mark = c == '=' || c == '-' || c == '*' || c == '_' || c == '~' || c == '+' || c == '#'
+    mark && comment.byte(i + 1) == c && comment.byte(i + 2) == c
+}
+
+priv fn comment_in(comments: [fallow.lex.Comment], s: Span) -> Option<fallow.lex.Comment> {
+    for c in comments { if c.lo >= s.lo && c.lo < s.hi { return .Some(c) } }
+    .None
+}
+
+/// The start of the comment block directly above the line that starts at `lo`. A banner, a comment
+/// about the whole file and a plain comment at the top of the file stay.
+pub fn with_comments(text: str, comments: [fallow.lex.Comment], lo: u64) -> u64 {
+    let start = lo
+    let kept = lo
+    while start > 0 {
+        let above = line_start(text, start - 1)
+        let .Some(c) = comment_in(comments, Span { lo: above, hi: start }) else { break }
+        let comment = text[c.lo..c.hi]
+        if !is_blank(text, Span { lo: above, hi: c.lo }) || (is_banner(comment) && !comment.starts_with("///")) || comment.starts_with("// fallow-ignore-file") { break }
+        start = above
+        if comment.starts_with("///") { kept = above }
+        if above == 0 { return kept }
+    }
+    start
+}
+
+/// Whether the line at `at` starts with a closing bracket.
+priv fn closes(text: str, at: u64) -> bool {
+    let i = at
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    i < text.len() && (text.byte(i) == ']' || text.byte(i) == '}' || text.byte(i) == ')')
+}
+
+/// Joins full-line spans, and takes the blank lines that a removal would double.
+pub fn join_lines(text: str, move spans: Vec<Span>) -> Vec<Span> {
+    spans.sort_by { a, b => a.lo.cmp(b.lo) }
+    let out: Vec<Span> = []
+    for s in spans {
+        let last = out.len()
+        if last > 0 && (s.lo <= out[last - 1].hi || is_blank(text, Span { lo: out[last - 1].hi, hi: s.lo })) {
+            out[last - 1].hi = std.num.max(out[last - 1].hi, s.hi)
+        } else {
+            out.push(s)
+        }
+    }
+    for i in 0..out.len() {
+        let (lo, hi) = (out[i].lo, out[i].hi)
+        if lo == 0 || is_blank(text, Span { lo: line_start(text, lo - 1), hi: lo }) {
+            while hi < text.len() && is_blank(text, Span { lo: hi, hi: line_end(text, hi) }) { hi = line_end(text, hi) }
+        }
+        if hi == text.len() || closes(text, hi) {
+            while lo > 0 && is_blank(text, Span { lo: line_start(text, lo - 1), hi: lo }) { lo = line_start(text, lo - 1) }
+        }
+        out[i] = Span { lo, hi }
+    }
+    out
+}
+
+/// Sorts the edits. Drops an edit inside a removed span, and joins removed spans that overlap.
+/// Returns `.None` when two other edits overlap.
+pub fn settle(move edits: Vec<Edit>) -> Option<Vec<Edit>> {
+    edits.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { a.end.cmp(b.end) } }
+    let out: Vec<Edit> = []
+    for e in edits {
+        let last = out.len()
+        if last == 0 || e.start >= out[last - 1].end {
+            // Two edits at one empty place have no order.
+            if last > 0 && e.start == out[last - 1].start { if e.end == e.start { return .None } }
+            out.push(e.clone())
+            continue
+        }
+        let before = out[last - 1].clone()
+        if before.start == e.start && before.end == e.end && before.replacement == e.replacement { continue }
+        if before.replacement.is_empty() && e.replacement.is_empty() {
+            out[last - 1].end = std.num.max(before.end, e.end)
+        } else if before.replacement.is_empty() && e.end <= before.end && e.end > e.start {
+            continue
+        } else if e.replacement.is_empty() && e.start == before.start && before.end > before.start {
+            out[last - 1] = e.clone()
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Applies sorted edits that do not overlap. All offsets are in the original text.
+pub fn apply(text: str, edits: [Edit]) -> str {
+    let out = ""
+    let at: u64 = 0
+    for e in edits {
+        out.push(text[at..e.start])
+        out.push(e.replacement)
+        at = e.end
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// The changed lines of one place, for a person to read.
+pub struct Hunk { pub line: u64, pub before: str, pub after: str }
+
+/// Expands sorted edits to full lines.
+pub fn hunks(text: str, edits: [Edit]) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let (i, line, at) = (0u64, 1u64, 0u64)
+    while i < edits.len() {
+        let lo = line_start(text, edits[i].start)
+        let hi = lo
+        let first = i
+        while i < edits.len() && (i == first || edits[i].start < hi) {
+            let e = edits[i]
+            // An end at the start of a line does not touch that line.
+            hi = if e.end > lo && text.byte(e.end - 1) == '\n' { e.end } else if e.end == lo && e.replacement.ends_with("\n") { lo } else { line_end(text, e.end) }
+            i += 1
+        }
+        for k in at..lo { if text.byte(k) == '\n' { line += 1 } }
+        at = lo
+        let after = apply(text[0..hi], edits[first..i])
+        let skipped = apply(text[0..lo], edits[0..0]).len()
+        out.push(Hunk { line, before: text[lo..hi].clone(), after: after[skipped..after.len()].clone() })
+    }
+    out
+}

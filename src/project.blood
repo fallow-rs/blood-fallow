@@ -7,6 +7,11 @@ pub struct Dep {
     pub in_test: bool
     /// The dependency comes from another Git repository, so its namespaces are not known.
     pub git: bool
+    /// The bytes of the `Dep { .. }` entry.
+    pub lo: u64
+    pub hi: u64
+    /// The entry has only a name and a source, so it gives no access to other packages.
+    pub plain: bool
 }
 
 pub struct Package {
@@ -17,6 +22,12 @@ pub struct Package {
     pub deps: Vec<Dep>
     src: str
     unloaded: Vec<str>
+    /// The text of the manifest.
+    pub source: str
+    /// The names in the `grants` field.
+    pub granted: Vec<str>
+    /// The manifest says itself which files are tests.
+    pub batches: bool
 }
 
 pub struct File {
@@ -29,6 +40,8 @@ pub struct Project {
     pub root: str
     pub packages: Vec<Package>
     pub files: Vec<File>
+    /// The names in the `grants` field of `workspace.blood`.
+    pub granted: Vec<str>
 }
 
 @derive(Eq, Show)
@@ -40,10 +53,53 @@ pub fn join(a: str, b: str) -> str {
     if a.ends_with("/") { "$a$b" } else { "$a/$b" }
 }
 
+/// The value of a string token: plain, raw or a block.
 priv fn unquote(source: str, t: fallow.lex.Token) -> str {
+    let raw = source.byte(t.lo) == 'r'
+    let (lo, hi) = (t.lo, t.hi)
+    while lo < hi && source.byte(lo) != '"' { lo += 1 }
+    while hi > lo && source.byte(hi - 1) != '"' { hi -= 1 }
+    let width: u64 = if hi >= lo + 6 && source[lo..hi].starts_with("\"\"\"") { 3 } else { 1 }
+    if hi < lo + 2 * width { return "" }
+    let body = source[lo + width..hi - width]
+    let text = if raw { body.clone() } else { unescape(body) }
+    // The line breaks and the indentation of a block are not part of a name.
+    if width == 3 { text.trim().clone() } else { text }
+}
+
+priv fn unescape(s: str) -> str {
     let out = ""
-    if t.hi >= t.lo + 2 { out.push(source[t.lo + 1..t.hi - 1]) }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '$' && i + 1 < s.len() && s.byte(i + 1) == '$' { i += 1 }
+        if c != '\\' || i + 1 >= s.len() {
+            let from = i
+            i += 1
+            while i < s.len() && s.byte(i) != '\\' && s.byte(i) != '$' { i += 1 }
+            out.push(s[from..i])
+            continue
+        }
+        let e = s.byte(i + 1)
+        i += 2
+        if e == 'u' && i < s.len() && s.byte(i) == '{' {
+            let end = s.find_from("}", i) ?? s.len()
+            let code: u64 = 0
+            for k in i + 1..end { code = (code * 16 + hex_digit(s.byte(k))) % 0x110000 }
+            std.text.push_scalar(mut out, code.to_u32())
+            i = std.num.min(end + 1, s.len())
+        } else if e == 'x' && i + 2 <= s.len() {
+            std.text.push_scalar(mut out, (hex_digit(s.byte(i)) * 16 + hex_digit(s.byte(i + 1))).to_u32())
+            i += 2
+        } else {
+            out.push(match e { 'n' => "\n", 't' => "\t", 'r' => "\r", '0' => "\0", '"' => "\"", '$' => "$$", '\'' => "'", _ => "\\" })
+        }
+    }
     out
+}
+
+priv fn hex_digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 0 }
 }
 
 /// `*` matches any text, also over folders. A pattern without `*` also matches all paths below it.
@@ -85,6 +141,15 @@ priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str>
     out
 }
 
+priv fn has_field(source: str, tokens: [fallow.lex.Token], field: str) -> bool {
+    let depth: i64 = 0
+    for i in 0..tokens.len() {
+        depth += fallow.syntax.bracket(source, tokens[i])
+        if depth == 1 && fallow.syntax.word_at(source, tokens, i) == field && fallow.syntax.word_at(source, tokens, i + 1) == ":" { return true }
+    }
+    false
+}
+
 priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: bool, mut out: Vec<Dep>) {
     let depth: i64 = 0
     for i in 0..tokens.len() {
@@ -98,9 +163,12 @@ priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: boo
                 continue
             }
             let stop = fallow.syntax.skip_brackets(source, tokens, k + 1)
-            let dep = Dep { name: "", line: tokens[k].line, in_test: test_only, git: false }
+            let dep = Dep { name: "", line: tokens[k].line, in_test: test_only, git: false, lo: tokens[k].lo, hi: tokens[stop - 1].hi, plain: true }
+            let level: i64 = 0
             for j in k + 1..stop {
                 let w = fallow.syntax.word_at(source, tokens, j)
+                level += fallow.syntax.bracket(source, tokens[j])
+                if level == 1 && fallow.syntax.word_at(source, tokens, j + 1) == ":" && w != "name" && w != "source" { dep.plain = false }
                 if w == "name" && dep.name.is_empty() && j + 2 < stop { dep.name = unquote(source, tokens[j + 2]) }
                 if w == "Git" { dep.git = true }
             }
@@ -119,10 +187,13 @@ pub fn Package.parse(source: str, dir: str) -> Package {
     deps(source, l.tokens, "deps", false, mut list)
     deps(source, l.tokens, "test_deps", true, mut list)
     Package {
-        name: first(strings(source, l.tokens, "name")), dir: dir.clone(), entry: first(strings(source, l.tokens, "entry"))
-        deps: list, src: first(strings(source, l.tokens, "src")), unloaded: strings(source, l.tokens, "unloaded")
+        name: first(strings(source, l.tokens, "name")), dir: dir.clone(), entry: first(strings(source, l.tokens, "entry")).replace("r#", "")
+        deps: list, src: std.path.normalize(first(strings(source, l.tokens, "src"))), unloaded: strings(source, l.tokens, "unloaded")
+        source: source.clone(), granted: strings(source, l.tokens, "grants"), batches: has_field(source, l.tokens, "batches")
     }
 }
+
+priv fn is_file(path: str, name: str) -> bool { path == name || path.ends_with("/$name") }
 
 priv fn is_test_file(path: str) -> bool {
     path == "tests.blood" || path.ends_with("/tests.blood") || path.ends_with("_tests.blood") || path.ends_with("_test.blood")
@@ -136,7 +207,7 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     }
 }
 
-/// All `.blood` files below `root`, sorted. Hidden folders and `node_modules` are left out.
+/// All `.blood` files below `root`, sorted. Hidden folders are left out, as in Blood.
 priv fn walk(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let out: Vec<str> = []
     let open: Vec<str> = [""]
@@ -146,7 +217,7 @@ priv fn walk(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
             std.sys.IoError { kind, .. } => fail Problem { message: "cannot list $full: ${kind.message()}" }
         }
         for e in entries {
-            if e.name.starts_with(".") || e.name == "node_modules" { continue }
+            if e.name.starts_with(".") { continue }
             let path = join(dir, e.name)
             if e.kind is .Dir { open.push(path) } else if e.kind is .File && e.name.ends_with(".blood") { out.push(path) }
         }
@@ -173,15 +244,18 @@ priv fn owner(packages: Vec<Package>, path: str) -> Option<u64> {
 pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem } {
     let paths = walk(root)?
     let members: Option<Vec<str>> = .None
+    let granted: Vec<str> = []
     if paths.contains("workspace.blood") {
         let source = read(join(root, "workspace.blood"))?
-        members = .Some(strings(source, fallow.lex.lex(source).tokens, "members"))
+        let tokens = fallow.lex.lex(source).tokens
+        members = .Some(strings(source, tokens, "members"))
+        granted = strings(source, tokens, "grants")
     }
     let packages: Vec<Package> = []
     // A folder with its own manifest that is not a member keeps its files out of the report.
     let outside: Vec<str> = []
     for path in paths {
-        if path != "package.blood" && !path.ends_with("/package.blood") { continue }
+        if !is_file(path, "package.blood") { continue }
         let dir = if path == "package.blood" { "" } else { path[0..path.len() - "/package.blood".len()].clone() }
         let part = match members { .None => dir.is_empty(), .Some(m) => is_member(m, dir) }
         if part { packages.push(Package.parse(read(join(root, path))?, dir)) } else { outside.push("$dir/") }
@@ -189,15 +263,16 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     if packages.is_empty() { fail Problem { message: "there is no package.blood or workspace.blood in $root" } }
     let files: Vec<File> = []
     for path in paths {
-        if path.ends_with("package.blood") || path.ends_with("workspace.blood") { continue }
+        if is_file(path, "package.blood") || path == "workspace.blood" { continue }
         let .Some(package) = owner(packages, path) else { continue }
         let p = packages[package].dir.len()
         if outside.any({ o => o.len() > p + 1 && path.starts_with(o) }) { continue }
         let src = join(packages[package].dir, packages[package].src)
         if !src.is_empty() && !path.starts_with("$src/") { continue }
-        if packages[package].unloaded.any({ g => glob(g, path) || glob(join(packages[package].dir, g), path) }) { continue }
+        // These globs start at the root of the workspace, also in the manifest of a member.
+        if packages[package].unloaded.any({ g => glob(g, path) }) { continue }
         files.push(File { in_test: is_test_file(path), path: path.clone(), package })
     }
     if files.is_empty() { fail Problem { message: "no package in $root has a source file" } }
-    Project { root: root.clone(), packages, files }
+    Project { root: root.clone(), packages, files, granted }
 }

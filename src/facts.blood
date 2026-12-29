@@ -5,7 +5,14 @@ namespace fallow.facts
 @derive(Copy)
 pub struct Mark { pub hash: u64, pub line: u64 }
 
-pub struct Source { pub path: str, pub text: str, pub package: u64, pub in_test: bool }
+pub struct Source {
+    pub path: str
+    pub text: str
+    pub package: u64
+    pub in_test: bool
+    /// The file is valid UTF-8, so `text` has the same bytes.
+    pub intact: bool
+}
 
 pub struct Facts {
     pub items: Vec<fallow.syntax.Item>

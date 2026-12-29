@@ -18,6 +18,7 @@ blood build --release -o blood-fallow
 ./blood-fallow health                       # score, complexity, hotspots, and refactoring targets
 ./blood-fallow audit --base main            # only findings introduced by your branch
 ./blood-fallow --format json --report-only  # JSON output without failing the exit code
+./blood-fallow fix --dry-run                # show the edits and change no files
 ./blood-fallow explain dead-public
 ```
 
@@ -28,6 +29,7 @@ blood build --release -o blood-fallow
 | `duplication` | repeated code (`--mode exact` or `--mode loose`) |
 | `health` | functions over the complexity, line, or CRAP limits, plus the [sections below](#health-sections) |
 | `audit` | findings introduced since `--changed-since` / `--base` |
+| `fix` | nothing new: it removes the findings with `auto_fixable: true` (see [Fix](#fix)) |
 
 Filter analyses in bare or `audit` mode with `--only-analyses` and `--skip-analyses`. Filter rules
 with `--only-rules` and `--skip-rules` (including the v4 groups `unused-deps`, `misplaced-deps`,
@@ -107,6 +109,38 @@ show only those sections, in all formats that have them (`human` and `json`).
   `ignore`. They are not findings and never fail a gate. A section flag without `--complexity` also
   leaves the complexity findings out of the gate.
 
+## Fix
+
+`blood-fallow fix` removes findings that have a safe edit:
+
+| Rule | Edit |
+| --- | --- |
+| `dead-public`, `dead-private` | deletes the definition, with its comments and the `impl` blocks of a deleted type |
+| `unused-dependency` | deletes the entry from `deps` or `test_deps` |
+| `test-only-dependency` | moves the entry from `deps` to `test_deps` |
+| `stale-suppression` | deletes the rule name, or the full comment when no name stays |
+
+```sh
+./blood-fallow fix --dry-run                          # show the edits
+./blood-fallow fix                                    # show the edits, ask, and apply them
+./blood-fallow fix --dry-run --format json > plan.json
+./blood-fallow fix --plan plan.json                   # apply only the reviewed preview
+```
+
+- `--dry-run` changes no files. The JSON preview has a `fixes` list, and `plan.files` has the byte
+  edits and the SHA-256 hash of each file.
+- `--plan <FILE>` applies a reviewed JSON preview. `--plan -` reads it from stdin. Give the same
+  options as for the preview, in the same project folder. When a file changed since the preview, or when the current edits are
+  different, the command changes no files and exits 2.
+- Without a terminal, `fix` needs `--plan`.
+- `--only-rules` and `--skip-rules` select the rules. `fix` does not use a baseline.
+- A finding without a safe edit has a `skip_reason` in the preview. Examples are code that a kept
+  definition still names, a file with a parse error in the project, a generated file, and a
+  dependency that a grant names.
+- `fix` reads each edited text again before it writes. All other code must be the same, or the file
+  stays as it is. It does not run the compiler, so run `blood check` and `blood test` after it.
+- One run can show more dead code. Run `fix` again until it has no edits.
+
 ## Configure
 
 `blood-fallow.json` in the project root is optional (or pass `-c` / `--config <FILE>`).
@@ -147,4 +181,5 @@ See [`benchmarks/ledger-summary.md`](benchmarks/ledger-summary.md) for the curre
   the package can see. Such definitions can be dead without a finding.
   Fan-in, fan-out, and test reach use the same names, so they can be too high.
 - `dead-code` does not report unused dependencies from other Git repositories.
-- There is no auto-fix and no mutation testing yet.
+- `fix` does not delete files, so an `unused-file` finding needs a person.
+- There is no mutation testing yet.

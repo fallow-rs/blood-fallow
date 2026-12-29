@@ -1,0 +1,276 @@
+/// Plans the dependency edits of one `package.blood`.
+namespace fallow.manifest
+
+/// One dependency to remove from its list. With `to_tests`, it moves to `test_deps`.
+pub struct Change { pub name: str, pub line: u64, pub to_tests: bool }
+
+pub struct Planned {
+    pub edits: Vec<fallow.edit.Edit>
+    /// The reason of each change without an edit, or `""`.
+    pub skips: Vec<str>
+}
+
+/// One `deps` or `test_deps` list. The brackets are outside `inner`.
+struct List {
+    inner: fallow.edit.Span
+    field: u64
+    deps: Vec<fallow.project.Dep>
+    /// The list holds something other than `Dep` entries and commas.
+    odd: bool
+}
+
+priv fn span(d: fallow.project.Dep) -> fallow.edit.Span { fallow.edit.Span { lo: d.lo, hi: d.hi } }
+
+priv fn find_list(k: fallow.project.Package, tokens: [fallow.lex.Token], field: str) -> Option<List> {
+    let source = k.source
+    let depth: i64 = 0
+    for i in 0..tokens.len() {
+        depth += fallow.syntax.bracket(source, tokens[i])
+        if depth != 1 || fallow.syntax.word_at(source, tokens, i) != field || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
+        if fallow.syntax.word_at(source, tokens, i + 2) != "[" { return .None }
+        let end = fallow.syntax.skip_brackets(source, tokens, i + 2)
+        let inner = fallow.edit.Span { lo: tokens[i + 2].hi, hi: tokens[end - 1].lo }
+        let deps = [d.clone() for d in k.deps if d.lo >= inner.lo && d.hi <= inner.hi]
+        let odd = false
+        for t in tokens[i + 3..end - 1] {
+            let inside = deps.any({ d => t.lo >= d.lo && t.hi <= d.hi })
+            if !inside && source[t.lo..t.hi] != "," { odd = true }
+        }
+        return .Some(List { inner, field: tokens[i].lo, deps, odd })
+    }
+    .None
+}
+
+/// The end of the entry, with the comma after it.
+priv fn with_comma(source: str, tokens: [fallow.lex.Token], s: fallow.edit.Span) -> fallow.edit.Span {
+    for t in tokens {
+        if t.lo < s.hi { continue }
+        return if source[t.lo..t.hi] == "," { fallow.edit.Span { lo: s.lo, hi: t.hi } } else { s }
+    }
+    s
+}
+
+/// The full lines of an entry that shares no line with another entry, with its comments.
+priv fn own_lines(source: str, l: fallow.lex.Lexed, d: fallow.project.Dep) -> Option<fallow.edit.Span> {
+    let .Some(lines) = fallow.edit.full_lines(source, l.comments, with_comma(source, l.tokens, span(d))) else { return .None }
+    .Some(fallow.edit.Span { lo: fallow.edit.with_comments(source, l.comments, lines.lo), hi: lines.hi })
+}
+
+priv fn has_comment(l: fallow.lex.Lexed, s: fallow.edit.Span) -> bool { l.comments.any({ c => c.lo >= s.lo && c.lo < s.hi }) }
+
+priv fn cut(s: fallow.edit.Span) -> fallow.edit.Edit { fallow.edit.Edit { start: s.lo, end: s.hi, replacement: "" } }
+
+/// Whether a comment follows on the line of `at`. It can be about each entry of that line.
+priv fn comment_after(source: str, l: fallow.lex.Lexed, at: u64) -> bool { has_comment(l, fallow.edit.Span { lo: at, hi: fallow.edit.line_end(source, at) }) }
+
+/// Removes the entries in `gone`. Returns `false` when that is not safe.
+priv fn remove(source: str, l: fallow.lex.Lexed, list: List, gone: Vec<bool>, mut out: Vec<fallow.edit.Edit>) -> bool {
+    if !gone.contains(true) { return true }
+    if !gone.contains(false) && !has_comment(l, list.inner) {
+        out.push(cut(list.inner))
+        return true
+    }
+    let lines: Vec<fallow.edit.Span> = []
+    let kept: Option<u64> = .None
+    for i in 0..list.deps.len() {
+        if !gone[i] {
+            kept = .Some(i)
+            continue
+        }
+        let d = list.deps[i]
+        if own_lines(source, l, d) is .Some(s) {
+            lines.push(s)
+            continue
+        }
+        let later = false
+        for n in i + 1..gone.len() { if !gone[n] { later = true } }
+        let s = if later { fallow.edit.Span { lo: d.lo, hi: list.deps[i + 1].lo } } else if kept is .Some(n) { fallow.edit.Span { lo: list.deps[n].hi, hi: d.hi } } else { return false }
+        if has_comment(l, s) || comment_after(source, l, d.hi) { return false }
+        out.push(cut(s))
+    }
+    for s in fallow.edit.join_lines(source, move lines) { out.push(cut(s)) }
+    true
+}
+
+/// The text of a new `test_deps` field after the `deps` list.
+priv fn new_field(source: str, l: fallow.lex.Lexed, list: List, moved: Vec<fallow.project.Dep>, mut out: Vec<fallow.edit.Edit>) -> bool {
+    let nl = fallow.edit.newline(source)
+    let start = fallow.edit.line_start(source, list.field)
+    let indent = source[start..list.field]
+    let own_line = fallow.edit.is_blank(source, fallow.edit.Span { lo: start, hi: list.field })
+    let blocks = ""
+    let texts: Vec<str> = []
+    for d in moved {
+        texts.push(source[d.lo..d.hi].clone())
+        if own_lines(source, l, d) is .Some(s) { blocks.push(source[s.lo..s.hi]) }
+    }
+    let lines = own_line && !blocks.is_empty()
+    if !lines && moved.any({ d => loses_comment(source, l, d) }) { return false }
+    let body = if lines { "[$nl$blocks$indent]" } else { "[${std.text.join(texts, ", ")}]" }
+    let at = list.inner.hi + 1
+    let whole = with_comma(source, l.tokens, fallow.edit.Span { lo: list.field, hi: at })
+    let comma = whole.hi > at
+    if own_line {
+        // A comment after the `deps` list stays with that list.
+        if fallow.edit.full_lines(source, l.comments, whole) is .Some(s) {
+            out.push(fallow.edit.Edit { start: s.hi, end: s.hi, replacement: "${indent}test_deps: $body${if comma { "," } else { "" }}$nl" })
+            return true
+        }
+    }
+    let gap = if !own_line { ", " } else if comma { ",$nl$indent" } else { "$nl$indent" }
+    out.push(fallow.edit.Edit { start: at, end: at, replacement: "${gap}test_deps: $body" })
+    true
+}
+
+/// Adds the moved entries after the last entry of `test_deps` that stays.
+priv fn add(source: str, l: fallow.lex.Lexed, list: List, gone: Vec<bool>, moved: Vec<fallow.project.Dep>, mut out: Vec<fallow.edit.Edit>) -> bool {
+    let texts = [source[d.lo..d.hi].clone() for d in moved]
+    let last: Option<u64> = .None
+    for i in 0..gone.len() { if !gone[i] { last = .Some(i) } }
+    let .Some(n) = last else {
+        // A list with its brackets on two lines keeps them, when its new entries have their own lines.
+        let close = fallow.edit.line_start(source, list.inner.hi)
+        let body = list.inner.lo
+        if close > body && fallow.edit.is_blank(source, fallow.edit.Span { lo: close, hi: list.inner.hi }) && !has_comment(l, list.inner) {
+            let blocks: Vec<str> = []
+            for m in moved { if own_lines(source, l, m) is .Some(s) { blocks.push(source[s.lo..s.hi].clone()) } }
+            if blocks.len() == moved.len() {
+                out.retain { e => e.start != list.inner.lo || e.end != list.inner.hi }
+                out.push(fallow.edit.Edit { start: body, end: close, replacement: "${fallow.edit.newline(source)}${std.text.join(blocks, "")}" })
+                return true
+            }
+        }
+        if has_comment(l, list.inner) || moved.any({ d => loses_comment(source, l, d) }) { return false }
+        // `remove` cuts the same bytes, so this edit takes its place.
+        out.retain { e => e.start != list.inner.lo || e.end != list.inner.hi }
+        out.push(fallow.edit.Edit { start: list.inner.lo, end: list.inner.hi, replacement: std.text.join(texts, ", ") })
+        return true
+    }
+    let d = list.deps[n]
+    let entry = with_comma(source, l.tokens, span(d))
+    let .Some(lines) = fallow.edit.full_lines(source, l.comments, entry) else {
+        if comment_after(source, l, d.hi) || moved.any({ m => loses_comment(source, l, m) }) { return false }
+        out.push(fallow.edit.Edit { start: d.hi, end: d.hi, replacement: ", ${std.text.join(texts, ", ")}" })
+        return true
+    }
+    let text = ""
+    for m in moved {
+        if own_lines(source, l, m) is .Some(s) {
+            text.push(source[s.lo..s.hi])
+            continue
+        }
+        text.push(source[lines.lo..d.lo])
+        text.push(source[m.lo..m.hi])
+        if entry.hi > d.hi { text.push(",") }
+        text.push(fallow.edit.newline(source))
+    }
+    out.push(fallow.edit.Edit { start: lines.hi, end: lines.hi, replacement: text })
+    true
+}
+
+/// Whether only the text of the entry can move, and a comment about it stays behind.
+priv fn loses_comment(source: str, l: fallow.lex.Lexed, d: fallow.project.Dep) -> bool {
+    if own_lines(source, l, d) is .Some(s) { has_comment(l, fallow.edit.Span { lo: s.lo, hi: d.lo }) || has_comment(l, fallow.edit.Span { lo: d.hi, hi: s.hi }) } else { false }
+}
+
+/// Why the change of `d` needs a person, or `""`.
+priv fn blocker(k: fallow.project.Package, granted: Vec<str>, d: fallow.project.Dep, to_tests: bool, others: bool) -> str {
+    if k.granted.contains(d.name) || granted.contains(d.name) { return "used_by_grant" }
+    if !d.plain && others { return "gives_capabilities" }
+    if to_tests && k.batches { return "explicit_batches" }
+    if to_tests && k.deps.any({ o => o.in_test && o.name == d.name }) { return "no_safe_edit" }
+    ""
+}
+
+/// The entries of a manifest as text, first `deps` and then `test_deps`.
+priv fn entries(k: fallow.project.Package) -> Vec<str> { ["${d.in_test} ${k.source[d.lo..d.hi]}" for d in k.deps] }
+
+/// The hashes of the tokens outside the two lists. Commas are left out.
+priv fn frame(k: fallow.project.Package) -> Option<Vec<u64>> {
+    let l = fallow.lex.lex(k.source)
+    if l.failure.is_some() { return .None }
+    let out: Vec<u64> = []
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < l.tokens.len() {
+        depth += fallow.syntax.bracket(k.source, l.tokens[i])
+        let w = fallow.syntax.word_at(k.source, l.tokens, i)
+        if depth == 1 && (w == "deps" || w == "test_deps") && fallow.syntax.word_at(k.source, l.tokens, i + 1) == ":" {
+            i = fallow.syntax.skip_brackets(k.source, l.tokens, i + 2)
+            continue
+        }
+        if w != "," { out.push(l.tokens[i].hash) }
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Whether the edited manifest has exactly the entries that the changes ask for.
+priv fn is_correct(k: fallow.project.Package, edits: [fallow.edit.Edit], gone: Vec<bool>, moved: Vec<bool>) -> bool {
+    let next = fallow.project.Package.parse(fallow.edit.apply(k.source, edits), k.dir)
+    let want: Vec<str> = []
+    let all = entries(k)
+    for i in 0..all.len() { if !gone[i] { want.push(all[i].clone()) } }
+    for i in 0..all.len() { if moved[i] { want.push("true ${k.source[k.deps[i].lo..k.deps[i].hi]}") } }
+    let (.Some(a), .Some(b)) = (frame(k), frame(next)) else { return false }
+    a == b && entries(next) == want
+}
+
+priv fn draft(k: fallow.project.Package, l: fallow.lex.Lexed, gone: Vec<bool>, moved: Vec<bool>) -> Option<Vec<fallow.edit.Edit>> {
+    let out: Vec<fallow.edit.Edit> = []
+    let deps = find_list(k, l.tokens, "deps")
+    let tests = find_list(k, l.tokens, "test_deps")
+    let going = [k.deps[i].clone() for i in 0..k.deps.len() if moved[i]]
+    let test_gone: Vec<bool> = []
+    let prod_gone: Vec<bool> = []
+    for i in 0..k.deps.len() { if k.deps[i].in_test { test_gone.push(gone[i]) } else { prod_gone.push(gone[i]) } }
+    if deps is .Some(list) {
+        if list.odd || list.deps.len() != prod_gone.len() || !remove(k.source, l, list, prod_gone, mut out) { return .None }
+        if tests.is_none() && !going.is_empty() && !new_field(k.source, l, list, going, mut out) { return .None }
+    }
+    if tests is .Some(list) {
+        if list.odd || list.deps.len() != test_gone.len() || !remove(k.source, l, list, test_gone, mut out) { return .None }
+        if !going.is_empty() && !add(k.source, l, list, test_gone, going, mut out) { return .None }
+    }
+    fallow.edit.settle(move out)
+}
+
+/// `granted` has the names in the grants of the workspace.
+pub fn plan(k: fallow.project.Package, granted: Vec<str>, changes: Vec<Change>) -> Planned {
+    let l = fallow.lex.lex(k.source)
+    let gone = Vec.filled<bool>(k.deps.len(), false)
+    let moved = Vec.filled<bool>(k.deps.len(), false)
+    let found: Vec<Option<u64>> = []
+    for c in changes {
+        let at: Option<u64> = .None
+        for i in 0..k.deps.len() {
+            if k.deps[i].name == c.name && k.deps[i].line == c.line && !gone[i] && at.is_none() { at = .Some(i) }
+        }
+        if at is .Some(i) {
+            gone[i] = true
+            moved[i] = c.to_tests
+        }
+        found.push(at)
+    }
+    let skips = ["" for _ in changes]
+    // The second round knows which entries stay.
+    for round in 0..2 {
+        let others = round == 1 && (gone.contains(false) || moved.contains(true))
+        for i in 0..changes.len() {
+            if !skips[i].is_empty() { continue }
+            if found[i] is .Some(d) {
+                skips[i] = blocker(k, granted, k.deps[d], changes[i].to_tests, others)
+                if skips[i].is_empty() { continue }
+                gone[d] = false
+                moved[d] = false
+            } else {
+                skips[i] = "no_safe_edit"
+            }
+        }
+    }
+    if !gone.contains(true) { return Planned { edits: [], skips } }
+    if draft(k, l, gone, moved) is .Some(edits) {
+        if is_correct(k, edits, gone, moved) { return Planned { edits, skips } }
+    }
+    Planned { edits: [], skips: [if s.is_empty() { "no_safe_edit" } else { s.clone() } for s in skips] }
+}
