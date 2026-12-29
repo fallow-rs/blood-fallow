@@ -25,6 +25,7 @@ Run `hk install` once per clone to enable the Git hooks, and `npm ci` to install
 | Performance | `node scripts/ledger.mjs check --bin <binary>` | none | `ci.yml`, macOS |
 | Ledger and summary | `node scripts/ledger.mjs check --base origin/main` | none | `ci.yml` |
 | Corpus regression | `measure --out` and `compare` in `docs/ledger.md` | none | `ledger.yml`, weekly and on each release commit |
+| Sanitizers | `blood test --asan`, `--tsan` and `--ubsan` | none | `ci.yml`, Linux |
 | Typos | `typos` | pre-commit | `ci.yml` |
 | Hidden Unicode | `python3 scripts/scan-hidden-unicode.py --mode committed` | pre-commit | `ci.yml` |
 | Conflict markers | `sh scripts/check-conflict-markers.sh` | pre-commit | `ci.yml` |
@@ -32,12 +33,20 @@ Run `hk install` once per clone to enable the Git hooks, and `npm ci` to install
 | JS lint and format | `npm run lint:js` and `npm run fmt:js:check` | pre-commit | `ci.yml` |
 | Script tests | `npm run test:scripts` | none | `ci.yml` |
 | Changelog fragments | `node scripts/changelog-fragments.mjs check --base origin/main` | pre-commit | `ci.yml` |
-| Workflow security | `uvx zizmor@1.26.1 --min-confidence medium .github/ action.yml` | none | `ci.yml` |
+| Workflow security | `uvx zizmor@1.26.1 --config .github/zizmor.yml --min-confidence medium .github/ action.yml` | none | `ci.yml` |
 | GitHub Action and GitLab template | `bash tests/integrations.sh` and `shellcheck action/*.sh ci/*.sh tests/*.sh` | none | `integrations.yml` |
+| Static analysis | CodeQL, for the scripts and the workflows | none | `codeql.yml` |
+| Supply chain | OpenSSF Scorecard | none | `scorecard.yml`, main and weekly |
 | Commit messages | `commitlint` | commit-msg | `commitlint.yml` |
 | DCO sign-off | `node .github/scripts/check-dco.mjs` | commit-msg | `commitlint.yml` |
 
 Run `actionlint` by hand after a change to a workflow.
+
+These fallow gates do not apply:
+
+- Line coverage: `blood test` has no coverage output.
+- CodeQL for the source: CodeQL does not support Blood.
+- An SBOM in the release: the package has no dependencies. Add one with the first dependency.
 
 `scripts/check-comment-quality.mjs`, the hidden Unicode scan, the conflict marker check and the release scripts come from fallow and cargo-fallow. Take a general fix there too.
 

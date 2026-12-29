@@ -1,0 +1,87 @@
+name: Bug Report
+description: Something isn't working as expected
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug.
+      placeholder: "blood-fallow reports `main.helper` as unused, but `app.run` calls it."
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Minimal steps or a link to a repository that reproduces the issue.
+      placeholder: |
+        1. Create `src/main.blood` with a function that another file calls
+        2. Run `blood-fallow dead-code`
+        3. The function is reported as unused
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: blood-fallow version
+      description: Output of `blood-fallow --version`
+      placeholder: "blood-fallow 0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: toolchain
+    attributes:
+      label: Blood version
+      description: Output of `blood -V`
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration
+      description: Contents of your `blood-fallow.json` (if any).
+      render: json
+    validations:
+      required: false
+
+  - type: dropdown
+    id: usage
+    attributes:
+      label: How did you run blood-fallow?
+      description: Reports from coding agents show where the output, flags or docs are unclear.
+      options:
+        - Myself (terminal or CI)
+        - Through a coding agent
+    validations:
+      required: false
+
+  - type: textarea
+    id: agent
+    attributes:
+      label: Agent behavior
+      description: If a coding agent ran blood-fallow, what did the agent expect, and what did it do? Include the command it ran.
+    validations:
+      required: false

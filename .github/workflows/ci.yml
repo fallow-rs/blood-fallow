@@ -53,6 +53,30 @@ jobs:
       - name: Check for uncommitted changes
         run: git diff --exit-code
 
+  # The native tests under each sanitizer. blood-fallow scans in parallel, so
+  # the thread sanitizer checks for data races. Blood skips the tests that run
+  # only on its VM.
+  sanitizers:
+    name: Sanitizer (${{ matrix.sanitizer }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [asan, tsan, ubsan]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: bash ci/install-blood.sh "$RUNNER_TEMP/blood"
+      - name: Run the tests
+        env:
+          SANITIZER: ${{ matrix.sanitizer }}
+        run: blood test "--$SANITIZER"
+
   typos:
     name: Typos
     runs-on: ubuntu-26.04
@@ -125,12 +149,12 @@ jobs:
           enable-cache: false
       # A pinned version, so a new zizmor release cannot fail main without a
       # change here. Raise it together with fallow and cargo-fallow.
-      - run: uvx zizmor@1.26.1 --min-confidence medium --format plain .github/ action.yml
+      - run: uvx zizmor@1.26.1 --config .github/zizmor.yml --min-confidence medium --format plain .github/ action.yml
 
   ci-ok:
     name: CI
     if: always()
-    needs: [build, typos, scripts, zizmor]
+    needs: [build, sanitizers, typos, scripts, zizmor]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}

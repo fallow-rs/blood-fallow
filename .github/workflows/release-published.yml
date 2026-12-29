@@ -43,3 +43,40 @@ jobs:
           node scripts/verify-release-metadata.mjs \
             --tag "$TAG_NAME" \
             --release-json release.json
+
+  # The action of the release tag with the published binary. The self-test in
+  # integrations.yml builds the binary from source, so only this job checks
+  # the download, the checksum and the attestation of the new release.
+  action-smoke:
+    name: Run the published Action (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the Action with the release binary
+        id: checks
+        uses: ./
+        with:
+          root: tests/fixtures/action
+          report-only: 'true'
+
+      - name: Check the installed version
+        env:
+          REPORT: ${{ steps.checks.outputs.json }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          installed="$(jq -r '.version' "$REPORT")"
+          if [ "v${installed}" != "$TAG_NAME" ]; then
+            echo "::error::The Action installed blood-fallow ${installed}, but the release is ${TAG_NAME}"
+            exit 1
+          fi

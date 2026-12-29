@@ -9,7 +9,7 @@ The owner starts a release by hand on `main`. The tag comes last: the workflow b
 1. `plan` stops a release when one of these is true. A dry run gives warnings for the first two groups and skips the last one.
    - The ref is not `main`, HEAD is not `origin/main`, the subject of HEAD is not exactly `chore: release vX.Y.Z`, the version is not the `package.blood` version, or the tag exists.
    - `CHANGELOG.md` has no valid `## [X.Y.Z] - YYYY-MM-DD` section, `[Unreleased]` is not empty, or `changelog.d/` has a fragment.
-   - `CI`, `Commitlint`, `Integrations` or `Ledger` has no successful run on the release commit.
+   - `CI`, `CodeQL`, `Commitlint`, `Integrations`, `Ledger` or `Scorecard` has no successful run on the release commit.
 2. `build` runs `ci/build-release.sh` on Linux x86_64, Linux arm64 and macOS arm64. The script runs the tests and lints, builds the binary and checks its version and reports.
 3. `attest` writes a build provenance attestation for each binary, in the `release` environment.
 4. `release-assets` stores the binaries, their `.sha256` files and `SHA256SUMS` as one artifact.
@@ -17,7 +17,7 @@ The owner starts a release by hand on `main`. The tag comes last: the workflow b
 
 Steps 3 to 5 run only for a release. `.github/scripts/release-workflow.test.mjs` checks these rules.
 
-After the publication, `release-published.yml` checks the title and the body. Repair a failure with `gh release edit`.
+After the publication, `release-published.yml` checks the title and the body. Repair a failure with `gh release edit`. It also runs the Action of the tag with the published binary on each platform. When that job fails, the assets cannot change, so release a new version.
 
 ## Prepare the release commit
 

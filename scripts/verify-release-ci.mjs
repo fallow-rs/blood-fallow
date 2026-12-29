@@ -35,9 +35,11 @@ import { parseArgs } from "node:util";
  */
 export const REQUIRED_WORKFLOWS = Object.freeze([
   { name: "CI", file: "ci.yml" },
+  { name: "CodeQL", file: "codeql.yml" },
   { name: "Commitlint", file: "commitlint.yml", dispatchable: false },
   { name: "Integrations", file: "integrations.yml" },
   { name: "Ledger", file: "ledger.yml", onPush: false },
+  { name: "Scorecard", file: "scorecard.yml" },
 ]);
 
 const WORKFLOW_DIR = ".github/workflows/";
