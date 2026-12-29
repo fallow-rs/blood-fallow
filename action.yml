@@ -1,0 +1,52 @@
+name: blood-fallow
+description: 'Blood project checks in CI: dead code, dependencies, cycles, boundaries, complexity and repeated code.'
+author: Bart Waardenburg
+branding:
+  icon: search
+  color: red
+inputs:
+  install:
+    description: 'release downloads and verifies the binary of a release. path uses the blood-fallow on the PATH.'
+    default: release
+  version:
+    description: 'The release to install, such as v0.1.0 or latest. When empty, the action uses the version of its own ref.'
+    default: ''
+  root:
+    description: Path to the project.
+    default: .
+  report-only:
+    description: Return success when a gate fails.
+    default: 'false'
+  fail-on-findings:
+    description: Fail on warnings too.
+    default: 'false'
+  github-token:
+    description: The token that reads the build provenance of the binary. It needs no permissions.
+    default: ${{ github.token }}
+outputs:
+  json:
+    description: Path to the JSON report.
+    value: ${{ steps.check.outputs.json }}
+  sarif:
+    description: Path to the SARIF report.
+    value: ${{ steps.check.outputs.sarif }}
+runs:
+  using: composite
+  steps:
+    - name: Install blood-fallow
+      id: install
+      shell: bash
+      env:
+        INSTALL: ${{ inputs.install }}
+        VERSION: ${{ inputs.version }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: bash "$GITHUB_ACTION_PATH/action/install.sh"
+    - name: Check the project
+      id: check
+      shell: bash
+      env:
+        BLOOD_FALLOW: ${{ steps.install.outputs.binary }}
+        PROJECT_ROOT: ${{ inputs.root }}
+        REPORT_ONLY: ${{ inputs.report-only }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: bash "$GITHUB_ACTION_PATH/action/run.sh"

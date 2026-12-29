@@ -1,3 +1,6 @@
 .blood/
 /blood-fallow
 *.dSYM/
+node_modules/
+.plans/
+/dist/

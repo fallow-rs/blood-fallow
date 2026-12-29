@@ -5,6 +5,7 @@
  *   measure  run the Blood compiler oracle and blood-fallow on the pinned corpus
  *   sample   write seeded samples of held-out findings for review
  *   record   add the verdicts of the reviewers to the ledger
+ *   compare  fail when a measurement has other findings than the ledger
  *   summary  write benchmarks/ledger-summary.md from benchmarks/ledger.json
  *   check    fail when the ledger is invalid, transitions reverse, or summary is stale
  *   retire   move a corpus project one-way from held_out to tuning
@@ -34,6 +35,7 @@ import {
   compareOracle,
   countByRule,
   extraEntries,
+  findingDifferences,
   ledgerErrors as coreErrors,
   ledgerTransitionErrors,
   memorySample,
@@ -55,7 +57,11 @@ const ledgerErrors = (ledger) => [
   ...coreErrors(ledger),
   ...precisionErrors(ledger.rule_precision ?? [], ledger.corpus ?? {}),
 ];
-const renderSummary = (ledger) => renderCore(ledger, precisionLines(ledger.rule_precision, heldOutCounts(ledger.rules_inventory, ledger.corpus)));
+const renderSummary = (ledger) =>
+  renderCore(
+    ledger,
+    precisionLines(ledger.rule_precision, heldOutCounts(ledger.rules_inventory, ledger.corpus)),
+  );
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const LEDGER_PATH = join(REPO_ROOT, "benchmarks/ledger.json");
@@ -158,7 +164,9 @@ const runCompilerOracle = (dir, project, cacheDir) => {
     if (project.refresh_lock) {
       const lock = runCmd("blood", ["pkg", "lock"], { cwd: dir, env, timeout: 60000 });
       if (lock.status !== 0) {
-        fail(`${project.repo}: blood pkg lock failed: ${(lock.stderr || lock.stdout).trim().slice(0, 200)}`);
+        fail(
+          `${project.repo}: blood pkg lock failed: ${(lock.stderr || lock.stdout).trim().slice(0, 200)}`,
+        );
       }
     }
     runCmd("blood", ["pkg", "fetch"], { cwd: dir, env, timeout: 60000 });
@@ -199,9 +207,19 @@ const runFallow = (bin, dir, args, internalOverride = false) => {
       writeFileSync(cfgPath, '{"internalPackages":["*"]}\n');
       extra.push("--config", cfgPath);
     }
-    const res = runCmd(bin, [...args, "--root", dir, "--format", "json", "--report-only", ...extra]);
+    const res = runCmd(bin, [
+      ...args,
+      "--root",
+      dir,
+      "--format",
+      "json",
+      "--report-only",
+      ...extra,
+    ]);
     if (res.status !== 0) {
-      fail(`blood-fallow exited ${res.status} on ${dir}: ${(res.stderr || res.stdout).trim().slice(0, 200)}`);
+      fail(
+        `blood-fallow exited ${res.status} on ${dir}: ${(res.stderr || res.stdout).trim().slice(0, 200)}`,
+      );
     }
     let parsed;
     try {
@@ -223,9 +241,13 @@ const measurePerformance = (bin, dir, runs, expected) => {
   let peakFootprint = 0;
   for (let i = 0; i < runs; i += 1) {
     const start = performance.now();
-    const res = runCmd("/usr/bin/time", [timeFlag, bin, "--root", dir, "--format", "json", "--report-only"], {
-      env: { ...process.env, LC_ALL: "C" },
-    });
+    const res = runCmd(
+      "/usr/bin/time",
+      [timeFlag, bin, "--root", dir, "--format", "json", "--report-only"],
+      {
+        env: { ...process.env, LC_ALL: "C" },
+      },
+    );
     samples.push(Math.round(performance.now() - start));
     if (res.status !== 0) fail(`perf run failed on ${dir}: ${res.stderr.trim().slice(0, 200)}`);
     const memory = memorySample(res.stderr, process.platform);
@@ -239,7 +261,11 @@ const measurePerformance = (bin, dir, runs, expected) => {
       fail(`perf run returned invalid JSON on ${dir}`);
     }
     const metrics = report?.health?.metrics;
-    if (report?.kind !== "combined" || metrics?.total_files !== expected.files || metrics?.lines !== expected.lines) {
+    if (
+      report?.kind !== "combined" ||
+      metrics?.total_files !== expected.files ||
+      metrics?.lines !== expected.lines
+    ) {
       fail(`perf run did not analyze the expected workspace on ${dir}`);
     }
   }
@@ -285,7 +311,8 @@ const cmdMeasure = (argv) => {
     },
   });
   const bin = resolve(values.bin);
-  if (!existsSync(bin)) fail(`binary not found: ${bin}. Build with: blood build --release -o blood-fallow`);
+  if (!existsSync(bin))
+    fail(`binary not found: ${bin}. Build with: blood build --release -o blood-fallow`);
   const corpusDir = resolve(values["corpus-dir"]);
   const cacheDir = join(corpusDir, "_blood_cache");
   mkdirSync(cacheDir, { recursive: true });
@@ -297,7 +324,10 @@ const cmdMeasure = (argv) => {
   const allNames = Object.keys(corpus);
   let selected = null;
   if (values.projects !== undefined) {
-    const names = values.projects.split(",").map((s) => s.trim()).filter(Boolean);
+    const names = values.projects
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
     if (names.length === 0) fail("--projects needs at least one project name");
     const unknown = names.filter((n) => !(n in corpus));
     if (unknown.length > 0) fail(`unknown project(s) in --projects: ${unknown.join(", ")}`);
@@ -326,7 +356,9 @@ const cmdMeasure = (argv) => {
 
   for (const [name, project] of Object.entries(measuredCorpus)) {
     const dir = join(corpusDir, name);
-    console.error(`[ledger] ${name} (${project.role}, ${project.repo}@${project.commit.slice(0, 10)})`);
+    console.error(
+      `[ledger] ${name} (${project.role}, ${project.repo}@${project.commit.slice(0, 10)})`,
+    );
     ensureCheckout(dir, project);
 
     // 1. Default full combined run (rules inventory + file/line counts)
@@ -446,7 +478,8 @@ const cmdSample = (argv) => {
     },
   });
   const size = Number.parseInt(values.size, 10);
-  if (!values.out || !Number.isInteger(size) || size < 1) fail("sample needs --out <folder> and a positive --size");
+  if (!values.out || !Number.isInteger(size) || size < 1)
+    fail("sample needs --out <folder> and a positive --size");
   const { corpus } = readJson(values.ledger);
   const byRule = new Map(SAMPLED_RULES.map((rule) => [rule, []]));
   for (const [project, pin] of Object.entries(corpus)) {
@@ -468,7 +501,13 @@ const cmdSample = (argv) => {
       sampled_on: new Date().toISOString().slice(0, 10),
       population: findings.length,
       findings: seededSample(findings, size, `${values.seed}:${rule}`).map(
-        ({ project, id, message, location, related_locations }) => ({ project, id, message, location, related_locations }),
+        ({ project, id, message, location, related_locations }) => ({
+          project,
+          id,
+          message,
+          location,
+          related_locations,
+        }),
       ),
     });
   }
@@ -485,21 +524,46 @@ const cmdRecord = (argv) => {
       summary: { type: "string", default: SUMMARY_PATH },
     },
   });
-  if (!values.sample) fail("usage: node scripts/ledger.mjs record --sample <file> --verdicts <file> --verdicts <file>");
+  if (!values.sample)
+    fail(
+      "usage: node scripts/ledger.mjs record --sample <file> --verdicts <file> --verdicts <file>",
+    );
   const ledger = readJson(values.ledger);
   const sample = readJson(values.sample);
   const tuned = sample.findings.find((f) => ledger.corpus[f.project]?.role !== "held_out");
   if (tuned) fail(`${tuned.project} is not a held-out project`);
   const result = buildRow(sample, values.verdicts.map(readJson));
   if (!result.ok) fail(`cannot record ${sample.rule}:\n- ${result.errors.join("\n- ")}`);
-  ledger.rule_precision = [...(ledger.rule_precision ?? []).filter((row) => row.rule !== sample.rule), result.row].toSorted(
-    (a, b) => SAMPLED_RULES.indexOf(a.rule) - SAMPLED_RULES.indexOf(b.rule),
-  );
+  ledger.rule_precision = [
+    ...(ledger.rule_precision ?? []).filter((row) => row.rule !== sample.rule),
+    result.row,
+  ].toSorted((a, b) => SAMPLED_RULES.indexOf(a.rule) - SAMPLED_RULES.indexOf(b.rule));
   const errors = ledgerErrors(ledger);
   if (errors.length > 0) fail(`ledger is invalid:\n- ${errors.join("\n- ")}`);
   writeJson(values.ledger, ledger);
   writeFileSync(values.summary, renderSummary(ledger));
   console.log(`recorded ${result.row.samples.length} verdicts for ${sample.rule}`);
+};
+
+const cmdCompare = (argv) => {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      with: { type: "string" },
+      ledger: { type: "string", default: LEDGER_PATH },
+    },
+  });
+  if (!values.with) fail("usage: node scripts/ledger.mjs compare --with <file from measure --out>");
+  const differences = findingDifferences(readJson(values.ledger), readJson(values.with));
+  if (differences.length > 0) {
+    console.error(`the findings differ from the ledger:\n- ${differences.join("\n- ")}`);
+    console.error(
+      "Correct the regression, or record the change with: node scripts/ledger.mjs measure",
+    );
+    process.exitCode = 1;
+    return;
+  }
+  console.log("ok: the findings are equal to the ledger");
 };
 
 const cmdSummary = (argv) => {
@@ -533,7 +597,12 @@ const cmdCheck = (argv) => {
   const errors = ledgerErrors(ledger);
 
   if (values.base) {
-    const resolved = git(REPO_ROOT, ["rev-parse", "--verify", "--quiet", `${values.base}^{commit}`]);
+    const resolved = git(REPO_ROOT, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      `${values.base}^{commit}`,
+    ]);
     if (resolved.status !== 0) {
       errors.push(`--base ref \`${values.base}\` does not resolve to a commit`);
     } else {
@@ -541,7 +610,9 @@ const cmdCheck = (argv) => {
       if (hasFile.status === 0) {
         const show = git(REPO_ROOT, ["show", `${values.base}:benchmarks/ledger.json`]);
         if (show.status !== 0) {
-          errors.push(`cannot read benchmarks/ledger.json from ${values.base}: ${show.stderr.trim()}`);
+          errors.push(
+            `cannot read benchmarks/ledger.json from ${values.base}: ${show.stderr.trim()}`,
+          );
         } else {
           const previous = JSON.parse(show.stdout);
           errors.push(...ledgerTransitionErrors(previous, ledger));
@@ -583,7 +654,9 @@ const cmdRetire = (argv) => {
   });
   const name = positionals[0];
   if (!name || !values.ref) {
-    fail("usage: node scripts/ledger.mjs retire <project> --ref <url|commit:sha> [--date YYYY-MM-DD]");
+    fail(
+      "usage: node scripts/ledger.mjs retire <project> --ref <url|commit:sha> [--date YYYY-MM-DD]",
+    );
   }
   const ledger = readJson(values.ledger);
   const result = retireProject(ledger, name, { ref: values.ref, date: values.date });
@@ -606,6 +679,9 @@ try {
     case "record":
       cmdRecord(rest);
       break;
+    case "compare":
+      cmdCompare(rest);
+      break;
     case "summary":
       cmdSummary(rest);
       break;
@@ -616,7 +692,9 @@ try {
       cmdRetire(rest);
       break;
     default:
-      fail("usage: node scripts/ledger.mjs <measure|sample|record|summary|check|retire> [options]");
+      fail(
+        "usage: node scripts/ledger.mjs <measure|sample|record|compare|summary|check|retire> [options]",
+      );
   }
 } catch (err) {
   if (err instanceof LedgerError) {

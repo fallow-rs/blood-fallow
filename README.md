@@ -85,21 +85,22 @@ Use `--fail-on-findings` to fail on warnings too. `--ci` also selects SARIF and 
 ## CI and release binaries
 
 After the first release, use a release tag in place of `v0.1.0` in these examples.
-The GitHub Action verifies the binary, prints file annotations and writes a job summary.
+The GitHub Action verifies the checksum and the build provenance of the binary. It then prints file
+annotations and writes a job summary. The runner needs the GitHub CLI (`gh`), as GitHub-hosted runners have.
 Its `json` and `sarif` outputs give the report paths. It does not post comments.
 
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: fallow-rs/blood-fallow/action@v0.1.0
+  - uses: fallow-rs/blood-fallow@v0.1.0
     id: checks
     with:
-      version: v0.1.0
       root: .
       fail-on-findings: 'true'
 ```
 
-Use `report-only: 'true'` for an advisory run. The default binary version is `latest`.
+Use `report-only: 'true'` for an advisory run. The action installs the version of its own tag.
+Set `version` for another release, or `install: path` for a `blood-fallow` that is already on the `PATH`.
 
 GitLab CI can include the template and publish the findings as a Code Quality report.
 
@@ -114,15 +115,15 @@ blood-checks:
     BLOOD_FALLOW_ROOT: .
 ```
 
-A `vX.Y.Z` tag that matches the CLI version starts a release.
-GitHub Actions tests the native binaries for Linux x86_64, Linux arm64 and macOS arm64.
-It verifies the checksums before it publishes the binaries and `SHA256SUMS.txt`.
-For a manual install, download the binary and the checksum file from the same release.
-Verify the checksum before you give the binary execute permission.
+Each release has native binaries for Linux x86_64, Linux arm64 and macOS arm64, and `SHA256SUMS`.
+The Linux binaries need glibc 2.34 or newer. Each binary has a build provenance attestation.
+For a manual install, download the binary and `SHA256SUMS` from the same release.
+Verify the binary before you give it execute permission.
 
 ```sh
 file=blood-fallow-linux-x86_64
-grep "  ${file}$" SHA256SUMS.txt | shasum -a 256 -c -
+grep "  ${file}$" SHA256SUMS | shasum -a 256 -c -
+gh attestation verify "$file" --repo fallow-rs/blood-fallow
 chmod +x "$file"
 ./"$file" --version
 ```
@@ -420,3 +421,8 @@ See [`benchmarks/ledger-summary.md`](benchmarks/ledger-summary.md) for the curre
 - `dead-code` does not report unused dependencies from other Git repositories.
 - `fix` does not delete files, so an `unused-file` finding needs a person.
 - `mutation` reads tokens, not types, so some mutants do not compile. They do not count in the score.
+
+## Contribute
+
+[`CONTRIBUTING.md`](CONTRIBUTING.md) has the build, the checks and the commit rules.
+Report a vulnerability as described in [`SECURITY.md`](SECURITY.md).

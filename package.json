@@ -1,0 +1,21 @@
+{
+  "name": "blood-fallow-repo-tools",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "commitlint": "commitlint",
+    "lint:js": "node scripts/assert-local-resolution.mjs oxlint && oxlint --disable-nested-config scripts tests .github/scripts commitlint.config.mjs",
+    "fmt:js": "node scripts/assert-local-resolution.mjs oxfmt && oxfmt --disable-nested-config scripts tests .github/scripts commitlint.config.mjs",
+    "fmt:js:check": "node scripts/assert-local-resolution.mjs oxfmt && oxfmt --check --disable-nested-config scripts tests .github/scripts commitlint.config.mjs",
+    "test:scripts": "node --test scripts/*.test.mjs scripts/ledger/*.test.mjs .github/scripts/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "devDependencies": {
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0"
+  }
+}

@@ -94,6 +94,15 @@ pass and restores `package.lock` afterward so the checkout stays clean.
 Use `--keep-performance` to keep the recorded performance samples, for example on another platform.
 The summary then names the commit and platform of the samples.
 
+The `Ledger` workflow measures the corpus each week, and on each release commit. It fails if the findings
+are not equal to the ledger. Run the same check with a measurement from `measure --out <file>`:
+
+```sh
+node scripts/ledger.mjs compare --with <file>
+```
+
+After a change to a rule, run `measure` and commit the new ledger in the same pull request.
+
 ## Review the precision of a rule
 
 ```sh
