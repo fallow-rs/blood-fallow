@@ -134,29 +134,33 @@ priv fn doctor(root: str, config: str, json: bool) -> (str, u8) needs { std.sys.
     (out, code)
 }
 
+priv fn action(word: str) -> Option<fallow.hooks.Action> {
+    match word {
+        "install" => .Some(.Install)
+        "status" | "--status" => .Some(.Status)
+        "--check" => .Some(.Check)
+        "uninstall" | "--remove" => .Some(.Remove)
+        _ => .None
+    }
+}
+
 priv fn request(args: Vec<str>, flags: Vec<str>, selection: str) -> (str, fallow.hooks.Action) fails { fallow.project.Problem } {
-    if args.is_empty() || args[0] != "hooks" { fail problem("use setup hooks") }
+    if args.get_cloned(0) != .Some("hooks") { fail problem("use setup hooks") }
     let target = selection.clone()
-    let actions: Vec<str> = [f.clone() for f in flags if f == "--status" || f == "--check" || f == "--remove"]
+    let actions: Vec<fallow.hooks.Action> = []
+    for flag in flags {
+        if action(flag) is .Some(a) { actions.push(a) }
+    }
     for i in 1..args.len() {
-        match args[i] {
-            "install" => actions.push("install")
-            "status" => actions.push("--status")
-            "uninstall" => actions.push("--remove")
-            _ => {
-                if !target.is_empty() { fail problem("select one hook target") }
-                target = args[i].clone()
-            }
+        if action(args[i]) is .Some(a) {
+            actions.push(a)
+        } else {
+            if !target.is_empty() { fail problem("select one hook target") }
+            target = args[i].clone()
         }
     }
     if actions.len() > 1 { fail problem("select one hook action") }
-    let action: fallow.hooks.Action = match actions.get_cloned(0) ?? "install" {
-        "--status" => .Status
-        "--check" => .Check
-        "--remove" => .Remove
-        _ => .Install
-    }
-    (if target.is_empty() { "all" } else { target }, action)
+    (if target.is_empty() { "all" } else { target }, actions.get_cloned(0) ?? fallow.hooks.Action.Install)
 }
 
 priv fn setup(args: Vec<str>, flags: Vec<str>, selection: str, root: str, json: bool) -> (str, u8) needs { std.sys.Process, std.sys.Fs } fails { fallow.project.Problem } {

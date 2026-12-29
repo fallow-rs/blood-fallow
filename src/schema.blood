@@ -46,16 +46,7 @@ priv fn manifest(rules: Vec<Rule>, kinds: Vec<str>) -> str {
     """
 }
 
-priv fn reports(kinds: Vec<str>, analyses: Vec<str>, names: Vec<str>) -> str {
-    """
-    "report":{
-      "required":["kind","exit_code","checks","total_issues","findings","gate_outcomes"],
-      "properties":{
-        "kind":{"enum":${std.json.encode(kinds)}},"exit_code":{"enum":[0,1]},
-        "checks":{"type":"array","items":{"enum":${std.json.encode(analyses)}}},
-        "total_issues":{"$$ref":"#/$$defs/count"},"findings":{"$$ref":"#/$$defs/findings"},
-        "gate_outcomes":{"type":"object","additionalProperties":{"$$ref":"#/$$defs/gate"}},
-        "health":{"$$ref":"#/$$defs/health"},
+priv const HEALTH_SECTIONS: str = """
         "sections":{"type":"array","items":{"enum":["score","complexity","file_scores","hotspots","targets","coverage_gaps"]}},
         "coverage":{"type":"object","required":["source","files_matched","files_total"],
           "properties":{"source":{"type":"string"},"files_matched":{"$$ref":"#/$$defs/count"},"files_total":{"$$ref":"#/$$defs/count"}}},
@@ -83,6 +74,19 @@ priv fn reports(kinds: Vec<str>, analyses: Vec<str>, names: Vec<str>) -> str {
           "files":{"type":"array","items":{"type":"object","required":["path","value_export_count"]}},
           "exports":{"type":"array","items":{"type":"object","required":["path","export_name","line"]}}
         }}
+        """
+
+priv fn reports(kinds: Vec<str>, analyses: Vec<str>, names: Vec<str>) -> str {
+    """
+    "report":{
+      "required":["kind","exit_code","checks","total_issues","findings","gate_outcomes"],
+      "properties":{
+        "kind":{"enum":${std.json.encode(kinds)}},"exit_code":{"enum":[0,1]},
+        "checks":{"type":"array","items":{"enum":${std.json.encode(analyses)}}},
+        "total_issues":{"$$ref":"#/$$defs/count"},"findings":{"$$ref":"#/$$defs/findings"},
+        "gate_outcomes":{"type":"object","additionalProperties":{"$$ref":"#/$$defs/gate"}},
+        "health":{"$$ref":"#/$$defs/health"},
+        $HEALTH_SECTIONS
       }
     },
     "count":{"type":"integer","minimum":0},

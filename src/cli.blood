@@ -636,11 +636,15 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
 
 priv fn wants_json(args: Vec<str>) -> bool {
     for i in 0..args.len() {
-        let a = args[i]
-        // A path or lookup target can also have the name "schema".
-        if a == "schema" && (try parse(args.slice(0, i + 1))).ok() is .Some(o) && o.command == "schema" { return true }
-        if a == "--format=json" || a == "-fjson" { return true }
-        if (a == "--format" || a == "-f") && i + 1 < args.len() && args[i + 1] == "json" { return true }
+        match args[i] {
+            "--format=json" | "-fjson" => return true
+            "--format" | "-f" => if i + 1 < args.len() && args[i + 1] == "json" { return true }
+            // A path or lookup target can also have the name "schema".
+            "schema" => {
+                if (try parse(args.slice(0, i + 1))).ok() is .Some(o) && o.command == "schema" { return true }
+            }
+            _ => {}
+        }
     }
     false
 }

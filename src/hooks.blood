@@ -116,29 +116,46 @@ priv fn without_handler(group: std.json.Value, mut keep: Vec<std.json.Value>) ->
     true
 }
 
+priv fn handler(target: str) -> std.json.Value fails { fallow.project.Problem } {
+    let matcher = if target == "codex" { "^Bash$$" } else { "Bash" }
+    let row = "{\"matcher\":\"$matcher\",\"hooks\":[{\"type\":\"command\",\"command\":\"$HANDLER\"}]}"
+    std.json.Value.parse(row) ?? { fail problem("invalid hook definition") }
+}
+
 priv fn settings(text: str, path: str, target: str, action: Action) -> (str, Edit) fails { fallow.project.Problem } {
     let doc = std.json.Value.parse(text) ?? { fail problem("invalid JSON in $path") }
     let hooks = field(doc, "hooks", .Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }, path)?
     let entries = field(hooks, EVENT, .List { items: Vec.new<std.json.Value>().items }, path)?
     let .List { items } = entries else { fail problem("$path needs an array at hooks.$EVENT") }
-    let matcher = if target == "codex" { "^Bash$$" } else { "Bash" }
-    let row = "{\"matcher\":\"$matcher\",\"hooks\":[{\"type\":\"command\",\"command\":\"$HANDLER\"}]}"
-    let handler = std.json.Value.parse(row) ?? { fail problem("invalid hook definition") }
     let keep: Vec<std.json.Value> = []
     let installed = false
     for i in 0..items.len() {
         if without_handler(items[i], mut keep) { installed = true }
     }
-    if action is .Install && !installed {
-        keep.push(handler)
-    } else if !(action is .Remove && installed) {
-        return (if installed { "installed" } else { "missing" }, .Keep)
+    let status = match action {
+        .Install if !installed => {
+            keep.push(handler(target)?)
+            "installed"
+        }
+        .Remove if installed => "removed"
+        _ => return (if installed { "installed" } else { "missing" }, .Keep)
     }
     let changed = replace_field(hooks, EVENT, .List { items: keep.items })
     let next = replace_field(doc, "hooks", changed)
     if next.len() == 0 { return ("removed", .Remove) }
-    let status = if action is .Remove { "removed" } else { "installed" }
     (status, .Replace("${std.json.encode_pretty(next)}\n"))
+}
+
+priv fn settings_file(path: str, target: str, action: Action) -> (str, Edit) needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
+    let exists = std.sys.Fs.exists(path)?
+    if exists && !(std.sys.Fs.stat(path)?.kind is .File) { fail problem("$path is not a regular file") }
+    let text = if exists { std.sys.Fs.read_text(path) ?? { fail problem("cannot read $path as UTF-8") } } else { "{}" }
+    let (state, change) = settings(text, path, target, action)?
+    if !exists && change is .Replace(body) {
+        (state, Edit.Create(body.clone(), 0o600))
+    } else {
+        (state, change)
+    }
 }
 
 priv fn prepare(root: str, target: str, action: Action) -> Change needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
@@ -166,15 +183,7 @@ priv fn prepare(root: str, target: str, action: Action) -> Change needs { std.sy
     let (status, edit) = if target == "git" {
         git(root, path, action)?
     } else {
-        let exists = std.sys.Fs.exists(path)?
-        if exists && !(std.sys.Fs.stat(path)?.kind is .File) { fail problem("$path is not a regular file") }
-        let text = if exists { std.sys.Fs.read_text(path) ?? { fail problem("cannot read $path as UTF-8") } } else { "{}" }
-        let (state, change) = settings(text, path, target, action)?
-        if !exists && change is .Replace(body) {
-            (state, Edit.Create(body.clone(), 0o600))
-        } else {
-            (state, change)
-        }
+        settings_file(path, target, action)?
     }
     result.installed = status == "installed"
     result.status = status
@@ -195,7 +204,8 @@ priv fn apply(change: Change) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// Only Git knows the effective path after includes, global and per-worktree settings.
-priv fn custom_path(root: str) -> bool needs { std.sys.Process } fails { fallow.project.Problem } {
+priv fn custom_path(root: str, change: Change) -> bool needs { std.sys.Process } fails { fallow.project.Problem } {
+    if change.result.target != "git" || (!change.result.installed && !(change.edit is .Remove)) { return false }
     let cmd = std.sys.command("git")
     cmd.cwd = root.clone()
     cmd.args = ["config", "--get", "core.hooksPath"]
@@ -226,7 +236,7 @@ pub fn update(root: str, target: str, action: Action) -> Vec<Status> needs { std
         for name in TARGETS {
             if target != "all" && target != name { continue }
             let change = prepare(root, name, action)?
-            if name == "git" && (change.result.installed || change.edit is .Remove) && custom_path(root)? {
+            if custom_path(root, change)? {
                 change.result.installed = false
                 change.result.status = "skipped: Git uses core.hooksPath"
                 change.edit = .Keep
@@ -262,11 +272,15 @@ priv fn has_write(command: str) -> bool {
         }
         if quote != 0 {
             if quote == b { quote = 0 }
-        } else if b == '\'' || b == '"' {
-            quote = b
-        } else if b == ';' || b == '&' || b == '|' || b == '\n' {
-            if write_command(command[start..i]) { return true }
-            start = i + 1
+        } else {
+            match b {
+                '\'' | '"' => quote = b
+                ';' | '&' | '|' | '\n' => {
+                    if write_command(command[start..i]) { return true }
+                    start = i + 1
+                }
+                _ => {}
+            }
         }
         i += 1
     }
