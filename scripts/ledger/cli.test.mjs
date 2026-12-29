@@ -1,0 +1,128 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { SCHEMA_VERSION, aggregateDeadCode, compareOracle } from "./core.mjs";
+
+const CLI = resolve(dirname(fileURLToPath(import.meta.url)), "../ledger.mjs");
+
+const runCli = (args) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+
+describe("ledger CLI", () => {
+  it("generates summary, passes check, detects stale summary, and retires projects", () => {
+    const dir = mkdtempSync(join(tmpdir(), "blood-fallow-ledger-test-"));
+    try {
+      const ledgerPath = join(dir, "ledger.json");
+      const summaryPath = join(dir, "summary.md");
+      const corpus = {
+        demo: {
+          repo: "org/demo",
+          commit: "1".repeat(40),
+          kind: "app",
+          role: "held_out",
+          oracle: true,
+          tuned_by: [],
+        },
+      };
+      const deadProjects = [
+        {
+          project: "demo",
+          commit: "1".repeat(40),
+          role: "held_out",
+          mode: "default",
+          files: 3,
+          lines: 100,
+          ...compareOracle({ dead: [], test_only: [] }, { findings: [] }),
+        },
+      ];
+      const ledger = {
+        schema_version: SCHEMA_VERSION,
+        tool: {
+          name: "blood-fallow",
+          version: "0.1.0",
+          commit: "2".repeat(40),
+          blood_version: "blood 0.0.26",
+          platform: "darwin-arm64",
+          measured_on: "2026-12-29",
+        },
+        binary_size: { platform: "darwin-arm64", release_bytes: 500000 },
+        corpus,
+        dead_code: {
+          summary: {
+            held_out: aggregateDeadCode(deadProjects, corpus, "held_out"),
+            tuning: aggregateDeadCode(deadProjects, corpus, "tuning"),
+          },
+          projects: deadProjects,
+        },
+        rules_inventory: [],
+        performance: [],
+      };
+      writeFileSync(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
+
+      const s = runCli(["summary", "--ledger", ledgerPath, "--summary", summaryPath]);
+      assert.equal(s.status, 0, s.stderr);
+
+      const ok = runCli(["check", "--ledger", ledgerPath, "--summary", summaryPath]);
+      assert.equal(ok.status, 0, ok.stderr);
+
+      // Tampering with summary fails check.
+      writeFileSync(summaryPath, "# stale\n");
+      const stale = runCli(["check", "--ledger", ledgerPath, "--summary", summaryPath]);
+      assert.equal(stale.status, 1);
+      assert.ok(stale.stderr.includes("stale"));
+
+      // Retiring moves project to tuning and updates summary cleanly.
+      const ret = runCli([
+        "retire",
+        "demo",
+        "--ref",
+        "https://github.com/fallow-rs/blood-fallow/pull/1",
+        "--date",
+        "2026-12-29",
+        "--ledger",
+        ledgerPath,
+        "--summary",
+        summaryPath,
+      ]);
+      assert.equal(ret.status, 0, ret.stderr);
+      const updated = JSON.parse(readFileSync(ledgerPath, "utf8"));
+      assert.equal(updated.corpus.demo.role, "tuning");
+
+      const ok2 = runCli(["check", "--ledger", ledgerPath, "--summary", summaryPath]);
+      assert.equal(ok2.status, 0, ok2.stderr);
+
+      // Missing --base ref must fail check instead of silently passing.
+      const badBase = runCli([
+        "check",
+        "--base",
+        "refs/heads/does-not-exist",
+        "--ledger",
+        ledgerPath,
+        "--summary",
+        summaryPath,
+      ]);
+      assert.equal(badBase.status, 1);
+      assert.ok(badBase.stderr.includes("does not resolve to a commit"));
+
+      // Unknown project name in --projects must fail measure.
+      const badProj = runCli([
+        "measure",
+        "--projects",
+        "does-not-exist",
+        "--ledger",
+        ledgerPath,
+        "--summary",
+        summaryPath,
+        "--bin",
+        process.execPath,
+      ]);
+      assert.equal(badProj.status, 2);
+      assert.ok(badProj.stderr.includes("unknown project"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

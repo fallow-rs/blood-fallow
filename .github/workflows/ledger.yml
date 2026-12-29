@@ -1,0 +1,29 @@
+name: Ledger checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ledger:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run ledger tests
+        run: node --test scripts/ledger/*.test.mjs
+      - name: Validate ledger and summary
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node scripts/ledger.mjs check --base "origin/${{ github.base_ref }}"
+          else
+            node scripts/ledger.mjs check
+          fi

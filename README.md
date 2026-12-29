@@ -53,6 +53,16 @@ To keep one finding, put a comment on the line above it:
 // fallow-ignore-next-line dead-private -- a plugin calls it
 ```
 
+## Quality ledger
+
+`benchmarks/ledger.json` measures precision, recall, parse errors, runtime, peak memory, and
+release binary size on a pinned corpus of open-source Blood projects. The corpus separates
+`held_out` projects from `tuning` projects, and uses `blood lint --dead --json` as the compiler
+oracle for dead-code rules.
+
+See [`benchmarks/ledger-summary.md`](benchmarks/ledger-summary.md) for the current numbers and
+[`docs/ledger.md`](docs/ledger.md) for the method and commands.
+
 ## Limits
 
 - blood-fallow resolves names, not types. A call `x.close()` keeps each `close` companion alive that

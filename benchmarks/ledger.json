@@ -1,0 +1,1434 @@
+{
+  "schema_version": 1,
+  "tool": {
+    "name": "blood-fallow",
+    "version": "0.1.0",
+    "commit": "616920e557d057a07098131647904f35594c8eb5",
+    "blood_version": "blood 0.0.26 (#26b18274, store vintage #33f2e756)",
+    "platform": "darwin-arm64",
+    "measured_on": "2026-12-29"
+  },
+  "binary_size": {
+    "platform": "darwin-arm64",
+    "release_bytes": 969609
+  },
+  "corpus": {
+    "batatui": {
+      "repo": "orhun/batatui",
+      "commit": "95bb3ad728ccc5aeb2da0637367935da30db513e",
+      "kind": "app",
+      "role": "held_out",
+      "oracle": true,
+      "refresh_lock": false,
+      "internal_for_oracle": false,
+      "tuned_by": []
+    },
+    "bloodyframes": {
+      "repo": "tuancookiez-hub/bloodyframes",
+      "commit": "83213fe1528067d67293b2194263c8956757eaba",
+      "kind": "app",
+      "role": "held_out",
+      "oracle": true,
+      "refresh_lock": false,
+      "internal_for_oracle": false,
+      "tuned_by": []
+    },
+    "bone-native": {
+      "repo": "tuancookiez-hub/bone-native",
+      "commit": "c93cfcf70958a81523ae0fb8c3ce2e07f9abe26f",
+      "kind": "workspace",
+      "role": "held_out",
+      "oracle": true,
+      "refresh_lock": true,
+      "internal_for_oracle": true,
+      "tuned_by": []
+    },
+    "blood-scanner": {
+      "repo": "hashgraph-online/blood-scanner",
+      "commit": "bfa8c049df8c5da0cd5e455999f8b54d19e6d007",
+      "kind": "workspace",
+      "role": "held_out",
+      "oracle": true,
+      "refresh_lock": true,
+      "internal_for_oracle": true,
+      "tuned_by": []
+    },
+    "retina": {
+      "repo": "BenGFly/retina",
+      "commit": "7c46f7f9592b0ea3572c173b74ec0787e1a9bcb6",
+      "kind": "lib",
+      "role": "held_out",
+      "oracle": true,
+      "refresh_lock": true,
+      "internal_for_oracle": true,
+      "tuned_by": []
+    },
+    "blooddb": {
+      "repo": "0xkernveil/BloodDB",
+      "commit": "6f27f610b1ca9d5420d0cc759a09fe753e201a48",
+      "kind": "app",
+      "role": "held_out",
+      "oracle": true,
+      "refresh_lock": false,
+      "internal_for_oracle": false,
+      "tuned_by": []
+    },
+    "blooddesk": {
+      "repo": "Dafenxz0/blooddesk",
+      "commit": "bc3ab762856ac7b8a223ce92ddcc0a50f92fb3d3",
+      "kind": "app",
+      "role": "held_out",
+      "oracle": true,
+      "refresh_lock": true,
+      "internal_for_oracle": false,
+      "tuned_by": []
+    },
+    "humanize": {
+      "repo": "infinitytmbots/humanize.blood",
+      "commit": "a59987af3b2acb91f8a9b78cb3d382761d02de80",
+      "kind": "lib",
+      "role": "held_out",
+      "oracle": true,
+      "refresh_lock": false,
+      "internal_for_oracle": true,
+      "tuned_by": []
+    },
+    "bpdf": {
+      "repo": "aligunesv/bpdf",
+      "commit": "1c0a93a3fcde2ca0390cefcc88264ee4c7c3151a",
+      "kind": "app",
+      "role": "held_out",
+      "oracle": true,
+      "refresh_lock": false,
+      "internal_for_oracle": false,
+      "tuned_by": []
+    },
+    "microgpt-blood": {
+      "repo": "vixhal-baraiya/microgpt-blood",
+      "commit": "4047c5838a7f32e91960b852d9f0c366e0990090",
+      "kind": "app",
+      "role": "held_out",
+      "oracle": true,
+      "refresh_lock": false,
+      "internal_for_oracle": false,
+      "tuned_by": []
+    },
+    "bandage": {
+      "repo": "anveld-dev/bandage",
+      "commit": "48a51c37fce36ab75a721a974a68cf8db90cbdcb",
+      "kind": "app",
+      "role": "tuning",
+      "oracle": true,
+      "refresh_lock": true,
+      "internal_for_oracle": false,
+      "tuned_by": [
+        {
+          "ref": "commit:b9244ba",
+          "date": "2026-12-29"
+        }
+      ]
+    },
+    "blood-cloc": {
+      "repo": "caspiano/blood-cloc",
+      "commit": "b65da5cb50234f5cc5551c38f85827b1f4e602e3",
+      "kind": "app",
+      "role": "tuning",
+      "oracle": true,
+      "refresh_lock": true,
+      "internal_for_oracle": false,
+      "tuned_by": [
+        {
+          "ref": "commit:b9244ba",
+          "date": "2026-12-29"
+        }
+      ]
+    },
+    "bloodwork": {
+      "repo": "gothammm/bloodwork",
+      "commit": "275a62c366ccbb9babfc64cc4d0aa7093f8f4e14",
+      "kind": "app",
+      "role": "tuning",
+      "oracle": true,
+      "refresh_lock": false,
+      "internal_for_oracle": false,
+      "tuned_by": [
+        {
+          "ref": "commit:b9244ba",
+          "date": "2026-12-29"
+        }
+      ]
+    },
+    "lancet": {
+      "repo": "JRH89/lancet",
+      "commit": "5378b3a839387834bc5eeb35375010ea7890e6ea",
+      "kind": "app",
+      "role": "tuning",
+      "oracle": true,
+      "refresh_lock": false,
+      "internal_for_oracle": false,
+      "tuned_by": [
+        {
+          "ref": "commit:b9244ba",
+          "date": "2026-12-29"
+        }
+      ]
+    },
+    "lava": {
+      "repo": "lostcoords/lava",
+      "commit": "d027ab29c38d89e4c182f6f950386560e374f81b",
+      "kind": "workspace",
+      "role": "tuning",
+      "oracle": true,
+      "refresh_lock": true,
+      "internal_for_oracle": true,
+      "tuned_by": [
+        {
+          "ref": "commit:b9244ba",
+          "date": "2026-12-29"
+        }
+      ]
+    },
+    "urubu": {
+      "repo": "ebastos/urubu",
+      "commit": "c4a4e43c69c40b053f23e984f414535eb355bb00",
+      "kind": "app",
+      "role": "tuning",
+      "oracle": true,
+      "refresh_lock": false,
+      "internal_for_oracle": false,
+      "tuned_by": [
+        {
+          "ref": "commit:b9244ba",
+          "date": "2026-12-29"
+        }
+      ]
+    },
+    "blood": {
+      "repo": "anomalyco/blood",
+      "commit": "5ce026db277214125578b17b5ff9e1ed4c9f4567",
+      "kind": "workspace",
+      "role": "tuning",
+      "oracle": false,
+      "refresh_lock": false,
+      "internal_for_oracle": false,
+      "tuned_by": [
+        {
+          "ref": "commit:b9244ba",
+          "date": "2026-12-29"
+        }
+      ]
+    }
+  },
+  "dead_code": {
+    "summary": {
+      "held_out": {
+        "projects": 10,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 527,
+          "reported_definitions": 401,
+          "true_positives_direct": 401,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 126,
+          "precision": {
+            "estimate": 100,
+            "low": 99.1,
+            "high": 100
+          },
+          "recall": {
+            "estimate": 76.1,
+            "low": 72.2,
+            "high": 79.7
+          }
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "precision": null
+        },
+        "test_only": {
+          "compiler": 764,
+          "reported": 380,
+          "true_positives": 371,
+          "false_positives": 9,
+          "false_negatives": 393,
+          "precision": {
+            "estimate": 97.6,
+            "low": 95.6,
+            "high": 98.9
+          },
+          "recall": {
+            "estimate": 48.6,
+            "low": 45,
+            "high": 52.2
+          }
+        }
+      },
+      "tuning": {
+        "projects": 6,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 86,
+          "reported_definitions": 2,
+          "true_positives_direct": 2,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 84,
+          "precision": {
+            "estimate": 100,
+            "low": 15.8,
+            "high": 100
+          },
+          "recall": {
+            "estimate": 2.3,
+            "low": 0.3,
+            "high": 8.1
+          }
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "precision": null
+        },
+        "test_only": {
+          "compiler": 33,
+          "reported": 29,
+          "true_positives": 29,
+          "false_positives": 0,
+          "false_negatives": 4,
+          "precision": {
+            "estimate": 100,
+            "low": 88.1,
+            "high": 100
+          },
+          "recall": {
+            "estimate": 87.9,
+            "low": 71.8,
+            "high": 96.6
+          }
+        }
+      }
+    },
+    "projects": [
+      {
+        "project": "batatui",
+        "commit": "95bb3ad728ccc5aeb2da0637367935da30db513e",
+        "role": "held_out",
+        "mode": "default",
+        "files": 37,
+        "lines": 6646,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 9,
+          "reported_definitions": 7,
+          "true_positives_direct": 7,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 2,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "fn": 2
+          }
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 15,
+          "reported": 14,
+          "true_positives": 14,
+          "false_positives": 0,
+          "false_negatives": 1,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "fn": 1
+          }
+        }
+      },
+      {
+        "project": "bloodyframes",
+        "commit": "83213fe1528067d67293b2194263c8956757eaba",
+        "role": "held_out",
+        "mode": "default",
+        "files": 222,
+        "lines": 42893,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 154,
+          "reported_definitions": 87,
+          "true_positives_direct": 87,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 67,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "const": 1,
+            "enum": 4,
+            "fn": 48,
+            "struct": 14
+          }
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 325,
+          "reported": 104,
+          "true_positives": 98,
+          "false_positives": 6,
+          "false_negatives": 227,
+          "false_positive_items": [
+            {
+              "rule": "test-only",
+              "name": "bf.made",
+              "file": "kit/inside.blood",
+              "line": 5,
+              "reason": "actually_dead"
+            },
+            {
+              "rule": "test-only",
+              "name": "bf3.Geometry.transform",
+              "file": "kit/three_shape.blood",
+              "line": 353,
+              "reason": "actually_dead"
+            },
+            {
+              "rule": "test-only",
+              "name": "bf3.Geometry.scale",
+              "file": "kit/three_shape.blood",
+              "line": 359,
+              "reason": "actually_dead"
+            },
+            {
+              "rule": "test-only",
+              "name": "bf3.Node.look_at",
+              "file": "kit/three.blood",
+              "line": 221,
+              "reason": "actually_dead"
+            },
+            {
+              "rule": "test-only",
+              "name": "bf3.Node.play",
+              "file": "kit/three.blood",
+              "line": 223,
+              "reason": "actually_dead"
+            },
+            {
+              "rule": "test-only",
+              "name": "bf3.Environment.map",
+              "file": "kit/three.blood",
+              "line": 259,
+              "reason": "actually_dead"
+            }
+          ],
+          "missed_by_kind": {
+            "const": 12,
+            "enum": 16,
+            "fn": 146,
+            "service": 1,
+            "struct": 52
+          }
+        }
+      },
+      {
+        "project": "bone-native",
+        "commit": "c93cfcf70958a81523ae0fb8c3ce2e07f9abe26f",
+        "role": "held_out",
+        "mode": "internal",
+        "files": 134,
+        "lines": 30568,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 331,
+          "reported_definitions": 278,
+          "true_positives_direct": 278,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 53,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "enum": 1,
+            "fn": 46,
+            "service": 1,
+            "struct": 5
+          }
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 268,
+          "reported": 108,
+          "true_positives": 105,
+          "false_positives": 3,
+          "false_negatives": 163,
+          "false_positive_items": [
+            {
+              "rule": "test-only",
+              "name": "bone.Cmds.clock",
+              "file": "bone/cmds.blood",
+              "line": 31,
+              "reason": "actually_dead"
+            },
+            {
+              "rule": "test-only",
+              "name": "bone.Link",
+              "file": "bone/person.blood",
+              "line": 230,
+              "reason": "actually_dead"
+            },
+            {
+              "rule": "test-only",
+              "name": "bone.View.time",
+              "file": "bone/view.blood",
+              "line": 161,
+              "reason": "actually_dead"
+            }
+          ],
+          "missed_by_kind": {
+            "const": 33,
+            "enum": 9,
+            "fn": 110,
+            "struct": 11
+          }
+        }
+      },
+      {
+        "project": "blood-scanner",
+        "commit": "bfa8c049df8c5da0cd5e455999f8b54d19e6d007",
+        "role": "held_out",
+        "mode": "internal",
+        "files": 124,
+        "lines": 14853,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 2,
+          "reported_definitions": 2,
+          "true_positives_direct": 2,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 3,
+          "reported": 2,
+          "true_positives": 2,
+          "false_positives": 0,
+          "false_negatives": 1,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "fn": 1
+          }
+        }
+      },
+      {
+        "project": "retina",
+        "commit": "7c46f7f9592b0ea3572c173b74ec0787e1a9bcb6",
+        "role": "held_out",
+        "mode": "internal",
+        "files": 133,
+        "lines": 23329,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 16,
+          "reported_definitions": 13,
+          "true_positives_direct": 13,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 3,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "const": 3
+          }
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 76,
+          "reported": 75,
+          "true_positives": 75,
+          "false_positives": 0,
+          "false_negatives": 1,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "fn": 1
+          }
+        }
+      },
+      {
+        "project": "blooddb",
+        "commit": "6f27f610b1ca9d5420d0cc759a09fe753e201a48",
+        "role": "held_out",
+        "mode": "default",
+        "files": 54,
+        "lines": 7165,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 2,
+          "reported_definitions": 2,
+          "true_positives_direct": 2,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 1,
+          "reported": 1,
+          "true_positives": 1,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        }
+      },
+      {
+        "project": "blooddesk",
+        "commit": "bc3ab762856ac7b8a223ce92ddcc0a50f92fb3d3",
+        "role": "held_out",
+        "mode": "default",
+        "files": 23,
+        "lines": 10442,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 12,
+          "reported_definitions": 12,
+          "true_positives_direct": 12,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 3,
+          "reported": 3,
+          "true_positives": 3,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        }
+      },
+      {
+        "project": "humanize",
+        "commit": "a59987af3b2acb91f8a9b78cb3d382761d02de80",
+        "role": "held_out",
+        "mode": "internal",
+        "files": 18,
+        "lines": 773,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 0,
+          "reported_definitions": 0,
+          "true_positives_direct": 0,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 73,
+          "reported": 73,
+          "true_positives": 73,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        }
+      },
+      {
+        "project": "bpdf",
+        "commit": "1c0a93a3fcde2ca0390cefcc88264ee4c7c3151a",
+        "role": "held_out",
+        "mode": "default",
+        "files": 7,
+        "lines": 4252,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 1,
+          "reported_definitions": 0,
+          "true_positives_direct": 0,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 1,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "fn": 1
+          }
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 0,
+          "reported": 0,
+          "true_positives": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        }
+      },
+      {
+        "project": "microgpt-blood",
+        "commit": "4047c5838a7f32e91960b852d9f0c366e0990090",
+        "role": "held_out",
+        "mode": "default",
+        "files": 2,
+        "lines": 888,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 0,
+          "reported_definitions": 0,
+          "true_positives_direct": 0,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 0,
+          "reported": 0,
+          "true_positives": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        }
+      },
+      {
+        "project": "bandage",
+        "commit": "48a51c37fce36ab75a721a974a68cf8db90cbdcb",
+        "role": "tuning",
+        "mode": "default",
+        "files": 64,
+        "lines": 10494,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 0,
+          "reported_definitions": 0,
+          "true_positives_direct": 0,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 25,
+          "reported": 22,
+          "true_positives": 22,
+          "false_positives": 0,
+          "false_negatives": 3,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "fn": 1,
+            "struct": 2
+          }
+        }
+      },
+      {
+        "project": "blood-cloc",
+        "commit": "b65da5cb50234f5cc5551c38f85827b1f4e602e3",
+        "role": "tuning",
+        "mode": "default",
+        "files": 42,
+        "lines": 7385,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 0,
+          "reported_definitions": 0,
+          "true_positives_direct": 0,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 0,
+          "reported": 0,
+          "true_positives": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        }
+      },
+      {
+        "project": "bloodwork",
+        "commit": "275a62c366ccbb9babfc64cc4d0aa7093f8f4e14",
+        "role": "tuning",
+        "mode": "default",
+        "files": 9,
+        "lines": 1707,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 0,
+          "reported_definitions": 0,
+          "true_positives_direct": 0,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 0,
+          "reported": 0,
+          "true_positives": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        }
+      },
+      {
+        "project": "lancet",
+        "commit": "5378b3a839387834bc5eeb35375010ea7890e6ea",
+        "role": "tuning",
+        "mode": "default",
+        "files": 12,
+        "lines": 4301,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 2,
+          "reported_definitions": 2,
+          "true_positives_direct": 2,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 1,
+          "reported": 1,
+          "true_positives": 1,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        }
+      },
+      {
+        "project": "lava",
+        "commit": "d027ab29c38d89e4c182f6f950386560e374f81b",
+        "role": "tuning",
+        "mode": "internal",
+        "files": 135,
+        "lines": 13416,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 84,
+          "reported_definitions": 0,
+          "true_positives_direct": 0,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 84,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "const": 4,
+            "enum": 1,
+            "fn": 74,
+            "struct": 5
+          }
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 7,
+          "reported": 6,
+          "true_positives": 6,
+          "false_positives": 0,
+          "false_negatives": 1,
+          "false_positive_items": [],
+          "missed_by_kind": {
+            "fn": 1
+          }
+        }
+      },
+      {
+        "project": "urubu",
+        "commit": "c4a4e43c69c40b053f23e984f414535eb355bb00",
+        "role": "tuning",
+        "mode": "default",
+        "files": 83,
+        "lines": 12866,
+        "parse_errors": 0,
+        "dead": {
+          "compiler": 0,
+          "reported_definitions": 0,
+          "true_positives_direct": 0,
+          "covered_by_unused_file": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        },
+        "unused_file": {
+          "reported": 0,
+          "verified": 0,
+          "false_positives": 0,
+          "items": []
+        },
+        "test_only": {
+          "compiler": 0,
+          "reported": 0,
+          "true_positives": 0,
+          "false_positives": 0,
+          "false_negatives": 0,
+          "false_positive_items": [],
+          "missed_by_kind": {}
+        }
+      }
+    ]
+  },
+  "rules_inventory": [
+    {
+      "project": "batatui",
+      "commit": "95bb3ad728ccc5aeb2da0637367935da30db513e",
+      "role": "held_out",
+      "files": 37,
+      "lines": 6646,
+      "health_score": 92.6,
+      "health_grade": "A",
+      "rules": {
+        "code-duplication": 1,
+        "complexity": 18,
+        "dead-public": 7,
+        "large-function": 5,
+        "test-only": 14
+      }
+    },
+    {
+      "project": "bloodyframes",
+      "commit": "83213fe1528067d67293b2194263c8956757eaba",
+      "role": "held_out",
+      "files": 222,
+      "lines": 42893,
+      "health_score": 96.6,
+      "health_grade": "A",
+      "rules": {
+        "circular-dependency": 1,
+        "code-duplication": 15,
+        "complexity": 183,
+        "dead-private": 11,
+        "dead-public": 76,
+        "large-function": 22,
+        "test-only": 104
+      }
+    },
+    {
+      "project": "bone-native",
+      "commit": "c93cfcf70958a81523ae0fb8c3ce2e07f9abe26f",
+      "role": "held_out",
+      "files": 134,
+      "lines": 30568,
+      "health_score": 96.6,
+      "health_grade": "A",
+      "rules": {
+        "code-duplication": 28,
+        "complexity": 83,
+        "dead-private": 1,
+        "large-function": 25
+      }
+    },
+    {
+      "project": "blood-scanner",
+      "commit": "bfa8c049df8c5da0cd5e455999f8b54d19e6d007",
+      "role": "held_out",
+      "files": 124,
+      "lines": 14853,
+      "health_score": 96.5,
+      "health_grade": "A",
+      "rules": {
+        "code-duplication": 4,
+        "complexity": 57,
+        "dead-public": 1,
+        "large-function": 12
+      }
+    },
+    {
+      "project": "retina",
+      "commit": "7c46f7f9592b0ea3572c173b74ec0787e1a9bcb6",
+      "role": "held_out",
+      "files": 133,
+      "lines": 23329,
+      "health_score": 88.3,
+      "health_grade": "A",
+      "rules": {
+        "circular-dependency": 2,
+        "code-duplication": 54,
+        "complexity": 54,
+        "dead-public": 13,
+        "large-function": 47,
+        "test-only": 75
+      }
+    },
+    {
+      "project": "blooddb",
+      "commit": "6f27f610b1ca9d5420d0cc759a09fe753e201a48",
+      "role": "held_out",
+      "files": 54,
+      "lines": 7165,
+      "health_score": 90.8,
+      "health_grade": "A",
+      "rules": {
+        "code-duplication": 9,
+        "complexity": 40,
+        "dead-private": 1,
+        "dead-public": 1,
+        "large-function": 10,
+        "test-only": 1
+      }
+    },
+    {
+      "project": "blooddesk",
+      "commit": "bc3ab762856ac7b8a223ce92ddcc0a50f92fb3d3",
+      "role": "held_out",
+      "files": 23,
+      "lines": 10442,
+      "health_score": 85.4,
+      "health_grade": "A",
+      "rules": {
+        "circular-dependency": 1,
+        "code-duplication": 26,
+        "complexity": 24,
+        "dead-public": 12,
+        "large-function": 28,
+        "test-only": 3
+      }
+    },
+    {
+      "project": "humanize",
+      "commit": "a59987af3b2acb91f8a9b78cb3d382761d02de80",
+      "role": "held_out",
+      "files": 18,
+      "lines": 773,
+      "health_score": 100,
+      "health_grade": "A",
+      "rules": {}
+    },
+    {
+      "project": "bpdf",
+      "commit": "1c0a93a3fcde2ca0390cefcc88264ee4c7c3151a",
+      "role": "held_out",
+      "files": 7,
+      "lines": 4252,
+      "health_score": 76.4,
+      "health_grade": "B",
+      "rules": {
+        "code-duplication": 8,
+        "complexity": 27,
+        "large-function": 20
+      }
+    },
+    {
+      "project": "microgpt-blood",
+      "commit": "4047c5838a7f32e91960b852d9f0c366e0990090",
+      "role": "held_out",
+      "files": 2,
+      "lines": 888,
+      "health_score": 90.2,
+      "health_grade": "A",
+      "rules": {
+        "code-duplication": 1,
+        "complexity": 2,
+        "large-function": 3
+      }
+    },
+    {
+      "project": "bandage",
+      "commit": "48a51c37fce36ab75a721a974a68cf8db90cbdcb",
+      "role": "tuning",
+      "files": 64,
+      "lines": 10494,
+      "health_score": 99.8,
+      "health_grade": "A",
+      "rules": {
+        "circular-dependency": 1,
+        "code-duplication": 3,
+        "complexity": 10,
+        "large-function": 1,
+        "test-only": 22
+      }
+    },
+    {
+      "project": "blood-cloc",
+      "commit": "b65da5cb50234f5cc5551c38f85827b1f4e602e3",
+      "role": "tuning",
+      "files": 42,
+      "lines": 7385,
+      "health_score": 70,
+      "health_grade": "B",
+      "rules": {
+        "complexity": 54,
+        "large-function": 15
+      }
+    },
+    {
+      "project": "bloodwork",
+      "commit": "275a62c366ccbb9babfc64cc4d0aa7093f8f4e14",
+      "role": "tuning",
+      "files": 9,
+      "lines": 1707,
+      "health_score": 100,
+      "health_grade": "A",
+      "rules": {
+        "complexity": 3
+      }
+    },
+    {
+      "project": "lancet",
+      "commit": "5378b3a839387834bc5eeb35375010ea7890e6ea",
+      "role": "tuning",
+      "files": 12,
+      "lines": 4301,
+      "health_score": 69.7,
+      "health_grade": "C",
+      "rules": {
+        "code-duplication": 9,
+        "complexity": 20,
+        "dead-public": 2,
+        "large-function": 14,
+        "test-only": 1
+      }
+    },
+    {
+      "project": "lava",
+      "commit": "d027ab29c38d89e4c182f6f950386560e374f81b",
+      "role": "tuning",
+      "files": 135,
+      "lines": 13416,
+      "health_score": 97.5,
+      "health_grade": "A",
+      "rules": {
+        "code-duplication": 6,
+        "complexity": 23,
+        "large-function": 5,
+        "test-only-dependency": 1
+      }
+    },
+    {
+      "project": "urubu",
+      "commit": "c4a4e43c69c40b053f23e984f414535eb355bb00",
+      "role": "tuning",
+      "files": 83,
+      "lines": 12866,
+      "health_score": 100,
+      "health_grade": "A",
+      "rules": {
+        "code-duplication": 12
+      }
+    },
+    {
+      "project": "blood",
+      "commit": "5ce026db277214125578b17b5ff9e1ed4c9f4567",
+      "role": "tuning",
+      "files": 6061,
+      "lines": 2134643,
+      "health_score": 86.8,
+      "health_grade": "A",
+      "rules": {
+        "circular-dependency": 4,
+        "code-duplication": 5108,
+        "complexity": 8103,
+        "dead-private": 58,
+        "dead-public": 159,
+        "large-function": 4573,
+        "test-only": 722,
+        "test-only-dependency": 2
+      }
+    }
+  ],
+  "performance": [
+    {
+      "project": "batatui",
+      "commit": "95bb3ad728ccc5aeb2da0637367935da30db513e",
+      "role": "held_out",
+      "files": 37,
+      "lines": 6646,
+      "runs": 5,
+      "wall_ms_median": 14,
+      "wall_ms_min": 11,
+      "wall_ms_max": 16,
+      "peak_rss_bytes": 14712832
+    },
+    {
+      "project": "bloodyframes",
+      "commit": "83213fe1528067d67293b2194263c8956757eaba",
+      "role": "held_out",
+      "files": 222,
+      "lines": 42893,
+      "runs": 5,
+      "wall_ms_median": 129,
+      "wall_ms_min": 58,
+      "wall_ms_max": 175,
+      "peak_rss_bytes": 63012864
+    },
+    {
+      "project": "bone-native",
+      "commit": "c93cfcf70958a81523ae0fb8c3ce2e07f9abe26f",
+      "role": "held_out",
+      "files": 134,
+      "lines": 30568,
+      "runs": 5,
+      "wall_ms_median": 305,
+      "wall_ms_min": 76,
+      "wall_ms_max": 798,
+      "peak_rss_bytes": 45875200
+    },
+    {
+      "project": "blood-scanner",
+      "commit": "bfa8c049df8c5da0cd5e455999f8b54d19e6d007",
+      "role": "held_out",
+      "files": 124,
+      "lines": 14853,
+      "runs": 5,
+      "wall_ms_median": 45,
+      "wall_ms_min": 44,
+      "wall_ms_max": 123,
+      "peak_rss_bytes": 19595264
+    },
+    {
+      "project": "retina",
+      "commit": "7c46f7f9592b0ea3572c173b74ec0787e1a9bcb6",
+      "role": "held_out",
+      "files": 133,
+      "lines": 23329,
+      "runs": 5,
+      "wall_ms_median": 112,
+      "wall_ms_min": 107,
+      "wall_ms_max": 142,
+      "peak_rss_bytes": 44285952
+    },
+    {
+      "project": "blooddb",
+      "commit": "6f27f610b1ca9d5420d0cc759a09fe753e201a48",
+      "role": "held_out",
+      "files": 54,
+      "lines": 7165,
+      "runs": 5,
+      "wall_ms_median": 16,
+      "wall_ms_min": 13,
+      "wall_ms_max": 19,
+      "peak_rss_bytes": 14712832
+    },
+    {
+      "project": "blooddesk",
+      "commit": "bc3ab762856ac7b8a223ce92ddcc0a50f92fb3d3",
+      "role": "held_out",
+      "files": 23,
+      "lines": 10442,
+      "runs": 5,
+      "wall_ms_median": 19,
+      "wall_ms_min": 16,
+      "wall_ms_max": 22,
+      "peak_rss_bytes": 13795328
+    },
+    {
+      "project": "humanize",
+      "commit": "a59987af3b2acb91f8a9b78cb3d382761d02de80",
+      "role": "held_out",
+      "files": 18,
+      "lines": 773,
+      "runs": 5,
+      "wall_ms_median": 7,
+      "wall_ms_min": 5,
+      "wall_ms_max": 11,
+      "peak_rss_bytes": 4505600
+    },
+    {
+      "project": "bpdf",
+      "commit": "1c0a93a3fcde2ca0390cefcc88264ee4c7c3151a",
+      "role": "held_out",
+      "files": 7,
+      "lines": 4252,
+      "runs": 5,
+      "wall_ms_median": 29,
+      "wall_ms_min": 11,
+      "wall_ms_max": 58,
+      "peak_rss_bytes": 6717440
+    },
+    {
+      "project": "microgpt-blood",
+      "commit": "4047c5838a7f32e91960b852d9f0c366e0990090",
+      "role": "held_out",
+      "files": 2,
+      "lines": 888,
+      "runs": 5,
+      "wall_ms_median": 24,
+      "wall_ms_min": 17,
+      "wall_ms_max": 41,
+      "peak_rss_bytes": 4177920
+    },
+    {
+      "project": "bandage",
+      "commit": "48a51c37fce36ab75a721a974a68cf8db90cbdcb",
+      "role": "tuning",
+      "files": 64,
+      "lines": 10494,
+      "runs": 5,
+      "wall_ms_median": 100,
+      "wall_ms_min": 42,
+      "wall_ms_max": 185,
+      "peak_rss_bytes": 18137088
+    },
+    {
+      "project": "blood-cloc",
+      "commit": "b65da5cb50234f5cc5551c38f85827b1f4e602e3",
+      "role": "tuning",
+      "files": 42,
+      "lines": 7385,
+      "runs": 5,
+      "wall_ms_median": 67,
+      "wall_ms_min": 36,
+      "wall_ms_max": 153,
+      "peak_rss_bytes": 11616256
+    },
+    {
+      "project": "bloodwork",
+      "commit": "275a62c366ccbb9babfc64cc4d0aa7093f8f4e14",
+      "role": "tuning",
+      "files": 9,
+      "lines": 1707,
+      "runs": 5,
+      "wall_ms_median": 7,
+      "wall_ms_min": 6,
+      "wall_ms_max": 31,
+      "peak_rss_bytes": 5160960
+    },
+    {
+      "project": "lancet",
+      "commit": "5378b3a839387834bc5eeb35375010ea7890e6ea",
+      "role": "tuning",
+      "files": 12,
+      "lines": 4301,
+      "runs": 5,
+      "wall_ms_median": 26,
+      "wall_ms_min": 7,
+      "wall_ms_max": 49,
+      "peak_rss_bytes": 6930432
+    },
+    {
+      "project": "lava",
+      "commit": "d027ab29c38d89e4c182f6f950386560e374f81b",
+      "role": "tuning",
+      "files": 135,
+      "lines": 13416,
+      "runs": 5,
+      "wall_ms_median": 46,
+      "wall_ms_min": 17,
+      "wall_ms_max": 131,
+      "peak_rss_bytes": 18612224
+    },
+    {
+      "project": "urubu",
+      "commit": "c4a4e43c69c40b053f23e984f414535eb355bb00",
+      "role": "tuning",
+      "files": 83,
+      "lines": 12866,
+      "runs": 5,
+      "wall_ms_median": 44,
+      "wall_ms_min": 24,
+      "wall_ms_max": 59,
+      "peak_rss_bytes": 18137088
+    },
+    {
+      "project": "blood",
+      "commit": "5ce026db277214125578b17b5ff9e1ed4c9f4567",
+      "role": "tuning",
+      "files": 6061,
+      "lines": 2134643,
+      "runs": 3,
+      "wall_ms_median": 41731,
+      "wall_ms_min": 39804,
+      "wall_ms_max": 42964,
+      "peak_rss_bytes": 445038592
+    }
+  ]
+}

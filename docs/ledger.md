@@ -1,0 +1,85 @@
+# Quality ledger
+
+`benchmarks/ledger.json` records the measured quality of `blood-fallow` on a pinned
+corpus of open-source Blood projects. `benchmarks/ledger-summary.md` shows the same
+data in Markdown tables. `scripts/ledger.mjs` writes both files. Do not edit the
+summary by hand.
+
+## What the ledger measures
+
+The ledger records four measurements on every run:
+
+1. **Compiler-judged dead-code precision and recall.** The Blood compiler
+   (`blood lint --dead --json`) serves as the independent oracle for `dead-public`,
+   `dead-private`, `unused-file`, and `test-only`.
+2. **Parse errors on valid projects.** Every oracle project compiles with the Blood
+   compiler, so `parse-error` findings must stay zero.
+3. **Full-check finding inventory.** Counts of findings for every check in default
+   mode across the corpus.
+4. **Runtime, memory, and binary size.** Release binary size, median wall time
+   across repeated runs, min and max wall time, and peak resident set size (RSS).
+
+## Corpus split: `held_out` vs `tuning`
+
+Each project in `corpus` pins a public GitHub repository and a full 40-character
+commit SHA, and carries a `role`:
+
+- `held_out`: never used to develop or tune `blood-fallow` rules. Its `tuned_by`
+  list must be empty. Held-out numbers measure generalization on unseen code.
+- `tuning`: used to build, debug, or tune `blood-fallow` rules. Its `tuned_by` list
+  must record at least one `{ ref, date }` entry explaining why it moved.
+
+The transition from `held_out` to `tuning` is one-way. Once you inspect findings on
+a held-out project to tune a rule, retire that project first:
+
+```sh
+node scripts/ledger.mjs retire <project> --ref https://github.com/fallow-rs/blood-fallow/pull/123
+```
+
+`node scripts/ledger.mjs check --base origin/main` rejects any change that moves a
+`tuning` project back to `held_out` or drops a `tuned_by` entry.
+
+## Oracle matching rules
+
+The Blood compiler (`blood lint --dead --json`) checks definitions from program
+entry points (`main`), `bench_*` functions, tests, trait impls, and runtime hooks.
+It does not treat `pub` definitions of a library package as entry points.
+
+- On executable packages, `blood-fallow` runs in default mode.
+- On library packages and workspaces with library members (`internal_for_oracle: true`),
+  `blood-fallow` runs with a temporary `{"internalPackages": ["*"]}` configuration
+  during the oracle step so both tools use the same entry-point rule.
+
+Matching compares `(file, symbol_name)` pairs after POSIX path normalization:
+
+- **`dead-public` / `dead-private` precision**: share of reported dead definitions
+  present in `compiler.dead` with matching visibility (`dead-private` for compiler
+  `~priv:` bindings, `dead-public` otherwise). A reported item with wrong visibility,
+  in `compiler.test_only`, absent from `compiler.dead`, or missing a parseable symbol
+  counts as a false positive.
+- **`dead-public` / `dead-private` recall**: share of `compiler.dead` items reported
+  directly (with matching visibility) or covered by a verified `unused-file` finding
+  on the same path. False-positive `unused-file` findings receive no recall credit.
+- **`unused-file` precision**: a reported `unused-file` counts as verified when
+  `compiler.dead` has at least one item in that file and `compiler.test_only` has
+  zero items in that file. Because `blood lint --dead` does not list live definitions,
+  a file that holds both a dead definition and an undetected live definition would
+  still need manual review; every `unused-file` finding is listed in `ledger.json`.
+- **`test-only` precision and recall**: exact `(file, symbol_name)` match against
+  `compiler.test_only`.
+
+Confidence intervals are two-sided 95% exact Clopper-Pearson intervals.
+
+## Commands
+
+```sh
+blood build --release -o blood-fallow
+node scripts/ledger.mjs measure
+node scripts/ledger.mjs check
+node --test scripts/ledger/core.test.mjs
+```
+
+`measure` caches cloned repositories under `~/Library/Caches/blood-fallow-corpus`
+(override with `--corpus-dir`). Projects with lockfiles written by an older Blood
+toolchain set `refresh_lock: true`; the script runs `blood pkg lock` for the oracle
+pass and restores `package.lock` afterward so the checkout stays clean.
