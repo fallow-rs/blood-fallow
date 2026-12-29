@@ -26,8 +26,7 @@ pub struct Graph {
     pub defs: Vec<Def>
     /// The definitions that each definition names.
     pub edges: Vec<Vec<u64>>
-    /// For each package, the hashes of the names that no definition explains, in production code
-    /// and in test code.
+    /// Unresolved names that match declared dependencies, by package and by use in production or tests.
     pub unknown: Vec<Set<u64>>
     pub unknown_test: Vec<Set<u64>>
     /// The type of each function such as `Line.total`.
@@ -81,51 +80,29 @@ pub fn is_companion(path: str) -> bool {
     c >= 'A' && c <= 'Z'
 }
 
-/// Resolves the dotted name in `from..to`. Returns the number of words that a definition explains.
-priv fn resolve(g: Graph, source: str, tokens: [fallow.lex.Token], ns: u64, from: u64, to: u64, mut out: Vec<u64>) -> u64 {
-    let near = ns
-    let far = BASIS
-    let best = (0u64, 0u64, 0u64)
-    let k = from
-    while k < to {
-        let w = fallow.syntax.text_of(source, tokens[k])
-        near = std.hash.fnv1a_from(near, w)
-        far = std.hash.fnv1a_from(far, w)
-        let (a, b) = (g.paths.first.contains(near), g.paths.first.contains(far))
-        if a || b { best = ((k - from) / 2 + 1, if a { near } else { 0 }, if b { far } else { 0 }) }
-        near = std.hash.fnv1a_from(near, ".")
-        far = std.hash.fnv1a_from(far, ".")
-        k += 2
-    }
-    if best.1 != 0 { g.paths.collect(best.1, mut out) }
-    if best.2 != 0 && best.2 != best.1 { g.paths.collect(best.2, mut out) }
-    best.0
+/// The code below keeps only the words that can name definitions. Each name ends
+/// with a byte below 32. The lexer never includes these bytes in a word.
+priv const PLAIN: u8 = 0
+priv const CALL: u8 = 1
+priv const LOCAL: u8 = 2
+priv const MEMBER: u8 = 3
+
+@derive(Copy)
+pub struct Site { pub at: u64, pub line: u64 }
+
+pub struct Names {
+    data: Vec<u8> = []
+    /// Byte offsets of the items, plus the end of the last item.
+    offsets: Vec<u64> = []
+    /// Only a query for source locations needs the original positions.
+    pub sites: Vec<Site> = []
+    pub first: Vec<u64> = []
 }
 
 priv fn is_call(source: str, tokens: [fallow.lex.Token], at: u64) -> bool {
     if at >= tokens.len() { return false }
     let w = fallow.syntax.text_of(source, tokens[at])
     w == "(" || w == "<" || w == "{"
-}
-
-/// The hashes of the first words of a name: `a`, `a.b` and `a.b.c`.
-priv fn prefixes(source: str, tokens: [fallow.lex.Token], from: u64, to: u64, mut out: Vec<u64>) {
-    let h = BASIS
-    let k = from
-    while k < to && k < from + 6 {
-        h = std.hash.fnv1a_from(h, fallow.syntax.text_of(source, tokens[k]))
-        out.push(h)
-        h = std.hash.fnv1a_from(h, ".")
-        k += 2
-    }
-}
-
-/// The companions that a method call in `package` can reach. A package has no values of a type from
-/// a package that it does not depend on.
-priv fn methods(g: Graph, package: u64, hash: u64, mut out: Vec<u64>) {
-    let found: Vec<u64> = []
-    g.methods.collect(hash, mut found)
-    for id in found { if g.visible[package][g.defs[id].package] { out.push(id) } }
 }
 
 /// The names that an item uses without a dot. Each local variable is one of them.
@@ -139,51 +116,154 @@ priv fn names_alone(source: str, tokens: [fallow.lex.Token], item: fallow.syntax
     out
 }
 
-/// Visit each name with its token range, resolved definitions and dependency status.
-pub fn names(g: Graph, package: u64, source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, visit: (u64, u64, [u64], bool) -> ()) {
-    let out: Vec<u64> = []
-    let ns = if item.ns.is_empty() { BASIS } else { std.hash.fnv1a("${item.ns}.") }
-    let alone = names_alone(source, tokens, item)
-    let i = item.start
-    while i < item.end {
-        if !(tokens[i].kind is .Word) {
-            i += 1
-            continue
-        }
-        let end = std.num.min(fallow.syntax.chain_end(source, tokens, i), item.end)
-        let member = i > item.start && fallow.syntax.word_at(source, tokens, i - 1) == "."
-        let words = (end - i + 1) / 2
-        let label = words == 1 && fallow.syntax.word_at(source, tokens, end) == ":"
-        out.clear()
-        let known = if member || label { 0 } else { resolve(g, source, tokens, ns, i, end, mut out) }
-        // In `t.bar()`, a local `t` wins over a namespace `t`.
-        let local = words > 1 && alone.contains(tokens[i].hash)
-        if (known < words || local) && (words > 1 || member) && is_call(source, tokens, end) { methods(g, package, tokens[end - 1].hash, mut out) }
-        visit(i, end, out, known == 0 && !member && !label)
-        i = end
+/// Only queries need each use. For the graph, discard a repeat within the same item.
+/// Compare the full name and its call flag. A hash collision only replaces the slot.
+priv fn remember(mut data: Vec<u8>, mut recent: Vec<u64>, base: u64, start: u64, slot: u64) {
+    let prior = recent[slot]
+    let length = data.len() - start
+    if prior >= base && prior + length <= start && data[prior..prior + length] == data[start..data.len()] {
+        data.truncate(start)
+    } else {
+        recent[slot] = start
     }
 }
 
-priv fn link_item(g: Graph, package: u64, source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, mut unknown: Vec<u64>) -> Vec<u64> {
+/// Save dotted names before the lexer releases its tokens. Later files can define any of them.
+pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>, sites: bool) -> Names {
+    let out = Names { data: Vec.with_capacity<u8>(tokens.len()) }
+    let recent = Vec.filled<u64>(if sites { 0 } else { 256 }, 0)
+    for item in items {
+        let base = out.data.len()
+        out.offsets.push(base)
+        if sites { out.first.push(out.sites.len()) }
+        let alone = names_alone(source, tokens, item)
+        let i = item.start
+        while i < item.end {
+            if !(tokens[i].kind is .Word) {
+                i += 1
+                continue
+            }
+            let end = std.num.min(fallow.syntax.chain_end(source, tokens, i), item.end)
+            let member = i > item.start && fallow.syntax.word_at(source, tokens, i - 1) == "."
+            let dotted = end > i + 1
+            let call = (dotted || member) && is_call(source, tokens, end)
+            let label = !dotted && fallow.syntax.word_at(source, tokens, end) == ":"
+            if !label && (!member || call) {
+                if sites { out.sites.push(Site { at: i, line: tokens[i].line }) }
+                let kind = if member { MEMBER } else if !call { PLAIN } else if alone.contains(tokens[i].hash) { LOCAL } else { CALL }
+                let start = out.data.len()
+                let k = if member { end - 1 } else { i }
+                while k < end {
+                    out.data.push_str(fallow.syntax.text_of(source, tokens[k]))
+                    k += 1
+                }
+                out.data.push(kind)
+                if !sites { remember(mut out.data, mut recent, base, start, tokens[end - 1].hash % recent.len()) }
+            }
+            i = end
+        }
+    }
+    out.offsets.push(out.data.len())
+    out
+}
+
+/// Add the companions that the package can reach, without a temporary list for each call.
+priv fn methods(g: Graph, package: u64, hash: u64, mut out: Vec<u64>) {
+    let id = g.methods.first.get_cloned(hash) ?? NONE
+    while id != NONE {
+        if g.visible[package][g.defs[id].package] { out.push(id) }
+        id = g.methods.next[id]
+    }
+}
+
+/// Resolve the longest prefix in the current namespace and at the root.
+/// A local variable can hide a namespace, so a call on a local also checks companions.
+pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, visit: (u64, [u8], [u64], bool) -> ()) {
+    let ns = if item.ns.is_empty() { BASIS } else { std.hash.fnv1a("${item.ns}.") }
     let out: Vec<u64> = []
-    names(g, package, source, tokens, item) { i, end, targets, unresolved =>
+    let i = refs.offsets[n]
+    let index: u64 = 0
+    while i < refs.offsets[n + 1] {
+        let start = i
+        while refs.data[i] >= 32 { i += 1 }
+        let kind = refs.data[i]
+        let name = refs.data[start..i]
+        let last: u64 = 0
+        let known = false
+        let full = false
+        out.clear()
+        if kind != MEMBER {
+            let (near, far) = (ns, BASIS)
+            let best = (0u64, 0u64)
+            for k in 0..=name.len() {
+                if k < name.len() && name[k] != '.' { continue }
+                near = std.hash.fnv1a_from(near, name[last..k])
+                far = std.hash.fnv1a_from(far, name[last..k])
+                let (a, b) = (g.paths.first.contains(near), g.paths.first.contains(far))
+                if a || b {
+                    best = (if a { near } else { 0 }, if b { far } else { 0 })
+                    known = true
+                    full = k == name.len()
+                }
+                if k < name.len() {
+                    near = std.hash.fnv1a_from(near, ".")
+                    far = std.hash.fnv1a_from(far, ".")
+                    last = k + 1
+                }
+            }
+            if best.0 != 0 { g.paths.collect(best.0, mut out) }
+            if best.1 != 0 && best.1 != best.0 { g.paths.collect(best.1, mut out) }
+        }
+        if kind == MEMBER || kind == LOCAL || (kind == CALL && !full) {
+            methods(g, package, std.hash.fnv1a(name[last..name.len()]), mut out)
+        }
+        visit(index, name, out, !known && kind != MEMBER)
+        index += 1
+        i += 1
+    }
+}
+
+/// Keep only prefixes that can match a declared dependency.
+priv fn prefixes(name: [u8], declared: Set<u64>, mut out: Vec<u64>) {
+    if declared.is_empty() { return }
+    let count: u64 = 0
+    for k in 0..=name.len() {
+        if k != name.len() && name[k] != '.' { continue }
+        let h = std.hash.fnv1a(name[0..k])
+        if declared.contains(h) { out.push(h) }
+        count += 1
+        if count == 3 { return }
+    }
+}
+
+priv fn dependencies(p: fallow.project.Package) -> Set<u64> {
+    let names: Set<u64> = Set.new()
+    for d in p.deps {
+        let _ = names.insert(hash_name(d.name))
+        let _ = names.insert(hash_name(d.name.replace("-", "_")))
+    }
+    names
+}
+
+priv fn link_item(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, declared: Set<u64>, mut unknown: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    names(g, package, refs, n, item) { _, name, targets, unresolved =>
         for id in targets { out.push(id) }
-        if unresolved { prefixes(source, tokens, i, end, mut unknown) }
+        if unresolved { prefixes(name, declared, mut unknown) }
     }
     out.sort()
     out.dedup()
     out
 }
 
-priv fn link(g: Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, base: u64) -> Links {
-    let l = fallow.lex.lex(source.text)
+priv fn link(g: Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, refs: Names, declared: Set<u64>, base: u64) -> Links {
     let out = Links { edges: [], targets: [], unknown: [], unknown_test: [] }
     for n in 0..facts.items.len() {
         let item = facts.items[n]
         let edges = if source.in_test || item.kind is .Test {
-            link_item(g, source.package, source.text, l.tokens, item, mut out.unknown_test)
+            link_item(g, source.package, refs, n, item, declared, mut out.unknown_test)
         } else {
-            link_item(g, source.package, source.text, l.tokens, item, mut out.unknown)
+            link_item(g, source.package, refs, n, item, declared, mut out.unknown)
         }
         let target: Option<u64> = .None
         if item.kind is .Impl {
@@ -243,8 +323,15 @@ priv fn owner_of(types: Map<str, u64>, d: Def) -> Option<u64> {
     types.get_cloned("${d.ns}.$owner")
 }
 
-pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], packages: Vec<fallow.project.Package>) -> Graph needs { std.tasks.Tasks } {
+pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], refs: [Names], packages: Vec<fallow.project.Package>) -> Graph needs { std.tasks.Tasks } {
     let g = Graph.empty()
+    let total: u64 = 0
+    for f in facts { total += f.items.len() }
+    g.defs.reserve(total)
+    g.owners.reserve(total)
+    g.edges.reserve(total)
+    g.paths.first.reserve(total)
+    g.paths.next.reserve(total)
     g.visible = visibility(packages)
     for f in 0..sources.len() {
         g.offsets.push(g.defs.len())
@@ -270,8 +357,9 @@ pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], packag
         g.unknown.push(Set.new())
         g.unknown_test.push(Set.new())
     }
+    let declared = [dependencies(p) for p in packages]
     let order = [i for i in 0..sources.len()]
-    let links = std.tasks.par_map_dynamic(order, 8) { f => link(g, sources[f], facts[f], g.offsets[f]) }
+    let links = std.tasks.par_map_dynamic(order, 8) { f => link(g, sources[f], facts[f], refs[f], declared[sources[f].package], g.offsets[f]) }
     let reverse: Vec<(u64, u64)> = []
     for f in 0..links.len() {
         for n in 0..links[f].targets.len() {

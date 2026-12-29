@@ -27,7 +27,14 @@ priv fn refresh(o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Env, st
 
 priv fn watch(o: Options) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     let last = snapshot(o)?
-    refresh(o)?
+    try { refresh(o)? } catch {
+        fallow.project.Problem { message } => {
+            // Report a persistent error at startup. Retry if the first check overlaps a save.
+            if snapshot(o)? == last { fail problem(message) }
+            std.sys.Stdio.eprintln("blood-fallow: $message")
+        }
+        _ => ?
+    }
     while true {
         std.tasks.sleep(std.time.Duration { ns: 500_000_000 }) ?? { return 0 }
         let current = snapshot(o) ?? { continue }

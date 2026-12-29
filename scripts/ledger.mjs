@@ -33,6 +33,8 @@ import {
   countByRule,
   ledgerErrors,
   ledgerTransitionErrors,
+  memorySample,
+  performanceErrors,
   renderSummary,
   retireProject,
 } from "./ledger/core.mjs";
@@ -188,41 +190,58 @@ const runFallow = (bin, dir, args, internalOverride = false) => {
   }
 };
 
-const parsePeakRssBytes = (stderr) => {
-  if (process.platform === "darwin") {
-    const match = stderr.match(/(\d+)\s+maximum resident set size/);
-    return match ? Number(match[1]) : null;
-  }
-  const match = stderr.match(/Maximum resident set size \(kbytes\):\s*(\d+)/);
-  return match ? Number(match[1]) * 1024 : null;
-};
-
-const measurePerformance = (bin, dir, runs) => {
+const measurePerformance = (bin, dir, runs, expected) => {
   const samples = [];
+  const timeFlag = process.platform === "darwin" ? "-l" : "-v";
+  let peakRss = 0;
+  let peakFootprint = 0;
   for (let i = 0; i < runs; i += 1) {
     const start = performance.now();
-    const res = runCmd(bin, ["--root", dir, "--format", "json", "--report-only"]);
-    const elapsed = Math.round(performance.now() - start);
-    if (res.status !== 0) fail(`perf run failed on ${dir}: ${res.stderr.trim()}`);
-    samples.push(elapsed);
+    const res = runCmd("/usr/bin/time", [timeFlag, bin, "--root", dir, "--format", "json", "--report-only"], {
+      env: { ...process.env, LC_ALL: "C" },
+    });
+    samples.push(Math.round(performance.now() - start));
+    if (res.status !== 0) fail(`perf run failed on ${dir}: ${res.stderr.trim().slice(0, 200)}`);
+    const memory = memorySample(res.stderr, process.platform);
+    if (!memory) fail(`cannot read memory use from /usr/bin/time on ${dir}`);
+    peakRss = Math.max(peakRss, memory.rss);
+    peakFootprint = Math.max(peakFootprint, memory.footprint ?? 0);
+    let report;
+    try {
+      report = JSON.parse(res.stdout);
+    } catch {
+      fail(`perf run returned invalid JSON on ${dir}`);
+    }
+    const metrics = report?.health?.metrics;
+    if (report?.kind !== "combined" || metrics?.total_files !== expected.files || metrics?.lines !== expected.lines) {
+      fail(`perf run did not analyze the expected workspace on ${dir}`);
+    }
   }
   samples.sort((a, b) => a - b);
   const mid = Math.floor(samples.length / 2);
   const median =
     samples.length % 2 === 1 ? samples[mid] : Math.round((samples[mid - 1] + samples[mid]) / 2);
-
-  const timeFlag = process.platform === "darwin" ? "-l" : "-v";
-  const timed = runCmd("/usr/bin/time", [timeFlag, bin, "--root", dir, "--format", "json", "--report-only"]);
-  if (timed.status !== 0) fail(`timed perf run failed on ${dir} with status ${timed.status}: ${timed.stderr.trim().slice(0, 200)}`);
-  const peakRss = parsePeakRssBytes(timed.stderr);
-
   return {
     runs,
     wall_ms_median: median,
     wall_ms_min: samples[0],
     wall_ms_max: samples[samples.length - 1],
     peak_rss_bytes: peakRss,
+    ...(peakFootprint ? { peak_footprint_bytes: peakFootprint } : {}),
   };
+};
+
+const checkPerformance = (ledger, bin, corpusDir) => {
+  const project = ledger.corpus.blood;
+  const expected = ledger.performance.find((row) => row.project === "blood");
+  if (project?.repo !== "anomalyco/blood" || !expected || expected.commit !== project.commit) {
+    fail("performance check needs the pinned anomalyco/blood workspace and its performance row");
+  }
+  const dir = join(corpusDir, "blood");
+  ensureCheckout(dir, project);
+  const sample = measurePerformance(resolve(bin), dir, 5, expected);
+  console.log(`blood@${project.commit}: ${JSON.stringify(sample)}`);
+  return performanceErrors(sample);
 };
 
 const cmdMeasure = (argv) => {
@@ -318,8 +337,7 @@ const cmdMeasure = (argv) => {
     }
 
     // 3. Performance measurement
-    const projectRuns = files > 1000 ? Math.min(runs, 3) : runs;
-    const perf = measurePerformance(bin, dir, projectRuns);
+    const perf = measurePerformance(bin, dir, runs, { files, lines });
     perfMap.set(name, {
       project: name,
       commit: project.commit,
@@ -397,6 +415,8 @@ const cmdCheck = (argv) => {
     args: argv,
     options: {
       base: { type: "string" },
+      bin: { type: "string" },
+      "corpus-dir": { type: "string", default: DEFAULT_CORPUS_DIR },
       ledger: { type: "string", default: LEDGER_PATH },
       summary: { type: "string", default: SUMMARY_PATH },
     },
@@ -432,6 +452,9 @@ const cmdCheck = (argv) => {
     }
   }
 
+  if (values.bin !== undefined && errors.length === 0) {
+    errors.push(...checkPerformance(ledger, values.bin, resolve(values["corpus-dir"])));
+  }
   if (errors.length > 0) {
     for (const err of errors) console.error(`error: ${err}`);
     process.exit(1);

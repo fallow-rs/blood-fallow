@@ -1,9 +1,5 @@
-/// What one pass over a file gives: its items, its functions and its token stream.
+/// Facts that the analyses need after the lexer releases its tokens.
 namespace fallow.facts
-
-/// One token for the clone search. `hash == 0` separates two items.
-@derive(Copy)
-pub struct Mark { pub hash: u64, pub line: u64 }
 
 pub struct Source {
     pub path: str
@@ -12,6 +8,8 @@ pub struct Source {
     pub in_test: bool
     /// The file is valid UTF-8, so `text` has the same bytes.
     pub intact: bool
+    /// A report can release the text and verify it again before a proposed edit.
+    pub digest: str = ""
 }
 
 pub struct Facts {
@@ -21,7 +19,6 @@ pub struct Facts {
     /// For each function, the index of its item.
     pub owners: Vec<u64>
     pub suppressions: Vec<fallow.syntax.Suppression>
-    pub marks: Vec<Mark>
     pub lines: u64
     pub failure: Option<u64>
 }
@@ -50,12 +47,26 @@ priv fn is_keyword(w: str) -> bool {
     }
 }
 
-pub fn read(source: Source, semantic: bool, want_marks: bool) -> Facts {
-    let l = fallow.lex.lex(source.text)
+pub fn source(root: str, f: fallow.project.File) -> Source needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let path = fallow.project.join(root, f.path)
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
+    }
+    let intact = true
+    let text = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => {
+            intact = false
+            std.text.from_utf8_lossy(bytes)
+        }
+    }
+    Source { path: f.path.clone(), text, package: f.package, in_test: f.in_test, intact }
+}
+
+pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
     let namespaces: Vec<str> = []
     let items = fallow.syntax.items(source.text, l.tokens, mut namespaces)
     let out = Facts {
-        items, namespaces, functions: [], owners: [], marks: []
+        items, namespaces, functions: [], owners: []
         suppressions: fallow.syntax.suppressions(source.text, l.comments)
         lines: l.lines, failure: .None
     }
@@ -63,16 +74,11 @@ pub fn read(source: Source, semantic: bool, want_marks: bool) -> Facts {
     for n in 0..out.items.len() {
         let item = out.items[n]
         if item.kind is .Test { continue }
-        for f in fallow.syntax.functions(source.text, l.tokens, item) {
-            out.functions.push(f.clone())
+        let functions = fallow.syntax.functions(source.text, l.tokens, item)
+        for f in move functions {
+            out.functions.push(f)
             out.owners.push(n)
         }
-        if !want_marks || source.in_test || item.kind is .Const { continue }
-        for i in item.start..item.end {
-            let t = l.tokens[i]
-            if !t.inner { out.marks.push(Mark { hash: mark_hash(source.text, t, semantic), line: t.line }) }
-        }
-        out.marks.push(Mark { hash: 0, line: item.end_line })
     }
     out
 }

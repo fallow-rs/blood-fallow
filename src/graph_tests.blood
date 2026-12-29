@@ -1,0 +1,15 @@
+namespace fallow.graph
+
+test "only identical uses in the same item can share a graph entry" {
+    let source = "fn one() { a.read() a.read() b.read() b.read }\nfn two() { b.read }"
+    let l = fallow.lex.lex(source)
+    let namespaces: Vec<str> = []
+    let items = fallow.syntax.items(source, l.tokens, mut namespaces)
+    let graph = capture(source, l.tokens, items, false)
+    let query = capture(source, l.tokens, items, true)
+    // The two paths use the same slot. A call and a plain name have different flags.
+    assert graph.data.len() + "a.read".len() + 1 == query.data.len()
+    assert graph.sites.is_empty()
+    assert query.sites.len() == 9
+    assert query.sites[2].at != query.sites[3].at
+}

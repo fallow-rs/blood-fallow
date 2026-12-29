@@ -232,10 +232,10 @@ priv fn clone_group(findings: Vec<fallow.finding.Finding>, key: str, json: bool)
 @derive(std.Json)
 struct Site { package: str, path: str, line: u64, symbol: str, in_test: bool }
 
-priv fn has_prefix(text: str, tokens: [fallow.lex.Token], at: u64, end: u64, prefix: str) -> bool {
-    if !prefix.contains(".") { return fallow.syntax.text_of(text, tokens[at]) == prefix }
-    let word = fallow.syntax.chain_text(text, tokens, at, end)
-    word == prefix || word.starts_with("$prefix.")
+priv fn has_prefix(name: [u8], prefix: [u8]) -> bool {
+    if name.len() < prefix.len() || (name.len() > prefix.len() && name[prefix.len()] != '.') { return false }
+    for i in 0..prefix.len() { if name[i] != prefix[i] { return false } }
+    true
 }
 
 priv fn dependency_sites(input: fallow.analysis.Input, name: str) -> Vec<Site> {
@@ -246,16 +246,17 @@ priv fn dependency_sites(input: fallow.analysis.Input, name: str) -> Vec<Site> {
         let s: view fallow.facts.Source = input.sources[f]
         let package: view fallow.project.Package = packages[s.package]
         if name != "std" && !package.deps.any({ d => d.name == name }) { continue }
-        let l = fallow.lex.lex(s.text)
-        for item in input.facts[f].items {
-            fallow.graph.names(input.graph, s.package, s.text, l.tokens, item) { at, end, targets, unresolved =>
+        let refs: view fallow.graph.Names = input.refs[f]
+        for n in 0..input.facts[f].items.len() {
+            let item = input.facts[f].items[n]
+            fallow.graph.names(input.graph, s.package, refs, n, item) { index, word, targets, unresolved =>
                 let local = targets.any({ id =>
                     let owner = input.graph.defs[id].package
                     owner != s.package && packages[owner].name == name
                 })
-                if local || (unresolved && has_prefix(s.text, l.tokens, at, end, prefix)) {
+                if local || (unresolved && has_prefix(word, prefix)) {
                     sites.push(Site {
-                        package: package.name.clone(), path: s.path.clone(), line: l.tokens[at].line
+                        package: package.name.clone(), path: s.path.clone(), line: refs.sites[refs.first[n] + index].line
                         symbol: item.path.clone(), in_test: s.in_test || item.kind is .Test
                     })
                 }
@@ -311,13 +312,14 @@ priv fn visit_references(input: fallow.analysis.Input, selected: Vec<bool>, visi
             if selected[i] || g.edges[i].any({ e => selected[e] }) { relevant.push(i) }
         }
         if relevant.is_empty() { continue }
-        let l = fallow.lex.lex(s.text)
+        let refs: view fallow.graph.Names = input.refs[f]
         for i in relevant {
-            fallow.graph.names(g, s.package, s.text, l.tokens, items[i - first]) { at, _, targets, _ =>
+            fallow.graph.names(g, s.package, refs, i - first, items[i - first]) { index, _, targets, _ =>
+                let site = refs.sites[refs.first[i - first] + index]
                 for e in targets {
-                    if at == items[i - first].name_at && fallow.graph.is_named(g.defs[i].kind) { continue }
+                    if site.at == items[i - first].name_at && fallow.graph.is_named(g.defs[i].kind) { continue }
                     if !selected[i] && !selected[e] { continue }
-                    visit(i, e, l.tokens[at].line)
+                    visit(i, e, site.line)
                 }
             }
         }

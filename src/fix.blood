@@ -211,6 +211,7 @@ priv fn close(g: fallow.graph.Graph, wanted: Vec<bool>, mut d: Doomed) {
 
 priv fn stale_names(findings: Vec<fallow.finding.Finding>, facts: fallow.facts.Facts, path: str) -> Set<str> {
     let out: Set<str> = Set.new()
+    if facts.suppressions.is_empty() { return out }
     let ids: Set<str> = Set.new()
     for f in findings { if f.rule == "stale-suppression" && f.place.path == path { ids.insert(f.id.clone()) } }
     if ids.is_empty() { return out }
@@ -256,7 +257,7 @@ priv fn plan_sources(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.
     for f in 0..sources.len() {
         let from = next
         next += facts[f].items.len()
-        if !is_generated(sources[f]) { continue }
+        if !sources[f].digest.is_empty() || !is_generated(sources[f]) { continue }
         failed.insert(sources[f].path.clone(), "generated_source")
         for id in from..next { if id < doomed.reasons.len() { doomed.reasons[id] = "generated_source" } }
     }
@@ -288,8 +289,8 @@ priv fn plan_sources(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.
     }
 }
 
-/// Marks the definitions of the findings, and those without a clear layout.
-priv fn select(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, at: Map<str, u64>, mut wanted: Vec<bool>, mut doomed: Doomed) {
+/// Mark the definitions of the selected findings.
+priv fn select(sources: Vec<fallow.facts.Source>, g: fallow.graph.Graph, at: Map<str, u64>, mut wanted: Vec<bool>) {
     for id in 0..g.defs.len() {
         wanted[id] = false
         let d = g.defs[id]
@@ -299,11 +300,41 @@ priv fn select(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>
             if at.contains("${fallow.finding.id_of(rule, "${d.path}@$path")}:${d.line}") { wanted[id] = true }
         }
     }
+}
+
+/// Read only the files that can change. A type can also remove an implementation in another file.
+priv fn restore(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, g: fallow.graph.Graph, wanted: Vec<bool>, mine: Vec<fallow.finding.Finding>) -> Vec<fallow.facts.Source> needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let needed = Vec.filled<bool>(sources.len(), false)
+    for id in 0..wanted.len() {
+        if !wanted[id] { continue }
+        needed[g.defs[id].file] = true
+        for e in g.edges[id] { if g.defs[e].kind is .Impl { needed[g.defs[e].file] = true } }
+    }
+    let stale: Set<str> = Set.new()
+    for f in mine { if f.rule == "stale-suppression" { stale.insert(f.place.path.clone()) } }
+    let out: Vec<fallow.facts.Source> = []
+    for i in 0..sources.len() {
+        let s: view fallow.facts.Source = sources[i]
+        if s.digest.is_empty() || (!needed[i] && !stale.contains(s.path)) {
+            out.push(s.to_owned())
+            continue
+        }
+        let current = fallow.facts.source(project.root, project.files[i])?
+        if s.intact != current.intact || s.digest != fallow.edit.content_hash(current.text) {
+            fail fallow.project.Problem { message: "${s.path} changed during analysis. Run the check again." }
+        }
+        out.push(current)
+    }
+    out
+}
+
+priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, wanted: Vec<bool>, mut doomed: Doomed) {
     let base: u64 = 0
     for f in 0..sources.len() {
         let items = facts[f].items
         let from = base
         base += items.len()
+        if !sources[f].digest.is_empty() { continue }
         let near = false
         for n in 0..items.len() {
             if wanted[from + n] { near = true }
@@ -354,7 +385,7 @@ priv fn definition_reasons(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.
 }
 
 /// Plans the edits for `findings`. The other findings of the project stay as they are.
-pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, findings: Vec<fallow.finding.Finding>) -> Plan {
+pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, findings: Vec<fallow.finding.Finding>) -> Plan needs { std.sys.Fs } fails { fallow.project.Problem } {
     let out = Plan.empty()
     let mine = [f.clone() for f in findings if is_fixable(f.rule)]
     if mine.is_empty() { return out }
@@ -367,8 +398,10 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         let size = g.defs.len()
         let wanted = Vec.filled<bool>(size, false)
         let doomed = Doomed { flags: Vec.filled<bool>(size, false), reasons: ["" for _ in 0..size] }
-        if size > 0 { select(sources, facts, g, at, mut wanted, mut doomed) }
-        let drafts = plan_sources(sources, facts, g, mine, wanted, mut doomed)
+        select(sources, g, at, mut wanted)
+        let files = restore(project, sources, g, wanted, mine)?
+        if size > 0 { layouts(files, facts, g, wanted, mut doomed) }
+        let drafts = plan_sources(files, facts, g, mine, wanted, mut doomed)
         reasons = plan_manifests(project, mine, mut drafts)
         definition_reasons(sources, facts, g, wanted, doomed, mut reasons)
         for f in mine {

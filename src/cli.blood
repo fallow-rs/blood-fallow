@@ -591,11 +591,12 @@ priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, st
     if o.save_baseline_set || o.changed_since_set { fail problem("a lookup cannot save a baseline or compare revisions") }
     let c = settings(o)?
     let checks = q.checks()
-    let input = fallow.analysis.load(o.root, c, checks)?
+    let detail: fallow.analysis.Detail = if q is .Trace(_) | .Dependency(_) | .File(_) | .Symbol(_) { .Sites } else { .Report }
+    let input = fallow.analysis.prepare(o.root, c, checks, detail)?
     let findings: Vec<fallow.finding.Finding> = if checks.is_empty() {
         []
     } else if q is .Clone(_) {
-        fallow.analysis.clones(input, c).findings
+        input.clones.findings.clone()
     } else {
         let r = fallow.analysis.evaluate(input, c, checks, false, [], [])
         apply_baseline(o, c, mut r)?
@@ -644,7 +645,10 @@ priv fn fix(o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
     }
     let analyses: Vec<str> = [a.clone() for a in fallow.analysis.ANALYSES]
     let c = settings(o)?
-    let plan = fallow.analysis.run(o.root, c, analyses, o.only_rules_set, o.only_rules, o.skip_rules)?.plan
+    let plan = match fallow.analysis.run(o.root, c, analyses, o.only_rules_set, o.only_rules, o.skip_rules)?.plan {
+        .Ok(edits) => edits
+        .Err(e) => fail e
+    }
     plan.policy = fallow.fix.policy(o.root, o.only_rules_set, o.only_rules, o.skip_rules, c)
     if o.dry_run { return fallow.report.render_fix(plan, o.format, true) }
     if o.plan_set {

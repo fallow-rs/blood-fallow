@@ -7,6 +7,9 @@ on:
       - 'action/**'
       - 'ci/**'
       - 'scripts/report.test.mjs'
+      - 'scripts/ledger.mjs'
+      - 'scripts/ledger/**'
+      - 'benchmarks/ledger.json'
       - 'src/**'
       - 'package.blood'
   push:
@@ -37,6 +40,9 @@ jobs:
           node-version: 22
       - name: Test and build the native binary
         run: bash ci/build-release.sh "${{ matrix.platform }}"
+      - name: Check performance on the pinned Blood workspace
+        if: github.event_name == 'pull_request' && matrix.platform == 'macos-arm64'
+        run: nice node scripts/ledger.mjs check --bin dist/blood-fallow-macos-arm64 --corpus-dir "$RUNNER_TEMP/corpus"
       - uses: actions/upload-artifact@v4
         with:
           name: blood-fallow-${{ matrix.platform }}

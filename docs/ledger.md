@@ -84,3 +84,25 @@ node --test scripts/ledger/core.test.mjs
 (override with `--corpus-dir`). Projects with lockfiles written by an older Blood
 toolchain set `refresh_lock: true`; the script runs `blood pkg lock` for the oracle
 pass and restores `package.lock` afterward so the checkout stays clean.
+
+## Performance check
+
+Run the check with a release binary to measure the pinned Blood workspace.
+
+```sh
+node scripts/ledger.mjs check --bin ./blood-fallow
+```
+
+The check uses the same checkout cache as `measure`. Use `--corpus-dir` to select a dedicated cache.
+The check leaves the ledger and its summary unchanged.
+
+The script runs the combined JSON report five times. Each report must cover the file and line totals in the ledger.
+The script reports the median and range of wall time. It takes the highest memory measurement from all runs.
+
+The macOS release job checks these limits on pull requests.
+
+- Median wall time must stay below 5 seconds.
+- Peak RSS must stay below 512 MiB.
+- On macOS, peak memory footprint must also stay below 512 MiB.
+
+Without `--bin`, the check validates the recorded samples and the summary. Historical samples can exceed the current limits.
