@@ -38,6 +38,35 @@ The output formats (`-f` / `--format`) are `human`, `json`, `compact`, `github-a
 error. Error-severity findings fail by default in every format; pass `--report-only` to keep exit 0
 or `--fail-on-findings` (or `--ci`) to fail on warnings too.
 
+## Check the impact of an edit
+
+```sh
+./blood-fallow trace fallow.cli.command
+./blood-fallow trace --path fallow fallow.graph
+./blood-fallow trace --dependency std
+./blood-fallow duplication --trace 'dup:<id>'
+./blood-fallow inspect --file src/main.blood
+./blood-fallow inspect --symbol fallow.cli.command -f json
+./blood-fallow guard src/main.blood src/cli.blood
+```
+
+- `trace` lists callers and callees. It shows the path from an entry point, public API, external caller, or test when one exists.
+- `trace --path` finds the shortest directed path between namespaces. Two known namespaces can have no path between them.
+- `trace --dependency` lists declarations and source locations for a package. Use `std` for the standard library.
+  Git packages can use different namespaces, so the list can be incomplete.
+- `duplication --trace` lists all copies in a clone group, even if a baseline hides the finding.
+  Replace `<id>` with the finding ID from `duplication -f json`. Use the same mode and limits.
+- `inspect` shows definitions, references, complexity, and active findings for a file or symbol.
+- `guard` shows the boundary rules and active violations for each file.
+
+Use a full symbol name or a unique suffix. For duplicate names, use `FILE:SYMBOL`.
+For an operation inside a block, use its full name from `health`.
+The lookup shows the enclosing block because the graph tracks references at that level.
+
+Use absolute file paths or paths relative to the project root.
+Lookups accept `-f human` and `-f json`. They return 0 for a known target, even with findings.
+Unknown targets, ambiguous names, and invalid paths return 2.
+
 ## Configure
 
 `blood-fallow.json` in the project root is optional (or pass `-c` / `--config <FILE>`).

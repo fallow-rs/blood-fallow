@@ -126,7 +126,8 @@ priv fn methods(g: Graph, package: u64, hash: u64, mut out: Vec<u64>) {
     for id in found { if g.visible[package][g.defs[id].package] { out.push(id) } }
 }
 
-priv fn link_item(g: Graph, package: u64, source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, mut unknown: Vec<u64>) -> Vec<u64> {
+/// Visit each name with its token range, resolved definitions and dependency status.
+pub fn names(g: Graph, package: u64, source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, visit: (u64, u64, [u64], bool) -> ()) {
     let out: Vec<u64> = []
     let ns = if item.ns.is_empty() { BASIS } else { std.hash.fnv1a("${item.ns}.") }
     let i = item.start
@@ -139,10 +140,19 @@ priv fn link_item(g: Graph, package: u64, source: str, tokens: [fallow.lex.Token
         let member = i > item.start && fallow.syntax.word_at(source, tokens, i - 1) == "."
         let words = (end - i + 1) / 2
         let label = words == 1 && fallow.syntax.word_at(source, tokens, end) == ":"
+        out.clear()
         let known = if member || label { 0 } else { resolve(g, source, tokens, ns, i, end, mut out) }
         if known < words && (words > 1 || member) && is_call(source, tokens, end) { methods(g, package, tokens[end - 1].hash, mut out) }
-        if known == 0 && !member && !label { prefixes(source, tokens, i, end, mut unknown) }
+        visit(i, end, out, known == 0 && !member && !label)
         i = end
+    }
+}
+
+priv fn link_item(g: Graph, package: u64, source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, mut unknown: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    names(g, package, source, tokens, item) { i, end, targets, unresolved =>
+        for id in targets { out.push(id) }
+        if unresolved { prefixes(source, tokens, i, end, mut unknown) }
     }
     out.sort()
     out.dedup()
@@ -202,8 +212,13 @@ priv fn visibility(packages: Vec<fallow.project.Package>) -> Vec<Vec<bool>> {
     out
 }
 
+pub fn Graph.empty() -> Graph {
+    Graph { defs: [], edges: [], unknown: [], unknown_test: [], paths: Index.new(), methods: Index.new(), visible: [], offsets: [] }
+}
+
 pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], packages: Vec<fallow.project.Package>) -> Graph needs { std.tasks.Tasks } {
-    let g = Graph { defs: [], edges: [], unknown: [], unknown_test: [], paths: Index.new(), methods: Index.new(), visible: visibility(packages), offsets: [] }
+    let g = Graph.empty()
+    g.visible = visibility(packages)
     for f in 0..sources.len() {
         g.offsets.push(g.defs.len())
         for item in facts[f].items {

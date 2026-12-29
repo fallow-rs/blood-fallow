@@ -9,6 +9,7 @@ pub struct Source { pub path: str, pub text: str, pub package: u64, pub in_test:
 
 pub struct Facts {
     pub items: Vec<fallow.syntax.Item>
+    pub namespaces: Vec<str>
     pub functions: Vec<fallow.syntax.Function>
     pub suppressions: Vec<fallow.syntax.Suppression>
     pub marks: Vec<Mark>
@@ -42,8 +43,10 @@ priv fn is_keyword(w: str) -> bool {
 
 pub fn read(source: Source, semantic: bool, want_marks: bool) -> Facts {
     let l = fallow.lex.lex(source.text)
+    let namespaces: Vec<str> = []
+    let items = fallow.syntax.items(source.text, l.tokens, mut namespaces)
     let out = Facts {
-        items: fallow.syntax.items(source.text, l.tokens), functions: [], marks: []
+        items, namespaces, functions: [], marks: []
         suppressions: fallow.syntax.suppressions(source.text, l.comments)
         lines: l.lines, failure: .None
     }
