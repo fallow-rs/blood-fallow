@@ -16,6 +16,7 @@ export const SAMPLED_RULES = [
 
 /** Sampled rules with the default severity `error`. The compiler judges the other error rules. */
 const ERROR_RULES = ["unused-dependency"];
+const COMPILER_ERROR_RULES = ["dead-public", "dead-private"];
 const VERDICTS = new Set(["real", "noise", "unsure"]);
 const MIN_JUDGED = 30;
 const MIN_PRECISION = 80;
@@ -123,6 +124,9 @@ export const precisionErrors = (rows, corpus) => {
     }
     if (new Set(row.samples.map(keyOf)).size !== row.samples.length)
       errors.push(`${where}: duplicate sample`);
+    if (!/^[0-9a-f]{40}$/.test(row.tool_commit ?? "")) {
+      errors.push(`${where}: tool_commit must be a full 40-character SHA`);
+    }
     if (!Number.isInteger(row.findings) || row.findings < row.samples.length) {
       errors.push(`${where}: findings must be at least the sample size`);
     }
@@ -142,6 +146,23 @@ export const precisionErrors = (rows, corpus) => {
     }
   }
   return errors;
+};
+
+/**
+ * IDs of the findings that need a review before `check` passes. The inventory stores them, so an
+ * old verdict cannot stand in for a new finding.
+ */
+export const reviewIds = (report) => {
+  const found = report.findings.filter((f) => ERROR_RULES.includes(f.rule));
+  return Object.fromEntries(
+    ERROR_RULES.map((rule) => [
+      rule,
+      found
+        .filter((f) => f.rule === rule)
+        .map((f) => f.id)
+        .toSorted(),
+    ]).filter(([, ids]) => ids.length > 0),
+  );
 };
 
 /** Held-out findings for each rule in the latest inventory. */
@@ -165,24 +186,28 @@ const belowFloor = (where, real, judged) =>
     : [];
 
 /**
- * Applies the precision floor to each rule that fails a run by default. The number of necessary
- * samples comes from the inventory, so a missing or old row cannot hide new findings.
+ * Applies the precision floor to each rule that fails a run by default. The necessary samples come
+ * from the inventory, so a missing or old row cannot hide new findings. Needs a valid ledger.
  */
 export const floorErrors = (ledger) => {
-  const corpus = ledger.corpus ?? {};
-  const inventory = ledger.rules_inventory ?? [];
-  const measured = new Set(inventory.map((row) => row.project));
-  const errors = Object.keys(corpus)
-    .filter((name) => corpus[name].role === "held_out" && !measured.has(name))
-    .map((name) => `rules_inventory: held-out project ${name} has no row`);
+  const { corpus, rules_inventory: inventory } = ledger;
+  const heldOut = Object.keys(corpus).filter((name) => corpus[name].role === "held_out");
+  const rows = new Map(inventory.map((row) => [row.project, row]));
+  const errors = [];
+  for (const name of heldOut) {
+    if (!rows.has(name)) errors.push(`rules_inventory: held-out project ${name} has no row`);
+    if (corpus[name].oracle !== true) {
+      errors.push(`corpus ${name}: a held-out project needs oracle=true for the precision floor`);
+    }
+  }
   const now = heldOutCounts(inventory, corpus);
   for (const rule of ERROR_RULES) {
     const findings = now.get(rule) ?? 0;
     if (findings === 0) continue;
     const where = `rule_precision ${rule}`;
-    const samples = heldOutSamples(
-      ledger.rule_precision?.find((row) => row.rule === rule),
-      corpus,
+    const reviewed = ledger.rule_precision?.find((row) => row.rule === rule);
+    const samples = heldOutSamples(reviewed, corpus).filter((s) =>
+      rows.get(s.project)?.review_ids?.[rule]?.includes(s.id),
     );
     const real = countOf(samples, "real");
     const judged = real + countOf(samples, "noise");
@@ -194,18 +219,30 @@ export const floorErrors = (ledger) => {
     }
     errors.push(...belowFloor(where, real, judged));
   }
-  const oracle = ledger.dead_code?.summary?.held_out;
-  if (oracle) {
-    const { dead, unused_file: file } = oracle;
-    errors.push(
-      ...belowFloor(
-        "dead_code dead-public / dead-private",
-        dead.true_positives_direct,
-        dead.reported_definitions,
-      ),
-      ...belowFloor("dead_code unused-file", file.verified, file.reported),
-    );
+  const judgedRows = ledger.dead_code.projects.filter(
+    (row) => corpus[row.project].role === "held_out",
+  );
+  const sum = (valueOf) => judgedRows.reduce((total, row) => total + valueOf(row), 0);
+  for (const rule of COMPILER_ERROR_RULES) {
+    const real = sum((row) => row.dead.true_positives_by_rule[rule]);
+    const wrong = sum((row) => row.dead.false_positive_items.filter((i) => i.rule === rule).length);
+    errors.push(...belowFloor(`dead_code ${rule}`, real, real + wrong));
   }
+  errors.push(
+    ...belowFloor(
+      "dead_code unused-file",
+      sum((row) => row.unused_file.verified),
+      sum((row) => row.unused_file.reported),
+    ),
+  );
+  // The compiler accepts each oracle project, so each parse error is wrong.
+  errors.push(
+    ...belowFloor(
+      "dead_code parse-error",
+      0,
+      sum((row) => row.parse_errors),
+    ),
+  );
   return errors;
 };
 
@@ -222,6 +259,7 @@ export const precisionLines = (rows, now, corpus) => {
     "A third judged the disagreements. Ranges are exact 95% Clopper-Pearson intervals and leave out `unsure`.",
     "Each row describes the rule at the sampled commit. `Now` is the number of findings in this measurement.",
     "A rule without a sample had no held-out findings to judge, or nobody reviewed them yet. Its precision is unknown.",
+    "`Findings` and the agreement describe the full sample, also when a project leaves the held-out set later.",
     "",
     "| Rule | Commit | Findings | Now | Sampled | Real | Noise | Unsure | Precision | First two agree |",
     "|---|---|---|---|---|---|---|---|---|---|",

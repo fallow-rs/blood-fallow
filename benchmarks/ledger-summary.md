@@ -72,6 +72,7 @@ Two independent AI reviewers judged each finding in a seeded random sample of th
 A third judged the disagreements. Ranges are exact 95% Clopper-Pearson intervals and leave out `unsure`.
 Each row describes the rule at the sampled commit. `Now` is the number of findings in this measurement.
 A rule without a sample had no held-out findings to judge, or nobody reviewed them yet. Its precision is unknown.
+`Findings` and the agreement describe the full sample, also when a project leaves the held-out set later.
 
 | Rule | Commit | Findings | Now | Sampled | Real | Noise | Unsure | Precision | First two agree |
 |---|---|---|---|---|---|---|---|---|---|

@@ -6,6 +6,7 @@ import {
   heldOutCounts,
   precisionErrors,
   precisionLines,
+  reviewIds,
   SAMPLED_RULES,
   seededSample,
 } from "./precision.mjs";
@@ -16,10 +17,25 @@ const finding = (n) => ({
   location: { path: "src/a.blood", line: n },
 });
 const many = (n) => Array.from({ length: n }, (_, i) => finding(i));
-const corpus = { alpha: { role: "held_out" } };
+const corpus = { alpha: { role: "held_out", oracle: true } };
+const deadRow = (project, tp = [0, 0], wrong = [], file = [0, 0], parseErrors = 0) => ({
+  project,
+  parse_errors: parseErrors,
+  dead: {
+    true_positives_by_rule: { "dead-public": tp[0], "dead-private": tp[1] },
+    false_positive_items: wrong.map((rule) => ({ rule })),
+  },
+  unused_file: { verified: file[0], reported: file[1] },
+});
+const inventoryRow = (project, n) => ({
+  project,
+  rules: { "unused-dependency": n },
+  review_ids: { "unused-dependency": many(n).map((f) => f.id) },
+});
 const ledgerOf = (rows, unusedDependencies) => ({
   corpus,
-  rules_inventory: [{ project: "alpha", rules: { "unused-dependency": unusedDependencies } }],
+  dead_code: { projects: [deadRow("alpha")] },
+  rules_inventory: [inventoryRow("alpha", unusedDependencies)],
   rule_precision: rows,
 });
 const sampleOf = (n, rule = "code-duplication") => ({
@@ -120,6 +136,38 @@ describe("rule precision", () => {
     assert.equal(errorsOf([rowOf(4, "noise")], 0), "");
   });
 
+  it("does not accept a verdict for another finding", () => {
+    const verdicts = review(["real"]);
+    const { row } = buildRow(sampleOf(1, "unused-dependency"), [verdicts, verdicts]);
+    const ledger = ledgerOf([row], 1);
+    assert.deepEqual(floorErrors(ledger), []);
+    ledger.rules_inventory[0].review_ids["unused-dependency"] = ["other"];
+    assert.match(floorErrors(ledger).join(), /not 0/);
+    delete ledger.rules_inventory[0].review_ids;
+    assert.match(floorErrors(ledger).join(), /not 0/);
+  });
+
+  it("lists the IDs of findings that need a review", () => {
+    const findings = [
+      { rule: "unused-dependency", id: "b" },
+      { rule: "complexity", id: "c" },
+      { rule: "unused-dependency", id: "a" },
+    ];
+    assert.deepEqual(reviewIds({ findings }), { "unused-dependency": ["a", "b"] });
+    assert.deepEqual(reviewIds({ findings: [] }), {});
+  });
+
+  it("refuses a row without a full commit", () => {
+    const verdicts = review(["real"]);
+    const { row } = buildRow({ ...sampleOf(1), tool_commit: undefined }, [verdicts, verdicts]);
+    assert.match(precisionErrors([row], corpus).join(), /tool_commit must be/);
+  });
+
+  it("needs the compiler oracle for each held-out project", () => {
+    const ledger = { ...ledgerOf([], 0), corpus: { alpha: { role: "held_out", oracle: false } } };
+    assert.match(floorErrors(ledger).join(), /alpha: a held-out project needs oracle=true/);
+  });
+
   it("needs an inventory row for each held-out project", () => {
     const ledger = { ...ledgerOf([], 0), rules_inventory: [] };
     assert.match(floorErrors(ledger).join(), /rules_inventory: held-out project alpha has no row/);
@@ -133,8 +181,8 @@ describe("rule precision", () => {
     const retired = { alpha: { role: "tuning" } };
     const now = new Map([["unused-dependency", 5]]);
     const ledger = ledgerOf([row], 5);
-    ledger.corpus = { ...retired, beta: { role: "held_out" } };
-    ledger.rules_inventory = [{ project: "beta", rules: { "unused-dependency": 5 } }];
+    ledger.corpus = { ...retired, beta: { role: "held_out", oracle: true } };
+    ledger.rules_inventory = [inventoryRow("beta", 5)];
     assert.match(floorErrors(ledger).join(), /not 0/);
     assert.match(
       precisionLines([row], now, retired).join("\n"),
@@ -150,21 +198,17 @@ describe("rule precision", () => {
   });
 
   it("applies the floor to the error rules that the compiler judges", () => {
-    const errorsOf = (tp, fp, verified, wrong) =>
+    const errorsOf = (...row) =>
       floorErrors({
         ...ledgerOf([], 0),
-        dead_code: {
-          summary: {
-            held_out: {
-              dead: { true_positives_direct: tp, reported_definitions: tp + fp },
-              unused_file: { verified, reported: verified + wrong },
-            },
-          },
-        },
+        dead_code: { projects: [deadRow("alpha", ...row)] },
       }).join("\n");
-    assert.equal(errorsOf(8, 2, 0, 0), "");
-    assert.equal(errorsOf(0, 0, 0, 0), "");
-    assert.match(errorsOf(7, 3, 0, 0), /dead-public \/ dead-private: .*70\.0% is below 80%/);
-    assert.match(errorsOf(8, 0, 1, 1), /unused-file: .*50\.0% is below 80%/);
+    const wrong = (rule, n) => Array.from({ length: n }, () => rule);
+    assert.equal(errorsOf([8, 0], wrong("dead-public", 2)), "");
+    assert.match(errorsOf([7, 0], wrong("dead-public", 3)), /dead-public: .*70\.0% is below 80%/);
+    // A good rule does not hide a bad one.
+    assert.match(errorsOf([9, 0], wrong("dead-private", 1)), /dead-private: .*0\.0% is below 80%/);
+    assert.match(errorsOf([8, 0], [], [1, 2]), /unused-file: .*50\.0% is below 80%/);
+    assert.match(errorsOf([8, 0], [], [0, 0], 1), /parse-error: .*0\.0% is below 80%/);
   });
 });

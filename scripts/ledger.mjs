@@ -16,6 +16,7 @@
 
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -52,6 +53,7 @@ import {
   heldOutCounts,
   precisionErrors,
   precisionLines,
+  reviewIds,
   seededSample,
 } from "./ledger/precision.mjs";
 
@@ -324,7 +326,8 @@ const cmdMeasure = (argv) => {
   const corpusDir = resolve(values["corpus-dir"]);
   const cacheDir = join(corpusDir, "_blood_cache");
   // Blood refuses a cache folder that the group can write to.
-  mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+  mkdirSync(cacheDir, { recursive: true });
+  chmodSync(cacheDir, 0o700);
   const runs = Number.parseInt(values.runs, 10);
   if (!Number.isInteger(runs) || runs < 1) fail("--runs must be a positive integer");
 
@@ -373,6 +376,7 @@ const cmdMeasure = (argv) => {
     // 1. Default full combined run (rules inventory + file/line counts)
     const fullReport = runFallow(bin, dir, [], false);
     const metrics = fullReport.health?.metrics ?? {};
+    const ids = project.role === "held_out" ? reviewIds(fullReport) : {};
     const files = metrics.total_files ?? 0;
     const lines = metrics.lines ?? 0;
 
@@ -385,6 +389,7 @@ const cmdMeasure = (argv) => {
       health_score: fullReport.health?.score ?? null,
       health_grade: fullReport.health?.grade ?? null,
       rules: countByRule(fullReport),
+      ...(Object.keys(ids).length > 0 ? { review_ids: ids } : {}),
     });
 
     // 2. Compiler oracle dead-code comparison
@@ -549,8 +554,9 @@ const cmdRecord = (argv) => {
   ].toSorted((a, b) => SAMPLED_RULES.indexOf(a.rule) - SAMPLED_RULES.indexOf(b.rule));
   const errors = ledgerErrors(ledger);
   if (errors.length > 0) fail(`ledger is invalid:\n- ${errors.join("\n- ")}`);
+  const summary = renderSummary(ledger);
   writeJson(values.ledger, ledger);
-  writeFileSync(values.summary, renderSummary(ledger));
+  writeFileSync(values.summary, summary);
   console.log(`recorded ${result.row.samples.length} verdicts for ${sample.rule}`);
 };
 
@@ -604,7 +610,8 @@ const cmdCheck = (argv) => {
   });
   const ledger = readJson(values.ledger);
   const errors = ledgerErrors(ledger);
-  if (errors.length === 0) errors.push(...floorErrors(ledger));
+  const valid = errors.length === 0;
+  if (valid) errors.push(...floorErrors(ledger));
 
   if (values.base) {
     const resolved = git(REPO_ROOT, [
@@ -631,12 +638,11 @@ const cmdCheck = (argv) => {
     }
   }
 
-  const expectedSummary = renderSummary(ledger);
   if (!existsSync(values.summary)) {
     errors.push(`${values.summary} is missing; run \`node scripts/ledger.mjs summary\``);
-  } else {
+  } else if (valid) {
     const actualSummary = readFileSync(values.summary, "utf8");
-    if (actualSummary !== expectedSummary) {
+    if (actualSummary !== renderSummary(ledger)) {
       errors.push(`${values.summary} is stale; run \`node scripts/ledger.mjs summary\``);
     }
   }

@@ -70,6 +70,7 @@ describe("ledger CLI", () => {
 
       // A default error rule with held-out findings needs a reviewed sample.
       ledger.rules_inventory[0].rules = { "unused-dependency": 3 };
+      ledger.rules_inventory[0].review_ids = { "unused-dependency": ["f1", "f2", "f3"] };
       writeFileSync(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
       const written = runCli(["summary", "--ledger", ledgerPath, "--summary", summaryPath]);
       assert.equal(written.status, 0, written.stderr);
@@ -126,6 +127,21 @@ describe("ledger CLI", () => {
       assert.equal(real.status, 0, real.stderr);
       const passed = runCli(["check", ...paths]);
       assert.equal(passed.status, 0, passed.stderr);
+
+      // An invalid ledger gives errors, not a crash.
+      const invalidPath = join(dir, "invalid.json");
+      for (const [change, message] of [
+        [{ rule_precision: {} }, /rule_precision must be an array/],
+        [
+          { rules_inventory: [{ project: "demo", role: "held_out", rules: { complexity: -2 } }] },
+          /rule counts must be non-negative integers/,
+        ],
+      ]) {
+        writeFileSync(invalidPath, JSON.stringify({ ...ledger, ...change }));
+        const invalid = runCli(["check", "--ledger", invalidPath, "--summary", summaryPath]);
+        assert.equal(invalid.status, 1);
+        assert.match(invalid.stderr, message);
+      }
 
       const noPin = runCli([
         "check",
