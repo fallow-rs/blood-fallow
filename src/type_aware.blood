@@ -151,29 +151,31 @@ priv fn loaded(root: str, g: fallow.graph.Graph, paths: Vec<str>, member: bool) 
     out
 }
 
-/// Whether the dotted name in `from..to` has the type of the companion `path`, such as `File.close` for
-/// `app.File.close`. After that name, other words can follow.
-priv fn is_written(source: str, tokens: [fallow.lex.Token], from: u64, to: u64, path: str) -> bool {
-    let k = from + 3
-    while k <= to {
-        let name = fallow.syntax.chain_text(source, tokens, from, k)
-        if path == name || path.ends_with(".$name") { return true }
-        k += 2
+/// Whether a dotted name has the type of the companion `path`, such as `File.close` for `app.File.close`.
+/// After that name, other words can follow.
+priv fn is_written(name: str, path: str) -> bool {
+    let words: u64 = 0
+    for k in 0..=name.len() {
+        if k < name.len() && name.byte(k) != '.' { continue }
+        words += 1
+        if words < 2 { continue }
+        let part = name[0..k]
+        if path == part || path.ends_with(".$part") { return true }
     }
     false
 }
 
 /// For each item of a file, the companions that only a method call by name reaches.
-priv fn guesses(g: fallow.graph.Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, answered: Vec<bool>) -> Vec<Set<u64>> {
-    let l = fallow.lex.lex(source.text)
+priv fn guesses(g: fallow.graph.Graph, package: u64, facts: fallow.facts.Facts, refs: fallow.graph.Names, answered: Vec<bool>) -> Vec<Set<u64>> {
     let out: Vec<Set<u64>> = []
-    for item in facts.items {
+    for n in 0..facts.items.len() {
         let maybe: Set<u64> = Set.new()
         let sure: Set<u64> = Set.new()
-        fallow.graph.names(g, source.package, source.text, l.tokens, item) { from, to, targets, _ =>
+        fallow.graph.names(g, package, refs, n, facts.items[n]) { _, name, targets, _ =>
+            let text = std.text.from_utf8_lossy(name)
             for id in targets {
                 if !answered[id] { continue }
-                if is_written(source.text, l.tokens, from, to, g.defs[id].path) { let _ = sure.insert(id) } else { let _ = maybe.insert(id) }
+                if is_written(text, g.defs[id].path) { let _ = sure.insert(id) } else { let _ = maybe.insert(id) }
             }
         }
         for id in sure.items_view() { let _ = maybe.remove(id) }
@@ -205,7 +207,7 @@ priv fn at_line(g: fallow.graph.Graph, ids: Vec<u64>, c: Caller) -> Vec<u64> {
 }
 
 /// Applies the answers of the compiler to the edges of the graph. `paths` has the files as the compiler names them.
-priv fn apply(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, paths: Vec<str>, known: Loaded, answers: Vec<Target>, mut out: Resolved) needs { std.tasks.Tasks } {
+priv fn apply(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, refs: Vec<fallow.graph.Names>, paths: Vec<str>, known: Loaded, answers: Vec<Target>, mut out: Resolved) needs { std.tasks.Tasks } {
     let answered = Vec.filled<bool>(g.defs.len(), false)
     let extra: Vec<Vec<u64>> = [[] for _ in 0..g.defs.len()]
     let files: Map<str, Vec<u64>> = Map.new()
@@ -229,7 +231,7 @@ priv fn apply(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: V
     let order = [i for i in 0..sources.len()]
     let dropped = std.tasks.par_map_dynamic(order, 8) { f =>
         // The compiler gives no calls from a file that it does not load.
-        if known.files.contains(paths[f]) { guesses(g, sources[f], facts[f], answered) } else { [Set.new() for _ in facts[f].items] }
+        if known.files.contains(paths[f]) { guesses(g, sources[f].package, facts[f], refs[f], answered) } else { [Set.new() for _ in facts[f].items] }
     }
     let at: u64 = 0
     for file in dropped {
@@ -242,7 +244,7 @@ priv fn apply(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: V
     }
 }
 
-priv fn ask(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph) -> Resolved needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refusal } {
+priv fn ask(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, refs: Vec<fallow.graph.Names>, g: fallow.graph.Graph) -> Resolved needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refusal } {
     let full = std.sys.Fs.resolve(root) ?? { fail Refusal { reason: "cannot resolve `$root`" } }
     let workspace = fallow.mutation.run.workspace(full)
     let prefix = if full == workspace { "" } else { std.path.relative(workspace, full) }
@@ -265,13 +267,13 @@ priv fn ask(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.fact
     }
     if !batch.is_empty() { for t in callers(full, batch)? { answers.push(t.clone()) } }
     let out = Resolved { status: Status { enabled: true, version: .Some(number), unresolved: if known.unresolved == 0 { .None } else { .Some(known.unresolved) } }, edges: [], outside: [] }
-    apply(g, sources, facts, paths, known, answers, mut out)
+    apply(g, sources, facts, refs, paths, known, answers, mut out)
     out
 }
 
 /// Asks the compiler for the callers of all companions. When it cannot answer, the status has the reason.
-pub fn resolve(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph) -> Resolved needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    try { ask(root, sources, facts, g)? } catch {
+pub fn resolve(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, refs: Vec<fallow.graph.Names>, g: fallow.graph.Graph) -> Resolved needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    try { ask(root, sources, facts, refs, g)? } catch {
         Refusal { reason } => Resolved { status: Status { enabled: false, version: .None, reason: reason.clone() }, edges: [], outside: [] }
     }
 }

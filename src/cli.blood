@@ -687,7 +687,7 @@ priv fn mutation(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, s
 /// Asks the compiler for the calls. Without an answer, the run goes on by name and says why.
 priv fn resolve_types(o: Options, analyses: Vec<str>, mut input: fallow.analysis.Input) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     if !analyses.contains("dead-code") && !analyses.contains("health") { fail problem("`--type-aware` needs the analysis dead-code or health") }
-    let types = fallow.type_aware.resolve(o.root, input.sources, input.facts, input.graph)
+    let types = fallow.type_aware.resolve(o.root, input.sources, input.facts, input.refs, input.graph)
     if !types.status.enabled { std.sys.Stdio.eprintln("blood-fallow: --type-aware has no effect: ${types.status.reason}") }
     input.types = .Some(types)
 }
@@ -748,7 +748,7 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
         let baseline = if c.baseline.is_empty() { "" } else { fallow.project.join(o.root, c.baseline) }
         o.files.validate([baseline, c.health.coverage.clone()])?
     }
-    let input = fallow.analysis.load(o.root, c, selected)?
+    let input = fallow.analysis.open(o.root, c, selected, o.only_rules_set, o.only_rules, o.skip_rules, o.type_aware)?
     if o.type_aware { resolve_types(o, selected, mut input)? }
     let r = fallow.analysis.evaluate(input, c, selected, o.only_rules_set, o.only_rules, o.skip_rules)
     if audit {
