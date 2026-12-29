@@ -134,6 +134,34 @@ test "a call from a workspace member outside the root keeps a companion alive" {
 }
 
 @timeout(ms: 180000)
+test "a call from an item that shares its line, and from a file outside the batches, keeps a companion alive" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-typed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = "namespace app\npub struct A { pub n: u8 }\npub struct B { pub n: u8 }\npub fn A.size(a: A) -> u8 { a.n }\npub fn B.size(b: B) -> u8 { b.n }\n"
+        for first in ["test \"ok\" { assert true }", "priv fn lost() -> u8 { 0 }"] {
+            let dir = "${temp.path()}/line${first.len()}"
+            health_write(dir, [("package.blood", TYPED_APP), ("a.blood", "$base$first priv fn go() -> u8 { A { n: 7 }.size() }\npub fn main() -> u8 { go() + B { n: 1 }.size() }\n")])?
+            let types = typed_json(dir, ["--type-aware"])?
+            assert types.contains("\"enabled\":true") && !types.contains("`app.A") && typed_total(types) == typed_total(typed_json(dir, [])?)
+        }
+        let dir = "${temp.path()}/batches"
+        health_write(dir, [
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\", batches: [Batch { name: \"main\", include: [\"a.blood\"] }] }\n")
+            ("a.blood", "${base}pub fn main() -> u8 { B { n: 1 }.size() }\n")
+            ("b.blood", "namespace app\n@export(\"other\")\npub fn other() -> u8 { A { n: 1 }.size() }\n")
+        ])?
+        let types = typed_json(dir, ["--type-aware"])?
+        assert types.contains("\"enabled\":true,\"version\":\"0.") && types.contains("\"unresolved\":1}") && typed_total(types) == 0
+        // The compiler puts the namespace before the name of a type in lowercase.
+        let low = "${temp.path()}/low"
+        health_write(low, [("package.blood", TYPED_APP), ("a.blood", "namespace app\npub struct foo { pub n: u8 }\npub struct B { pub n: u8 }\npub fn foo.size(a: foo) -> u8 { a.n }\npub fn B.size(b: B) -> u8 { b.n }\npub fn main() -> u8 { let x = foo { n: 1 }\n x.n + B { n: 1 }.size() }\n")])?
+        let small = typed_json(low, ["--type-aware"])?
+        assert typed_total(small) == 1 && typed_has(small, "dead-public", "foo.size") && !small.contains("unresolved")
+    }
+}
+
+@timeout(ms: 180000)
 test "a project that does not compile gets the analysis by name and a reason" {
     provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
         let temp = std.r#test.TempDir.with_prefix("fallow-typed")?
@@ -167,6 +195,8 @@ test "without compiler metadata the report says why and keeps the findings by na
         std.sys.write_text("/typed", names.replace("\"enabled\":false,\"version\":null", "\"enabled\":true,\"version\":\"0.0.26\""))?
         let (typed, _) = run(parse(["report", "--from", "/typed"])?)?
         assert typed.contains("\nTypes: resolved by Blood 0.0.26\n")
+        std.sys.write_text("/broken", names.replace("\"enabled\":false,\"version\":null", "\"enabled\":false"))?
+        assert typed_problem(["report", "--from", "/broken"])? != ""
     }
 }
 

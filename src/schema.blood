@@ -286,7 +286,7 @@ pub fn document() -> str {
               {"type":"object","required":["enabled","version","reason"],"additionalProperties":false,
                 "properties":{"enabled":{"const":false},"version":{"type":"null"},"reason":{"type":"string","minLength":1}}},
               {"type":"object","required":["enabled","version"],"additionalProperties":false,
-                "properties":{"enabled":{"const":true},"version":{"type":"string"}}}
+                "properties":{"enabled":{"const":true},"version":{"type":"string"},"unresolved":{"type":"integer","minimum":1}}}
             ]}}},
         "error":{"required":["error","message","exit_code"],
           "properties":{"error":{"const":true},"message":{"type":"string"},"exit_code":{"const":2}}},

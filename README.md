@@ -188,6 +188,8 @@ A `close` that no code calls for its own type is then a finding, together with t
   A line on stderr, the human report and the JSON report give the reason.
 - JSON reports have `"type_aware":{"enabled":true,"version":"0.0.26"}` when the compiler gave the calls.
   Without an answer, `enabled` is `false` and `reason` tells why.
+- Blood does not load each file, for example when the manifest has `batches`. The definitions in such a file,
+  and other definitions that the compiler does not know, still match by name. `unresolved` has their number.
 - Only the dead-code and test-only results, and the health numbers that use them, change. Cycles, boundary
   rules, dependencies, fan-in and `fix` still use names.
 - `fix` finds only what the default mode finds. Delete the other definitions by hand.

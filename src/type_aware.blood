@@ -13,6 +13,10 @@ pub struct Status {
     /// Why the compiler gave no calls. Then the findings are the same as without `--type-aware`.
     @std.Json(omit_empty)
     pub reason: str = ""
+    /// Definitions that the compiler does not know, for example in a file outside the batches. Their calls,
+    /// and the calls to them, still match by name.
+    @std.Json(omit_empty)
+    pub unresolved: Option<u64> = .None
 }
 
 pub struct Resolved {
@@ -25,13 +29,20 @@ pub struct Resolved {
 
 /// The fields of `blood show --callers --json`.
 @derive(std.Json)
-struct Caller { name: str, file: str, line: u64 }
+struct Caller { name: str, kind: str, file: str, line: u64 }
 
 @derive(std.Json)
-struct Target { target: str, binding: str, count: u64, callers: Vec<Caller> }
+struct Target { target: str, count: u64, callers: Vec<Caller> }
 
 @derive(std.Json)
 struct Answer { items: Vec<Target>, missing: Vec<str> = [] }
+
+/// The fields of `blood map --json`.
+@derive(std.Json)
+struct Known { name: str, file: str }
+
+/// What the compiler knows of the project. `ids` has the companions by the name that the compiler uses.
+struct Loaded { files: Set<str>, ids: Map<str, u64>, unresolved: u64 }
 
 /// The fields of `blood check --json`.
 @derive(std.Json)
@@ -88,23 +99,47 @@ priv fn callers(root: str, names: Vec<str>) -> Vec<Target> needs { std.sys.Proce
     let out = blood(root, args)?
     // The answer for one name has no list around it.
     if names.len() == 1 {
-        if (try std.json.decode<Target>(out.stdout)).ok() is .Some(t) { return [t] }
-        if out.stdout.contains("\"error\":\"not_found\"") { return [] }
+        if (try std.json.decode<Target>(out.stdout)).ok() is .Some(t) && t.count == t.callers.len() { return [t] }
         fail failed("blood show", out, "")
     }
     let answer = std.json.decode<Answer>(out.stdout) ?? { fail failed("blood show", out, "") }
-    if answer.items.len() + answer.missing.len() != names.len() { fail failed("blood show", out, "the answer is not complete") }
+    if answer.items.len() != names.len() || !answer.missing.is_empty() || answer.items.any({ t => t.count != t.callers.len() }) { fail failed("blood show", out, "the answer is not complete") }
     answer.items
 }
 
-/// The companions to ask about, by path. The compiler answers by path, so a path must be unique.
-priv fn companions(g: fallow.graph.Graph) -> Map<str, u64> {
-    let seen: Map<str, u64> = Map.new()
-    for d in g.defs { if fallow.graph.is_named(d.kind) { seen.insert(d.path.clone(), (seen.get_cloned(d.path) ?? 0) + 1) } }
-    let out: Map<str, u64> = Map.new()
+/// The names that the compiler can use for a definition. For `fn foo.size` the graph has no namespace.
+priv fn names_of(d: fallow.graph.Def) -> Vec<str> {
+    if d.ns.is_empty() || d.path.starts_with("${d.ns}.") { [d.path.clone()] } else { ["${d.ns}.${d.path}", d.path.clone()] }
+}
+
+/// Reads which files and companions the compiler has. A name that is not unique gets no question.
+priv fn loaded(root: str, g: fallow.graph.Graph, paths: Vec<str>) -> Loaded needs { std.sys.Process } fails { Refusal } {
+    let result = blood(root, ["--frozen", "map", "--all", "--json"])?
+    let all = std.json.decode<Vec<Known>>(result.stdout) ?? { fail failed("blood map", result, "") }
+    let out = Loaded { files: Set.new(), ids: Map.new(), unresolved: 0 }
+    let known: Set<str> = Set.new()
+    for k in all {
+        let _ = out.files.insert(k.file.clone())
+        let _ = known.insert("${k.file}:${k.name}")
+    }
+    let twice: Set<str> = Set.new()
     for id in 0..g.defs.len() {
         let d = g.defs[id]
-        if d.kind is .Fn && (g.owners[id].is_some() || fallow.graph.is_companion(d.path)) && seen.get_cloned(d.path) == .Some(1) { out.insert(d.path.clone(), id) }
+        if !out.files.contains(paths[d.file]) {
+            out.unresolved += 1
+            continue
+        }
+        if !(d.kind is .Fn) || (g.owners[id].is_none() && !fallow.graph.is_companion(d.path)) { continue }
+        let name = ""
+        for n in names_of(d) { if name.is_empty() && known.contains("${paths[d.file]}:$n") { name = n.clone() } }
+        if name.is_empty() || out.ids.contains(name) {
+            out.unresolved += 1
+            if !name.is_empty() { let _ = twice.insert(name) }
+        } else { out.ids.insert(name, id) }
+    }
+    for name in twice.items_view() {
+        let _ = out.ids.remove(name)
+        out.unresolved += 1
     }
     out
 }
@@ -140,8 +175,17 @@ priv fn guesses(g: fallow.graph.Graph, source: fallow.facts.Source, facts: fallo
     out
 }
 
-/// The definitions of one file at a line. The line of a definition with attributes is its first
-/// attribute, and a derived `impl` has the line of the attribute too. One line can have more definitions.
+/// Whether the caller can be the definition `d` at its line. The graph has no definition for an item that
+/// starts after another item on the same line, so the line alone is not enough.
+priv fn is_caller(d: fallow.graph.Def, c: Caller) -> bool {
+    if c.kind == "test" { return d.kind is .Test }
+    // An `impl` has the name `Show_for_Line`. A derived one belongs to the type.
+    if c.kind == "impl" { return !(d.kind is .Test | .Fn | .Const) && c.name.ends_with("_for_${fallow.graph.last_name(d.path)}") }
+    names_of(d).contains(c.name)
+}
+
+/// The definitions of one file that a caller can be. The line of a definition with attributes is its first
+/// attribute, and a derived `impl` has the line of the attribute too.
 priv fn at_line(g: fallow.graph.Graph, ids: Vec<u64>, c: Caller) -> Vec<u64> {
     let out: Vec<u64> = []
     for id in ids {
@@ -150,24 +194,21 @@ priv fn at_line(g: fallow.graph.Graph, ids: Vec<u64>, c: Caller) -> Vec<u64> {
         if !out.is_empty() && d.line > c.line { break }
         out.push(id)
     }
-    for id in out { if g.defs[id].path == c.name { return [id] } }
-    out
+    [id for id in out if is_caller(g.defs[id], c)]
 }
 
-/// Applies the answers of the compiler to the edges of the graph. `prefix` is the folder of the project in
-/// the workspace, because the compiler gives paths from there.
-priv fn apply(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, prefix: str, ids: Map<str, u64>, answers: Vec<Target>, mut out: Resolved) needs { std.tasks.Tasks } {
+/// Applies the answers of the compiler to the edges of the graph. `paths` has the files as the compiler names them.
+priv fn apply(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, paths: Vec<str>, known: Loaded, answers: Vec<Target>, mut out: Resolved) needs { std.tasks.Tasks } {
     let answered = Vec.filled<bool>(g.defs.len(), false)
     let extra: Vec<Vec<u64>> = [[] for _ in 0..g.defs.len()]
     let files: Map<str, Vec<u64>> = Map.new()
     let base: u64 = 0
     for f in 0..sources.len() {
-        files.insert(fallow.project.join(prefix, sources[f].path), [id for id in base..base + facts[f].items.len()])
+        files.insert(paths[f].clone(), [id for id in base..base + facts[f].items.len()])
         base += facts[f].items.len()
     }
     for t in answers {
-        if t.count != t.callers.len() || (t.binding != t.target && !t.binding.ends_with(":${t.target}")) { continue }
-        let .Some(id) = ids.get_cloned(t.target) else { continue }
+        let .Some(id) = known.ids.get_cloned(t.target) else { continue }
         answered[id] = true
         for c in t.callers {
             let from: Vec<u64> = if files.get_view(c.file) is .Some(own) { at_line(g, own, c) } else { [] }
@@ -176,7 +217,10 @@ priv fn apply(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: V
         }
     }
     let order = [i for i in 0..sources.len()]
-    let dropped = std.tasks.par_map_dynamic(order, 8) { f => guesses(g, sources[f], facts[f], answered) }
+    let dropped = std.tasks.par_map_dynamic(order, 8) { f =>
+        // The compiler gives no calls from a file that it does not load.
+        if known.files.contains(paths[f]) { guesses(g, sources[f], facts[f], answered) } else { [Set.new() for _ in facts[f].items] }
+    }
     let at: u64 = 0
     for file in dropped {
         for drop in file {
@@ -194,11 +238,13 @@ priv fn ask(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.fact
     let prefix = if full == workspace { "" } else { std.path.relative(workspace, full) }
     let number = version(full)?
     check(full)?
-    let ids = companions(g)
+    // The compiler gives paths from the root of the workspace.
+    let paths = [fallow.project.join(prefix, s.path) for s in sources]
+    let known = loaded(full, g, paths)?
     let answers: Vec<Target> = []
     let batch: Vec<str> = []
     let size: u64 = 0
-    for name in ids.keys_view() {
+    for name in known.ids.keys_view() {
         if size + name.len() > BATCH_BYTES {
             for t in callers(full, batch)? { answers.push(t.clone()) }
             batch.clear()
@@ -208,8 +254,8 @@ priv fn ask(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.fact
         size += name.len() + 1
     }
     if !batch.is_empty() { for t in callers(full, batch)? { answers.push(t.clone()) } }
-    let out = Resolved { status: Status { enabled: true, version: .Some(number) }, edges: [], outside: [] }
-    apply(g, sources, facts, prefix, ids, answers, mut out)
+    let out = Resolved { status: Status { enabled: true, version: .Some(number), unresolved: if known.unresolved == 0 { .None } else { .Some(known.unresolved) } }, edges: [], outside: [] }
+    apply(g, sources, facts, paths, known, answers, mut out)
     out
 }
 
@@ -222,5 +268,8 @@ pub fn resolve(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.f
 
 /// The line of the human report.
 pub fn Status.line(s: Status) -> str {
-    if s.version is .Some(v) { "Types: resolved by Blood $v\n" } else if s.reason.is_empty() { "" } else { "Types: not resolved (${s.reason}); method calls match by name\n" }
+    if s.version is .Some(v) {
+        let rest = if s.unresolved is .Some(n) { ", but $n of the definitions still match by name" } else { "" }
+        "Types: resolved by Blood $v$rest\n"
+    } else if s.reason.is_empty() { "" } else { "Types: not resolved (${s.reason}); method calls match by name\n" }
 }
