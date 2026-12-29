@@ -3,6 +3,14 @@
   "tool": {
     "name": "blood-fallow",
     "version": "0.1.0",
+    "commit": "1fb16d9658443b125db5e1e687928596253b37d1",
+    "blood_version": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
+    "platform": "linux-x64",
+    "measured_on": "2026-12-29"
+  },
+  "performance_tool": {
+    "name": "blood-fallow",
+    "version": "0.1.0",
     "commit": "c99b1dcda2fb749f931ba7f8df0555d0bd1c618c",
     "blood_version": "blood 0.0.26 (#26b18274, store vintage #33f2e756)",
     "platform": "darwin-arm64",
@@ -270,21 +278,21 @@
         "projects": 6,
         "parse_errors": 0,
         "dead": {
-          "compiler": 86,
+          "compiler": 2,
           "reported_definitions": 2,
           "true_positives_direct": 2,
           "covered_by_unused_file": 0,
           "false_positives": 0,
-          "false_negatives": 84,
+          "false_negatives": 0,
           "precision": {
             "estimate": 100,
             "low": 15.8,
             "high": 100
           },
           "recall": {
-            "estimate": 2.3,
-            "low": 0.3,
-            "high": 8.1
+            "estimate": 100,
+            "low": 15.8,
+            "high": 100
           }
         },
         "unused_file": {
@@ -294,20 +302,20 @@
           "precision": null
         },
         "test_only": {
-          "compiler": 33,
+          "compiler": 34,
           "reported": 29,
           "true_positives": 29,
           "false_positives": 0,
-          "false_negatives": 4,
+          "false_negatives": 5,
           "precision": {
             "estimate": 100,
             "low": 88.1,
             "high": 100
           },
           "recall": {
-            "estimate": 87.9,
-            "low": 71.8,
-            "high": 96.6
+            "estimate": 85.3,
+            "low": 68.9,
+            "high": 95
           }
         }
       }
@@ -320,6 +328,10 @@
         "mode": "default",
         "files": 37,
         "lines": 6646,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 9,
@@ -358,6 +370,10 @@
         "mode": "default",
         "files": 222,
         "lines": 42893,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 154,
@@ -446,6 +462,10 @@
         "mode": "internal",
         "files": 134,
         "lines": 30568,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 331,
@@ -512,6 +532,10 @@
         "mode": "internal",
         "files": 124,
         "lines": 14853,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 2,
@@ -548,6 +572,10 @@
         "mode": "internal",
         "files": 133,
         "lines": 23329,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 16,
@@ -586,6 +614,10 @@
         "mode": "default",
         "files": 54,
         "lines": 7165,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 2,
@@ -620,6 +652,10 @@
         "mode": "default",
         "files": 23,
         "lines": 10442,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 12,
@@ -654,6 +690,10 @@
         "mode": "internal",
         "files": 18,
         "lines": 773,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -688,6 +728,10 @@
         "mode": "default",
         "files": 7,
         "lines": 4252,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 1,
@@ -724,6 +768,10 @@
         "mode": "default",
         "files": 2,
         "lines": 888,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -758,6 +806,10 @@
         "mode": "default",
         "files": 64,
         "lines": 10494,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -795,6 +847,10 @@
         "mode": "default",
         "files": 42,
         "lines": 7385,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -829,6 +885,10 @@
         "mode": "default",
         "files": 9,
         "lines": 1707,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -863,6 +923,10 @@
         "mode": "default",
         "files": 12,
         "lines": 4301,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 2,
@@ -897,21 +961,34 @@
         "mode": "internal",
         "files": 135,
         "lines": 13416,
+        "extra_entries": {
+          "production": [],
+          "test": [
+            "lava.capi_dump.main",
+            "lava.capi_patterns.main",
+            "lava.modules.main",
+            "lava.patterns.main",
+            "lava.recovery.main",
+            "lava.scopes.main",
+            "lava.scopes_of_types.main",
+            "lava.strip.main",
+            "lava.tokens.main",
+            "lava.trees.main",
+            "lava.typescript.main",
+            "lava.values.main",
+            "lava.verdicts.main"
+          ]
+        },
         "parse_errors": 0,
         "dead": {
-          "compiler": 84,
+          "compiler": 0,
           "reported_definitions": 0,
           "true_positives_direct": 0,
           "covered_by_unused_file": 0,
           "false_positives": 0,
-          "false_negatives": 84,
+          "false_negatives": 0,
           "false_positive_items": [],
-          "missed_by_kind": {
-            "const": 4,
-            "enum": 1,
-            "fn": 74,
-            "struct": 5
-          }
+          "missed_by_kind": {}
         },
         "unused_file": {
           "reported": 0,
@@ -920,14 +997,14 @@
           "items": []
         },
         "test_only": {
-          "compiler": 7,
+          "compiler": 8,
           "reported": 6,
           "true_positives": 6,
           "false_positives": 0,
-          "false_negatives": 1,
+          "false_negatives": 2,
           "false_positive_items": [],
           "missed_by_kind": {
-            "fn": 1
+            "fn": 2
           }
         }
       },
@@ -938,6 +1015,10 @@
         "mode": "default",
         "files": 83,
         "lines": 12866,
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -980,6 +1061,7 @@
         "code-duplication": 1,
         "complexity": 18,
         "dead-public": 7,
+        "high-crap-score": 36,
         "large-function": 5,
         "test-only": 14
       }
@@ -993,11 +1075,11 @@
       "health_score": 96.6,
       "health_grade": "A",
       "rules": {
-        "circular-dependency": 1,
         "code-duplication": 15,
         "complexity": 183,
         "dead-private": 11,
         "dead-public": 76,
+        "high-crap-score": 401,
         "large-function": 22,
         "test-only": 104
       }
@@ -1014,6 +1096,7 @@
         "code-duplication": 28,
         "complexity": 83,
         "dead-private": 1,
+        "high-crap-score": 232,
         "large-function": 25
       }
     },
@@ -1029,6 +1112,7 @@
         "code-duplication": 4,
         "complexity": 57,
         "dead-public": 1,
+        "high-crap-score": 135,
         "large-function": 12
       }
     },
@@ -1041,10 +1125,10 @@
       "health_score": 88.3,
       "health_grade": "A",
       "rules": {
-        "circular-dependency": 2,
         "code-duplication": 54,
         "complexity": 54,
         "dead-public": 13,
+        "high-crap-score": 175,
         "large-function": 47,
         "test-only": 75
       }
@@ -1062,6 +1146,7 @@
         "complexity": 40,
         "dead-private": 1,
         "dead-public": 1,
+        "high-crap-score": 78,
         "large-function": 10,
         "test-only": 1
       }
@@ -1075,10 +1160,10 @@
       "health_score": 85.4,
       "health_grade": "A",
       "rules": {
-        "circular-dependency": 1,
         "code-duplication": 26,
         "complexity": 24,
         "dead-public": 12,
+        "high-crap-score": 52,
         "large-function": 28,
         "test-only": 3
       }
@@ -1091,7 +1176,9 @@
       "lines": 773,
       "health_score": 100,
       "health_grade": "A",
-      "rules": {}
+      "rules": {
+        "high-crap-score": 4
+      }
     },
     {
       "project": "bpdf",
@@ -1104,6 +1191,7 @@
       "rules": {
         "code-duplication": 8,
         "complexity": 27,
+        "high-crap-score": 27,
         "large-function": 20
       }
     },
@@ -1130,9 +1218,9 @@
       "health_score": 99.8,
       "health_grade": "A",
       "rules": {
-        "circular-dependency": 1,
         "code-duplication": 3,
         "complexity": 10,
+        "high-crap-score": 110,
         "large-function": 1,
         "test-only": 22
       }
@@ -1147,6 +1235,7 @@
       "health_grade": "B",
       "rules": {
         "complexity": 54,
+        "high-crap-score": 120,
         "large-function": 15
       }
     },
@@ -1159,7 +1248,8 @@
       "health_score": 100,
       "health_grade": "A",
       "rules": {
-        "complexity": 3
+        "complexity": 3,
+        "high-crap-score": 12
       }
     },
     {
@@ -1174,6 +1264,7 @@
         "code-duplication": 9,
         "complexity": 20,
         "dead-public": 2,
+        "high-crap-score": 21,
         "large-function": 14,
         "test-only": 1
       }
@@ -1189,6 +1280,7 @@
       "rules": {
         "code-duplication": 6,
         "complexity": 23,
+        "high-crap-score": 73,
         "large-function": 5,
         "test-only-dependency": 1
       }
@@ -1202,7 +1294,8 @@
       "health_score": 100,
       "health_grade": "A",
       "rules": {
-        "code-duplication": 12
+        "code-duplication": 12,
+        "high-crap-score": 23
       }
     },
     {
@@ -1214,15 +1307,745 @@
       "health_score": 86.8,
       "health_grade": "A",
       "rules": {
-        "circular-dependency": 4,
+        "circular-dependency": 7,
         "code-duplication": 5108,
-        "complexity": 8103,
+        "complexity": 8106,
         "dead-private": 58,
-        "dead-public": 159,
+        "dead-public": 123,
+        "high-crap-score": 11869,
         "large-function": 4573,
-        "test-only": 722,
+        "test-only": 719,
         "test-only-dependency": 2
       }
+    }
+  ],
+  "rule_precision": [
+    {
+      "rule": "circular-dependency",
+      "tool_commit": "b2f3d1258bdfc8b0034281bfec30dc71aa25567a",
+      "seed": "blood-fallow",
+      "sampled_on": "2026-12-29",
+      "findings": 5,
+      "agreements": 5,
+      "samples": [
+        {
+          "project": "bloodyframes",
+          "id": "5b632b88be0ae8c6",
+          "path": "kit/three.blood",
+          "line": 13,
+          "verdict": "noise",
+          "class": "edge-from-embedded-text-or-comment",
+          "reason": "Only bf <-> bf.svg is a real cycle (kit/svg.blood). No production bf or bf.svg file refers to bf3 or bloodyframes: the only bf3 mention is a doc comment (kit/pixels.blood:13), and scene/kit_text.blood is a bloodyframes file that holds the kit source as strings. bf3 uses bf, but nothing leads back to bf3 or bloodyframes, so two of the four claimed members are not in a cycle."
+        },
+        {
+          "project": "blooddesk",
+          "id": "766335c0a9bc219c",
+          "path": "src/session.blood",
+          "line": 4,
+          "verdict": "noise",
+          "class": "no-reference-behind-edge",
+          "reason": "The only reference between the five namespaces is codec -> platform (src/codec.blood:580, 612, 700, 720). fec, proto, session and platform refer to none of the others; the words occur only in namespace lines and comments."
+        },
+        {
+          "project": "retina",
+          "id": "3e6293f6a88060c8",
+          "path": "src/motor/abierto.blood",
+          "line": 29,
+          "verdict": "noise",
+          "class": "no-reference-behind-edge",
+          "reason": "anim -> motor is real (src/anim/columna.blood:57 uses motor.Malla), but no file of namespace motor refers to anim or its types."
+        },
+        {
+          "project": "bpdf",
+          "id": "b02de80347fc42ec",
+          "path": "src/parser.blood",
+          "line": 4,
+          "verdict": "noise",
+          "class": "no-reference-behind-edge",
+          "reason": "parser -> deflate is real (src/parser.blood:222, 987), but src/deflate.blood uses only its own names and std; nothing from bpdf.parser."
+        },
+        {
+          "project": "retina",
+          "id": "beace32e18735354",
+          "path": "src/motor/limpia.blood",
+          "line": 5,
+          "verdict": "noise",
+          "class": "no-reference-behind-edge",
+          "reason": "Real edges are gpu -> nativo, limpia -> gpu and limpia -> nativo. nativo names motor.gpu only in a comment (src/motor/nativo.blood:3), gpu refers to neither limpia nor glb, and glb refers to none of the other three. There is no way back, so no cycle."
+        }
+      ]
+    },
+    {
+      "rule": "code-duplication",
+      "tool_commit": "b2f3d1258bdfc8b0034281bfec30dc71aa25567a",
+      "seed": "blood-fallow",
+      "sampled_on": "2026-12-29",
+      "findings": 146,
+      "agreements": 30,
+      "samples": [
+        {
+          "project": "bone-native",
+          "id": "77d74f1f083ebf7c",
+          "path": "bone/framedroid.blood",
+          "line": 315,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "162baea2e6b21f88",
+          "path": "bone/keep.blood",
+          "line": 74,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "d3e2e4a59a1855b3",
+          "path": "src/motor/comprueba_alfa.blood",
+          "line": 41,
+          "verdict": "noise",
+          "class": "signature-boilerplate",
+          "reason": "The copy is the needs/fails clause of two different test functions plus trivial set-up locals (new scene, white, black). The scenes and checks that follow differ; there is no shared logic to extract."
+        },
+        {
+          "project": "blooddb",
+          "id": "89d3bd858b342fb0",
+          "path": "src/merge.blood",
+          "line": 144,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "ec794b064022b234",
+          "path": "src/motor/comprueba_cache.blood",
+          "line": 24,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "2ec3a89b4270b41b",
+          "path": "src/webrtc.blood",
+          "line": 340,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "80f7580626cbf853",
+          "path": "src/motor/comprueba_movimiento.blood",
+          "line": 148,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "7d924ef72dbe40f3",
+          "path": "src/motor/comprueba_desvio.blood",
+          "line": 143,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "90e1fb29f15e8624",
+          "path": "bone/moves.blood",
+          "line": 261,
+          "verdict": "noise",
+          "class": "signature-boilerplate",
+          "reason": "The copy is only the generic parameter list (r, e, draw, on) of grip_start, native and changed. The three bodies are different."
+        },
+        {
+          "project": "blooddesk",
+          "id": "b83cf132de76c312",
+          "path": "src/crypto.blood",
+          "line": 191,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "c3191d0295d68f08",
+          "path": "src/motor/ordenes.blood",
+          "line": 140,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "27571d8df19f0418",
+          "path": "src/motor/texturas.blood",
+          "line": 156,
+          "verdict": "real"
+        },
+        {
+          "project": "bpdf",
+          "id": "1698be0f218ad739",
+          "path": "src/parser.blood",
+          "line": 546,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "9255aa18c28f9534",
+          "path": "bone/ota_style.blood",
+          "line": 36,
+          "verdict": "noise",
+          "class": "same-shape-enum-mapping",
+          "reason": "align and justify map numbers to variants of two different enums (Align and Justify). Only variant names such as .Start and .Center coincide; the types differ and the tables diverge from 4 on."
+        },
+        {
+          "project": "bone-native",
+          "id": "96df0d81b35352fe",
+          "path": "bone/pic_droid.blood",
+          "line": 70,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "8f1370edb1bb7dc7",
+          "path": "src/webrtc.blood",
+          "line": 154,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "4e717e7bd7a3e459",
+          "path": "src/motor/comprueba_texturas.blood",
+          "line": 303,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "009fb08ca6d6351b",
+          "path": "bone/droid.blood",
+          "line": 824,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "978e54d5f2c0b01c",
+          "path": "src/codec.blood",
+          "line": 284,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "b3e669c8d07295d9",
+          "path": "src/motor/imagenes.blood",
+          "line": 27,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "928e56817ea3bca0",
+          "path": "src/codec.blood",
+          "line": 697,
+          "verdict": "real"
+        },
+        {
+          "project": "bpdf",
+          "id": "3ce3fde3e5abd445",
+          "path": "src/text_extractor.blood",
+          "line": 1200,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "59b3a788d198a282",
+          "path": "src/webrtc.blood",
+          "line": 314,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "9e9e3e53e93ff39f",
+          "path": "bone/moredroid.blood",
+          "line": 18,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "cfdaa2b0caa8faff",
+          "path": "bone/droid.blood",
+          "line": 919,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "7bed2e33ed5e2a70",
+          "path": "src/motor/texturas.blood",
+          "line": 83,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "9c1aa15d25cf9c25",
+          "path": "src/motor/carga.blood",
+          "line": 145,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "fa369798ee643216",
+          "path": "cli/onion.blood",
+          "line": 24,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "e0288e88105c5557",
+          "path": "src/platform.blood",
+          "line": 303,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "af82d78677e5ee58",
+          "path": "src/motor/comprueba_texturas.blood",
+          "line": 251,
+          "verdict": "real"
+        }
+      ]
+    },
+    {
+      "rule": "large-function",
+      "tool_commit": "b2f3d1258bdfc8b0034281bfec30dc71aa25567a",
+      "seed": "blood-fallow",
+      "sampled_on": "2026-12-29",
+      "findings": 172,
+      "agreements": 30,
+      "samples": [
+        {
+          "project": "blooddb",
+          "id": "0aa19ff1581c9a8f",
+          "path": "src/corpus.blood",
+          "line": 179,
+          "verdict": "real"
+        },
+        {
+          "project": "bpdf",
+          "id": "8bec4bb668e2c299",
+          "path": "src/text_extractor.blood",
+          "line": 293,
+          "verdict": "noise",
+          "class": "data-table-body",
+          "reason": "After a short prefix for one-letter and uniXXXX names, the body is one match that maps glyph names to text, one entry per line. Without that table the function is far under 60 lines."
+        },
+        {
+          "project": "bpdf",
+          "id": "505d50ea3c2f6f6f",
+          "path": "src/text_extractor.blood",
+          "line": 484,
+          "verdict": "real"
+        },
+        {
+          "project": "bpdf",
+          "id": "2e6724c55da3cd62",
+          "path": "src/parser.blood",
+          "line": 612,
+          "verdict": "real"
+        },
+        {
+          "project": "blood-scanner",
+          "id": "a665b2409ebcabf5",
+          "path": "cli/src/main.blood",
+          "line": 191,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "5b4957a71457697a",
+          "path": "src/motor/envio.blood",
+          "line": 133,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "92ffafa1bb66a61b",
+          "path": "audio/beats.blood",
+          "line": 89,
+          "verdict": "real"
+        },
+        {
+          "project": "bpdf",
+          "id": "ecdae77ce0d1a84e",
+          "path": "src/markdown.blood",
+          "line": 438,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "90b985025943a147",
+          "path": "src/bench.blood",
+          "line": 100,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "8572492061981b1b",
+          "path": "src/motor/imagenes.blood",
+          "line": 355,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "b1c0e3fdb2eb8601",
+          "path": "bone/path.blood",
+          "line": 110,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "4337d832b573e748",
+          "path": "src/cortos/feria.blood",
+          "line": 194,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "e0e6f6fd522c0c69",
+          "path": "bone/shopphone.blood",
+          "line": 290,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "2b1a8d2faad83c17",
+          "path": "src/webrtc.blood",
+          "line": 287,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "729e9d6453933f34",
+          "path": "src/motor/comprueba_alfa.blood",
+          "line": 41,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "3a1eab958293c52b",
+          "path": "bone/droid.blood",
+          "line": 617,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "993b9add77927f37",
+          "path": "bone/runtime.blood",
+          "line": 267,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddb",
+          "id": "3b76162a07d05a93",
+          "path": "src/merge.blood",
+          "line": 47,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "f8c1a349666025b6",
+          "path": "bone/framefilm.blood",
+          "line": 189,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "4bdd640f6e76ae76",
+          "path": "src/net.blood",
+          "line": 2135,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "f5968a6cbad7d7b3",
+          "path": "src/motor/instante.blood",
+          "line": 315,
+          "verdict": "real"
+        },
+        {
+          "project": "blood-scanner",
+          "id": "7fa1a2f758d421e8",
+          "path": "src/examples.blood",
+          "line": 28,
+          "verdict": "noise",
+          "class": "data-table-body",
+          "reason": "The whole body is one list literal of example(...) entries with no logic."
+        },
+        {
+          "project": "retina",
+          "id": "0fb6ccb6d2fcffe2",
+          "path": "src/cortos/comprueba.blood",
+          "line": 72,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "a0b21cfcd92cd0e2",
+          "path": "src/webrtc.blood",
+          "line": 467,
+          "verdict": "real"
+        },
+        {
+          "project": "bpdf",
+          "id": "6a6b707a93b252a8",
+          "path": "src/parser.blood",
+          "line": 836,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "3601305138389a93",
+          "path": "three/soft_tile.blood",
+          "line": 158,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "eb790f8b96e89c75",
+          "path": "cli/audio.blood",
+          "line": 8,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "be10bbdb8c4d6ca4",
+          "path": "src/motor/glb_mallas.blood",
+          "line": 30,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "357407253f97471f",
+          "path": "bone/pickphone.blood",
+          "line": 361,
+          "verdict": "real"
+        },
+        {
+          "project": "bpdf",
+          "id": "8d2841f281589198",
+          "path": "src/text_extractor.blood",
+          "line": 192,
+          "verdict": "noise",
+          "class": "data-table-body",
+          "reason": "One ASCII guard, then a match that maps each MacRoman byte to a code point, one entry per line."
+        }
+      ]
+    },
+    {
+      "rule": "complexity",
+      "tool_commit": "b2f3d1258bdfc8b0034281bfec30dc71aa25567a",
+      "seed": "blood-fallow",
+      "sampled_on": "2026-12-29",
+      "findings": 488,
+      "agreements": 30,
+      "samples": [
+        {
+          "project": "bone-native",
+          "id": "44280f281a506cdd",
+          "path": "bone/moredroid.blood",
+          "line": 32,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddb",
+          "id": "0a97c1e3a6c5a11c",
+          "path": "src/cli2.blood",
+          "line": 109,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "e8ec07345f52a171",
+          "path": "lottie/read.blood",
+          "line": 233,
+          "verdict": "real"
+        },
+        {
+          "project": "bpdf",
+          "id": "e1265b370eda2a91",
+          "path": "src/text_extractor.blood",
+          "line": 484,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "6407beff09c270be",
+          "path": "shader/soft_word.blood",
+          "line": 327,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "6fd7c28cf65c8f64",
+          "path": "gpu/bins.blood",
+          "line": 368,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "c16f21f8f52f2e28",
+          "path": "shader/below.blood",
+          "line": 39,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "f8ba9d40ce6003fa",
+          "path": "bone/runtime.blood",
+          "line": 109,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "b5899fec3b7dd675",
+          "path": "paint/svg_draw.blood",
+          "line": 54,
+          "verdict": "real"
+        },
+        {
+          "project": "blood-scanner",
+          "id": "bf76e58134931c9b",
+          "path": "list/src/release_scan.blood",
+          "line": 71,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "75a72332ece4eb15",
+          "path": "lottie/shapes.blood",
+          "line": 91,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "69a890d972aed522",
+          "path": "scene/words.blood",
+          "line": 144,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "fbfd92f6cc316432",
+          "path": "bone/host.blood",
+          "line": 122,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "56b04b5d78100cd6",
+          "path": "text/cff.blood",
+          "line": 161,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "19d84c61de417afb",
+          "path": "captions/read.blood",
+          "line": 172,
+          "verdict": "real"
+        },
+        {
+          "project": "bpdf",
+          "id": "2e465205b75c5d70",
+          "path": "src/text_extractor.blood",
+          "line": 744,
+          "verdict": "real"
+        },
+        {
+          "project": "batatui",
+          "id": "90adbfde3e2a92c2",
+          "path": "src/widgets/barchart.blood",
+          "line": 61,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "498e789a0baf3bde",
+          "path": "src/cortos/camaleon.blood",
+          "line": 216,
+          "verdict": "real"
+        },
+        {
+          "project": "blood-scanner",
+          "id": "99606f23faa5d16b",
+          "path": "src/value_flow.blood",
+          "line": 129,
+          "verdict": "real"
+        },
+        {
+          "project": "blood-scanner",
+          "id": "cd78bcf498268bab",
+          "path": "src/package_notes.blood",
+          "line": 17,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "7474f42e4ea4bc30",
+          "path": "cli/pictures.blood",
+          "line": 99,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "2d7067615f57e502",
+          "path": "bone/frameweb.blood",
+          "line": 131,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "99fc0f867e12d830",
+          "path": "shader/soft_value.blood",
+          "line": 282,
+          "verdict": "real"
+        },
+        {
+          "project": "blood-scanner",
+          "id": "c8bf6571014e834b",
+          "path": "cli/src/main.blood",
+          "line": 279,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddesk",
+          "id": "9ec30425ae688989",
+          "path": "src/webrtc.blood",
+          "line": 287,
+          "verdict": "real"
+        },
+        {
+          "project": "retina",
+          "id": "7811fb20c54df581",
+          "path": "src/motor/glb_materiales.blood",
+          "line": 131,
+          "verdict": "real"
+        },
+        {
+          "project": "blooddb",
+          "id": "f294c8f12258ad68",
+          "path": "src/predicate.blood",
+          "line": 18,
+          "verdict": "real"
+        },
+        {
+          "project": "bpdf",
+          "id": "0baf6cc6b0c22560",
+          "path": "src/lib.blood",
+          "line": 102,
+          "verdict": "real"
+        },
+        {
+          "project": "bone-native",
+          "id": "ee774ca1600608bb",
+          "path": "bone/args.blood",
+          "line": 26,
+          "verdict": "real"
+        },
+        {
+          "project": "bloodyframes",
+          "id": "54c800d713872142",
+          "path": "three/soft_tile.blood",
+          "line": 424,
+          "verdict": "real"
+        }
+      ]
     }
   ],
   "performance": [

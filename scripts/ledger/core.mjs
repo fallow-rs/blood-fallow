@@ -7,6 +7,8 @@
  * - generated Markdown summary
  */
 
+import { isDeepStrictEqual } from "node:util";
+
 export const SCHEMA_VERSION = 1;
 export const CORPUS_ROLES = new Set(["held_out", "tuning"]);
 export const CORPUS_KINDS = new Set(["app", "lib", "workspace"]);
@@ -33,14 +35,8 @@ const itemKey = (file, name) => `${normalizePath(file)}\0${name}`;
 
 // Lanczos approximation of ln(Gamma(z)) for z > 0 (accurate to ~15 digits).
 const LANCZOS = [
-  0.99999999999980993,
-  676.5203681218851,
-  -1259.1392167224028,
-  771.32342877765313,
-  -176.61502916214059,
-  12.507343278686905,
-  -0.13857109526572012,
-  9.9843695780195716e-6,
+  0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313,
+  -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6,
   1.5056327351493116e-7,
 ];
 
@@ -65,7 +61,7 @@ const binomialCdf = (k, n, p) => {
   if (k > n * p) {
     return Math.max(0, Math.min(1, 1 - binomialCdf(n - k - 1, n, 1 - p)));
   }
-  const logTerms = new Array(k + 1);
+  const logTerms = Array.from({ length: k + 1 });
   let maxLog = -Infinity;
   for (let i = 0; i <= k; i += 1) {
     const lt = logFactN - logGamma(i + 1) - logGamma(n - i + 1) + i * logP + (n - i) * logQ;
@@ -124,6 +120,49 @@ export const rateSummary = (x, n, alpha = ALPHA) => {
 
 const sortObjectKeys = (obj) =>
   Object.fromEntries(Object.entries(obj).toSorted(([a], [b]) => a.localeCompare(b)));
+
+const TEST_FILE = /(_tests|_test|_spec)\.blood$|(^|\/)tests\.blood$|(^|\/)tests\//;
+
+/** Whether both blood-fallow and the compiler oracle treat the file as test code. */
+export const isTestFile = (file) => TEST_FILE.test(normalizePath(file));
+
+/**
+ * Programs that the default `blood lint --dead` run does not start from. It uses one program root,
+ * but `blood run app.tool.main` can start each public `main`.
+ */
+export const extraEntries = (compilerDeadJson) => {
+  const production = new Set();
+  const test = new Set();
+  for (const item of compilerDeadJson?.dead ?? []) {
+    if (item.kind !== "fn" || item.binding?.startsWith("~priv:")) continue;
+    if (item.name !== "main" && !item.name.endsWith(".main")) continue;
+    (isTestFile(item.file) ? test : production).add(item.name);
+  }
+  return { production: [...production].toSorted(), test: [...test].toSorted() };
+};
+
+const oracleKey = (item) => itemKey(item.file, item.binding ?? item.name);
+
+/**
+ * Adds the roots of separate `--entry` runs to the default run. `--entry` replaces the default
+ * roots, so a definition is live when one or more runs reach it. Programs in test files count as
+ * tests: what only they reach is test-only. Pass null for a run that was not necessary.
+ */
+export const mergeOracleRoots = (base, production, test) => {
+  const unreached = (run) =>
+    run && new Set([...(run.dead ?? []), ...(run.test_only ?? [])].map(oracleKey));
+  const byProduction = unreached(production);
+  const byTest = unreached(test);
+  const live = (item) => byProduction !== null && !byProduction.has(oracleKey(item));
+  const testOnly = (base.test_only ?? []).filter((item) => !live(item));
+  const dead = [];
+  for (const item of base.dead ?? []) {
+    if (live(item)) continue;
+    if (byTest === null || byTest.has(oracleKey(item))) dead.push(item);
+    else if (!isTestFile(item.file)) testOnly.push(item);
+  }
+  return { ...base, dead, test_only: testOnly };
+};
 
 /**
  * Compares blood-fallow's dead-code findings against the Blood compiler's
@@ -487,7 +526,9 @@ const corpusErrors = (corpus) => {
     } else {
       const norm = project.repo.toLowerCase();
       if (seenRepos.has(norm)) {
-        errors.push(`corpus ${name}: duplicate repository ${project.repo} (already listed as ${seenRepos.get(norm)})`);
+        errors.push(
+          `corpus ${name}: duplicate repository ${project.repo} (already listed as ${seenRepos.get(norm)})`,
+        );
       } else {
         seenRepos.set(norm, name);
       }
@@ -505,10 +546,18 @@ const corpusErrors = (corpus) => {
       errors.push(`corpus ${name}: oracle must be a boolean`);
     }
     errors.push(...tunedByErrors(name, project.tuned_by));
-    if (project.role === "tuning" && Array.isArray(project.tuned_by) && project.tuned_by.length === 0) {
+    if (
+      project.role === "tuning" &&
+      Array.isArray(project.tuned_by) &&
+      project.tuned_by.length === 0
+    ) {
       errors.push(`corpus ${name}: tuning project needs at least one tuned_by entry`);
     }
-    if (project.role === "held_out" && Array.isArray(project.tuned_by) && project.tuned_by.length > 0) {
+    if (
+      project.role === "held_out" &&
+      Array.isArray(project.tuned_by) &&
+      project.tuned_by.length > 0
+    ) {
       errors.push(`corpus ${name}: held_out project cannot have tuned_by entries`);
     }
   }
@@ -535,7 +584,8 @@ const sampleErrors = (row) => {
     errors.push("invalid wall time range or median");
   }
   if (!positive(row.peak_rss_bytes)) errors.push("invalid peak RSS");
-  if (row.peak_footprint_bytes !== undefined && !positive(row.peak_footprint_bytes)) errors.push("invalid footprint");
+  if (row.peak_footprint_bytes !== undefined && !positive(row.peak_footprint_bytes))
+    errors.push("invalid footprint");
   return errors;
 };
 
@@ -543,9 +593,12 @@ const sampleErrors = (row) => {
 export const performanceErrors = (row) => {
   const errors = sampleErrors(row);
   const limit = 512 * 1024 ** 2;
-  if (row.wall_ms_median >= 5000) errors.push(`median wall time ${row.wall_ms_median} ms must be below 5000 ms`);
-  if (row.peak_rss_bytes >= limit) errors.push(`peak RSS ${row.peak_rss_bytes} bytes must be below 512 MiB`);
-  if (row.peak_footprint_bytes >= limit) errors.push(`peak footprint ${row.peak_footprint_bytes} bytes must be below 512 MiB`);
+  if (row.wall_ms_median >= 5000)
+    errors.push(`median wall time ${row.wall_ms_median} ms must be below 5000 ms`);
+  if (row.peak_rss_bytes >= limit)
+    errors.push(`peak RSS ${row.peak_rss_bytes} bytes must be below 512 MiB`);
+  if (row.peak_footprint_bytes >= limit)
+    errors.push(`peak footprint ${row.peak_footprint_bytes} bytes must be below 512 MiB`);
   return errors;
 };
 
@@ -570,7 +623,13 @@ const deadCodeRowErrors = (row, corpus, section) => {
   }
   const mode = pinned.internal_for_oracle ? "internal" : "default";
   if (row.mode !== mode) errors.push(`${where}: mode must be ${mode}`);
-  if (!isNonNegInt(row.parse_errors)) errors.push(`${where}: parse_errors must be a non-negative integer`);
+  for (const group of Object.values(row.extra_entries ?? {})) {
+    if (!Array.isArray(group) || !group.every((name) => typeof name === "string")) {
+      errors.push(`${where}: extra_entries must have lists of names`);
+    }
+  }
+  if (!isNonNegInt(row.parse_errors))
+    errors.push(`${where}: parse_errors must be a non-negative integer`);
   const d = row.dead;
   if (!d || typeof d !== "object") {
     errors.push(`${where}: missing dead counts`);
@@ -587,7 +646,9 @@ const deadCodeRowErrors = (row, corpus, section) => {
       errors.push(`${where}: dead counts must be non-negative integers`);
     } else {
       if (d.true_positives_direct + d.false_positives !== d.reported_definitions) {
-        errors.push(`${where}: dead true_positives_direct + false_positives != reported_definitions`);
+        errors.push(
+          `${where}: dead true_positives_direct + false_positives != reported_definitions`,
+        );
       }
       if (d.true_positives_direct + d.covered_by_unused_file + d.false_negatives !== d.compiler) {
         errors.push(`${where}: dead tp + covered_by_unused_file + fn != compiler`);
@@ -648,7 +709,9 @@ const deadCodeSectionErrors = (ledger, section) => {
     const expected = aggregateDeadCode(data.projects, ledger.corpus ?? {}, role);
     const actual = data.summary?.[role];
     if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-      errors.push(`${section}.summary.${role} does not match ${section}.projects; run summary/measure`);
+      errors.push(
+        `${section}.summary.${role} does not match ${section}.projects; run summary/measure`,
+      );
     }
   }
   return errors;
@@ -703,9 +766,12 @@ export const ledgerErrors = (ledger) => {
       seenInv.add(row?.project);
       if (!pinned) errors.push(`${where}: project is not in corpus`);
       else {
-        if (row.role !== pinned.role) errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);
+        if (row.role !== pinned.role)
+          errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);
         if (row.commit !== undefined && row.commit !== pinned.commit) {
-          errors.push(`${where}: commit ${row.commit} disagrees with corpus commit ${pinned.commit}`);
+          errors.push(
+            `${where}: commit ${row.commit} disagrees with corpus commit ${pinned.commit}`,
+          );
         }
       }
     }
@@ -722,9 +788,12 @@ export const ledgerErrors = (ledger) => {
       for (const error of sampleErrors(row ?? {})) errors.push(`${where}: ${error}`);
       if (!pinned) errors.push(`${where}: project is not in corpus`);
       else {
-        if (row.role !== pinned.role) errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);
+        if (row.role !== pinned.role)
+          errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);
         if (row.commit !== undefined && row.commit !== pinned.commit) {
-          errors.push(`${where}: commit ${row.commit} disagrees with corpus commit ${pinned.commit}`);
+          errors.push(
+            `${where}: commit ${row.commit} disagrees with corpus commit ${pinned.commit}`,
+          );
         }
       }
     }
@@ -836,7 +905,9 @@ const SPLIT_HEADER = [
 ];
 
 const splitRows = (role, a) => {
-  const covered = a.dead.covered_by_unused_file ? ` (+${a.dead.covered_by_unused_file} via unused-file)` : "";
+  const covered = a.dead.covered_by_unused_file
+    ? ` (+${a.dead.covered_by_unused_file} via unused-file)`
+    : "";
   return [
     `| \`${role}\` | ${a.projects} | \`dead-public\` / \`dead-private\` | ${a.dead.compiler} | ${a.dead.reported_definitions} | ${a.dead.true_positives_direct}${covered} | ${a.dead.false_positives} | ${a.dead.false_negatives} | ${formatRate(a.dead.precision)} | ${formatRate(a.dead.recall)} | ${a.parse_errors} |`,
     `| \`${role}\` | ${a.projects} | \`unused-file\` | - | ${a.unused_file.reported} | ${a.unused_file.verified} | ${a.unused_file.false_positives} | - | ${formatRate(a.unused_file.precision)} | - | ${a.parse_errors} |`,
@@ -877,9 +948,15 @@ const typeAwareLines = (section) => {
 };
 
 /** Renders the deterministic Markdown summary from a ledger object. */
-export const renderSummary = (ledger) => {
-  const { tool, binary_size: bin, corpus, dead_code: dc, rules_inventory: inv, performance: perf } =
-    ledger;
+export const renderSummary = (ledger, extraLines = []) => {
+  const {
+    tool,
+    binary_size: bin,
+    corpus,
+    dead_code: dc,
+    rules_inventory: inv,
+    performance: perf,
+  } = ledger;
   const ho = dc.summary.held_out;
   const tu = dc.summary.tuning;
 
@@ -896,6 +973,7 @@ export const renderSummary = (ledger) => {
     "The Blood compiler (`blood lint --dead --json`) serves as the independent oracle.",
     "Ranges are exact 95% Clopper-Pearson intervals.",
     "Held-out projects were never used to tune blood-fallow.",
+    "Each public `main` is an entry point. A `main` in a test file counts as a test.",
     "",
     ...SPLIT_HEADER,
     ...splitRows("held_out", ho),
@@ -921,7 +999,9 @@ export const renderSummary = (ledger) => {
       missedHeldOut[kind] = (missedHeldOut[kind] ?? 0) + count;
     }
   }
-  const missedEntries = Object.entries(missedHeldOut).toSorted((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const missedEntries = Object.entries(missedHeldOut).toSorted(
+    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+  );
   if (missedEntries.length > 0) {
     lines.push(
       "",
@@ -942,7 +1022,11 @@ export const renderSummary = (ledger) => {
     );
     for (const row of inv) {
       const c = row.rules ?? {};
-      const dead = (c["dead-public"] ?? 0) + (c["dead-private"] ?? 0) + (c["unused-file"] ?? 0) + (c["test-only"] ?? 0);
+      const dead =
+        (c["dead-public"] ?? 0) +
+        (c["dead-private"] ?? 0) +
+        (c["unused-file"] ?? 0) +
+        (c["test-only"] ?? 0);
       const deps = (c["unused-dependency"] ?? 0) + (c["test-only-dependency"] ?? 0);
       const cycles = c["circular-dependency"] ?? 0;
       const size = c["large-function"] ?? 0;
@@ -956,6 +1040,8 @@ export const renderSummary = (ledger) => {
     }
   }
 
+  lines.push(...extraLines);
+
   // Performance & binary size
   lines.push(
     "",
@@ -966,6 +1052,15 @@ export const renderSummary = (ledger) => {
     "| Project | Role | Files | Lines | Runs | Median wall | Range | Peak RSS |",
     "|---|---|---|---|---|---|---|---|",
   );
+  const perfTool = ledger.performance_tool;
+  if (perfTool) {
+    lines.splice(
+      -2,
+      0,
+      `The performance numbers are from ${perfTool.measured_on}, \`${perfTool.commit.slice(0, 12)}\` on \`${perfTool.platform}\`.`,
+      "",
+    );
+  }
   for (const row of perf) {
     lines.push(
       `| ${row.project} | \`${row.role}\` | ${row.files} | ${row.lines} | ${row.runs} | ${row.wall_ms_median} ms | ${row.wall_ms_min} to ${row.wall_ms_max} ms | ${formatMiB(row.peak_rss_bytes)} |`,
@@ -986,4 +1081,31 @@ export const renderSummary = (ledger) => {
     );
   }
   return `${lines.join("\n")}\n`;
+};
+
+/** Projects whose oracle result or finding counts are not equal in two ledgers. */
+export const findingDifferences = (recorded, measured) => {
+  const lists = [
+    ["dead code", recorded.dead_code.projects, measured.dead_code.projects],
+    [
+      "dead code with --type-aware",
+      recorded.dead_code_type_aware?.projects ?? [],
+      measured.dead_code_type_aware?.projects ?? [],
+    ],
+    ["findings", recorded.rules_inventory, measured.rules_inventory],
+  ];
+  return lists.flatMap(([label, before, after]) => {
+    const old = new Map(before.map((row) => [row.project, row]));
+    const now = new Map(after.map((row) => [row.project, row]));
+    return [...new Set([...old.keys(), ...now.keys()])]
+      .filter((project) => !isDeepStrictEqual(old.get(project), now.get(project)))
+      .map((project) => {
+        const [a, b] = [old.get(project) ?? {}, now.get(project) ?? {}];
+        const fields = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(
+          (field) => !isDeepStrictEqual(a[field], b[field]),
+        );
+        const text = fields.map((f) => `${f} ${JSON.stringify(a[f])} -> ${JSON.stringify(b[f])}`);
+        return `${project}, ${label}: ${text.join("; ").slice(0, 600)}`;
+      });
+  });
 };

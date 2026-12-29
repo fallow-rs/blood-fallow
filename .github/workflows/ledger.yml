@@ -1,29 +1,48 @@
-name: Ledger checks
+name: Ledger
 
+# Measures the pinned corpus against the Blood compiler and compares the
+# findings with benchmarks/ledger.json. The release gate
+# (scripts/verify-release-ci.mjs) needs a run on each release commit.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  schedule:
+    - cron: '41 4 * * 2'
+  workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ledger-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  ledger:
-    runs-on: ubuntu-latest
+  measure:
+    name: Corpus regression check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
-      - name: Run ledger tests
-        run: node --test scripts/ledger/*.test.mjs
-      - name: Validate ledger and summary
+          node-version: '26'
+          package-manager-cache: false
+      - name: Install Blood
+        run: bash ci/install-blood.sh "$RUNNER_TEMP/blood"
+      - name: Build blood-fallow
+        run: blood build --release -o blood-fallow
+      - name: Measure the corpus
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            node scripts/ledger.mjs check --base "origin/${{ github.base_ref }}"
-          else
-            node scripts/ledger.mjs check
-          fi
+          node scripts/ledger.mjs measure --bin ./blood-fallow --corpus-dir "$RUNNER_TEMP/corpus" \
+            --keep-performance --out "$RUNNER_TEMP/ledger.json"
+      - name: Compare with the recorded ledger
+        run: node scripts/ledger.mjs compare --with "$RUNNER_TEMP/ledger.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: ledger
+          path: ${{ runner.temp }}/ledger.json
+          if-no-files-found: ignore
+          retention-days: 14

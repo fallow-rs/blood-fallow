@@ -171,7 +171,7 @@ priv fn guesses(g: fallow.graph.Graph, package: u64, facts: fallow.facts.Facts, 
     for n in 0..facts.items.len() {
         let maybe: Set<u64> = Set.new()
         let sure: Set<u64> = Set.new()
-        fallow.graph.names(g, package, refs, n, facts.items[n]) { _, name, targets, _ =>
+        fallow.graph.names(g, package, refs, n, facts.items[n]) { _, name, targets, _, _ =>
             let text = std.text.from_utf8_lossy(name)
             for id in targets {
                 if !answered[id] { continue }

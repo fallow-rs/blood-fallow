@@ -273,12 +273,46 @@ priv fn is_plain(s: Site, from: u64, to: u64) -> bool {
     to > from
 }
 
+/// The declaration before `i` that gives the name at `i` its value: a parameter, a `let` or a loop variable. A
+/// declaration in a block that ended does not count.
+priv fn declaration(s: Site, i: u64) -> Option<u64> {
+    let depth: i64 = 0
+    let k = i
+    while k > s.body.head {
+        k -= 1
+        if k > s.body.open {
+            depth += fallow.syntax.bracket(s.source, s.tokens[k])
+            // Going back, a closing bracket opens a group that does not hold `i`.
+            if depth < 0 { continue }
+            if depth > 0 { depth = 0 }
+        }
+        if word(s, k) != word(s, i) || word(s, k - 1) == "." { continue }
+        let before = word(s, k - 1)
+        if before == "let" || before == "for" || (k < s.body.open && word(s, k + 1) == ":") { return .Some(k) }
+    }
+    .None
+}
+
+/// Whether the function shows that the operand in `from..to` is a whole number. Values of another type can have
+/// the same order and still be different.
+priv fn is_whole(s: Site, from: u64, to: u64) -> bool {
+    if to != from + 1 { return false }
+    if s.tokens[from].kind is .Number { return !word(s, from).contains(".") }
+    let .Some(k) = declaration(s, from) else { return false }
+    if word(s, k + 1) != ":" { return false }
+    match word(s, k + 2) {
+        "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" => true
+        _ => false
+    }
+}
+
 /// `if a < b { a } else { b }` and `if a < b { b = a }` give the same value with `<=`.
 priv fn is_tie(s: Site, at: u64) -> bool {
     let from = at
     while from > s.body.open && (s.tokens[from - 1].kind is .Word | .Number || word(s, from - 1) == ".") && word(s, from - 1) != "if" { from -= 1 }
     let to = condition_end(s, at + 1)
     if word(s, from - 1) != "if" || word(s, to) != "{" || !is_plain(s, from, at) || !is_plain(s, at + 1, to) { return false }
+    if !is_whole(s, from, at) && !is_whole(s, at + 1, to) { return false }
     let left = fallow.syntax.chain_text(s.source, s.tokens, from, at)
     let right = fallow.syntax.chain_text(s.source, s.tokens, at + 1, to)
     let end = fallow.syntax.skip_brackets(s.source, s.tokens, to)
@@ -335,13 +369,16 @@ priv fn is_collection(w: str) -> bool { w == "Vec" || w == "Map" || w == "Set" |
 /// Whether the function shows that the variable at `i` is a collection of `std`.
 priv fn holds_collection(s: Site, i: u64) -> bool {
     if word(s, i - 1) == "." { return false }
-    for k in s.body.head..i {
-        if word(s, k) != word(s, i) || word(s, k - 1) == "." { continue }
-        let next = word(s, k + 1)
-        let value = word(s, k + 2)
-        if next == ":" && is_collection(value) { return true }
-        if next == "=" && word(s, k - 1) == "let" && (value == "[" || s.tokens[k + 2].kind is .Text || (is_collection(value) && word(s, k + 3) == ".")) { return true }
-    }
+    let .Some(k) = declaration(s, i) else { return false }
+    let next = word(s, k + 1)
+    let value = word(s, k + 2)
+    if next == ":" { return is_collection(value) }
+    next == "=" && (value == "[" || s.tokens[k + 2].kind is .Text || (is_collection(value) && word(s, k + 3) == "."))
+}
+
+/// Whether the tokens in `from..to` call something. `xs.len()` has no effect.
+priv fn has_call(s: Site, from: u64, to: u64) -> bool {
+    for i in from..to { if word(s, i) == "(" && !(word(s, i - 1) == "len" && word(s, i + 1) == ")") { return true } }
     false
 }
 
@@ -513,7 +550,8 @@ priv fn remove(mut s: Site, at: u64, blocks: Vec<u64>) {
     let last = next == "}"
     if !last && next != ";" && !(s.tokens[c.end].nl && !goes_on(s, c.end)) { return }
     if last && has_result_block(s, blocks, blocks.len() - 1) { return }
-    let reason = if word(s, at) == "dbg" { "debug-output" } else if c.name > 0 && reserves(s, c.name) { "capacity-hint" } else { "" }
+    // The removal also takes the calls in the arguments away.
+    let reason = if word(s, at) == "dbg" && fallow.syntax.skip_brackets(s.source, s.tokens, at + 1) == c.end && !has_call(s, at + 2, c.end) { "debug-output" } else if c.name > 0 && reserves(s, c.name) && !has_call(s, c.name + 2, c.end) { "capacity-hint" } else { "" }
     let hi = text_end(s, at, c.end)
     add(mut s, "removed-call", lo, hi, line, "", reason)
 }

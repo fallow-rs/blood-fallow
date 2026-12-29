@@ -2,7 +2,8 @@
 ///
 /// The graph resolves names, not types. A dotted name finds the longest definition from the
 /// current namespace down, or from the root. A method call finds each companion function with that
-/// name. Thus the graph can have an edge too many, and a finding is then left out.
+/// name. Thus the graph can have an edge too many, and a finding is then left out. A rule that reports
+/// an edge itself must use only `Graph.resolved`.
 namespace fallow.graph
 
 pub struct Def {
@@ -26,6 +27,9 @@ pub struct Graph {
     pub defs: Vec<Def>
     /// The definitions that each definition names.
     pub edges: Vec<Vec<u64>>
+    /// How many edges, from the start of each list, are full names. The others only match a method name,
+    /// or link a type to its implementations.
+    sure: Vec<u64>
     /// Unresolved names that match declared dependencies, by package and by use in production or tests.
     pub unknown: Vec<Set<u64>>
     pub unknown_test: Vec<Set<u64>>
@@ -40,7 +44,7 @@ pub struct Graph {
 }
 
 /// What the names of one file point to.
-struct Links { edges: Vec<Vec<u64>>, targets: Vec<Option<u64>>, unknown: Vec<u64>, unknown_test: Vec<u64> }
+struct Links { edges: Vec<Vec<u64>>, sure: Vec<u64>, targets: Vec<Option<u64>>, unknown: Vec<u64>, unknown_test: Vec<u64> }
 
 priv const NONE: u64 = std.u64.MAX
 priv const BASIS: u64 = 0xcbf29ce484222325
@@ -178,7 +182,9 @@ priv fn methods(g: Graph, package: u64, hash: u64, mut out: Vec<u64>) {
 
 /// Resolve the longest prefix in the current namespace and at the root.
 /// A local variable can hide a namespace, so a call on a local also checks companions.
-pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, visit: (u64, [u8], [u64], bool) -> ()) {
+/// `visit` gets the index, the name, the definitions, whether nothing matches, and the number of
+/// definitions, from the start of the list, that the name itself shows.
+pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, visit: (u64, [u8], [u64], bool, u64) -> ()) {
     let ns = if item.ns.is_empty() { BASIS } else { std.hash.fnv1a("${item.ns}.") }
     let out: Vec<u64> = []
     let i = refs.offsets[n]
@@ -214,13 +220,24 @@ pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.It
             if best.0 != 0 { g.paths.collect(best.0, mut out) }
             if best.1 != 0 && best.1 != best.0 { g.paths.collect(best.1, mut out) }
         }
+        let sure = if kind == LOCAL { 0 } else { out.len() }
         if kind == MEMBER || kind == LOCAL || (kind == CALL && !full) {
             methods(g, package, std.hash.fnv1a(name[last..name.len()]), mut out)
         }
-        visit(index, name, out, !known && kind != MEMBER)
+        visit(index, name, out, !known && kind != MEMBER, sure)
         index += 1
         i += 1
     }
+}
+
+/// Whether the sorted first `count` items hold `id`.
+priv fn has(list: Vec<u64>, count: u64, id: u64) -> bool {
+    let (lo, hi) = (0u64, count)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid] < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo < count && list[lo] == id
 }
 
 /// Keep only prefixes that can match a declared dependency.
@@ -245,25 +262,33 @@ priv fn dependencies(p: fallow.project.Package) -> Set<u64> {
     names
 }
 
-priv fn link_item(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, declared: Set<u64>, mut unknown: Vec<u64>) -> Vec<u64> {
+priv fn link_item(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, declared: Set<u64>, own: u64, mut unknown: Vec<u64>) -> (Vec<u64>, u64) {
     let out: Vec<u64> = []
-    names(g, package, refs, n, item) { _, name, targets, unresolved =>
-        for id in targets { out.push(id) }
+    let guesses: Vec<u64> = []
+    names(g, package, refs, n, item) { _, name, targets, unresolved, sure =>
+        for i in 0..targets.len() {
+            if targets[i] == own { continue }
+            if i < sure { out.push(targets[i]) } else { guesses.push(targets[i]) }
+        }
         if unresolved { prefixes(name, declared, mut unknown) }
     }
     out.sort()
     out.dedup()
-    out
+    guesses.sort()
+    guesses.dedup()
+    let count = out.len()
+    for id in guesses { if !fallow.graph.has(out, count, id) { out.push(id) } }
+    (out, count)
 }
 
 priv fn link(g: Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, refs: Names, declared: Set<u64>, base: u64) -> Links {
-    let out = Links { edges: [], targets: [], unknown: [], unknown_test: [] }
+    let out = Links { edges: [], sure: [], targets: [], unknown: [], unknown_test: [] }
     for n in 0..facts.items.len() {
         let item = facts.items[n]
-        let edges = if source.in_test || item.kind is .Test {
-            link_item(g, source.package, refs, n, item, declared, mut out.unknown_test)
+        let (edges, sure) = if source.in_test || item.kind is .Test {
+            link_item(g, source.package, refs, n, item, declared, base + n, mut out.unknown_test)
         } else {
-            link_item(g, source.package, refs, n, item, declared, mut out.unknown)
+            link_item(g, source.package, refs, n, item, declared, base + n, mut out.unknown)
         }
         let target: Option<u64> = .None
         if item.kind is .Impl {
@@ -275,7 +300,8 @@ priv fn link(g: Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, r
             if !found.is_empty() { target = .Some(found[0]) }
         }
         out.targets.push(target)
-        out.edges.push([e for e in edges if e != base + n])
+        out.edges.push(edges)
+        out.sure.push(sure)
     }
     out.unknown.sort()
     out.unknown.dedup()
@@ -288,8 +314,6 @@ priv fn link(g: Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, r
 pub fn is_named(kind: fallow.syntax.ItemKind) -> bool { !(kind is .Impl | .Test) }
 
 priv fn visibility(packages: Vec<fallow.project.Package>) -> Vec<Vec<bool>> {
-    let ids: Map<str, u64> = Map.new()
-    for i in 0..packages.len() { ids.insert(packages[i].name.clone(), i) }
     let out: Vec<Vec<bool>> = []
     for i in 0..packages.len() {
         let seen = Vec.filled<bool>(packages.len(), false)
@@ -297,7 +321,7 @@ priv fn visibility(packages: Vec<fallow.project.Package>) -> Vec<Vec<bool>> {
         let open: Vec<u64> = [i]
         while (try open.pop()).ok() is .Some(at) {
             for d in packages[at].deps {
-                let to = ids.get_cloned(d.name) ?? at
+                let to = d.package(packages) ?? at
                 if seen[to] { continue }
                 seen[to] = true
                 open.push(to)
@@ -309,7 +333,7 @@ priv fn visibility(packages: Vec<fallow.project.Package>) -> Vec<Vec<bool>> {
 }
 
 pub fn Graph.empty() -> Graph {
-    Graph { defs: [], edges: [], unknown: [], unknown_test: [], owners: [], paths: Index.new(), methods: Index.new(), visible: [], offsets: [] }
+    Graph { defs: [], edges: [], sure: [], unknown: [], unknown_test: [], owners: [], paths: Index.new(), methods: Index.new(), visible: [], offsets: [] }
 }
 
 /// The type before the last name. `fn foo.bar` does not get its namespace, because `foo` can also be
@@ -369,11 +393,17 @@ pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], refs: 
         for h in links[f].unknown { g.unknown[sources[f].package].insert(h) }
         for h in links[f].unknown_test { g.unknown_test[sources[f].package].insert(h) }
     }
-    for l in move links { for e in move l.edges { g.edges.push(e) } }
+    for l in move links {
+        for n in l.sure { g.sure.push(n) }
+        for e in move l.edges { g.edges.push(e) }
+    }
     // A type that is in use brings its implementations with it.
     for (t, id) in reverse { g.edges[t].push(id) }
     g
 }
+
+/// The definitions that the full names in `id` show, without guesses from a method name.
+pub fn Graph.resolved(g: Graph, id: u64) -> Vec<u64> { g.edges[id].slice(0, g.sure[id]) }
 
 /// Marks each definition that `roots` reach.
 pub fn reach(g: Graph, roots: Vec<u64>, mut seen: Vec<bool>) { follow(g.edges, roots, mut seen) }

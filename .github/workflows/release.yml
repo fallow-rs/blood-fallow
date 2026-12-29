@@ -1,28 +1,117 @@
-name: Release binaries
+name: Release
 
+# The owner starts a release by hand on main. The workflow never creates the
+# tag or the GitHub release. It checks the release commit, builds and attests
+# the binaries, and stores the complete asset set as the `release-assets`
+# artifact. After `Release ready for signed tag` passes, the owner runs
+# scripts/publish-github-release.mjs. docs/release-procedure.md has the
+# procedure.
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/release.yml'
-      - 'action/**'
-      - 'ci/**'
-      - 'scripts/report.test.mjs'
-      - 'scripts/ledger.mjs'
-      - 'scripts/ledger/**'
-      - 'benchmarks/ledger.json'
-      - 'src/**'
-      - 'package.blood'
-  push:
-    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to release, for example 0.2.0. A dry run can leave it empty.
+        required: false
+        default: ''
+        type: string
+      dry-run:
+        description: Check and build the binaries, but attest and stage nothing
+        required: false
+        default: true
+        type: boolean
 
-permissions:
-  contents: read
+run-name: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry-run == false) && format('Release v{0}', inputs.version) || format('Release dry run on {0}', github.ref_name) }}
+
+# Two releases never run at the same time. Each dry run has a group of its own,
+# so it never queues or cancels a release.
+concurrency:
+  group: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry-run == false) && 'release' || format('release-dry-run-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  # The one switch between a dry run and a release. Each later job reads it
+  # through the `publish` output of the `plan` job.
+  PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run == false }}
 
 jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      publish: ${{ steps.mode.outputs.publish }}
+      version: ${{ steps.mode.outputs.version }}
+    steps:
+      # A full clone, so the context check can read the HEAD subject.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+
+      # A dry run reports the same problems as warnings.
+      - name: Check the release context
+        id: mode
+        shell: bash
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          node scripts/verify-release-context.mjs --version "$VERSION_INPUT" --dry-run "$DRY_RUN"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "publish: ${PUBLISH}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the release metadata
+        shell: bash
+        env:
+          VERSION: ${{ steps.mode.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" = "true" ]; then
+            node scripts/verify-release-metadata.mjs --tag "v${VERSION}"
+          elif ! node scripts/verify-release-metadata.mjs --tag "v${VERSION}"; then
+            echo "::warning::The release metadata check failed. A release with this CHANGELOG stops here."
+          fi
+
+      - name: Show the CHANGELOG section
+        shell: bash
+        env:
+          VERSION: ${{ steps.mode.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! node scripts/release-notes.mjs "$VERSION" --allow-unreleased >> "$GITHUB_STEP_SUMMARY"; then
+            echo "The CHANGELOG has no section for ${VERSION} yet." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # A pull request run tests a merge ref, so this gate needs a run of each
+      # required workflow on the release commit itself.
+      - name: Check CI on the release commit
+        if: ${{ steps.mode.outputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/verify-release-ci.mjs --sha "$GITHUB_SHA" --timeout-minutes 20
+
   build:
+    name: Build (${{ matrix.platform }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
+        # The Linux binaries link the glibc of the runner, so these legs stay on
+        # the oldest supported Ubuntu.
         include:
           - runner: ubuntu-24.04
             platform: linux-x86_64
@@ -30,46 +119,132 @@ jobs:
             platform: linux-arm64
           - runner: macos-15
             platform: macos-arm64
-    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: '26'
+          package-manager-cache: false
+      - name: Install Blood
+        run: bash ci/install-blood.sh "$RUNNER_TEMP/blood"
+      # The script runs the binary and compares its version with package.blood.
       - name: Test and build the native binary
         run: bash ci/build-release.sh "${{ matrix.platform }}"
-      - name: Check performance on the pinned Blood workspace
-        if: github.event_name == 'pull_request' && matrix.platform == 'macos-arm64'
-        run: nice node scripts/ledger.mjs check --bin dist/blood-fallow-macos-arm64 --corpus-dir "$RUNNER_TEMP/corpus"
-      - uses: actions/upload-artifact@v4
+      - name: Upload the binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: blood-fallow-${{ matrix.platform }}
+          name: binary-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
+          retention-days: 7
 
-  publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
-    runs-on: ubuntu-24.04
+  # The jobs below run only for a release. The deployment rule of the `release`
+  # environment admits only `main` and needs the approval of the owner.
+  attest:
+    name: Attest build provenance
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.publish == 'true' }}
+    environment: release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
+          pattern: binary-*
           merge-multiple: true
-      - name: Verify the binaries and publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Check the checksums
+        shell: bash
         working-directory: dist
+        run: sha256sum --check --strict ./*.sha256
+      - name: Attest the binaries
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/blood-fallow-linux-x86_64
+            dist/blood-fallow-linux-arm64
+            dist/blood-fallow-macos-arm64
+
+  # The complete flat asset set of the GitHub release, as one artifact. The
+  # owner downloads it with scripts/publish-github-release.mjs.
+  release-assets:
+    name: Stage the release assets
+    needs: [plan, attest]
+    if: ${{ needs.plan.outputs.publish == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release-assets
+          pattern: binary-*
+          merge-multiple: true
+      # Three binaries with a `.sha256` file each, plus one SHA256SUMS file.
+      - name: Assemble the asset set
+        shell: bash
+        working-directory: release-assets
         run: |
           set -euo pipefail
-          files=(blood-fallow-linux-x86_64 blood-fallow-linux-arm64 blood-fallow-macos-arm64)
-          for file in "${files[@]}"; do
-            cat "$file.sha256" >> SHA256SUMS.txt
-          done
-          sha256sum -c SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "blood-fallow $GITHUB_REF_NAME" --generate-notes SHA256SUMS.txt "${files[@]}"
+          cat ./*.sha256 > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          expected=$(( 3 * 2 + 1 ))
+          found="$(find . -maxdepth 1 -type f | wc -l)"
+          if [ "$found" -ne "$expected" ]; then
+            echo "::error::The asset set has ${found} files, expected ${expected}"
+            ls -l
+            exit 1
+          fi
+          ls -l
+      - name: Upload the asset set
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 14
+
+  release-ready:
+    name: Release ready for signed tag
+    needs: [plan, release-assets]
+    if: ${{ needs.plan.outputs.publish == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Require the release tag to stay absent
+        shell: bash
+        env:
+          TAG_NAME: v${{ needs.plan.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          # `--exit-code` exits with 2 when the tag is absent. `|| status=$?`
+          # keeps `-e` from stopping the step on that exit code.
+          status=0
+          git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${TAG_NAME}" || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "::error::The tag ${TAG_NAME} exists. The owner creates it after this run."
+            exit 1
+          fi
+          if [ "$status" -ne 2 ]; then
+            echo "::error::Could not read the tag ${TAG_NAME} (git exit ${status})"
+            exit 1
+          fi
+          {
+            echo "The binaries of ${TAG_NAME} are ready. Create the tag and the release:"
+            echo
+            echo '```bash'
+            echo "node scripts/publish-github-release.mjs --run ${GITHUB_RUN_ID} --version ${VERSION} --title \"${TAG_NAME}: <summary>\" --notes <file>"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -198,13 +198,28 @@ priv fn github(list: Vec<fallow.finding.Finding>) -> str {
     out
 }
 
+/// A path as a relative URI. Each byte outside the unreserved characters becomes a percent code.
+priv fn uri(path: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' || b == '/'
+        if plain { out.push(path[i..i + 1]) } else {
+            let (hi, lo) = ((b / 16).to_u64(), (b % 16).to_u64())
+            out.push("%${digits[hi..hi + 1]}${digits[lo..lo + 1]}")
+        }
+    }
+    out
+}
+
 priv fn sarif(list: Vec<fallow.finding.Finding>) -> str {
     let rules = ["{\"id\":\"${k.name}\",\"shortDescription\":{\"text\":${quote(k.meaning)}},\"help\":{\"text\":${quote(k.fix)}}}" for k in fallow.finding.rules()]
     let results: Vec<str> = []
     for f in list {
         let kind = if f.severity is .Error { "error" } else { "warning" }
         let span = "{\"startLine\":${f.place.line},\"endLine\":${f.place.end_line}}"
-        let place = "{\"physicalLocation\":{\"artifactLocation\":{\"uri\":${quote(f.place.path.replace("%", "%25").replace(" ", "%20").replace("#", "%23").replace("?", "%3F"))}},\"region\":$span}}"
+        let place = "{\"physicalLocation\":{\"artifactLocation\":{\"uri\":${quote(uri(f.place.path))}},\"region\":$span}}"
         results.push("{\"ruleId\":\"${f.rule}\",\"level\":\"$kind\",\"message\":{\"text\":${quote(f.message)}},\"locations\":[$place],\"partialFingerprints\":{\"fallow/v1\":${quote(f.id)}}}")
     }
     let tool = "{\"driver\":{\"name\":\"blood-fallow\",\"version\":\"$VERSION\",\"rules\":[${std.text.join(rules, ",")}]}}"

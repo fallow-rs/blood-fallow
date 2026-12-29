@@ -49,9 +49,15 @@ priv fn redirected(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
     false
 }
 
+priv fn has_project(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(fallow.project.join(root, "package.blood"))? || std.sys.Fs.exists(fallow.project.join(root, "workspace.blood"))?
+}
+
 priv fn git(root: str, path: str, action: Action) -> (str, Edit) needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
     if redirected(root)? { return ("skipped: local core.hooksPath", .Keep) }
     if !std.sys.Fs.exists(path)? {
+        // The hook runs in this folder, so it would refuse each commit.
+        if action is .Install && !has_project(root)? { return ("skipped: there is no package.blood or workspace.blood in $root", .Keep) }
         if action is .Install { return ("installed", .Create(PRE_COMMIT.clone(), 0o755)) }
         return ("missing", .Keep)
     }
@@ -94,6 +100,14 @@ priv fn field(obj: std.json.Value, name: str, fallback: std.json.Value, path: st
 }
 
 /// A settings editor can reorder keys or add timeouts and other handlers to the group.
+/// Whether the matcher of the group covers shell commands. Claude Code reads it as a regular expression.
+priv fn covers_shell(group: std.json.Value) -> bool {
+    let matcher = group.get("matcher") ?? { return true }
+    let text = matcher.as_str() ?? { return matcher is .Null }
+    if text.is_empty() || text == "*" || text == ".*" { return true }
+    text.replace("^", "").replace("$$", "").replace("(", "").replace(")", "").split("|").any({ part => part.trim() == "Bash" })
+}
+
 priv fn without_handler(group: std.json.Value, mut keep: Vec<std.json.Value>) -> bool {
     let list = group.get("hooks") ?? std.json.Value.Null
     let .List { items } = list else {
@@ -128,17 +142,22 @@ priv fn settings(text: str, path: str, target: str, action: Action) -> (str, Edi
     let entries = field(hooks, EVENT, .List { items: Vec.new<std.json.Value>().items }, path)?
     let .List { items } = entries else { fail problem("$path needs an array at hooks.$EVENT") }
     let keep: Vec<std.json.Value> = []
-    let installed = false
+    let found = false
+    let active = false
     for i in 0..items.len() {
-        if without_handler(items[i], mut keep) { installed = true }
+        if !without_handler(items[i], mut keep) { continue }
+        found = true
+        if covers_shell(items[i]) { active = true }
     }
+    let off = (doc.get("disableAllHooks") ?? std.json.Value.Null).as_bool() == .Some(true)
+    let working = if off { "inactive: disableAllHooks is on" } else { "installed" }
     let status = match action {
-        .Install if !installed => {
+        .Install if !active => {
             keep.push(handler(target)?)
-            "installed"
+            working
         }
-        .Remove if installed => "removed"
-        _ => return (if installed { "installed" } else { "missing" }, .Keep)
+        .Remove if found => "removed"
+        _ => return (if active { working } else if found { "inactive: the matcher does not cover Bash" } else { "missing" }, .Keep)
     }
     let changed = replace_field(hooks, EVENT, .List { items: keep.items })
     let next = replace_field(doc, "hooks", changed)
@@ -190,6 +209,21 @@ priv fn prepare(root: str, target: str, action: Action) -> Change needs { std.sy
     Change { result, edit }
 }
 
+/// Replaces a settings file in one step and keeps its mode.
+priv fn replace(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.stat(path)?.mode & 0o777
+    let temp = "$path.blood-fallow.tmp"
+    create(temp, body, if mode == 0 { 0o600 } else { mode.to_u32() })?
+    try {
+        std.sys.Fs.rename(temp, path)?
+    } catch {
+        std.sys.IoError { path: at, kind } => {
+            let _ = (try std.sys.Fs.remove(temp)).ok()
+            fail std.sys.IoError { path: at, kind }
+        }
+    }
+}
+
 priv fn apply(change: Change) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = change.result.path
     match change.edit {
@@ -198,7 +232,7 @@ priv fn apply(change: Change) needs { std.sys.Fs } fails { std.sys.IoError } {
             std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
             create(path, body, mode)?
         }
-        .Replace(body) => std.sys.write_text(path, body)?
+        .Replace(body) => replace(path, body)?
         .Remove => std.sys.Fs.remove(path)?
     }
 }
@@ -252,54 +286,21 @@ pub fn update(root: str, target: str, action: Action) -> Vec<Status> needs { std
     }
 }
 
-priv fn write_command(part: str) -> bool {
-    let words = [w.clone() for w in part.replace("\t", " ").split(" ") if !w.is_empty()]
-    if words.len() < 2 || words[0] != "git" { return false }
-    let at: u64 = if words.len() >= 4 && words[1] == "-C" && words[2] == "." { 3 } else { 1 }
-    words[at] == "commit" || words[at] == "push"
+/// The folders in which the command of a shell event commits or pushes. The event supplies data only.
+/// Never run its command.
+pub fn git_writes(dir: str) -> Vec<str> needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(1048576) ?? { return [] }
+    let input = std.json.Cursor.new(bytes.view_of()).field("tool_input") ?? { return [] }
+    fallow.shell.git_writes(input.str_or("command", "") ?? "", dir)
 }
 
-/// Ignore separators inside quoted arguments and escaped characters.
-priv fn has_write(command: str) -> bool {
-    let start: u64 = 0
-    let quote: u8 = 0
-    let i: u64 = 0
-    while i < command.len() {
-        let b = command.byte(i)
-        if b == '\\' && quote != '\'' {
-            i += 2
-            continue
-        }
-        if quote != 0 {
-            if quote == b { quote = 0 }
-        } else {
-            match b {
-                '\'' | '"' => quote = b
-                ';' | '&' | '|' | '\n' => {
-                    if write_command(command[start..i]) { return true }
-                    start = i + 1
-                }
-                _ => {}
-            }
-        }
-        i += 1
-    }
-    write_command(command[start..command.len()])
-}
-
-/// A shell event supplies data only. Never run the command from the event.
-pub fn git_write() -> bool needs { std.sys.Stdio } {
-    let bytes = std.sys.Stdio.read_all_bytes(1048576) ?? { return false }
-    let input = std.json.Cursor.new(bytes.view_of()).field("tool_input") ?? { return false }
-    has_write(input.str_or("command", "") ?? "")
-}
-
-/// Prefer an enclosing workspace. Stop at a Git boundary even inside a larger workspace.
-pub fn project_root(dir: str) -> str needs { std.sys.Fs } {
-    let root = std.sys.Fs.resolve(dir) ?? { return dir.clone() }
+/// Prefer an enclosing workspace. Stop at a Git boundary even inside a larger workspace. `.None` means that
+/// the folder is not in a Blood project.
+pub fn project_root(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let root = std.sys.Fs.resolve(dir) ?? { return .None }
     let package: Option<str> = .None
     loop {
-        if std.sys.Fs.exists(fallow.project.join(root, "workspace.blood")) ?? false { return root }
+        if std.sys.Fs.exists(fallow.project.join(root, "workspace.blood")) ?? false { return .Some(root) }
         if package.is_none() && (std.sys.Fs.exists(fallow.project.join(root, "package.blood")) ?? false) {
             package = .Some(root.clone())
         }
@@ -308,5 +309,5 @@ pub fn project_root(dir: str) -> str needs { std.sys.Fs } {
         if parent == root { break }
         root = parent
     }
-    package ?? dir.clone()
+    package
 }

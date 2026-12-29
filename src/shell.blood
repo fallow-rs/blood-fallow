@@ -1,0 +1,177 @@
+/// Finds direct Git commits and pushes in a shell command. It reads the text and never runs it.
+namespace fallow.shell
+
+/// What the next word is for, when it does not belong to the command.
+@derive(Copy)
+enum Skip { Nothing, File, Heredoc(bool) }
+
+struct Reader {
+    words: Vec<str>
+    word: str
+    /// The word has started, also when it is an empty string in quotes.
+    open: bool
+    skip: Skip
+    /// The end words of the heredocs that start on this line, and whether tabs before them do not count.
+    heredocs: Vec<(str, bool)>
+    dir: str
+    /// The folders around the open subshells.
+    outer: Vec<str>
+    writes: Vec<str>
+}
+
+priv fn is_literal(path: str) -> bool {
+    !path.is_empty() && !path.starts_with("~") && !path.starts_with("-") && !path.contains("$$") && !path.contains("`") && !path.contains("*")
+}
+
+priv fn enter(dir: str, path: str) -> str {
+    if !is_literal(path) { return dir.clone() }
+    if path.starts_with("/") { path.clone() } else { fallow.project.join(dir, path) }
+}
+
+/// Words that can stand before a command.
+priv fn is_prefix(w: str) -> bool {
+    match w {
+        "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "{" => true
+        "time" | "command" | "exec" | "env" => true
+        _ => is_assignment(w)
+    }
+}
+
+/// `NAME=value` before a command.
+priv fn is_assignment(w: str) -> bool {
+    let end = w.find("=") ?? { return false }
+    if end == 0 { return false }
+    for i in 0..end {
+        let b = w.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        if !letter && !(i > 0 && b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+priv fn end_word(mut r: Reader, text: str) {
+    r.word.push(text)
+    if !r.open && r.word.is_empty() { return }
+    let word = r.word.clone()
+    r.word = ""
+    r.open = false
+    match r.skip {
+        .Nothing => r.words.push(word)
+        .File => {}
+        .Heredoc(tabs) => r.heredocs.push((word, tabs))
+    }
+    r.skip = .Nothing
+}
+
+priv fn end_command(mut r: Reader) {
+    let words = std.mem.take(mut r.words)
+    r.skip = .Nothing
+    let at: u64 = 0
+    while at < words.len() && is_prefix(words[at]) { at += 1 }
+    if at == words.len() { return }
+    if words[at] == "cd" {
+        if words.len() == at + 2 { r.dir = enter(r.dir, words[at + 1]) }
+        return
+    }
+    if words[at] != "git" && !words[at].ends_with("/git") { return }
+    let dir = r.dir.clone()
+    at += 1
+    while at < words.len() && words[at].starts_with("-") {
+        if words[at] == "-C" && at + 1 < words.len() { dir = enter(dir, words[at + 1]) }
+        at += match words[at] {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => 2
+            _ => 1
+        }
+    }
+    if at < words.len() && (words[at] == "commit" || words[at] == "push") && !r.writes.contains(dir) { r.writes.push(dir) }
+}
+
+priv fn line_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// The position after the heredoc bodies that start at `from`.
+priv fn after_heredocs(mut r: Reader, text: str, from: u64) -> u64 {
+    let at = from
+    for (word, tabs) in r.heredocs {
+        while at < text.len() {
+            let end = line_end(text, at)
+            let start = at
+            while tabs && start < end && text.byte(start) == '\t' { start += 1 }
+            let found = text[start..end] == word
+            at = std.num.min(end + 1, text.len())
+            if found { break }
+        }
+    }
+    r.heredocs.clear()
+    at
+}
+
+/// The folders in which `command` runs `git commit` or `git push`, when a shell starts it in `dir`. A folder
+/// that only the shell knows, such as `$$HOME`, does not change the current one.
+pub fn git_writes(command: str, dir: str) -> Vec<str> {
+    let r = Reader { words: [], word: "", open: false, skip: .Nothing, heredocs: [], dir: dir.clone(), outer: [], writes: [] }
+    let quote: u8 = 0
+    // The start of the text that is not in the word yet.
+    let from: u64 = 0
+    let i: u64 = 0
+    let size = command.len()
+    while i < size {
+        let b = command.byte(i)
+        let next: u8 = if i + 1 < size { command.byte(i + 1) } else { 0 }
+        if b == '\\' && quote != '\'' {
+            r.word.push(command[from..i])
+            if next != '\n' { r.open = true }
+            from = std.num.min(if next == '\n' { i + 2 } else { i + 1 }, size)
+            i += 2
+            continue
+        }
+        if quote != 0 {
+            if b == quote {
+                r.word.push(command[from..i])
+                from = i + 1
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' {
+            r.word.push(command[from..i])
+            r.open = true
+            quote = b
+            i += 1
+        } else if b == '#' && !r.open && r.word.is_empty() && from == i {
+            i = line_end(command, i)
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            end_word(mut r, command[from..i])
+            i += 1
+        } else if b == ';' || b == '&' || b == '|' || b == '(' || b == ')' || b == '\n' {
+            end_word(mut r, command[from..i])
+            end_command(mut r)
+            if b == '(' { r.outer.push(r.dir.clone()) }
+            if b == ')' { if (try r.outer.pop()).ok() is .Some(before) { r.dir = before } }
+            i = if b == '\n' { after_heredocs(mut r, command, i + 1) } else { i + 1 }
+        } else if b == '<' || b == '>' {
+            end_word(mut r, command[from..i])
+            r.skip = .File
+            i += 1
+            if b == '<' && next == '<' {
+                i += 1
+                let third: u8 = if i < size { command.byte(i) } else { 0 }
+                if third != '<' { r.skip = .Heredoc(third == '-') }
+                if third == '<' || third == '-' { i += 1 }
+            } else if next == '&' || next == '|' || next == '>' {
+                i += 1
+            }
+        } else {
+            i += 1
+            continue
+        }
+        from = i
+    }
+    end_word(mut r, command[std.num.min(from, size)..size])
+    end_command(mut r)
+    r.writes.clone()
+}

@@ -67,6 +67,7 @@ Use `-f` or `--format` to select an analysis report.
   The CLI refuses to write a report to a `.blood` file.
 - `--report-path-prefix DIR` adds the project folder to paths in CI formats, including SARIF.
   Both CI integrations set it for projects inside a repository. The JSON report preserves the prefix for replay.
+  With `report --from`, a new prefix replaces the one in the saved report.
 - `--json-file` and `--sarif-file` save additional reports from the same run.
 - `--pretty` indents JSON. With `-f json --lean`, each rule shares its actions in `_meta.actions`.
   A finding with different actions keeps its own list. `--json-file` always saves the full report.
@@ -86,21 +87,22 @@ Use `--fail-on-findings` to fail on warnings too. `--ci` also selects SARIF and 
 ## CI and release binaries
 
 After the first release, use a release tag in place of `v0.1.0` in these examples.
-The GitHub Action verifies the binary, prints file annotations and writes a job summary.
+The GitHub Action verifies the checksum and the build provenance of the binary. It then prints file
+annotations and writes a job summary. The runner needs the GitHub CLI (`gh`), as GitHub-hosted runners have.
 Its `json` and `sarif` outputs give the report paths. It does not post comments.
 
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: fallow-rs/blood-fallow/action@v0.1.0
+  - uses: fallow-rs/blood-fallow@v0.1.0
     id: checks
     with:
-      version: v0.1.0
       root: .
       fail-on-findings: 'true'
 ```
 
-Use `report-only: 'true'` for an advisory run. The default binary version is `latest`.
+Use `report-only: 'true'` for an advisory run. The action installs the version of its own tag.
+Set `version` for another release, or `install: path` for a `blood-fallow` that is already on the `PATH`.
 
 GitLab CI can include the template and publish the findings as a Code Quality report.
 
@@ -115,15 +117,15 @@ blood-checks:
     BLOOD_FALLOW_ROOT: .
 ```
 
-A `vX.Y.Z` tag that matches the CLI version starts a release.
-GitHub Actions tests the native binaries for Linux x86_64, Linux arm64 and macOS arm64.
-It verifies the checksums before it publishes the binaries and `SHA256SUMS.txt`.
-For a manual install, download the binary and the checksum file from the same release.
-Verify the checksum before you give the binary execute permission.
+Each release has native binaries for Linux x86_64, Linux arm64 and macOS arm64, and `SHA256SUMS`.
+The Linux binaries need glibc 2.34 or newer. Each binary has a build provenance attestation.
+For a manual install, download the binary and `SHA256SUMS` from the same release.
+Verify the binary before you give it execute permission.
 
 ```sh
 file=blood-fallow-linux-x86_64
-grep "  ${file}$" SHA256SUMS.txt | shasum -a 256 -c -
+grep "  ${file}$" SHA256SUMS | shasum -a 256 -c -
+gh attestation verify "$file" --repo fallow-rs/blood-fallow
 chmod +x "$file"
 ./"$file" --version
 ```
@@ -154,15 +156,18 @@ The config, hooks and CI files are optional.
 
 `setup hooks` installs all targets by default. Select `git`, `claude` or `codex` to change only one.
 `--status` lists the hooks. `--check` returns 1 if any selected hook is missing or inactive.
+A hook is inactive if its matcher does not cover shell commands or if `disableAllHooks` is set.
 `--remove` removes only the hooks that blood-fallow recognizes.
 
 - Put `blood-fallow` on `PATH` before you use the hooks.
 - Git runs the checks on the working tree before a commit, including unstaged edits.
-  The installer needs a local `.git` directory and the default Git hook path.
+  The installer needs a Blood project, a local `.git` directory and the default Git hook path.
   It skips custom pre-commit hooks. Use `setup hooks git --check` to verify the hook path with Git.
 - Claude Code and Codex use `.claude/settings.json` and `.codex/hooks.json`.
   The installer keeps other settings and hooks.
   The shell hook checks direct `git commit` and `git push` commands, including commands after shell separators.
+  It follows `cd` and `git -C` to the folder of the command, and does nothing in a folder without a Blood project.
+  It does not see Git commands inside scripts, aliases or wrapper programs such as `timeout`.
   It uses the enclosing workspace when you run a command in a member package.
   It reads the command from a `PreToolUse` event and never executes it.
 
@@ -318,6 +323,7 @@ show only those sections, in all formats that have them (`human` and `json`).
 - A finding without a safe edit has a `skip_reason` in the preview. Examples are code that a kept
   definition still names, a file with a parse error in the project, a generated file, and a
   dependency that a grant names.
+- After you confirm, `fix` checks the project again. If the edits are not the same, it changes no files.
 - `fix` reads each edited text again before it writes. All other code must be the same, or the file
   stays as it is. It does not run the compiler, so run `blood check` and `blood test` after it.
 - One run can show more dead code. Run `fix` again until it has no edits.
@@ -357,9 +363,9 @@ and it needs `blood` on `PATH`.
 | `removed-assignment` | an assignment to an existing variable or field goes away |
 
 A plan leaves out the mutants that no test can detect. The reasons are `duplicate` (another mutant
-gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=`), `capacity-hint`
+gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=` on integers), `capacity-hint`
 (`Vec.with_capacity(n)`, or `xs.reserve(n)` when the function shows that `xs` is a collection of
-`std`), and `debug-output` (a `dbg` call).
+`std`), and `debug-output` (a `dbg` call). The last two need arguments without calls.
 
 | Status | Meaning |
 | --- | --- |
@@ -420,6 +426,8 @@ To keep one finding, put a comment on the line above it:
 // fallow-ignore-next-line dead-private -- a plugin calls it
 ```
 
+Documentation and attributes can stand between the comment and the definition.
+
 ## Quality ledger
 
 `benchmarks/ledger.json` measures precision, recall, parse errors, runtime, peak memory, and
@@ -435,6 +443,13 @@ See [`benchmarks/ledger-summary.md`](benchmarks/ledger-summary.md) for the curre
 - By default, blood-fallow resolves names, not types. A call `x.close()` keeps each `close` companion alive
   that the package can see. Such definitions can be dead without a finding. Use `--type-aware` to find them.
   Fan-in, fan-out, and test reach use the same names, so they can be too high.
+- `circular-dependency` and `boundary-violation` use only full names. They can miss a dependency that
+  exists only through a call such as `x.close()`.
 - `dead-code` does not report unused dependencies from other Git repositories.
 - `fix` does not delete files, so an `unused-file` finding needs a person.
 - `mutation` reads tokens, not types, so some mutants do not compile. They do not count in the score.
+
+## Contribute
+
+[`CONTRIBUTING.md`](CONTRIBUTING.md) has the build, the checks and the commit rules.
+Report a vulnerability as described in [`SECURITY.md`](SECURITY.md).

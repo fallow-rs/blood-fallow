@@ -1,0 +1,103 @@
+name: Integrations
+
+# The GitHub Action and the GitLab template of this checkout.
+on:
+  push:
+    branches: [main]
+  # Also a pull request on another branch, so each layer of a stack gets its checks.
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: integrations-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scripts:
+    name: Shell scripts
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ShellCheck
+        run: |
+          if ! command -v shellcheck > /dev/null 2>&1; then
+            sudo apt-get update -q && sudo apt-get install -y -q shellcheck
+          fi
+          shellcheck action/*.sh ci/*.sh tests/integrations.sh
+          bash tests/gitlab-script.sh | shellcheck -s sh -
+      - name: Test the install and the GitLab job
+        run: bash tests/integrations.sh
+
+  self-test:
+    name: Action self-test (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build blood-fallow
+        run: |
+          bash ci/install-blood.sh "$RUNNER_TEMP/blood"
+          mkdir -p "$RUNNER_TEMP/bin"
+          "$RUNNER_TEMP/blood/blood" build --release -o "$RUNNER_TEMP/bin/blood-fallow"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Check this repository
+        id: self
+        uses: ./
+        with:
+          install: path
+      - name: Check a project with an unused function
+        id: failing
+        continue-on-error: true
+        uses: ./
+        with:
+          install: path
+          root: tests/fixtures/action
+      - name: Report only
+        id: report
+        uses: ./
+        with:
+          install: path
+          root: tests/fixtures/action
+          report-only: 'true'
+      - name: Check the outputs
+        env:
+          SELF_JSON: ${{ steps.self.outputs.json }}
+          SELF_SARIF: ${{ steps.self.outputs.sarif }}
+          FAILING: ${{ steps.failing.outcome }}
+          FAILING_JSON: ${{ steps.failing.outputs.json }}
+          REPORT_SARIF: ${{ steps.report.outputs.sarif }}
+        run: |
+          set -euo pipefail
+          jq -e '.kind == "combined"' "$SELF_JSON"
+          jq -e '.version == "2.1.0"' "$SELF_SARIF"
+          [ "$FAILING" = failure ]
+          jq -e '[.. | .rule? // empty] | index("dead-private") != null' "$FAILING_JSON"
+          jq -e '[.. | .uri? // empty] | index("tests/fixtures/action/main.blood") != null' "$REPORT_SARIF"
+
+  integrations-ok:
+    name: Integration checks passed
+    if: always()
+    needs: [scripts, self-test]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: All checks passed
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: echo "$RESULTS" | jq -e 'all(. == "success")'

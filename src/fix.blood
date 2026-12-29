@@ -92,7 +92,7 @@ priv fn item_lines(source: fallow.facts.Source, l: fallow.lex.Lexed, item: fallo
         let t = l.tokens[i]
         if depth == 0 && !t.inner && t.line >= item.line && i > item.start {
             // The item list has no entry for a declaration of an unknown kind.
-            let outside = t.nl && t.line > item.line && t.kind is .Word && t.lo - fallow.edit.line_start(source.text, t.lo) <= column
+            let outside = t.nl && t.line > item.line && (t.kind is .Word || fallow.syntax.text_of(source.text, t) == "@") && t.lo - fallow.edit.line_start(source.text, t.lo) <= column
             let before = fallow.syntax.word_at(source.text, l.tokens, i - 1)
             if outside || ((before == "}" || before == ";") && fallow.syntax.starts_item(source.text, l.tokens, i)) { return .None }
         }
@@ -215,11 +215,26 @@ priv fn stale_names(findings: Vec<fallow.finding.Finding>, facts: fallow.facts.F
     let ids: Set<str> = Set.new()
     for f in findings { if f.rule == "stale-suppression" && f.place.path == path { ids.insert(f.id.clone()) } }
     if ids.is_empty() { return out }
+    let prose = with_prose(facts)
     for s in facts.suppressions {
         let name = "${s.rule}:${s.line}"
+        if prose.contains(name) { continue }
         if ids.contains(fallow.finding.id_of("stale-suppression", "$name@$path")) { out.insert(name) }
     }
     out
+}
+
+/// Comments with a word that is not a rule, such as a reason without `--`. A person must read them.
+priv fn with_prose(facts: fallow.facts.Facts) -> Vec<str> {
+    let rules = fallow.finding.rules()
+    let odd: Set<u64> = Set.new()
+    let all = facts.suppressions
+    for i in 0..all.len() {
+        // One unknown name is an old rule or a spelling error, and its removal loses nothing.
+        let alone = (i == 0 || all[i - 1].from != all[i].from) && (i + 1 == all.len() || all[i + 1].from != all[i].from)
+        if !alone && !rules.any({ r => r.name == all[i].rule }) { odd.insert(all[i].from) }
+    }
+    ["${s.rule}:${s.line}" for s in all if odd.contains(s.from)]
 }
 
 /// The files of the plan, and why a file gets no edit.
@@ -406,6 +421,12 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         definition_reasons(sources, facts, g, wanted, doomed, mut reasons)
         for f in mine {
             if f.rule == "stale-suppression" { reasons.insert("${f.id}:${f.place.line}", drafts.failed.get_cloned(f.place.path) ?? "") }
+        }
+        for i in 0..sources.len() {
+            for name in with_prose(facts[i]) {
+                let id = fallow.finding.id_of("stale-suppression", "$name@${sources[i].path}")
+                for f in mine { if f.id == id { reasons.insert("$id:${f.place.line}", "no_safe_edit") } }
+            }
         }
         out.files = drafts.files.clone()
         out.texts = drafts.texts.clone()

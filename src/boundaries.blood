@@ -15,7 +15,7 @@ pub fn violations(g: fallow.graph.Graph, rules: Vec<Boundary>, sources: Vec<fall
         for id in 0..g.defs.len() {
             let d = g.defs[id]
             if d.in_test || d.kind is .Test || !covers(rule.from, d.ns) { continue }
-            for e in g.edges[id] {
+            for e in g.resolved(id) {
                 let t = g.defs[e]
                 if !rule.deny.any({ p => covers(p, t.ns) }) { continue }
                 let why = if rule.reason.is_empty() { "" } else { ": ${rule.reason}" }
@@ -60,9 +60,7 @@ pub fn spaces(g: fallow.graph.Graph, for_cycles: bool) -> Spaces {
     for id in 0..g.defs.len() {
         let d = g.defs[id]
         if for_cycles && (d.in_test || d.kind is .Test) { continue }
-        for e in g.edges[id] {
-            // Only reachability needs the reverse link from a type to its implementations.
-            if !for_cycles && g.defs[e].kind is .Impl { continue }
+        for e in g.resolved(id) {
             let (a, b) = (of[id], of[e])
             if a == b || a == NONE || b == NONE || (for_cycles && is_family(s.names[a], s.names[b])) || s.out[a].contains(b) { continue }
             s.out[a].push(b)

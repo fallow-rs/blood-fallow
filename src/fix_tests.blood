@@ -416,3 +416,26 @@ test "a fix restores the file with the implementation of a dead type" {
         assert text("b.blood")? == "namespace app\nfn keep() {}\n"
     }
 }
+
+test "a file with brackets that do not match gets no edit" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        for body in ["    x\n}}\n", "    if x > 1 { x\n}\n"] {
+            let source = "namespace app.math\n\ntest \"add\" { assert 5 == 5 }\n\npriv fn draft(x: u64) -> u64 {\n$body\npub fn mul(a: u64) -> u64 { a }\n"
+            put([("package.blood", APP), ("a.blood", "namespace app\npub fn main() { let _ = app.math.mul(1) }\n"), ("b.blood", source)])?
+            let (_, plan) = cli(["--dry-run", "--format", "json"])?
+            assert plan.contains("\"files\":[]")
+        }
+        // The brackets match, but the first function has no body.
+        put([("b.blood", "namespace app.math\n\npriv fn draft(x: u64) ->\n@inline pub fn mul(a: u64) -> u64 { a }\n")])?
+        assert cli(["--dry-run", "--format", "json"])?.1.contains("\"files\":[]")
+    }
+}
+
+test "a reason without dashes stays" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        let source = "namespace app\npub fn main() {}\n// fallow-ignore-next-line dead-private, complexity because a plugin calls it\npriv fn hook() {}\n"
+        put([("package.blood", APP), ("a.blood", source)])?
+        let (_, plan) = cli(["--dry-run", "--format", "json"])?
+        assert plan.contains("\"files\":[]") && plan.contains("no_safe_edit")
+    }
+}

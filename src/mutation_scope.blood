@@ -32,6 +32,18 @@ priv fn span(text: str) -> (u64, u64) {
     (start, if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 1 } else { 1 })
 }
 
+/// Whether the line has the keyword of a definition, also after an attribute on the same line.
+priv fn declares(line: str) -> bool {
+    if line.starts_with("//") { return false }
+    for w in line.split(" ") {
+        match w {
+            "fn" | "const" | "struct" | "enum" | "type" | "trait" | "impl" | "service" | "layer" | "bundle" | "test" | "prop" => return true
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The new lines in a diff of one file without context lines.
 pub fn hunks(diff: str) -> Vec<Lines> {
     let out: Vec<Lines> = []
@@ -39,6 +51,8 @@ pub fn hunks(diff: str) -> Vec<Lines> {
         if line.starts_with("-") && !out.is_empty() {
             let old = line[1..line.len()].trim()
             if old.starts_with("@") && !old.starts_with("@@") { out[out.len() - 1].attribute = true }
+            // The attribute went away together with its own definition.
+            if declares(old) { out[out.len() - 1].attribute = false }
         }
         if !line.starts_with("@@ ") { continue }
         let words = line.split(" ")

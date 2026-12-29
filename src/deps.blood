@@ -22,15 +22,13 @@ pub fn declared(p: fallow.project.Project) -> u64 {
 
 pub fn check(g: fallow.graph.Graph, p: fallow.project.Project) -> Vec<fallow.finding.Finding> {
     let out: Vec<fallow.finding.Finding> = []
-    let ids: Map<str, u64> = Map.new()
-    for i in 0..p.packages.len() { ids.insert(p.packages[i].name.clone(), i) }
     for i in 0..p.packages.len() {
         let k = p.packages[i]
         let path = fallow.project.join(k.dir, "package.blood")
         for d in k.deps {
             // The namespaces of a Git package can have any name, so its use is not decidable here.
             if d.git || d.name.is_empty() { continue }
-            let target = ids.get_cloned(d.name)
+            let target = d.package(p.packages)
             let prod = uses(g, i, d.name, target, false)
             if prod { continue }
             let tested = uses(g, i, d.name, target, true)

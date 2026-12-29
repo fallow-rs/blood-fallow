@@ -55,6 +55,12 @@ priv fn check_of(rule: str, rules: Vec<fallow.finding.Rule>) -> str {
     ""
 }
 
+/// Whether the comment is about a definition that is dead when nothing uses the file.
+priv fn hides_dead(facts: fallow.facts.Facts, s: fallow.syntax.Suppression) -> bool {
+    if s.rule != "dead-public" && s.rule != "dead-private" { return false }
+    facts.items.any({ d => fallow.graph.is_named(d.kind) && (d.visibility is .Priv) == (s.rule == "dead-private") && (s.target == 0 || s.target == d.line) })
+}
+
 /// Sets severities and removes findings that the configuration, rule filters, or a comment turns off.
 priv fn settle(move all: Vec<fallow.finding.Finding>, facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, c: fallow.config.Config, analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>) -> Vec<fallow.finding.Finding> {
     let rules = fallow.finding.rules()
@@ -68,6 +74,8 @@ priv fn settle(move all: Vec<fallow.finding.Finding>, facts: Vec<fallow.facts.Fa
         if files.get_cloned(f.place.path) is .Some(i) {
             for n in 0..facts[i].suppressions.len() {
                 let s = facts[i].suppressions[n]
+                // This one finding replaces the findings about each definition of the file.
+                if f.rule == "unused-file" && hides_dead(facts[i], s) { used[i][n] = true }
                 if s.rule != f.rule || (s.target != 0 && s.target != f.place.line) { continue }
                 used[i][n] = true
                 hidden = true

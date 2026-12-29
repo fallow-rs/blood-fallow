@@ -202,3 +202,37 @@ test "the answer of Blood gives the status of a mutant" {
     assert verdict([], "", "new").starts_with("runtime_error")
     assert fallow.mutation.run.parse("not JSON").is_none()
 }
+
+test "a mutant that a test can detect is not equivalent" {
+    // Two values of another type can have the same order.
+    assert of("pub fn f(a: P, b: P) -> P { if a < b { a } else { b } }\n").contains("relational-operator < -> <=")
+    assert of("pub fn f(a: f64) -> f64 { if a < 0.0 { a } else { 0.0 } }\n").contains("relational-operator < -> <=")
+    // The removal of the call also removes the work in its arguments.
+    assert mutants("dbg(step(mut a))") == ["removed-call dbg(step(mut a)) -> "]
+    assert mutants("dbg(a).save()") == ["removed-call dbg(a).save() -> "]
+    assert mutants("let xs: Vec<u64> = []\nxs.reserve(step(mut a))") == ["removed-call xs.reserve(step(mut a)) -> "]
+    assert mutants("let xs: Vec<u64> = []\nxs.reserve(xs.len())") == ["removed-call xs.reserve(xs.len()) ->  [capacity-hint]"]
+    // The collection is in a block that ended.
+    let pool = mutants("if b { let p: Vec<u64> = []\n return }\nlet p = Pool { left: 9 }\np.reserve(4)")
+    assert pool.contains("removed-call p.reserve(4) -> ") && pool.contains("numeric-literal 4 -> 5")
+    let inner = mutants("let p: Vec<u64> = []\nif g { p.reserve(4) }")
+    assert inner.contains("removed-call p.reserve(4) ->  [capacity-hint]")
+}
+
+test "a deleted function with an attribute does not select the next one" {
+    let gone = fallow.mutation.scope.hunks("@@ -3,3 +2,0 @@\n-@overflow(wrap)\n-pub fn old(a: u64) -> u64 { a + 2 }\n-\n")
+    assert gone.len() == 1 && !gone[0].attribute
+    let kept = fallow.mutation.scope.hunks("@@ -3,1 +2,0 @@\n-@overflow(wrap)\n")
+    assert kept[0].attribute
+}
+
+test "only a listed project uses the workspace around it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/libs/a")?
+        std.sys.Fs.make_dir_all("/w/other")?
+        std.sys.write_text("/w/workspace.blood", "Workspace { members: [\"libs/*\"] }")?
+        assert fallow.mutation.run.workspace("/w/libs/a") == "/w"
+        assert fallow.mutation.run.workspace("/w/other") == "/w/other"
+        assert fallow.mutation.run.workspace("/w") == "/w"
+    }
+}

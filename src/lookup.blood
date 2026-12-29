@@ -249,10 +249,10 @@ priv fn dependency_sites(input: fallow.analysis.Input, name: str) -> Vec<Site> {
         let refs: view fallow.graph.Names = input.refs[f]
         for n in 0..input.facts[f].items.len() {
             let item = input.facts[f].items[n]
-            fallow.graph.names(input.graph, s.package, refs, n, item) { index, word, targets, unresolved =>
+            fallow.graph.names(input.graph, s.package, refs, n, item) { index, word, targets, unresolved, _ =>
                 let local = targets.any({ id =>
                     let owner = input.graph.defs[id].package
-                    owner != s.package && packages[owner].name == name
+                    owner != s.package && package.deps.any({ d => d.name == name && d.package(packages) == .Some(owner) })
                 })
                 if local || (unresolved && has_prefix(word, prefix)) {
                     sites.push(Site {
@@ -314,7 +314,7 @@ priv fn visit_references(input: fallow.analysis.Input, selected: Vec<bool>, visi
         if relevant.is_empty() { continue }
         let refs: view fallow.graph.Names = input.refs[f]
         for i in relevant {
-            fallow.graph.names(g, s.package, refs, i - first, items[i - first]) { index, _, targets, _ =>
+            fallow.graph.names(g, s.package, refs, i - first, items[i - first]) { index, _, targets, _, _ =>
                 let site = refs.sites[refs.first[i - first] + index]
                 for e in targets {
                     if site.at == items[i - first].name_at && fallow.graph.is_named(g.defs[i].kind) { continue }

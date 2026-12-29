@@ -30,7 +30,8 @@ enum Scope { None, Here, Body }
 priv fn local_name(source: str, t: fallow.lex.Token) -> bool {
     if !(t.kind is .Word) { return false }
     let c = source.byte(t.lo)
-    (c < 'A' || c > 'Z') && fallow.syntax.text_of(source, t) != "_"
+    let w = fallow.syntax.text_of(source, t)
+    (c < 'A' || c > 'Z') && w != "_" && w != "true" && w != "false"
 }
 
 /// Mark the names in a pattern, except for constructors, fields and the wildcard.
