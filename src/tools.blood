@@ -1,0 +1,121 @@
+/// The operations of the `lsp` and `mcp` servers. Each one is a blood-fallow command, so the servers
+/// give the same answers as the command line.
+namespace fallow.tools
+
+pub struct Tool { pub name: str, pub about: str, pub schema: str }
+
+priv const CHECK: str = """
+    {"type":"object","properties":{"analysis":{"type":"string","enum":["dead-code","architecture","duplication","health"],"description":"Run only this analysis"}},"additionalProperties":false}
+    """
+
+priv const TRACE: str = """
+    {"type":"object","properties":{"symbol":{"type":"string","description":"Full name, unique suffix or FILE:SYMBOL"},"from":{"type":"string","description":"First namespace of a path"},"to":{"type":"string","description":"Last namespace of a path"},"dependency":{"type":"string","description":"Package name, or std"},"clone":{"type":"string","description":"Clone group, as dup:ID"}},"minProperties":1,"dependentRequired":{"from":["to"],"to":["from"]},"dependentSchemas":{"symbol":{"maxProperties":1},"dependency":{"maxProperties":1},"clone":{"maxProperties":1}},"additionalProperties":false}
+    """
+
+priv const INSPECT: str = """
+    {"type":"object","properties":{"file":{"type":"string","description":"Source file"},"symbol":{"type":"string","description":"Full name, unique suffix or FILE:SYMBOL"}},"minProperties":1,"maxProperties":1,"additionalProperties":false}
+    """
+
+priv const GUARD: str = """
+    {"type":"object","properties":{"files":{"type":"array","minItems":1,"items":{"type":"string"},"description":"Source files"}},"required":["files"],"additionalProperties":false}
+    """
+
+priv const EXPLAIN: str = """
+    {"type":"object","properties":{"rules":{"type":"array","minItems":1,"items":{"type":"string"},"description":"Rule names"}},"required":["rules"],"additionalProperties":false}
+    """
+
+priv const SECURITY: str = """
+    {"type":"object","properties":{"candidates":{"type":"boolean","description":"Also run the rules with lower confidence"}},"additionalProperties":false}
+    """
+
+priv const FLAGS: str = """
+    {"type":"object","properties":{},"additionalProperties":false}
+    """
+
+pub fn all() -> Vec<Tool> {
+    [
+        Tool { name: "check", about: "Finds dead code, broken boundaries, repeated code and complex functions in the project.", schema: CHECK }
+        Tool { name: "trace", about: "Shows the callers, callees and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group.", schema: TRACE }
+        Tool { name: "inspect", about: "Shows the definitions, references, complexity and findings of a file or a symbol.", schema: INSPECT }
+        Tool { name: "guard", about: "Shows the boundary rules and violations of source files. Use it before an edit.", schema: GUARD }
+        Tool { name: "explain", about: "Explains rules and their fixes.", schema: EXPLAIN }
+        Tool { name: "security", about: "Finds security candidates. A person must verify each one.", schema: SECURITY }
+        Tool { name: "flags", about: "Lists environment variables, fixed switches and flag checks, with their reachability.", schema: FLAGS }
+    ]
+}
+
+priv fn is_analysis(name: str) -> bool {
+    for a in fallow.analysis.ANALYSES { if a == name { return true } }
+    false
+}
+
+pub struct Invalid { pub message: str }
+
+/// An argument for the command line. A leading `-` would make it an option.
+priv fn operand(key: str, text: str) -> str fails { Invalid } {
+    if text.is_empty() || text.starts_with("-") { fail Invalid { message: "`$key` cannot be empty or start with `-`" } }
+    if !text.starts_with("file://") { return text.clone() }
+    let path = ""
+    let rest: view str = text[7..text.len()]
+    try { std.enc.push_percent_decode(mut path, rest)? } catch { std.Malformed { .. } => fail Invalid { message: "`$key` is not a valid file URI" } }
+    if !path.starts_with("/") { fail Invalid { message: "`$key` is not a local file URI" } }
+    path
+}
+
+priv fn list(input: std.json.Value, key: str) -> Vec<str> fails { Invalid } {
+    let .Some(v) = input.get_view(key) else { fail Invalid { message: "`$key` is missing" } }
+    if !v.is_array() || v.len() == 0 { fail Invalid { message: "`$key` must be a list of strings" } }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let text: Option<str> = if v.at_view(i) is .Some(item) { item.as_str() } else { .None }
+        let .Some(word) = text else { fail Invalid { message: "`$key` must be a list of strings" } }
+        out.push(operand(key, word)?)
+    }
+    out
+}
+
+/// The command line for a tool and its JSON arguments.
+pub fn arguments(tool: str, input: std.json.Value) -> Vec<str> fails { Invalid } {
+    let given: Vec<str> = []
+    if input is .Object { keys, .. } {
+        for i in 0..keys.len() { given.push(keys[i].clone()) }
+    } else if !input.is_null() { fail Invalid { message: "the arguments must be an object" } }
+    given.sort()
+    if tool == "guard" || tool == "explain" {
+        let key = if tool == "guard" { "files" } else { "rules" }
+        if given != [key.clone()] { fail Invalid { message: "`$tool` needs only `$key`" } }
+        let out: Vec<str> = [tool.clone()]
+        for word in list(input, key)? { out.push(word.clone()) }
+        return out
+    }
+    if tool == "security" {
+        if given.is_empty() { return ["security", "--report-only"] }
+        let choice: Option<bool> = if given == ["candidates"] && input.get_view("candidates") is .Some(v) { v.as_bool() } else { .None }
+        let .Some(on) = choice else { fail Invalid { message: "`security` accepts only the boolean `candidates`" } }
+        return if on { ["security", "--report-only", "--candidates"] } else { ["security", "--report-only"] }
+    }
+    let values: Vec<str> = []
+    for key in given {
+        let .Some(text) = fallow.rpc.text_field(input, key) else { fail Invalid { message: "`$key` must be a string" } }
+        values.push(operand(key, text)?)
+    }
+    let shape = std.text.join(given, ",")
+    match "$tool:$shape" {
+        "check:" => ["--report-only"]
+        "check:analysis" => {
+            if !is_analysis(values[0]) { fail Invalid { message: "there is no analysis `${values[0]}`" } }
+            [values[0].clone(), "--report-only"]
+        }
+        "trace:symbol" => ["trace", values[0].clone()]
+        "trace:from,to" => ["trace", "--path", values[0].clone(), values[1].clone()]
+        "trace:dependency" => ["trace", "--dependency", values[0].clone()]
+        "trace:clone" => ["duplication", "--trace", values[0].clone()]
+        "inspect:file" => ["inspect", "--file", values[0].clone()]
+        "inspect:symbol" => ["inspect", "--symbol", values[0].clone()]
+        "flags:" => ["flags"]
+        _ => {
+            if !all().any({ t => t.name == tool }) { fail Invalid { message: "there is no tool `$tool`" } }
+            fail Invalid { message: "`$tool` does not accept these arguments: ${if shape.is_empty() { "none" } else { shape }}" }
+        }
+    }
+}

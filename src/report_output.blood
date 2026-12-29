@@ -75,7 +75,7 @@ priv fn emit(c: Context, list: Vec<fallow.finding.Finding>, sections: Option<fal
     let paths = if !c.prefix.is_empty() && (ci || !files.sarif.is_empty()) { ci_paths(list, c.prefix) } else { [] }
     let locations = if c.prefix.is_empty() { list } else { paths }
     let text = render(c, if ci { locations } else { list }, sections, format, all, full)
-    if !files.sarif.is_empty() { write(files.sarif, if format is .Sarif { text.clone() } else { sarif(locations) })? }
+    if !files.sarif.is_empty() { write(files.sarif, if format is .Sarif { text.clone() } else { sarif(locations, c.kind) })? }
     if !files.json.is_empty() { write(files.json, if files.pretty { indent(full)? } else { full.clone() })? }
     text
 }

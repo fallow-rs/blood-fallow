@@ -1,0 +1,63 @@
+/// A Model Context Protocol server on stdin and stdout. `run` answers a command line.
+namespace fallow.mcp
+
+/// The protocol versions with the messages that this server uses, newest first.
+priv const VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+priv fn initialize(params: std.json.Value) -> str {
+    let asked = fallow.rpc.text_field(params, "protocolVersion") ?? ""
+    let known = VERSIONS[0..4].any({ v => v == asked })
+    let version = if known { asked } else { "${VERSIONS[0]}" }
+    "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"blood-fallow\",\"version\":\"${fallow.report.VERSION}\"}}"
+}
+
+priv fn tools() -> str {
+    let rows = ["{\"name\":\"${t.name}\",\"description\":${std.json.encode(t.about)},\"inputSchema\":${t.schema.trim()},\"annotations\":{\"readOnlyHint\":true,\"openWorldHint\":false}}" for t in fallow.tools.all()]
+    "{\"tools\":[${std.text.join(rows, ",")}]}"
+}
+
+/// A failed command is a result with `isError`, so the client can correct its arguments.
+priv fn call(id: str, params: std.json.Value, run: Vec<str> -> fallow.rpc.Reply) -> str {
+    let .Some(name) = fallow.rpc.text_field(params, "name") else { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "`name` is missing") }
+    if !fallow.tools.all().any({ t => t.name == name }) { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "there is no tool `$name`") }
+    let input = fallow.rpc.member(params, "arguments")
+    let args = try { fallow.tools.arguments(name, input)? } catch {
+        fallow.tools.Invalid { message } => return fallow.rpc.result(id, content(message, "", true))
+    }
+    let reply = run(args)
+    fallow.rpc.result(id, content(reply.text.trim(), if reply.ok { ",\"structuredContent\":${reply.text.trim()}" } else { "" }, !reply.ok))
+}
+
+priv fn content(text: str, extra: str, failed: bool) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]$extra,\"isError\":$failed}"
+}
+
+/// The response to one message. A notification has none.
+priv fn answer(text: str, run: Vec<str> -> fallow.rpc.Reply) -> Option<str> {
+    let parsed = try { fallow.rpc.parse(text)? } catch {
+        fallow.rpc.Refused { code, id, message } => return .Some(fallow.rpc.failure(id, code, message))
+    }
+    let .Some(r) = parsed else { return .None }
+    let .Some(id) = r.id else { return .None }
+    .Some(match r.method {
+        "initialize" => fallow.rpc.result(id, initialize(r.params))
+        "ping" => fallow.rpc.result(id, "{}")
+        "tools/list" => fallow.rpc.result(id, tools())
+        "tools/call" => call(id, r.params, run)
+        _ => fallow.rpc.failure(id, fallow.rpc.NO_METHOD, "there is no method `${r.method}`")
+    })
+}
+
+/// Serves until the client closes stdin.
+pub fn serve(run: Vec<str> -> fallow.rpc.Reply) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let reader = fallow.rpc.Reader.new()
+    loop {
+        let reply: Option<str> = match reader.line()? {
+            .End => return 0
+            .Lost => return 1
+            .Bad => .Some(fallow.rpc.failure("null", fallow.rpc.PARSE_ERROR, "the message is not UTF-8 text"))
+            .Message(text) => answer(text, run)
+        }
+        if reply is .Some(message) { fallow.rpc.send_line(message)? }
+    }
+}

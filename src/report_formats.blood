@@ -40,7 +40,7 @@ priv fn category(rule: str) -> str {
         "large-function" | "complexity" | "high-crap-score" => "Complexity"
         "parse-error" => "Bug Risk"
         "boundary-violation" | "circular-dependency" => "Style"
-        _ => "Clarity"
+        _ => if fallow.finding.rules().any({ r => r.name == rule && r.check == "security" }) { "Security" } else { "Clarity" }
     }
 }
 

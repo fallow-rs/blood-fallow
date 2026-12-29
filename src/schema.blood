@@ -20,7 +20,7 @@ priv fn registry() -> Vec<Rule> {
 
 priv fn manifest(rules: Vec<Rule>, kinds: Vec<str>) -> str {
     let commands = kinds.clone()
-    for name in ["watch", "report", "trace", "inspect", "guard", "fix", "mutation", "explain", "init", "doctor", "setup", "schema", "help", "version"] {
+    for name in ["watch", "report", "trace", "inspect", "guard", "fix", "mutation", "flags", "lsp", "mcp", "explain", "init", "doctor", "setup", "schema", "help", "version"] {
         commands.push(name.clone())
     }
     let flags: Vec<str> = [
@@ -33,7 +33,7 @@ priv fn manifest(rules: Vec<Rule>, kinds: Vec<str>) -> str {
         "--max-crap", "--coverage", "--score", "--complexity", "--file-scores", "--hotspots",
         "--targets", "--coverage-gaps", "--top", "--sort", "--since", "--min-commits",
         "--file", "--symbol", "--path", "--dependency", "--trace", "--dry-run", "--plan",
-        "--skipped", "--max-mutants", "--mutant-time-cap", "-v", "-V", "--version", "-h", "--help"
+        "--candidates", "--skipped", "--max-mutants", "--mutant-time-cap", "-v", "-V", "--version", "-h", "--help"
     ]
     for flag in INIT_FLAGS { flags.push(flag.clone()) }
     for flag in HOOK_FLAGS { flags.push(flag.clone()) }
@@ -44,6 +44,7 @@ priv fn manifest(rules: Vec<Rule>, kinds: Vec<str>) -> str {
     "hook_targets":["git","claude","codex","all"],
     "output_formats":["human","json","compact","github-annotations","sarif","markdown","codeclimate","github-summary","pr-comment-github","pr-comment-gitlab","badge"],
     "exit_codes":{"0":"pass","1":"gate failed","2":"invalid input or execution error"},
+    "security_candidates":${std.json.encode([c.clone() for c in fallow.security.CANDIDATES])},
     "severity_levels":["error","warn","off"],"rules":${std.json.encode(rules)},
     "rule_groups":{"unused-deps":["unused-dependency"],"misplaced-deps":["test-only-dependency"],"suppressions":["stale-suppression"]}
     """
@@ -79,13 +80,13 @@ priv const HEALTH_SECTIONS: str = """
         }}
         """
 
-priv fn reports(kinds: Vec<str>, analyses: Vec<str>, names: Vec<str>) -> str {
+priv fn reports(kinds: Vec<str>, analyses: Vec<str>, checks: Vec<str>, names: Vec<str>) -> str {
     """
     "report":{
       "required":["kind","exit_code","checks","total_issues","findings","gate_outcomes"],
       "properties":{
         "kind":{"enum":${std.json.encode(kinds)}},"exit_code":{"enum":[0,1]},
-        "checks":{"type":"array","items":{"enum":${std.json.encode(analyses)}}},
+        "checks":{"type":"array","items":{"enum":${std.json.encode(checks)}}},
         "near_clone_groups":{"type":"array","items":{"type":"object",
           "required":["instances","token_count","line_count","similarity","fingerprint"],
           "properties":{"instances":{"type":"array","minItems":2,"items":{"type":"object",
@@ -104,6 +105,11 @@ priv fn reports(kinds: Vec<str>, analyses: Vec<str>, names: Vec<str>) -> str {
         "health":{"$$ref":"#/$$defs/health"},
         $HEALTH_SECTIONS
       },
+      "allOf":[{
+        "if":{"properties":{"kind":{"const":"security"}}},
+        "then":{"properties":{"checks":{"items":{"const":"security"}}}},
+        "else":{"properties":{"checks":{"items":{"enum":${std.json.encode(analyses)}}}}}
+      }],
       "if":{"required":["_meta"]},
       "then":{"properties":{"findings":{"type":"array","items":{"$$ref":"#/$$defs/finding-core"}}}},
       "else":{"properties":{"findings":{"$$ref":"#/$$defs/findings"}}}
@@ -200,6 +206,20 @@ priv const FIX: str = """
     }}
     """
 
+priv const FLAGS: str = """
+    "flags":{"required":["kind","exit_code","total_flags","dynamic_reads","flags"],"properties":{
+      "kind":{"const":"flags"},"exit_code":{"const":0},"total_flags":{"$$ref":"#/$$defs/count"},"dynamic_reads":{"$$ref":"#/$$defs/count"},
+      "flags":{"type":"array","items":{"type":"object","required":["name","kind","status","toggle","sites"],"properties":{
+        "name":{"type":"string"},"kind":{"enum":["environment","constant","check"]},
+        "status":{"enum":["active","always-on","always-off","test-only","unused"]},"toggle":{"type":"boolean"},
+        "sites":{"type":"array","items":{"type":"object","required":["path","line","symbol","reachability","conditional","dead_branch"],"properties":{
+          "path":{"type":"string"},"line":{"$$ref":"#/$$defs/count"},"symbol":{"type":"string"},
+          "reachability":{"enum":["live","test-only","dead"]},"conditional":{"type":"boolean"},
+          "dead_branch":{"anyOf":[{"type":"null"},{"type":"object","required":["line","end_line"],"properties":{
+            "line":{"$$ref":"#/$$defs/count"},"end_line":{"$$ref":"#/$$defs/count"}}}]}}}}}}}
+    }}
+    """
+
 priv const SETUP: str = """
     "init":{"required":["kind","exit_code","files"],"properties":{
       "kind":{"const":"init"},"exit_code":{"const":0},"files":{"$$ref":"#/$$defs/strings"}
@@ -260,6 +280,9 @@ pub fn document() -> str {
     let kinds = analyses.clone()
     kinds.push("combined")
     kinds.push("audit")
+    kinds.push("security")
+    let checks = analyses.clone()
+    checks.push("security")
     """
     {
       "$$schema":"https://json-schema.org/draft/2020-12/schema",
@@ -272,7 +295,7 @@ pub fn document() -> str {
           {"$$ref":"#/$$defs/report"},{"$$ref":"#/$$defs/error"},{"$$ref":"#/$$defs/explain"},
           {"$$ref":"#/$$defs/trace"},{"$$ref":"#/$$defs/inspect-target"},{"$$ref":"#/$$defs/guard"},
           {"$$ref":"#/$$defs/init"},{"$$ref":"#/$$defs/doctor"},{"$$ref":"#/$$defs/hooks"},{"$$ref":"#/$$defs/fix"},
-          {"$$ref":"#/$$defs/mutation-plan"},{"$$ref":"#/$$defs/mutation"}
+          {"$$ref":"#/$$defs/mutation-plan"},{"$$ref":"#/$$defs/mutation"},{"$$ref":"#/$$defs/flags"}
         ]}]}
       ],
       "$$defs":{
@@ -290,9 +313,10 @@ pub fn document() -> str {
             ]}}},
         "error":{"required":["error","message","exit_code"],
           "properties":{"error":{"const":true},"message":{"type":"string"},"exit_code":{"const":2}}},
-        ${reports(kinds, analyses, names)},
+        ${reports(kinds, analyses, checks, names)},
         $QUERIES,
         $FIX,
+        $FLAGS,
         ${mutations()},
         $SETUP
       }

@@ -97,6 +97,61 @@ pub fn rules() -> Vec<Rule> {
             fix: "Move the shared code to one function."
         }
         Rule {
+            name: "hardcoded-secret", check: "security", severity: .Error
+            meaning: "A string has the format of a real key, token or private key."
+            fix: "Revoke the secret, and read the new one from the environment or a secret store."
+        }
+        Rule {
+            name: "cleartext-transport", check: "security", severity: .Warn
+            meaning: "A request goes to another machine without encryption, so others can read or change it."
+            fix: "Use `https://`, `wss://` or `sftp://`."
+        }
+        Rule {
+            name: "capability-overgrant", check: "security", severity: .Warn
+            meaning: "`caps` in package.blood permits host access that no code of the package or its dependencies needs."
+            fix: "Remove the capability from `caps`, then run `blood check` and `blood test`."
+        }
+        Rule {
+            name: "ffi-overgrant", check: "security", severity: .Warn
+            meaning: "`ffi.symbols` in package.blood permits a C symbol that no code of the package names. Needs `--candidates`."
+            fix: "Remove the symbol from `ffi.symbols`, then run `blood check`."
+        }
+        Rule {
+            name: "unsafe-c-function", check: "security", severity: .Warn
+            meaning: "An `extern service` binds a C function that can overflow a buffer, race on a file name or start a shell."
+            fix: "Use a function with a size limit, or the `std` operation for the same task."
+        }
+        Rule {
+            name: "cleartext-url", check: "security", severity: .Warn
+            meaning: "The source has an `http://`, `ws://` or `ftp://` URL to another machine, and its use is not known. Needs `--candidates`."
+            fix: "Use an encrypted URL if code connects to it."
+        }
+        Rule {
+            name: "secret-like-value", check: "security", severity: .Warn
+            meaning: "A fixed value has the name of a secret, or a URL contains a password. Needs `--candidates`."
+            fix: "Read a real secret from the environment or a secret store."
+        }
+        Rule {
+            name: "unsafe-block", check: "security", severity: .Warn
+            meaning: "The code provides `std.Unsafe`, so the compiler does not check its pointers. Needs `--candidates`."
+            fix: "Check each pointer and length at this boundary, or use a safe operation."
+        }
+        Rule {
+            name: "shell-interpolation", check: "security", severity: .Warn
+            meaning: "A script for `sh -c` contains an interpolated value. Needs `--candidates`."
+            fix: "Run the program directly and give the value as an argument."
+        }
+        Rule {
+            name: "unlimited-capabilities", check: "security", severity: .Warn
+            meaning: "The package has no `caps` field, so Blood permits all host access. Needs `--candidates`."
+            fix: "Add `caps` with only the capabilities that the package needs."
+        }
+        Rule {
+            name: "test-only-capability", check: "security", severity: .Warn
+            meaning: "Only tests need a capability in `caps`. Needs `--candidates`."
+            fix: "Move the capability from `caps` to `test_caps`."
+        }
+        Rule {
             name: "stale-suppression", check: "suppressions", severity: .Warn
             meaning: "A fallow-ignore comment matches no finding."
             fix: "Delete the comment."

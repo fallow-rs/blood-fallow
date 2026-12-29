@@ -130,6 +130,7 @@ pub struct Input {
     pub coverage: fallow.health.files.Measured
     /// The calls that the compiler resolved. Only the reachability of definitions uses them.
     pub types: Option<fallow.type_aware.Resolved> = .None
+    security: Vec<fallow.security.File>
 }
 
 /// Gives each finding that the plan edits its action.
@@ -150,6 +151,7 @@ struct Scan {
     row: fallow.dupes.Row
     candidates: Vec<fallow.dupes.Candidate>
     digest: str
+    security: fallow.security.File
 }
 
 /// One lexer pass supplies all consumers of the token positions.
@@ -165,7 +167,8 @@ priv fn scan(s: fallow.facts.Source, c: fallow.config.Config, analyses: Vec<str>
     let row = if dupes || analyses.contains("health") { fallow.dupes.row(s, l.tokens, facts, c.duplication) } else { fallow.dupes.Row {} }
     let candidates = if detail is .Near { fallow.dupes.candidates(s, l.tokens, facts, c) } else { [] }
     let digest = if detail is .Sources { "" } else { fallow.edit.content_hash(s.text) }
-    Scan { facts, names, row, candidates, digest }
+    let security = if analyses.contains("security") { fallow.security.scan(s, l.tokens, facts.items) } else { fallow.security.File {} }
+    Scan { facts, names, row, candidates, digest, security }
 }
 
 /// Keep the original text for callers that work on the source itself.
@@ -195,6 +198,7 @@ priv fn scan_all(root: str, c: fallow.config.Config, analyses: Vec<str>, detail:
     let refs: Vec<fallow.graph.Names> = []
     let rows: Vec<fallow.dupes.Row> = []
     let candidates: Vec<fallow.dupes.Candidate> = []
+    let security: Vec<fallow.security.File> = []
     // Bound the text in each batch by file count and bytes. A large file can fill a batch alone.
     while sources.len() < project.files.len() {
         let start = sources.len()
@@ -207,6 +211,7 @@ priv fn scan_all(root: str, c: fallow.config.Config, analyses: Vec<str>, detail:
             facts.push(result.facts)
             refs.push(result.names)
             rows.push(result.row)
+            security.push(result.security)
             for candidate in move result.candidates { candidates.push(candidate) }
         }
     }
@@ -219,7 +224,7 @@ priv fn scan_all(root: str, c: fallow.config.Config, analyses: Vec<str>, detail:
     if !keep_names { refs = [] }
     let path = if analyses.contains("health") { c.health.coverage.clone() } else { "" }
     let coverage = fallow.health.files.report(root, sources, path)?
-    Input { project, sources, facts, graph, coverage, refs, clones, candidates }
+    Input { project, sources, facts, graph, coverage, refs, clones, candidates, security }
 }
 
 /// Reads the project for a report. `keep_names` keeps the names that `fallow.type_aware` compares.
@@ -302,6 +307,10 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
             near_clone_groups = .Some(fallow.dupes.near(input.candidates, c.duplication, d.findings))
         }
         for f in d.findings { all.push(f.clone()) }
+    }
+    if analyses.contains("security") {
+        for i in 0..facts.len() { if !sources[i].in_test { for item in facts[i].items { if fallow.graph.is_named(item.kind) { definitions += 1 } } } }
+        for f in fallow.security.check(p, input.security, facts) { all.push(f.clone()) }
     }
     let findings = settle(move all, facts, sources, c, analyses, only_rules_set, only_rules, skip_rules)
     let use_filtered = analyses.len() == ANALYSES.len() && !only_rules_set && skip_rules.is_empty()
