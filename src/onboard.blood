@@ -22,7 +22,7 @@ priv fn accepts(command: str, flag: str) -> bool {
     match flag {
         "--ci" => command == "schema"
         "-c" | "--config" => command == "doctor"
-        "-r" | "--root" | "-f" | "--format" | "-q" | "--quiet" => true
+        "-r" | "--root" | "-f" | "--format" | "-q" | "--quiet" | "-o" | "--output-file" | "--pretty" => true
         _ => owner(flag) == .Some(command.clone())
     }
 }

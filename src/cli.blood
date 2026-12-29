@@ -13,6 +13,8 @@ struct Options {
     config_set: bool
     format: fallow.report.Format
     format_set: bool
+    files: fallow.report.Output = fallow.report.Output {}
+    from_file: str = ""
     quiet: bool
     only_analyses: Vec<str>
     only_analyses_set: bool
@@ -66,6 +68,8 @@ priv const HELP: str = """
       inspect --file PATH        definitions, references, complexity, and findings
       inspect --symbol SYMBOL    the same details for one definition
       guard FILE...     boundary rules and violations for each file
+      report --from FILE         render a saved JSON report without a project
+      watch             repeat the checks when project files change
       fix               remove dead definitions, dependencies, and stale suppressions
       init              create blood-fallow.json with optional --guide and --hooks
       doctor            check the project, toolchain, hooks and CI
@@ -80,7 +84,15 @@ priv const HELP: str = """
     options:
       -r, --root DIR              project folder (default: the current folder)
       -c, --config FILE           path to a blood-fallow.json config file
-      -f, --format FORMAT         human, json, compact, github-annotations, or sarif
+      -f, --format FORMAT         human, json, compact, github-annotations, sarif, markdown,
+                                  codeclimate, github-summary, pr-comment-github, pr-comment-gitlab, badge
+      -o, --output-file PATH      write the primary report to PATH instead of stdout
+          --json-file PATH        also write the full JSON report
+          --sarif-file PATH       also write SARIF
+          --report-path-prefix DIR  project folder relative to the repository for CI reports
+          --pretty                indent JSON
+          --lean                  share repeated actions in JSON
+          --once                  run watch once and return the gate result
       -q, --quiet                 suppress progress output
           --only-analyses LIST    run only these analyses (dead-code, architecture, duplication, health)
           --skip-analyses LIST    skip these analyses
@@ -192,7 +204,7 @@ priv fn split_opt(arg: str) -> (str, Option<str>) {
         }
         return (arg.clone(), .None)
     }
-    if arg.len() > 2 && (arg.starts_with("-f") || arg.starts_with("-r") || arg.starts_with("-c")) {
+    if arg.len() > 2 && (arg.starts_with("-f") || arg.starts_with("-r") || arg.starts_with("-c") || arg.starts_with("-o")) {
         return (arg[0..2].clone(), .Some(arg[2..arg.len()].clone()))
     }
     (arg.clone(), .None)
@@ -246,6 +258,37 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
             "--target" => {
                 set_once(a, !o.hook_target.is_empty())?
                 o.hook_target = take_value(a, inline, args, mut i, false)?
+            }
+            "--pretty" | "--lean" | "--once" => {
+                forbid_value(a, inline)?
+                if a == "--pretty" { o.files.pretty = true }
+                if a == "--lean" { o.files.lean = true }
+            }
+            "--report-path-prefix" => {
+                set_once(a, o.files.prefix.is_some())?
+                let prefix = take_value(a, inline, args, mut i, true)?
+                o.files.prefix = .Some(fallow.report.prefix(prefix)?)
+            }
+            "--from" | "-o" | "--output-file" | "--sarif-file" | "--json-file" => {
+                let value = take_value(a, inline, args, mut i, false)?
+                match a {
+                    "--from" => {
+                        set_once(a, !o.from_file.is_empty())?
+                        o.from_file = value
+                    }
+                    "--json-file" => {
+                        set_once(a, !o.files.json.is_empty())?
+                        o.files.json = value
+                    }
+                    "--sarif-file" => {
+                        set_once(a, !o.files.sarif.is_empty())?
+                        o.files.sarif = value
+                    }
+                    _ => {
+                        set_once("--output-file", !o.files.primary.is_empty())?
+                        o.files.primary = value
+                    }
+                }
             }
             "--report-only" => {
                 forbid_value(a, inline)?
@@ -600,6 +643,9 @@ priv fn fix(o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
 priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     if o.command == "help" { return (HELP.clone(), 0) }
     if o.command == "version" { return ("blood-fallow ${fallow.report.VERSION}\n", 0) }
+    if o.command == "report" {
+        return (fallow.report.replay(o.from_file, o.format, o.files, o.all)?, 0)
+    }
     if o.command != "health" && o.health.exclusive() is .Some(flag) { fail problem("`$flag` applies only to `health`") }
     if o.command != "fix" && (o.dry_run || o.plan_set) { fail problem("`--dry-run` and `--plan` are only supported by `fix`") }
     if o.command == "init" || o.command == "doctor" || o.command == "setup" || o.command == "schema" {
@@ -640,6 +686,10 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     let selected = run_analyses(o)
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
     let c = settings(o)?
+    if !c.baseline.is_empty() || !c.health.coverage.is_empty() {
+        let baseline = if c.baseline.is_empty() { "" } else { fallow.project.join(o.root, c.baseline) }
+        o.files.validate([baseline, c.health.coverage.clone()])?
+    }
     let r = fallow.analysis.run(o.root, c, selected, o.only_rules_set, o.only_rules, o.skip_rules)?
     if audit {
         let base = fallow.audit.base_report(o.root, o.changed_since, c, r.checks)?
@@ -653,10 +703,38 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
         fallow.health.view.narrow(o.health, mut r.findings)
         r.view = .Some(fallow.health.view.build(o.root, o.health, r.code, r.findings, c.health)?)
     }
-    let enforced = !o.report_only
-    let failed = if o.fail_on_findings { !r.findings.is_empty() } else { fallow.report.errors(r.findings) > 0 }
-    let code: u8 = if enforced && failed { 1 } else { 0 }
-    (fallow.report.render(r, o.format, o.command, enforced, o.fail_on_findings, code, o.all), code)
+    let policy = fallow.report.Policy { enforced: !o.report_only, fail_on_findings: o.fail_on_findings }
+    fallow.report.live(r, o.format, o.files, o.command, policy, o.all)?
+}
+
+priv fn validate_output(o: Options) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    if o.command == "report" {
+        if o.from_file.is_empty() || !o.operands.is_empty() { fail problem("use report --from FILE") }
+        for flag in o.flags {
+            match flag {
+                "--from" | "-f" | "--format" | "-o" | "--output-file" | "--sarif-file" | "--json-file" | "--pretty" | "--lean"
+                | "--report-path-prefix" | "--all" | "-q" | "--quiet" | "-r" | "--root" => {}
+                _ => fail problem("report does not accept $flag")
+            }
+        }
+    } else if !o.from_file.is_empty() { fail problem("use --from with report") }
+    if o.command == "watch" && o.save_baseline_set { fail problem("save the baseline before watch starts") }
+    if o.command != "watch" && o.flags.contains("--once") { fail problem("use --once with watch") }
+    let report = o.command == "report" || o.command == "watch" || o.command == "combined" || o.command == "audit" || (is_analysis(o.command) && o.query.is_none())
+    if !report && o.files.prefix.is_some() { fail problem("use --report-path-prefix with an analysis report") }
+    if !report && (o.files.lean || !o.files.json.is_empty() || !o.files.sarif.is_empty()) {
+        fail problem("use --lean, --json-file and --sarif-file with an analysis report")
+    }
+    if o.files.lean && !(o.format is .Json) { fail problem("--lean needs --format json") }
+    if o.files.pretty && !(o.format is .Json) && o.files.json.is_empty() && o.command != "schema" {
+        fail problem("--pretty needs --format json or --json-file")
+    }
+    let inputs: Vec<str> = [o.from_file.clone(), o.plan.clone(), o.baseline.clone(), o.save_baseline.clone()]
+    if o.command != "report" {
+        inputs.push(config_path(o))
+        if !o.health.coverage.is_empty() { inputs.push(coverage_path(o, fallow.config.Config {})) }
+    }
+    o.files.validate(inputs)?
 }
 
 priv fn wants_json(args: Vec<str>) -> bool {
@@ -677,6 +755,11 @@ priv fn wants_json(args: Vec<str>) -> bool {
 pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     try {
         let o = parse(args)?
+        if o.command == "help" || o.command == "version" {
+            let (text, code) = run(o)?
+            std.sys.Stdio.write_out(text)?
+            return code
+        }
         if o.command == "setup" && o.operands == ["hooks", "run"] {
             for flag in o.flags {
                 if flag != "-r" && flag != "--root" { fail problem("setup hooks run does not accept $flag") }
@@ -691,8 +774,13 @@ pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
             std.sys.Stdio.eprintln(summary.trim())
             return 2
         }
+        validate_output(o)?
+        if o.command == "watch" {
+            o.command = "combined"
+            if !o.flags.contains("--once") { return watch(o)? }
+        }
         let (text, code) = run(o)?
-        std.sys.Stdio.write_out(text)?
+        o.files.send(move text, o.format is .Json || o.command == "schema")?
         code
     } catch {
         fallow.project.Problem { message } => {

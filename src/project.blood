@@ -208,7 +208,7 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
 }
 
 /// All `.blood` files below `root`, sorted. Hidden folders are left out, as in Blood.
-priv fn walk(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+pub fn walk(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let out: Vec<str> = []
     let open: Vec<str> = [""]
     while (try open.pop()).ok() is .Some(dir) {

@@ -1,0 +1,33 @@
+name: Blood project checks
+description: Check a Blood project and save its JSON and SARIF reports.
+inputs:
+  version:
+    description: Use a release tag such as v0.1.0 or latest.
+    default: latest
+  root:
+    description: Path to the project.
+    default: .
+  report-only:
+    description: Return success when a gate fails.
+    default: 'false'
+  fail-on-findings:
+    description: Fail on warnings too.
+    default: 'false'
+outputs:
+  json:
+    description: Path to the JSON report.
+    value: ${{ steps.check.outputs.json }}
+  sarif:
+    description: Path to the SARIF report.
+    value: ${{ steps.check.outputs.sarif }}
+runs:
+  using: composite
+  steps:
+    - id: check
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        PROJECT_ROOT: ${{ inputs.root }}
+        REPORT_ONLY: ${{ inputs.report-only }}
+        FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh"
