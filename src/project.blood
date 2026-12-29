@@ -12,6 +12,8 @@ pub struct Dep {
     pub hi: u64
     /// The entry has only a name and a source, so it gives no access to other packages.
     pub plain: bool
+    /// The folder of a `.Path` source from the root, or `.None`.
+    pub dir: Option<str>
 }
 
 pub struct Package {
@@ -42,6 +44,16 @@ pub struct Project {
     pub files: Vec<File>
     /// The names in the `grants` field of `workspace.blood`.
     pub granted: Vec<str>
+}
+
+/// The package that `d` names. A path wins, because the entry can give the package another name.
+pub fn Dep.package(d: Dep, packages: Vec<Package>) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..packages.len() {
+        let same = if d.dir is .Some(dir) { packages[i].dir == dir } else { packages[i].name == d.name }
+        if same { found = .Some(i) }
+    }
+    found
 }
 
 @derive(Eq, Show)
@@ -125,6 +137,11 @@ priv fn is_member(patterns: Vec<str>, dir: str) -> bool {
     false
 }
 
+/// Whether the text of a `workspace.blood` lists the folder `dir`, which is relative to that file.
+pub fn lists_member(workspace: str, dir: str) -> bool {
+    is_member(strings(workspace, fallow.lex.lex(workspace).tokens, "members"), dir)
+}
+
 /// The strings of a manifest field: one string, or a list of strings.
 priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -143,17 +160,20 @@ priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str>
 
 /// Whether the first batch of the manifest that has `path` is for tests. The path starts at the root of the
 /// workspace, or of the package when there is no workspace.
-pub fn Package.is_test_batch(p: Package, path: str) -> bool {
-    if !p.batches { return false }
+pub fn Package.is_test_batch(p: Package, path: str) -> bool { p.batch_of(path) == .Some(true) }
+
+/// `.Some(true)` for a batch of tests, `.Some(false)` for another batch, and `.None` without a batch.
+priv fn Package.batch_of(p: Package, path: str) -> Option<bool> {
+    if !p.batches { return .None }
     let tokens = fallow.lex.lex(p.source).tokens
     for i in 0..tokens.len() {
         if fallow.syntax.word_at(p.source, tokens, i) != "Batch" || fallow.syntax.word_at(p.source, tokens, i + 1) != "{" { continue }
         let part = tokens[i + 1..fallow.syntax.skip_brackets(p.source, tokens, i + 1)]
         if !strings(p.source, part, "include").any({ g => glob(g, path) }) || strings(p.source, part, "exclude").any({ g => glob(g, path) }) { continue }
-        for k in 0..part.len() { if fallow.syntax.word_at(p.source, part, k) == "." && fallow.syntax.word_at(p.source, part, k + 1) == "Test" { return true } }
-        return false
+        for k in 0..part.len() { if fallow.syntax.word_at(p.source, part, k) == "." && fallow.syntax.word_at(p.source, part, k + 1) == "Test" { return .Some(true) } }
+        return .Some(false)
     }
-    false
+    .None
 }
 
 priv fn has_field(source: str, tokens: [fallow.lex.Token], field: str) -> bool {
@@ -165,7 +185,13 @@ priv fn has_field(source: str, tokens: [fallow.lex.Token], field: str) -> bool {
     false
 }
 
-priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: bool, mut out: Vec<Dep>) {
+/// `path` from the folder `dir`, as a folder from the root. The root itself is `""`.
+priv fn folder(dir: str, path: str) -> str {
+    let full = std.path.normalize(join(dir, path))
+    if full == "." { "" } else { full }
+}
+
+priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: bool, dir: str, mut out: Vec<Dep>) {
     let depth: i64 = 0
     for i in 0..tokens.len() {
         depth += fallow.syntax.bracket(source, tokens[i])
@@ -178,7 +204,7 @@ priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: boo
                 continue
             }
             let stop = fallow.syntax.skip_brackets(source, tokens, k + 1)
-            let dep = Dep { name: "", line: tokens[k].line, in_test: test_only, git: false, lo: tokens[k].lo, hi: tokens[stop - 1].hi, plain: true }
+            let dep = Dep { name: "", line: tokens[k].line, in_test: test_only, git: false, lo: tokens[k].lo, hi: tokens[stop - 1].hi, plain: true, dir: .None }
             let level: i64 = 0
             for j in k + 1..stop {
                 let w = fallow.syntax.word_at(source, tokens, j)
@@ -186,6 +212,7 @@ priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: boo
                 if level == 1 && fallow.syntax.word_at(source, tokens, j + 1) == ":" && w != "name" && w != "source" { dep.plain = false }
                 if w == "name" && dep.name.is_empty() && j + 2 < stop { dep.name = unquote(source, tokens[j + 2]) }
                 if w == "Git" { dep.git = true }
+                if w == "path" && level == 2 && dep.dir.is_none() && j + 2 < stop && tokens[j + 2].kind is .Text { dep.dir = .Some(folder(dir, unquote(source, tokens[j + 2]))) }
             }
             out.push(move dep)
             k = stop
@@ -199,8 +226,8 @@ priv fn first(xs: Vec<str>) -> str { if xs.is_empty() { "" } else { xs[0].clone(
 pub fn Package.parse(source: str, dir: str) -> Package {
     let l = fallow.lex.lex(source)
     let list: Vec<Dep> = []
-    deps(source, l.tokens, "deps", false, mut list)
-    deps(source, l.tokens, "test_deps", true, mut list)
+    deps(source, l.tokens, "deps", false, dir, mut list)
+    deps(source, l.tokens, "test_deps", true, dir, mut list)
     Package {
         name: first(strings(source, l.tokens, "name")), dir: dir.clone(), entry: first(strings(source, l.tokens, "entry")).replace("r#", "")
         deps: list, src: std.path.normalize(first(strings(source, l.tokens, "src"))), unloaded: strings(source, l.tokens, "unloaded")
@@ -286,7 +313,9 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         if !src.is_empty() && !path.starts_with("$src/") { continue }
         // These globs start at the root of the workspace, also in the manifest of a member.
         if packages[package].unloaded.any({ g => glob(g, path) }) { continue }
-        files.push(File { in_test: is_test_file(path), path: path.clone(), package })
+        // Explicit batches replace the rule about file names, as in Blood.
+        let in_test = packages[package].batch_of(path) ?? is_test_file(path)
+        files.push(File { in_test, path: path.clone(), package })
     }
     if files.is_empty() { fail Problem { message: "no package in $root has a source file" } }
     Project { root: root.clone(), packages, files, granted }

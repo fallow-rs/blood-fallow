@@ -215,3 +215,97 @@ test "a file that changes after the scan cannot receive an edit from that scan" 
         assert missing.findings[0].id == before.findings[0].id && missing.findings[0].action.is_empty()
     }
 }
+
+test "an item on the line of the item before it is a definition" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", APP)
+            ("a.blood", "namespace app\npriv fn old() -> u64 { 0 } priv fn used() -> u64 { helper() }\npriv fn helper() -> u64 { 1 }\npub fn main() { used() }\n")
+        ])?
+        assert f.len() == 1 && has(f, "dead-private", "`app.old`")
+    }
+}
+
+test "brackets without a partner are a parse error" {
+    let cases: Vec<(str, Option<u64>)> = [("fn f() { (a[1]) }", .None), ("fn f() {\n}}\n", .Some(2)), ("fn f() {\n  if a {\n}\n", .Some(1)), ("fn f() {\n (a]\n}", .Some(2)), ("let s = \"}\"", .None)]
+    for (source, line) in cases { assert fallow.syntax.unbalanced(source, fallow.lex.lex(source).tokens) == line }
+}
+
+test "a comment above documentation and attributes hides the finding" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let above = "// fallow-ignore-next-line dead-private -- a plugin calls it\n"
+        let f = found([
+            ("package.blood", APP)
+            ("a.blood", "namespace app\npub fn main() {}\n$above/// Loads the plugin.\npriv fn hook() {}\n$above@inline\npriv fn call() {}\n$above@derive(Copy)\n/// Data.\npriv struct Plug { n: u64 }\n")
+        ])?
+        assert f.is_empty()
+        // A comment does not reach past other code.
+        let g = found([("a.blood", "namespace app\npub fn main() {}\n${above}const A: u64 = 1 // one\npriv fn hook() { A }\n")])?
+        assert has(g, "dead-private", "`app.hook`") && has(g, "stale-suppression", "")
+    }
+}
+
+test "a comment in a file that nothing uses is not stale" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", APP), ("a.blood", "namespace app\npub fn main() {}\n")
+            ("plugin.blood", "namespace app.plugin\n// fallow-ignore-next-line dead-public -- the loader calls it\npub fn hook() {}\n// fallow-ignore-next-line dead-private\npub fn other() {}\n")
+        ])?
+        assert f.len() == 2 && has(f, "unused-file", "") && has(f, "stale-suppression", "dead-private")
+    }
+}
+
+test "batches decide which files are tests, and names decide without a batch" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let speed = ("speed_test.blood", "namespace net.speed\npub fn run() {}\n")
+        let code = ("net.blood", "namespace net\npub fn ping() {}\n")
+        assert found([("package.blood", "Package { name: \"net\", batches: [Batch { name: \"net\", include: [\"*.blood\"] }] }"), code.clone(), speed.clone()])?.is_empty()
+        for batches in ["", ", batches: [Batch { name: \"net\", include: [\"other/*.blood\"] }]"] {
+            assert has(found([("package.blood", "Package { name: \"net\"$batches }"), code.clone(), speed.clone()])?, "unused-file", "")
+        }
+    }
+}
+
+test "a dependency with a path can have another name than its package" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let app = "Package { name: \"app\", deps: [Dep { name: \"kern\", source: .Path { path: \"../core\" } }] }"
+        let f = found([
+            ("workspace.blood", "Workspace { members: [\"app\", \"core\"] }"), ("app/package.blood", app), ("core/package.blood", "Package { name: \"core\" }")
+            ("core/core.blood", "namespace core\npub fn main() {}\npub struct Cat { n: u64 }\npub fn make() -> Cat { Cat { n: 0 } }\npub fn Cat.age(c: Cat) -> u64 { c.n }\n")
+            ("app/app.blood", "namespace app\npub fn main() { core.make().age() }\n")
+        ])?
+        assert f.is_empty()
+    }
+}
+
+test "only a full name makes a namespace depend on another one" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        // `size` and the implementation look like a way back from `app.a`.
+        let a = "namespace app.a\npub struct Box { n: u64 }\npub trait Show { fn show(b: Self) }\npub fn open(b: Box) { b.other().size() }\n"
+        let b = "namespace app.b\npub struct Bag { n: u64 }\npub fn Bag.size(b: Bag) -> u64 { b.n }\nimpl app.a.Show for app.a.Box { fn show(b: app.a.Box) {} }\npub fn main() { app.a.open(app.a.Box { n: 1 }) }\n"
+        let f = found([("package.blood", "Package { name: \"app\", entry: \"app.b.main\" }"), ("a.blood", a.clone()), ("b.blood", b)])?
+        assert !has(f, "circular-dependency", "")
+        let rule = "{\"boundaries\":[{\"from\":\"app.a\",\"deny\":[\"app.b\"]}]}"
+        assert !has(found([("blood-fallow.json", rule)])?, "boundary-violation", "")
+        // A real use is still both.
+        let g = found([("a.blood", "${a}pub fn back(b: app.b.Bag) {}\n")])?
+        assert has(g, "circular-dependency", "app.a, app.b") && has(g, "boundary-violation", "`app.a.back` must not use `app.b.Bag`")
+    }
+}
+
+priv fn measured(source: str) -> (u64, u64) {
+    let l = fallow.lex.lex(source)
+    let namespaces: Vec<str> = []
+    let items = fallow.syntax.items(source, l.tokens, mut namespaces)
+    let f = fallow.syntax.functions(source, l.tokens, items[0])
+    (f[0].cyclomatic, f[0].cognitive)
+}
+
+test "a closure in a header does not take the place of the body" {
+    let arms = "{ 1 => 1, 2 => 2, _ => { if a { 0 } else { 1 } } }"
+    assert measured("fn f() { match pick(k, { x => x + 1 }) $arms }") == measured("fn f() { let v = pick(k, { x => x + 1 })\n match v $arms }")
+    let body = "{ if a { if b { 1 } } }"
+    assert measured("fn f() { if xs.any({ x => x == k }) $body }") == measured("fn f() { let v = xs.any({ x => x == k })\n if v $body }")
+    // The closure can have its own branch.
+    assert measured("fn f() { match pick({ x => if x { 1 } else { 2 } }) $arms }").0 == 5
+}

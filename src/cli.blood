@@ -637,24 +637,33 @@ priv fn confirm(p: fallow.fix.Plan) -> bool needs { std.sys.Stdio } fails { std.
     word == "y" || word == "Y" || word == "yes"
 }
 
+priv fn fix_plan(o: Options, c: fallow.config.Config) -> fallow.fix.Plan needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let analyses: Vec<str> = [a.clone() for a in fallow.analysis.ANALYSES]
+    let plan = match fallow.analysis.run(o.root, c, analyses, o.only_rules_set, o.only_rules, o.skip_rules)?.plan {
+        .Ok(edits) => edits
+        .Err(e) => fail e
+    }
+    plan.policy = fallow.fix.policy(o.root, o.only_rules_set, o.only_rules, o.skip_rules, c)
+    plan
+}
+
 /// Runs `fix`. Without a terminal, only an approved preview can change files.
 priv fn fix(o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     check_fix_options(o)?
     if !o.dry_run && !o.plan_set && !std.sys.Stdio.is_tty(0) {
         fail problem("without a terminal, `fix` needs an approved preview; run `blood-fallow fix --dry-run --format json > plan.json`, review it, and run `blood-fallow fix --plan plan.json`")
     }
-    let analyses: Vec<str> = [a.clone() for a in fallow.analysis.ANALYSES]
     let c = settings(o)?
-    let plan = match fallow.analysis.run(o.root, c, analyses, o.only_rules_set, o.only_rules, o.skip_rules)?.plan {
-        .Ok(edits) => edits
-        .Err(e) => fail e
-    }
-    plan.policy = fallow.fix.policy(o.root, o.only_rules_set, o.only_rules, o.skip_rules, c)
+    let plan = fix_plan(o, c)?
     if o.dry_run { return fallow.report.render_fix(plan, o.format, true) }
     if o.plan_set {
         fallow.apply.approve(o.plan, o.root, plan)?
     } else if !plan.files.is_empty() {
         if !confirm(plan)? { fail problem("cancelled; no files were changed") }
+        // Another file can use the code by now.
+        if fallow.report.render_fix(fix_plan(o, c)?, .Json, true) != fallow.report.render_fix(plan, .Json, true) {
+            fail problem("the project changed since the preview, so no files were changed; run `blood-fallow fix` again")
+        }
     }
     fallow.apply.write(o.root, plan)?
     fallow.report.render_fix(plan, o.format, false)
@@ -805,15 +814,23 @@ pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
             for flag in o.flags {
                 if flag != "-r" && flag != "--root" { fail problem("setup hooks run does not accept $flag") }
             }
-            if !fallow.hooks.git_write() { return 0 }
+            let roots: Vec<str> = []
+            for dir in fallow.hooks.git_writes(o.root) {
+                let root = fallow.hooks.project_root(dir) ?? { continue }
+                if !roots.contains(root) { roots.push(root) }
+            }
             o.command = "combined"
             o.operands.clear()
-            o.root = fallow.hooks.project_root(o.root)
             o.format = .Compact
-            let (summary, status) = run(o)?
-            if status == 0 { return 0 }
-            std.sys.Stdio.eprintln(summary.trim())
-            return 2
+            let code: u8 = 0
+            for root in roots {
+                o.root = root.clone()
+                let (summary, status) = run(o)?
+                if status == 0 { continue }
+                std.sys.Stdio.eprintln(summary.trim())
+                code = 2
+            }
+            return code
         }
         validate_output(o)?
         if o.command == "watch" {

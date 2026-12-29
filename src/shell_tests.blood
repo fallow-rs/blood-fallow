@@ -1,0 +1,35 @@
+namespace fallow.shell.tests
+
+priv fn writes(command: str) -> Vec<str> { fallow.shell.git_writes(command, "/p") }
+
+test "a commit or a push counts in each direct form" {
+    for command in [
+        "git commit", "git push", "git commit -m x;", "git add . && git commit", "git -C . push", "git -c user.name=x commit",
+        "git --no-pager commit", "git --git-dir .git commit", "GIT_EDITOR=true git commit --amend", "env A=1 git commit",
+        "/usr/bin/git commit", "command git commit", "time git push", "(git commit -m x)", "{ git commit -m x; }",
+        "if true; then git commit; fi", "! git commit", "git commit>log", ">log git commit", "git status 2>&1 && git commit",
+        "git \\\n commit -m x", "# don't forget\ngit commit", "cat <<'EOF'\nit's\nEOF\ngit commit", "cat <<-EOF\n\tit's\n\tEOF\ngit push",
+        "echo \"a\\\"b\"; git push", "x=$$(git push)"
+    ] {
+        assert "$command: ${writes(command).len()}" == "$command: 1"
+    }
+}
+
+test "text that only names a commit or a push does not count" {
+    for command in [
+        "", "git", "git status", "git commit-tree x", "echo git commit", "echo 'git add . && git commit'", "echo hi # ; git push",
+        "cat > n.md <<'EOF'\ngit commit -m x\nEOF", "cat <<EOF\ngit push", "grep x <<< 'git push'", "git log --grep commit",
+        "digit commit", "git \\"
+    ] {
+        assert "$command: ${writes(command).len()}" == "$command: 0"
+    }
+}
+
+test "the folder follows cd, subshells and the -C option" {
+    assert writes("git commit") == ["/p"]
+    assert writes("cd a && git commit") == ["/p/a"]
+    assert writes("cd /q; git -C b commit") == ["/q/b"]
+    assert writes("(cd a && make); git commit") == ["/p"]
+    assert writes("cd $$HOME && git commit") == ["/p"]
+    assert writes("cd 'my app' && git commit; cd /q && git push") == ["/p/my app", "/q"]
+}

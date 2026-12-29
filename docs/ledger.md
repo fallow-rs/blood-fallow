@@ -7,7 +7,7 @@ summary by hand.
 
 ## What the ledger measures
 
-The ledger records four measurements on every run:
+Every run records the first four measurements. Reviewers add the fifth:
 
 1. **Compiler-judged dead-code precision and recall.** The Blood compiler
    (`blood lint --dead --json`) serves as the independent oracle for `dead-public`,
@@ -18,6 +18,8 @@ The ledger records four measurements on every run:
    mode across the corpus.
 4. **Runtime, memory, and binary size.** Release binary size, median wall time
    across repeated runs, min and max wall time, and peak resident set size (RSS).
+5. **Reviewed precision.** The compiler cannot judge dependencies, cycles, repeated code, large
+   functions and complexity. For these rules, reviewers judge a seeded sample of held-out findings.
 
 ## Corpus split: `held_out` vs `tuning`
 
@@ -44,6 +46,10 @@ node scripts/ledger.mjs retire <project> --ref https://github.com/fallow-rs/bloo
 The Blood compiler (`blood lint --dead --json`) checks definitions from program
 entry points (`main`), `bench_*` functions, tests, trait impls, and runtime hooks.
 It does not treat `pub` definitions of a library package as entry points.
+
+Some projects have more `main` programs than the manifest names, such as test programs that a shell
+script runs. The script finds them and runs the oracle again with `--entry` for each group. A
+definition is dead only if it is dead in every run. A `main` in a test file counts as a test.
 
 - On executable packages, `blood-fallow dead-code --report-only` runs in default mode.
 - On library packages and workspaces with library members (`internal_for_oracle: true`),
@@ -77,13 +83,36 @@ Confidence intervals are two-sided 95% exact Clopper-Pearson intervals.
 blood build --release -o blood-fallow
 node scripts/ledger.mjs measure
 node scripts/ledger.mjs check
-node --test scripts/ledger/core.test.mjs
+node --test scripts/ledger/*.test.mjs
 ```
 
 `measure` caches cloned repositories under `~/Library/Caches/blood-fallow-corpus`
 (override with `--corpus-dir`). Projects with lockfiles written by an older Blood
 toolchain set `refresh_lock: true`; the script runs `blood pkg lock` for the oracle
 pass and restores `package.lock` afterward so the checkout stays clean.
+
+Use `--keep-performance` to keep the recorded performance samples, for example on another platform.
+The summary then names the commit and platform of the samples.
+
+## Review the precision of a rule
+
+```sh
+node scripts/ledger.mjs sample --out samples
+node scripts/ledger.mjs record --sample samples/complexity.json --verdicts a.json --verdicts b.json
+```
+
+1. `sample` takes up to 30 findings for each rule from the held-out projects. The seed makes the
+   selection repeatable. Change it with `--seed`, and the size with `--size`.
+2. Two reviewers judge all findings independently. Each verdict is `real`, `noise` or `unsure`.
+   A `noise` verdict needs a `class` and a `reason`.
+3. A third reviewer judges only the disagreements. `record` stops until those verdicts are present.
+
+A rule that fails a run by default needs 80% precision over 30 judged findings, or over all of them
+when there are fewer. This applies to `unused-dependency`.
+
+A review shows whether a rule is noisy. To correct the rule, find and reproduce the cause in a
+`tuning` project or in a new test. If you need the held-out code for that, retire the project first.
+After a correction, the row still describes the old rule. Take a new sample if findings remain.
 
 ## Performance check
 

@@ -442,3 +442,9 @@ test "a dictionary that exceeds the u16 range keeps the original hashes" {
     assert r.codes.is_empty()
     assert r.hashes[65536] == 65536 && r.hashes[65537] == 1
 }
+
+test "structural copies keep true and false" {
+    let l = "true => a\nfalse => b"
+    let tokens = fallow.lex.lex(l).tokens
+    assert !binders(l, tokens).any({ s => !(s is .None) })
+}

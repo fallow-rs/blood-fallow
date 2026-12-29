@@ -109,6 +109,20 @@ pub fn bracket(source: str, t: fallow.lex.Token) -> i64 {
     0
 }
 
+/// The line of the first bracket without a partner. The items after it have no clear start.
+pub fn unbalanced(source: str, tokens: [fallow.lex.Token]) -> Option<u64> {
+    let open: Vec<u64> = []
+    for i in 0..tokens.len() {
+        let step = bracket(source, tokens[i])
+        if step > 0 { open.push(i) }
+        if step >= 0 { continue }
+        let .Some(from) = (try open.pop()).ok() else { return .Some(tokens[i].line) }
+        let pair = "${source[tokens[from].lo..tokens[from].lo + 1]}${source[tokens[i].lo..tokens[i].lo + 1]}"
+        if pair != "()" && pair != "[]" && pair != "{}" { return .Some(tokens[i].line) }
+    }
+    if open.is_empty() { .None } else { .Some(tokens[open[0]].line) }
+}
+
 /// The end of a dotted name at `i`: the index after its last word. A line break can come before a dot.
 pub fn chain_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
     let k = i + 1
@@ -204,8 +218,9 @@ priv fn starts(source: str, tokens: [fallow.lex.Token]) -> Vec<u64> {
     let attrs_to: u64 = 0
     for i in 0..tokens.len() {
         let t = tokens[i]
-        let after_semi = i > 0 && word_at(source, tokens, i - 1) == ";"
-        if depth == 0 && (t.nl || after_semi) && !t.inner && i >= attrs_to && !(i > 0 && is_open(source, tokens, i - 1)) && starts_item(source, tokens, i) {
+        // Blood also takes an item right after the `;` or the `}` of the item before it.
+        let closed = i > 0 && !tokens[i - 1].inner && (word_at(source, tokens, i - 1) == ";" || word_at(source, tokens, i - 1) == "}")
+        if depth == 0 && (t.nl || closed) && !t.inner && i >= attrs_to && !(i > 0 && is_open(source, tokens, i - 1)) && starts_item(source, tokens, i) {
             out.push(i)
             // Attributes and modifiers on their own lines belong to the item after them.
             let k = i
@@ -272,11 +287,16 @@ priv fn is_absolute(name: str) -> bool { name.contains(".") && name.byte(0) >= '
 @derive(Copy, Eq)
 enum Brace { Plain, Branch, Arms }
 
+/// An open brace, and the header around it when the brace is a closure in that header.
+@derive(Copy)
+struct Frame { kind: Brace, pending: Brace, parens: u64 }
+
 /// Measures the function in `from..to`. `match` and `catch` count each arm after the first.
 priv fn measure(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> (u64, u64) {
     let (cyclomatic, cognitive, nesting) = (1u64, 0u64, 0u64)
-    let braces: Vec<Brace> = []
+    let braces: Vec<Frame> = []
     let pending: Brace = .Plain
+    // The open `(` and `[` since the last branch keyword or brace.
     let parens: u64 = 0
     let arms: Vec<u64> = []
     let last_logic = ""
@@ -292,16 +312,20 @@ priv fn measure(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> 
                 cyclomatic += 1
                 cognitive += if chained { 0 } else { 1 + nesting }
                 pending = .Branch
+                parens = 0
                 last_logic = ""
             } else if w == "else" {
                 cognitive += 1
                 if word_at(source, tokens, i + 1) != "if" { pending = .Branch }
+                parens = 0
             } else if w == "loop" {
                 cognitive += 1 + nesting
                 pending = .Branch
+                parens = 0
             } else if w == "match" || w == "catch" {
                 cognitive += 1 + nesting
                 pending = .Arms
+                parens = 0
             }
             continue
         }
@@ -309,19 +333,24 @@ priv fn measure(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> 
         if w == "(" || w == "[" { parens += 1 }
         if (w == ")" || w == "]") && parens > 0 { parens -= 1 }
         if w == "{" {
-            braces.push(pending)
-            if pending is .Arms { arms.push(0) }
-            if !(pending is .Plain) { nesting += 1 }
+            let kind: Brace = if parens > 0 { .Plain } else { pending }
+            braces.push(if parens > 0 { Frame { kind, pending, parens } } else { Frame { kind, pending: .Plain, parens: 0 } })
+            if kind is .Arms { arms.push(0) }
+            if !(kind is .Plain) { nesting += 1 }
             pending = .Plain
+            parens = 0
         } else if w == "}" {
-            let closed = braces.pop() ?? .Plain
+            let frame = braces.pop() ?? Frame { kind: .Plain, pending: .Plain, parens: 0 }
+            let closed = frame.kind
+            pending = frame.pending
+            parens = frame.parens
             if !(closed is .Plain) && nesting > 0 { nesting -= 1 }
             if closed is .Arms {
                 let count = arms.pop() ?? 0
                 if count > 1 { cyclomatic += count - 1 }
             }
         } else if w == "=>" {
-            if braces.len() > 0 && braces[braces.len() - 1] is .Arms { arms[arms.len() - 1] += 1 }
+            if braces.len() > 0 && braces[braces.len() - 1].kind is .Arms { arms[arms.len() - 1] += 1 }
         } else if w == "&&" || w == "||" {
             cyclomatic += 1
             if w != last_logic { cognitive += 1 }

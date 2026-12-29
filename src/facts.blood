@@ -62,6 +62,15 @@ pub fn source(root: str, f: fallow.project.File) -> Source needs { std.sys.Fs } 
     Source { path: f.path.clone(), text, package: f.package, in_test: f.in_test, intact }
 }
 
+/// The line that a comment above `line` is about. Documentation, attributes and modifiers can come
+/// before the name of a definition, and its findings are on the line of the name.
+priv fn protected(l: fallow.lex.Lexed, items: Vec<fallow.syntax.Item>, line: u64) -> u64 {
+    let at = line
+    while l.comments.any({ c => c.line == at }) && !l.tokens.any({ t => t.line == at }) { at += 1 }
+    for item in items { if l.tokens[item.start].line == at { return item.line } }
+    line
+}
+
 pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
     let namespaces: Vec<str> = []
     let items = fallow.syntax.items(source.text, l.tokens, mut namespaces)
@@ -70,7 +79,10 @@ pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
         suppressions: fallow.syntax.suppressions(source.text, l.comments)
         lines: l.lines, failure: .None
     }
-    if l.failure is .Some(f) { out.failure = .Some(f.line) }
+    out.failure = if l.failure is .Some(f) { .Some(f.line) } else { fallow.syntax.unbalanced(source.text, l.tokens) }
+    for n in 0..out.suppressions.len() {
+        if out.suppressions[n].target != 0 { out.suppressions[n].target = protected(l, out.items, out.suppressions[n].target) }
+    }
     for n in 0..out.items.len() {
         let item = out.items[n]
         if item.kind is .Test { continue }

@@ -279,11 +279,11 @@ test "the shell hook prefers the workspace over a member and stops at the reposi
         fixture()?
         std.sys.Fs.make_dir_all("/p/a/src")?
         std.sys.write_text("/p/a/package.blood", "Package { name: \"a\" }")?
-        assert fallow.hooks.project_root("/p/a/src") == "/p/a"
+        assert fallow.hooks.project_root("/p/a/src") == .Some("/p/a")
         std.sys.write_text("/p/workspace.blood", "Workspace { members: [\"a\"] }")?
-        assert fallow.hooks.project_root("/p/a/src") == "/p"
+        assert fallow.hooks.project_root("/p/a/src") == .Some("/p")
         std.sys.Fs.make_dir_all("/p/a/.git")?
-        assert fallow.hooks.project_root("/p/a/src") == "/p/a"
+        assert fallow.hooks.project_root("/p/a/src") == .Some("/p/a")
     }
 }
 
@@ -306,5 +306,49 @@ test "setup recognizes the command after a settings edit and removes only its ha
         let after = std.sys.Fs.read_text(path)?
         assert !after.contains("blood-fallow")
         assert after.contains("mine") && after.contains("Bash")
+    }
+}
+
+test "the shell hook checks the folder of the commit and leaves other folders alone" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        std.sys.Fs.make_dir_all("/bad/.git")?
+        std.sys.write_text("/bad/package.blood", "Package { name: \"app\" }")?
+        std.sys.write_text("/bad/main.blood", "namespace app\npub fn main() {}\npriv fn lost() {}\n")?
+        std.sys.Fs.make_dir_all("/plain/.git")?
+        event("cd /bad && git commit -m x", 2)?
+        event("git -C /bad push", 2)?
+        event("git commit && cd /plain && git commit", 0)?
+    }
+}
+
+test "the Git hook needs a project in its folder" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p/.git")?
+        assert invoke(["setup", "hooks", "git"], 1)?.contains("there is no package.blood")
+        assert !std.sys.Fs.exists("/p/.git/hooks/pre-commit")?
+    }
+}
+
+priv fn group(matcher: str) -> str {
+    "{\"hooks\":{\"PreToolUse\":[{$matcher\"hooks\":[{\"type\":\"command\",\"command\":\"blood-fallow setup hooks run\"}]}]}}"
+}
+
+test "a hook that never runs is inactive, and an install repairs it" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        std.sys.Fs.make_dir_all("/p/.claude")?
+        let path = "/p/.claude/settings.json"
+        for matcher in ["", "\"matcher\":\"\",", "\"matcher\":\"*\",", "\"matcher\":\"Edit|Bash\",", "\"matcher\":\"^Bash$$\","] {
+            std.sys.write_text(path, group(matcher))?
+            let _ = invoke(["setup", "hooks", "claude", "--check"], 0)?
+        }
+        std.sys.write_text(path, group("\"matcher\":\"Write\","))?
+        assert invoke(["setup", "hooks", "claude", "--check"], 1)?.contains("inactive")
+        let _ = invoke(["setup", "hooks", "claude"], 0)?
+        let _ = invoke(["setup", "hooks", "claude", "--check"], 0)?
+        std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("{\n  \"hooks\"", "{\n  \"disableAllHooks\": true,\n  \"hooks\""))?
+        assert invoke(["setup", "hooks", "claude", "--check"], 1)?.contains("disableAllHooks")
+        assert std.sys.Fs.list("/p/.claude")?.len() == 1
     }
 }

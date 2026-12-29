@@ -59,11 +59,12 @@ priv fn codeclimate(list: Vec<fallow.finding.Finding>) -> str {
     "[${std.text.join(rows, ",")}]\n"
 }
 
-/// Keep source text inside one table cell. Escape markup, links and mentions.
+/// Keep source text inside one table cell. Escape markup, links and mentions. GitHub reads `&#64;` as `@`
+/// before it looks for mentions, so a space without a width goes into names, links and issue numbers.
 priv fn cell(s: str) -> str {
-    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "&#124;")
+    s.replace("&", "&amp;").replace("#", "#&#8203;").replace("://", ":&#8203;//").replace("www.", "www&#8203;.").replace("<", "&lt;").replace(">", "&gt;").replace("|", "&#124;")
         .replace("`", "&#96;").replace("\\", "&#92;").replace("[", "&#91;").replace("]", "&#93;")
-        .replace("@", "&#64;").replace("*", "&#42;").replace("_", "&#95;").replace("\r", " ").replace("\n", " ")
+        .replace("@", "@&#8203;").replace("*", "&#42;").replace("_", "&#95;").replace("\r", " ").replace("\n", " ")
 }
 
 priv fn markdown(c: Context, list: Vec<fallow.finding.Finding>, format: Format) -> str {

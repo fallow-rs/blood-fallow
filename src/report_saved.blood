@@ -134,6 +134,19 @@ priv fn actions(text: str, expand: bool) -> str fails { fallow.project.Problem }
     "${out.finish().encode()}\n"
 }
 
+/// The report with a new prefix, at the place of a new report. `.None` keeps the saved one.
+priv fn with_prefix(doc: std.json.Value, prefix: Option<str>) -> std.json.Value {
+    let .Some(text) = prefix else { return doc.clone() }
+    let .Object { keys, values } = doc else { return doc.clone() }
+    let out = std.json.object()
+    let last = if (try doc.get("summary")).is_ok() { "summary" } else { "total_issues" }
+    for i in 0..keys.len() {
+        if keys[i] != "report_path_prefix" { out.push(keys[i], values[i]) }
+        if keys[i] == last && !text.is_empty() { out.push("report_path_prefix", .Str(text.clone())) }
+    }
+    out.finish()
+}
+
 pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
@@ -158,7 +171,7 @@ pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs 
         let top: Option<u64> = if c.summary is .Some(s) { s.top } else { .None }
         let sections = fallow.health.view.restore(doc, top)?
         // The output flags select the layout even when the saved report has indentation.
-        let json = if format is .Json || !files.json.is_empty() { "${std.json.Value.parse(full)?.encode()}\n" } else { "" }
+        let json = if format is .Json || !files.json.is_empty() { "${with_prefix(std.json.Value.parse(full)?, files.prefix).encode()}\n" } else { "" }
         emit(c, list, sections, format, files, all, json)?
     } catch {
         std.json.Bad { .. } => fail invalid()

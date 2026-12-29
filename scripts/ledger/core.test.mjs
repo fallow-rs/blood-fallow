@@ -6,10 +6,12 @@ import {
   clopperPearson,
   compareOracle,
   countByRule,
+  extraEntries,
   extractSymbol,
   ledgerErrors,
   ledgerTransitionErrors,
   memorySample,
+  mergeOracleRoots,
   performanceErrors,
   rateSummary,
   renderSummary,
@@ -21,6 +23,46 @@ describe("extractSymbol", () => {
     assert.equal(extractSymbol("nothing uses function `app.foo`"), "app.foo");
     assert.equal(extractSymbol("only tests use const `diff.BDIFF_INDEX`"), "diff.BDIFF_INDEX");
     assert.equal(extractSymbol("nothing uses this file"), null);
+  });
+});
+
+describe("oracle entry points", () => {
+  const fn = (name, file, priv = false) => ({ name, file, kind: "fn", binding: priv ? `~priv:${file}:${name}` : name });
+  const names = (items) => items.map((item) => item.name);
+
+  it("finds each public main and separates the ones in test files", () => {
+    const dead = [
+      fn("app.tool.main", "src/tool.blood"),
+      fn("app.trees.main", "tests/trees/main.blood"),
+      fn("app.hidden.main", "src/hidden.blood", true),
+      fn("app.domain", "src/domain.blood"),
+      { ...fn("app.x.main", "src/x.blood"), kind: "const" },
+    ];
+    assert.deepEqual(extraEntries({ dead }), { production: ["app.tool.main"], test: ["app.trees.main"] });
+  });
+
+  it("keeps a definition dead only when no run reaches it", () => {
+    const main = fn("app.tool.main", "src/tool.blood");
+    const used = fn("app.used", "src/a.blood");
+    const unused = fn("app.unused", "src/a.blood");
+    const tested = fn("app.tested", "src/a.blood");
+    const testMain = fn("app.trees.main", "tests/trees/main.blood");
+    const helper = fn("app.helper", "src/a.blood");
+    const appOnly = fn("app.main", "src/main.blood");
+    const base = { dead: [main, used, unused, testMain, helper], test_only: [tested] };
+    const production = { dead: [unused, testMain, helper, appOnly], test_only: [] };
+    const test = { dead: [main, used, unused, appOnly], test_only: [tested] };
+    const merged = mergeOracleRoots(base, production, test);
+    assert.deepEqual(names(merged.dead), ["app.unused"]);
+    assert.deepEqual(names(merged.test_only), ["app.helper"]);
+    assert.deepEqual(mergeOracleRoots(base, null, null), base);
+  });
+
+  it("does not mix private definitions with the same name", () => {
+    const one = fn("app.step", "src/a.blood", true);
+    const two = fn("app.step", "src/b.blood", true);
+    const merged = mergeOracleRoots({ dead: [one, two], test_only: [] }, { dead: [two], test_only: [] }, null);
+    assert.deepEqual(merged.dead, [two]);
   });
 });
 
