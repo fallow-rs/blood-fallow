@@ -1,0 +1,155 @@
+/// Ranks the files where a refactor gives the most. The rules and the formulas are the same as in
+/// fallow.
+namespace fallow.health.targets
+
+priv const COGNITIVE: u64 = 30
+
+@derive(std.Json)
+pub struct Factor { pub metric: str, pub value: f64, pub threshold: f64, pub detail: str }
+
+@derive(std.Json)
+pub struct Target {
+    pub path: str
+    pub priority: f64
+    /// The priority for each unit of effort. The list has the highest value first.
+    pub efficiency: f64
+    pub recommendation: str
+    pub category: str
+    pub effort: str
+    pub confidence: str
+    pub factors: Vec<Factor>
+    @std.Json(omit_empty)
+    pub complex_functions: Vec<fallow.health.files.ComplexFunction>
+}
+
+/// The limits that follow from the project itself. Each one has a floor for small projects.
+@derive(Copy, std.Json)
+pub struct Thresholds { pub fan_in_p95: u64, pub fan_in_p75: u64, pub fan_in_p25: u64, pub fan_out_p95: u64, pub fan_out_p90: u64 }
+
+pub struct Ranking { pub targets: Vec<Target>, pub thresholds: Thresholds }
+
+struct Advice { category: str, confidence: str, text: str }
+
+/// The value at `percent` of a sorted list, and at least `floor`.
+priv fn percentile(sorted: Vec<u64>, percent: u64, floor: u64) -> u64 {
+    if sorted.is_empty() { return floor }
+    std.num.max(sorted[(sorted.len() * percent + 99) / 100 - 1], floor)
+}
+
+priv fn thresholds(files: Vec<fallow.health.files.Scored>) -> Thresholds {
+    let ins = [f.score.fan_in for f in files]
+    let outs = [f.score.fan_out for f in files]
+    ins.sort()
+    outs.sort()
+    Thresholds {
+        fan_in_p95: percentile(ins, 95, 5), fan_in_p75: percentile(ins, 75, 3), fan_in_p25: percentile(ins, 25, 2)
+        fan_out_p95: percentile(outs, 95, 8), fan_out_p90: percentile(outs, 90, 5)
+    }
+}
+
+priv fn whole(x: f64) -> str { fallow.health.number.fixed(x, 0) }
+
+priv fn factors(f: fallow.health.files.Scored, hotspot: Option<fallow.health.churn.Hotspot>, t: Thresholds) -> Vec<Factor> {
+    let s = f.score
+    let out: Vec<Factor> = []
+    if f.unused { out.push(Factor { metric: "unused_file", value: 1.0, threshold: 1.0, detail: "nothing uses this file" }) }
+    if s.complexity_density > 0.3 {
+        out.push(Factor { metric: "complexity_density", value: s.complexity_density, threshold: 0.3, detail: "density ${fallow.health.number.fixed(s.complexity_density, 2)} exceeds 0.3" })
+    }
+    if s.fan_in >= t.fan_in_p75 {
+        out.push(Factor { metric: "fan_in", value: s.fan_in.to_f64(), threshold: t.fan_in_p75.to_f64(), detail: "${s.fan_in} files depend on this" })
+    }
+    if s.dead_code_ratio >= 0.5 && f.definitions >= 3 {
+        out.push(Factor { metric: "dead_code_ratio", value: s.dead_code_ratio, threshold: 0.5, detail: "${f.dead} unused of ${f.definitions} definitions (${whole(s.dead_code_ratio * 100.0)}%)" })
+    }
+    if s.fan_out >= t.fan_out_p90 {
+        out.push(Factor { metric: "fan_out", value: s.fan_out.to_f64(), threshold: t.fan_out_p90.to_f64(), detail: "uses ${s.fan_out} files" })
+    }
+    if f.circular { out.push(Factor { metric: "circular_dependency", value: 1.0, threshold: 1.0, detail: "has a namespace in a cycle" }) }
+    if hotspot is .Some(h) && h.score >= 30.0 {
+        out.push(Factor { metric: "hotspot_score", value: h.score, threshold: 30.0, detail: "hotspot score ${whole(h.score)} (${h.commits} commits, ${h.trend} trend)" })
+    }
+    if f.complex.len() > 0 && f.complex[0].cognitive >= COGNITIVE {
+        let c = f.complex[0]
+        out.push(Factor { metric: "cognitive_complexity", value: c.cognitive.to_f64(), threshold: COGNITIVE.to_f64(), detail: "${c.name} has cognitive complexity ${c.cognitive}" })
+    }
+    if s.crap_above_threshold >= 2 {
+        out.push(Factor { metric: "crap_above_threshold", value: s.crap_above_threshold.to_f64(), threshold: 2.0, detail: "${s.crap_above_threshold} functions with untested complexity risk" })
+    }
+    out
+}
+
+priv fn hard_functions(f: fallow.health.files.Scored) -> Vec<fallow.health.files.ComplexFunction> { [c.clone() for c in f.complex if c.cognitive >= COGNITIVE] }
+
+/// The first rule that matches gives the advice.
+priv fn advice(f: fallow.health.files.Scored, hotspot: Option<fallow.health.churn.Hotspot>, t: Thresholds) -> Option<Advice> {
+    let s = f.score
+    if f.unused { return .Some(Advice { category: "remove_dead_code", confidence: "high", text: "Delete this unused file, no entry point reaches it" }) }
+    if hotspot is .Some(h) && h.score >= 50.0 && h.trend == "accelerating" && s.complexity_density > 0.5 {
+        return .Some(Advice { category: "urgent_churn_complexity", confidence: "low", text: "Actively changing file with high complexity, stabilize before adding features" })
+    }
+    if f.circular && s.fan_in >= 5 {
+        return .Some(Advice { category: "break_circular_dependency", confidence: "high", text: "Break the namespace cycle, ${s.fan_in} files depend on this and changes cascade through the cycle" })
+    }
+    if s.complexity_density > 0.3 && (s.fan_in >= t.fan_in_p95 || (s.fan_in >= t.fan_in_p75 && s.function_count >= 5)) {
+        return .Some(Advice { category: "split_high_impact", confidence: "medium", text: "Split high-impact file (${s.lines} lines), ${s.fan_in} dependents amplify every change" })
+    }
+    if s.dead_code_ratio >= 0.5 && f.definitions >= 3 {
+        return .Some(Advice { category: "remove_dead_code", confidence: "high", text: "Remove ${f.dead} unused definitions (${whole(s.dead_code_ratio * 100.0)}% dead)" })
+    }
+    let hard = hard_functions(f)
+    if hard.len() > 0 {
+        let second = if hard.len() > 1 { " and ${hard[1].name} (cognitive: ${hard[1].cognitive})" } else { "" }
+        return .Some(Advice { category: "extract_complex_functions", confidence: "high", text: "Simplify ${hard[0].name} (cognitive: ${hard[0].cognitive})$second" })
+    }
+    if !f.entry && s.fan_out >= t.fan_out_p90 && s.maintainability_index < 60.0 {
+        return .Some(Advice { category: "extract_dependencies", confidence: "medium", text: "Reduce coupling, this file uses ${s.fan_out} other files" })
+    }
+    if s.crap_above_threshold >= 2 && s.complexity_density > 0.3 {
+        return .Some(Advice { category: "add_test_coverage", confidence: "high", text: "Add tests before a change, ${s.crap_above_threshold} complex functions have low test coverage" })
+    }
+    if f.circular { return .Some(Advice { category: "break_circular_dependency", confidence: "high", text: "Break the namespace cycle to reduce the risk of cascading changes" }) }
+    .None
+}
+
+priv fn effort(s: fallow.health.files.FileScore, t: Thresholds) -> (str, f64) {
+    if s.lines >= 500 || s.fan_in >= t.fan_in_p95 || (s.function_count >= 15 && s.complexity_density > 0.5) { return ("high", 3.0) }
+    if s.lines < 100 && s.function_count <= 3 && s.fan_in < t.fan_in_p25 { return ("low", 1.0) }
+    ("medium", 2.0)
+}
+
+priv fn priority(s: fallow.health.files.FileScore, hotspot: Option<fallow.health.churn.Hotspot>, t: Thresholds) -> f64 {
+    let heat = if hotspot is .Some(h) { h.score / 100.0 } else { 0.0 }
+    let used = std.f64.min(s.fan_in.to_f64() / t.fan_in_p95.to_f64(), 1.0)
+    let uses = std.f64.min(s.fan_out.to_f64() / t.fan_out_p95.to_f64(), 1.0)
+    let sum = std.f64.min(s.complexity_density, 1.0) * 30.0 + heat * 25.0 + s.dead_code_ratio * 20.0 + used * 15.0 + uses * 10.0
+    fallow.health.number.round(std.f64.clamp(sum, 0.0, 100.0), 1)
+}
+
+pub fn rank(files: Vec<fallow.health.files.Scored>, hotspots: Vec<fallow.health.churn.Hotspot>) -> Ranking {
+    let t = thresholds(files)
+    let hot: Map<str, u64> = Map.new()
+    for i in 0..hotspots.len() { hot.insert(hotspots[i].path.clone(), i) }
+    let out: Vec<Target> = []
+    for f in files {
+        let hotspot: Option<fallow.health.churn.Hotspot> = if hot.get_cloned(f.score.path) is .Some(i) { .Some(hotspots[i].clone()) } else { .None }
+        let .Some(a) = advice(f, hotspot, t) else { continue }
+        let (size, divisor) = effort(f.score, t)
+        let p = priority(f.score, hotspot, t)
+        out.push(Target {
+            path: f.score.path.clone(), priority: p, efficiency: fallow.health.number.round(p / divisor, 1), recommendation: a.text.clone()
+            category: a.category.clone(), effort: size.clone(), confidence: a.confidence.clone(), factors: factors(f, hotspot, t)
+            complex_functions: if a.category == "extract_complex_functions" { hard_functions(f) } else { [] }
+        })
+    }
+    out.sort_by { a, b =>
+        if a.efficiency != b.efficiency {
+            fallow.health.number.descending(a.efficiency, b.efficiency)
+        } else if a.priority != b.priority {
+            fallow.health.number.descending(a.priority, b.priority)
+        } else {
+            a.path.cmp(b.path)
+        }
+    }
+    Ranking { targets: out, thresholds: t }
+}

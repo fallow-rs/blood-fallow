@@ -1,0 +1,221 @@
+/// Reads the change history of each file from Git, and ranks the files that are complex and that
+/// change often. The formulas are the same as in fallow.
+namespace fallow.health.churn
+
+priv const DAY: u64 = 86400
+/// A commit of this age counts half.
+priv const HALF_LIFE: f64 = 90.0
+pub const DEFAULT_SINCE: str = "12m"
+pub const DEFAULT_MIN_COMMITS: u64 = 3
+
+@derive(Copy, Eq)
+enum Unit { Days, Months, Date }
+
+/// The part of the history that counts.
+pub struct Window { pub label: str, count: u64, unit: Unit }
+
+priv fn window_problem(value: str) -> fallow.project.Problem {
+    fallow.project.Problem { message: "`--since` needs a duration such as 90d, 2w, 6m or 1y, or a date such as 2025-06-01, got `$value`" }
+}
+
+/// Reads `90d`, `2weeks`, `6m`, `1year` or `2025-06-01`.
+pub fn Window.parse(value: str) -> Window fails { fallow.project.Problem } {
+    if value.len() == 10 && value.byte(4) == '-' {
+        let .Some(date) = (try std.time.parse_date(value)).ok() else { fail window_problem(value) }
+        let days = std.time.days_from_civil(date)
+        return Window { label: value.clone(), count: if days < 0 { 0 } else { days.to_u64() }, unit: .Date }
+    }
+    let at: u64 = 0
+    while at < value.len() && value.byte(at) >= '0' && value.byte(at) <= '9' { at += 1 }
+    let .Some(n) = (try std.num.parse_u64(value[0..at])).ok() else { fail window_problem(value) }
+    if n == 0 { fail window_problem(value) }
+    // A larger number starts the window before the first commit in any case.
+    let count = std.num.min(n, 1_000_000)
+    let (word, unit, times): (str, Unit, u64) = match value[at..value.len()] {
+        "d" | "day" | "days" => ("day", .Days, 1)
+        "w" | "week" | "weeks" => ("week", .Days, 7)
+        "m" | "month" | "months" => ("month", .Months, 1)
+        "y" | "year" | "years" => ("year", .Months, 12)
+        _ => fail window_problem(value)
+    }
+    Window { label: if n == 1 { "1 $word" } else { "$n ${word}s" }, count: count * times, unit }
+}
+
+/// The first second of the window that ends at `now`. A month is a calendar month in UTC.
+pub fn Window.cutoff(w: Window, now: u64) -> u64 {
+    if w.unit is .Date { return w.count * DAY }
+    if w.unit is .Days { return now - std.num.min(now, w.count * DAY) }
+    let today = std.time.civil_from_days((now / DAY).to_i64())
+    let .Some(date) = std.time.add_months_checked(today, 0 - w.count.to_i64()) else { return 0 }
+    let days = std.time.days_from_civil(date)
+    if days < 0 { 0 } else { days.to_u64() * DAY + now % DAY }
+}
+
+@derive(Copy)
+pub struct Commit { pub time: u64, pub added: u64, pub deleted: u64 }
+
+pub struct Churn { pub commits: u64, pub weighted_commits: f64, pub lines_added: u64, pub lines_deleted: u64, pub trend: str }
+
+pub struct History {
+    /// Why there is no history, or `""`.
+    pub reason: str
+    pub shallow: bool
+    /// The time of the last commit. The same commit gives the same result on each day.
+    pub now: u64
+    pub files: Map<str, Vec<Commit>>
+}
+
+priv fn count_of(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+/// Reads `git log -z --numstat --format=%x1e%ct`. A NUL ends each field, so a path keeps each
+/// character. A binary file has `-` for its lines.
+pub fn parse(log: str, cutoff: u64) -> Map<str, Vec<Commit>> {
+    let out: Map<str, Vec<Commit>> = Map.new()
+    let time: Option<u64> = .None
+    for raw in log.split("\0") {
+        let field = raw.trim_start()
+        if field.starts_with("\u{1e}") {
+            time = (try std.num.parse_u64(field[1..field.len()].trim())).ok()
+            continue
+        }
+        let .Some(at) = time else { continue }
+        if at < cutoff { continue }
+        let parts = std.text.splitn(field, "\t", 3)
+        if parts.len() < 3 { continue }
+        let list = out.remove(parts[2]) ?? []
+        list.push(Commit { time: at, added: count_of(parts[0]), deleted: count_of(parts[1]) })
+        out.insert(parts[2].clone(), list)
+    }
+    out
+}
+
+/// Compares the commits in the newer half of the changes with those in the older half.
+pub fn trend(times: [u64]) -> str {
+    let (low, high) = (std.u64.MAX, 0u64)
+    for t in times {
+        low = std.num.min(low, t)
+        high = std.num.max(high, t)
+    }
+    if times.len() < 2 || low == high { return "stable" }
+    let middle = low + (high - low) / 2
+    let recent: u64 = 0
+    for t in times { if t > middle { recent += 1 } }
+    let ratio = recent.to_f64() / (times.len() - recent).to_f64()
+    if ratio > 1.5 { "accelerating" } else if ratio < 0.67 { "cooling" } else { "stable" }
+}
+
+pub fn summarize(commits: [Commit], now: u64) -> Churn {
+    let out = Churn { commits: commits.len(), weighted_commits: 0.0, lines_added: 0, lines_deleted: 0, trend: "" }
+    let times: Vec<u64> = []
+    for c in commits {
+        let age = (now - std.num.min(now, c.time)).to_f64() / DAY.to_f64()
+        out.weighted_commits += std.f64.pow(0.5, age / HALF_LIFE)
+        out.lines_added += c.added
+        out.lines_deleted += c.deleted
+        times.push(c.time)
+    }
+    out.weighted_commits = fallow.health.number.round(out.weighted_commits, 2)
+    out.trend = trend(times)
+    out
+}
+
+/// The output of Git, or the reason why there is none.
+priv fn git(root: str, args: [str], refused: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    for a in args { cmd.args.push(a.clone()) }
+    let run = try std.sys.Process.run_status(cmd)
+    match run {
+        .Ok(out) => if out.status is .Code(0) { .Ok(out.stdout.clone()) } else { .Err(refused.clone()) }
+        .Err(_) => .Err("git-not-available")
+    }
+}
+
+priv fn unavailable(reason: str) -> History { History { reason: reason.clone(), shallow: false, now: 0, files: Map.new() } }
+
+/// The history of the `.blood` files below `root`. No history is a result, not a failure.
+pub fn read(root: str, window: Window) -> History needs { std.sys.Process } {
+    let shallow = match git(root, ["rev-parse", "--is-shallow-repository"], "not-a-repository") {
+        .Ok(text) => text.trim() == "true"
+        .Err(reason) => return unavailable(reason)
+    }
+    let last = match git(root, ["log", "-1", "--no-show-signature", "--format=%ct"], "no-commits") {
+        .Ok(text) => (try std.num.parse_u64(text.trim())).ok()
+        .Err(reason) => return unavailable(reason)
+    }
+    let .Some(now) = last else { return unavailable("no-commits") }
+    let cutoff = window.cutoff(now)
+    let args: Vec<str> = ["log", "--no-show-signature", "--no-color", "--no-ext-diff", "--no-textconv", "--full-history", "--no-merges", "--no-renames", "--relative", "--numstat", "-z", "--format=%x1e%ct"]
+    // `--since` stops at the first old commit, and dates can go back and forth in a history. Git 2.37
+    // and later can filter instead. An older Git gives all commits, and `parse` filters them. Git reads
+    // a small number without a time zone as a calendar date.
+    let filtered = args.clone()
+    filtered.push("--since-as-filter=@$cutoff +0000")
+    for a in ["--", ":(glob)**/*.blood"] {
+        args.push(a.clone())
+        filtered.push(a.clone())
+    }
+    let first = git(root, filtered, "git-failed")
+    let result = if first is .Ok(_) { first } else { git(root, args, "git-failed") }
+    match result {
+        .Ok(log) => History { reason: "", shallow, now, files: parse(log, cutoff) }
+        .Err(reason) => unavailable(reason)
+    }
+}
+
+@derive(std.Json)
+pub struct Hotspot {
+    pub path: str
+    /// 100 is the file with both the most changes and the highest density.
+    pub score: f64
+    pub commits: u64
+    pub weighted_commits: f64 = 0.0
+    pub lines_added: u64 = 0
+    pub lines_deleted: u64 = 0
+    pub complexity_density: f64 = 0.0
+    pub fan_in: u64 = 0
+    pub trend: str
+}
+
+@derive(std.Json)
+pub struct Summary {
+    /// `measured` or `unavailable`.
+    pub status: str
+    @std.Json(omit_empty)
+    pub reason: str
+    pub since: str
+    pub min_commits: u64
+    pub files_analyzed: u64
+    pub files_excluded: u64
+    pub shallow_clone: bool
+}
+
+pub struct Ranking { pub hotspots: Vec<Hotspot>, pub summary: Summary }
+
+pub fn rank(files: Vec<fallow.health.files.Scored>, h: History, since: str, min_commits: u64) -> Ranking {
+    let out: Vec<Hotspot> = []
+    let excluded: u64 = 0
+    let (most, densest): (f64, f64) = (0.0, 0.0)
+    for f in files {
+        let .Some(commits) = h.files.get_view(f.score.path) else { continue }
+        if commits.len() < min_commits {
+            excluded += 1
+            continue
+        }
+        let c = summarize(commits[0..commits.len()], h.now)
+        most = std.f64.max(most, c.weighted_commits)
+        densest = std.f64.max(densest, f.score.complexity_density)
+        out.push(Hotspot {
+            path: f.score.path.clone(), score: 0.0, commits: c.commits, weighted_commits: c.weighted_commits, lines_added: c.lines_added
+            lines_deleted: c.lines_deleted, complexity_density: f.score.complexity_density, fan_in: f.score.fan_in, trend: c.trend.clone()
+        })
+    }
+    for i in 0..out.len() {
+        if most <= 0.0 || densest <= 0.0 { break }
+        out[i].score = fallow.health.number.round(out[i].weighted_commits / most * (out[i].complexity_density / densest) * 100.0, 1)
+    }
+    out.sort_by { a, b => if a.score != b.score { fallow.health.number.descending(a.score, b.score) } else { a.path.cmp(b.path) } }
+    let status = if h.reason.is_empty() { "measured" } else { "unavailable" }
+    let summary = Summary { status, reason: h.reason.clone(), since: since.clone(), min_commits, files_analyzed: out.len(), files_excluded: excluded, shallow_clone: h.shallow }
+    Ranking { hotspots: out, summary }
+}

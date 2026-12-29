@@ -101,7 +101,9 @@ test "copied bodies are one clone" {
             ("a.blood", "namespace app\npub fn main() { one([])\n two([]) }\nfn one(xs: Vec<u64>) -> u64 $body")
             ("b.blood", "namespace app\nfn two(xs: Vec<u64>) -> u64 $body")
         ])?
-        assert f.len() == 1 && has(f, "code-duplication", "b.blood")
+        assert has(f, "code-duplication", "b.blood")
+        // No test reaches the two copies, so each one also has a high CRAP score.
+        assert f.len() == 3 && has(f, "high-crap-score", "`app.one`") && has(f, "high-crap-score", "`app.two`")
     }
 }
 

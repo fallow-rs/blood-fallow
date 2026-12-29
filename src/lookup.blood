@@ -369,7 +369,7 @@ priv fn inspect(input: fallow.analysis.Input, findings: Vec<fallow.finding.Findi
     let active = [f.clone() for f in findings if applies_to(f, path, symbol, g)]
     if json {
         let info = "\"file\":${std.json.encode(path)},\"definitions\":${std.json.encode(defs)},\"references\":${std.json.encode(refs)}"
-        return envelope("inspect-target", "$info,\"complexity\":${std.json.encode(metrics)},\"findings\":${fallow.report.findings_json(active)}")
+        return envelope("inspect-target", "$info,\"complexity\":${std.json.encode(metrics)},\"findings\":${fallow.report.findings_json(active, .None)}")
     }
     let out = "$path\nDefinitions (${defs.len()})\n"
     for d in defs { out.push("  ${d.kind} ${describe(d)}\n") }
@@ -396,7 +396,7 @@ priv fn guard(input: fallow.analysis.Input, c: fallow.config.Config, findings: V
         let rules = [r.clone() for r in c.boundaries if !s.in_test && applies(r, input.facts[id])]
         let violations = [f.clone() for f in findings if f.rule == "boundary-violation" && f.place.path == s.path]
         if json {
-            files.push("{\"path\":${std.json.encode(s.path)},\"rules\":${std.json.encode(rules)},\"violations\":${fallow.report.findings_json(violations)}}")
+            files.push("{\"path\":${std.json.encode(s.path)},\"rules\":${std.json.encode(rules)},\"violations\":${fallow.report.findings_json(violations, .None)}}")
             continue
         }
         out.push("${s.path}\n")

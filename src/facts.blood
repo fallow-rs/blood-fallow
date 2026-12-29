@@ -11,6 +11,8 @@ pub struct Facts {
     pub items: Vec<fallow.syntax.Item>
     pub namespaces: Vec<str>
     pub functions: Vec<fallow.syntax.Function>
+    /// For each function, the index of its item.
+    pub owners: Vec<u64>
     pub suppressions: Vec<fallow.syntax.Suppression>
     pub marks: Vec<Mark>
     pub lines: u64
@@ -46,14 +48,18 @@ pub fn read(source: Source, semantic: bool, want_marks: bool) -> Facts {
     let namespaces: Vec<str> = []
     let items = fallow.syntax.items(source.text, l.tokens, mut namespaces)
     let out = Facts {
-        items, namespaces, functions: [], marks: []
+        items, namespaces, functions: [], owners: [], marks: []
         suppressions: fallow.syntax.suppressions(source.text, l.comments)
         lines: l.lines, failure: .None
     }
     if l.failure is .Some(f) { out.failure = .Some(f.line) }
-    for item in out.items {
+    for n in 0..out.items.len() {
+        let item = out.items[n]
         if item.kind is .Test { continue }
-        for f in fallow.syntax.functions(source.text, l.tokens, item) { out.functions.push(f.clone()) }
+        for f in fallow.syntax.functions(source.text, l.tokens, item) {
+            out.functions.push(f.clone())
+            out.owners.push(n)
+        }
         if !want_marks || source.in_test || item.kind is .Const { continue }
         for i in item.start..item.end {
             let t = l.tokens[i]
