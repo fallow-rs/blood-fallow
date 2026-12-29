@@ -168,7 +168,8 @@ const bloodEnv = (cacheDir) => ({
   BLOOD_TOOLCHAIN: "local",
 });
 
-const runCompilerOracle = (dir, project, cacheDir) => {
+/** Runs the oracle, then `prepared()` while the checkout still has its refreshed lock file. */
+const runCompilerOracle = (dir, project, cacheDir, prepared) => {
   const env = bloodEnv(cacheDir);
   try {
     if (project.refresh_lock) {
@@ -202,14 +203,15 @@ const runCompilerOracle = (dir, project, cacheDir) => {
     const entries = extraEntries(base);
     const production = entries.production.length > 0 ? lintDead(entries.production) : null;
     const test = entries.test.length > 0 ? lintDead(entries.test) : null;
-    return { dead: mergeOracleRoots(base, production, test), entries };
+    const dead = mergeOracleRoots(base, production, test);
+    return { compilerDead: dead, entries, typedReport: prepared() };
   } finally {
     gitOrFail(dir, ["reset", "--hard", "-q", project.commit]);
     gitOrFail(dir, ["clean", "-fdq"]);
   }
 };
 
-const runFallow = (bin, dir, args, internalOverride = false) => {
+const runFallow = (bin, dir, args, internalOverride = false, env = process.env) => {
   let tmpDir = null;
   const extra = [];
   try {
@@ -219,15 +221,11 @@ const runFallow = (bin, dir, args, internalOverride = false) => {
       writeFileSync(cfgPath, '{"internalPackages":["*"]}\n');
       extra.push("--config", cfgPath);
     }
-    const res = runCmd(bin, [
-      ...args,
-      "--root",
-      dir,
-      "--format",
-      "json",
-      "--report-only",
-      ...extra,
-    ]);
+    const res = runCmd(
+      bin,
+      [...args, "--root", dir, "--format", "json", "--report-only", ...extra],
+      { env },
+    );
     if (res.status !== 0) {
       fail(
         `blood-fallow exited ${res.status} on ${dir}: ${(res.stderr || res.stdout).trim().slice(0, 200)}`,
@@ -245,6 +243,30 @@ const runFallow = (bin, dir, args, internalOverride = false) => {
     if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   }
 };
+
+const runTypeAware = (bin, dir, internalOverride, cacheDir) => {
+  const report = runFallow(
+    bin,
+    dir,
+    ["dead-code", "--type-aware"],
+    internalOverride,
+    bloodEnv(cacheDir),
+  );
+  if (report.type_aware?.enabled !== true) {
+    fail(
+      `blood-fallow did not resolve types on ${dir}: ${report.type_aware?.reason ?? "no reason"}`,
+    );
+  }
+  return report;
+};
+
+const deadCodeSection = (projects, corpus) => ({
+  summary: {
+    held_out: aggregateDeadCode(projects, corpus, "held_out"),
+    tuning: aggregateDeadCode(projects, corpus, "tuning"),
+  },
+  projects,
+});
 
 const measurePerformance = (bin, dir, runs, expected) => {
   const samples = [];
@@ -317,6 +339,7 @@ const cmdMeasure = (argv) => {
       runs: { type: "string", default: "5" },
       "keep-performance": { type: "boolean", default: false },
       projects: { type: "string" },
+      "type-aware-only": { type: "boolean", default: false },
       out: { type: "string" },
       ledger: { type: "string", default: LEDGER_PATH },
       summary: { type: "string", default: SUMMARY_PATH },
@@ -346,6 +369,8 @@ const cmdMeasure = (argv) => {
     const unknown = names.filter((n) => !(n in corpus));
     if (unknown.length > 0) fail(`unknown project(s) in --projects: ${unknown.join(", ")}`);
     selected = new Set(names);
+    if (values["type-aware-only"])
+      fail("--type-aware-only measures all oracle projects; remove --projects");
     const isPartial = allNames.some((n) => !selected.has(n));
     if (isPartial && !values.out) {
       fail("partial --projects runs cannot overwrite the canonical ledger; pass --out <file>");
@@ -360,7 +385,10 @@ const cmdMeasure = (argv) => {
   const releaseBytes = statSync(bin).size;
   const measuredOn = new Date().toISOString().slice(0, 10);
 
+  const typeAwareOnly = values["type-aware-only"];
   const deadProjects = new Map();
+  const typedProjects = new Map();
+  const oracles = new Map();
   const inventoryMap = new Map();
   const perfMap = new Map();
 
@@ -373,7 +401,25 @@ const cmdMeasure = (argv) => {
     console.error(
       `[ledger] ${name} (${project.role}, ${project.repo}@${project.commit.slice(0, 10)})`,
     );
+    if (typeAwareOnly && !project.oracle) continue;
     ensureCheckout(dir, project);
+
+    if (project.oracle) {
+      const useInternal = Boolean(project.internal_for_oracle);
+      const { compilerDead, entries, typedReport } = runCompilerOracle(dir, project, cacheDir, () =>
+        runTypeAware(bin, dir, useInternal, cacheDir),
+      );
+      oracles.set(name, { compilerDead, entries });
+      typedProjects.set(name, {
+        project: name,
+        commit: project.commit,
+        role: project.role,
+        mode: useInternal ? "internal" : "default",
+        extra_entries: entries,
+        ...compareOracle(compilerDead, typedReport),
+      });
+    }
+    if (typeAwareOnly) continue;
 
     // 1. Default full combined run (rules inventory + file/line counts)
     const fullReport = runFallow(bin, dir, [], false);
@@ -396,7 +442,7 @@ const cmdMeasure = (argv) => {
 
     // 2. Compiler oracle dead-code comparison
     if (project.oracle) {
-      const { dead: compilerDead, entries } = runCompilerOracle(dir, project, cacheDir);
+      const { compilerDead, entries } = oracles.get(name);
       const useInternal = Boolean(project.internal_for_oracle);
       const fallowDead = runFallow(bin, dir, ["dead-code"], useInternal);
       const comparison = compareOracle(compilerDead, fallowDead);
@@ -433,7 +479,15 @@ const cmdMeasure = (argv) => {
     ? existing.performance.filter((row) => row.project in measuredCorpus)
     : orderedNames.filter((n) => perfMap.has(n)).map((n) => perfMap.get(n));
 
-  const nextLedger = {
+  const typedList = orderedNames
+    .filter((n) => typedProjects.has(n))
+    .map((n) => typedProjects.get(n));
+  const typedSection = {
+    tool: { commit: repoCommit, blood_version: bloodVersion, platform, measured_on: measuredOn },
+    ...deadCodeSection(typedList, measuredCorpus),
+  };
+
+  const measuredLedger = {
     schema_version: SCHEMA_VERSION,
     tool: {
       name: "blood-fallow",
@@ -446,13 +500,8 @@ const cmdMeasure = (argv) => {
     ...(keep ? { performance_tool: existing.performance_tool ?? existing.tool } : {}),
     binary_size: keep ? existing.binary_size : { platform, release_bytes: releaseBytes },
     corpus: measuredCorpus,
-    dead_code: {
-      summary: {
-        held_out: aggregateDeadCode(deadList, measuredCorpus, "held_out"),
-        tuning: aggregateDeadCode(deadList, measuredCorpus, "tuning"),
-      },
-      projects: deadList,
-    },
+    dead_code: deadCodeSection(deadList, measuredCorpus),
+    dead_code_type_aware: typedSection,
     rules_inventory: invList,
     ...(existing.rule_precision
       ? {
@@ -463,6 +512,10 @@ const cmdMeasure = (argv) => {
       : {}),
     performance: perfList,
   };
+  // The other sections keep their own platform and commit.
+  const nextLedger = typeAwareOnly
+    ? { ...existing, dead_code_type_aware: typedSection }
+    : measuredLedger;
 
   const errors = ledgerErrors(nextLedger);
   if (errors.length > 0) fail(`generated ledger failed validation:\n- ${errors.join("\n- ")}`);

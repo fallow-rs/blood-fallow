@@ -406,7 +406,9 @@ pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], refs: 
 pub fn Graph.resolved(g: Graph, id: u64) -> Vec<u64> { g.edges[id].slice(0, g.sure[id]) }
 
 /// Marks each definition that `roots` reach.
-pub fn reach(g: Graph, roots: Vec<u64>, mut seen: Vec<bool>) {
+pub fn reach(g: Graph, roots: Vec<u64>, mut seen: Vec<bool>) { follow(g.edges, roots, mut seen) }
+
+pub fn follow(edges: Vec<Vec<u64>>, roots: Vec<u64>, mut seen: Vec<bool>) {
     let open: Vec<u64> = []
     for r in roots {
         if !seen[r] {
@@ -415,7 +417,7 @@ pub fn reach(g: Graph, roots: Vec<u64>, mut seen: Vec<bool>) {
         }
     }
     while (try open.pop()).ok() is .Some(id) {
-        for e in g.edges[id] {
+        for e in edges[id] {
             if seen[e] { continue }
             seen[e] = true
             open.push(e)

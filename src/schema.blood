@@ -28,7 +28,7 @@ priv fn manifest(rules: Vec<Rule>, kinds: Vec<str>) -> str {
         "--from", "--once", "--report-path-prefix", "--pretty", "--lean", "-o", "--output-file", "--sarif-file", "--json-file",
         "--only-analyses", "--skip-analyses", "--only-rules", "--skip-rules", "--changed-since", "--base",
         "--baseline", "--save-baseline", "--no-baseline", "--mode", "--min-tokens", "--min-lines",
-        "--min-occurrences", "--skip-local", "--near",
+        "--min-occurrences", "--skip-local", "--near", "--type-aware",
         "--max-cyclomatic", "--max-cognitive", "--report-only", "--fail-on-findings", "--ci", "--all",
         "--max-crap", "--coverage", "--score", "--complexity", "--file-scores", "--hotspots",
         "--targets", "--coverage-gaps", "--top", "--sort", "--since", "--min-commits",
@@ -281,7 +281,13 @@ pub fn document() -> str {
           "properties":{"schema_version":{"const":1},"ids":{"$$ref":"#/$$defs/strings"}}},
         "header":{"type":"object","required":["protocol_version","schema_version","version","language","type_aware"],
           "properties":{"protocol_version":{"const":1},"schema_version":{"const":1},"version":{"type":"string"},
-            "language":{"const":"blood"},"type_aware":{"const":{"enabled":false,"version":null}}}},
+            "language":{"const":"blood"},"type_aware":{"oneOf":[
+              {"const":{"enabled":false,"version":null}},
+              {"type":"object","required":["enabled","version","reason"],"additionalProperties":false,
+                "properties":{"enabled":{"const":false},"version":{"type":"null"},"reason":{"type":"string","minLength":1}}},
+              {"type":"object","required":["enabled","version"],"additionalProperties":false,
+                "properties":{"enabled":{"const":true},"version":{"type":"string"},"unresolved":{"type":"integer","minimum":1}}}
+            ]}}},
         "error":{"required":["error","message","exit_code"],
           "properties":{"error":{"const":true},"message":{"type":"string"},"exit_code":{"const":2}}},
         ${reports(kinds, analyses, names)},

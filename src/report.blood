@@ -70,6 +70,7 @@ priv fn human(c: Context, list: Vec<fallow.finding.Finding>, sections: Option<fa
         bad = s.errors
     }
     out.push("\n")
+    if c.types is .Some(t) { out.push(t.line()) }
     if c.score is .Some(score) { out.push("Health: ${fallow.health.decimal(score)} (${fallow.health.grade(score)})\n") }
     let rules = fallow.finding.rules()
     let i: u64 = 0
@@ -154,7 +155,9 @@ pub fn explain_json(rules: Vec<fallow.finding.Rule>) -> str {
     "{$HEADER,\"kind\":\"explain\",\"rules\":[${std.text.join(items, ",")}]}\n"
 }
 
-pub const HEADER: str = "\"protocol_version\":1,\"schema_version\":1,\"version\":\"0.1.0\",\"language\":\"blood\",\"type_aware\":{\"enabled\":false,\"version\":null}"
+priv const PROTOCOL: str = "\"protocol_version\":1,\"schema_version\":1,\"version\":\"0.1.0\",\"language\":\"blood\",\"type_aware\":"
+
+pub const HEADER: str = "$PROTOCOL{\"enabled\":false,\"version\":null}"
 
 /// `sections` has the metrics of the findings in a `health` run.
 pub fn findings_json(items: Vec<fallow.finding.Finding>, sections: Option<fallow.health.view.View>) -> str {
@@ -168,7 +171,8 @@ priv fn json(r: fallow.analysis.Report, c: Context, enforced: bool, fail_on_find
     let prefix = if c.prefix.is_empty() { "" } else { ",\"report_path_prefix\":${quote(c.prefix)}" }
     let near = if r.near_clone_groups is .Some(groups) { ",\"near_clone_groups\":${std.json.encode(groups)}" } else { "" }
     let sections = if r.view is .Some(v) { v.json() } else { "" }
-    "{$HEADER,\"kind\":${quote(c.kind)},\"exit_code\":${c.exit_code},\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${c.total},\"summary\":${std.json.encode(c.summary)}$prefix${health_json(r)}$sections,\"findings\":${findings_json(shown(r), r.view)}$near,\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
+    let header = if c.types is .Some(t) { "$PROTOCOL${std.json.encode(t)}" } else { HEADER.clone() }
+    "{$header,\"kind\":${quote(c.kind)},\"exit_code\":${c.exit_code},\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${c.total},\"summary\":${std.json.encode(c.summary)}$prefix${health_json(r)}$sections,\"findings\":${findings_json(shown(r), r.view)}$near,\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
 }
 
 pub fn failure(format: Format, message: str) -> str {

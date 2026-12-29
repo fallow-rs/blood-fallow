@@ -134,6 +134,23 @@ priv fn actions(text: str, expand: bool) -> str fails { fallow.project.Problem }
     "${out.finish().encode()}\n"
 }
 
+/// Reads the `type_aware` member. The decoder accepts absent and unknown members, but the schema does not.
+priv fn restore_types(text: str) -> fallow.type_aware.Status fails { fallow.project.Problem, std.json.Bad } {
+    let types = std.json.Cursor.new(text).field("type_aware")?.decode<fallow.type_aware.Status>()?
+    let member = std.json.Value.parse(text)?.get("type_aware") ?? { fail invalid() }
+    let .Object { keys, .. } = member else { fail invalid() }
+    let versioned = false
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "version" { versioned = true; continue }
+        if key == "reason" && !types.enabled && !types.reason.is_empty() { continue }
+        if key == "unresolved" && types.enabled && types.unresolved != .Some(0) { continue }
+        if key != "enabled" { fail invalid() }
+    }
+    if !versioned || types.enabled != types.version.is_some() { fail invalid() }
+    types
+}
+
 /// The report with a new prefix, at the place of a new report. `.None` keeps the saved one.
 priv fn with_prefix(doc: std.json.Value, prefix: Option<str>) -> std.json.Value {
     let .Some(text) = prefix else { return doc.clone() }
@@ -157,16 +174,14 @@ pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs 
         let saved = std.json.decode<Saved>(full)?
         let list = restore_rows(saved)?
         let doc = std.json.Cursor.new(full)
-        let types = doc.field("type_aware")?
-        if types.field("enabled")?.as_bool()? { fail invalid() }
-        types.field("version")?.as_null()?
+        let types = restore_types(full)?
         let score: Option<u64> = .None
         if doc.get_field("health")? is .Some(h) {
             let n = h.field("score")?.as_f64()?
             if !std.f64.is_finite(n) || n < 0.0 || n > 100.0 { fail invalid() }
             score = .Some(std.f64.round(n * 10.0).to_u64())
         }
-        let c = Context { kind: saved.kind.clone(), near: saved.near_clone_groups.clone(), total: saved.total_issues, summary: saved.summary, score, exit_code: saved.exit_code }
+        let c = Context { kind: saved.kind.clone(), near: saved.near_clone_groups.clone(), total: saved.total_issues, summary: saved.summary, score, exit_code: saved.exit_code, types: .Some(types) }
         c.prefix = files.prefix.clone() ?? prefix(saved.report_path_prefix)?
         let top: Option<u64> = if c.summary is .Some(s) { s.top } else { .None }
         let sections = fallow.health.view.restore(doc, top)?

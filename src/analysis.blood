@@ -15,6 +15,8 @@ pub struct Report {
     pub view: Option<fallow.health.view.View>
     /// The edits for the findings that `fix` can remove.
     pub plan: Result<fallow.fix.Plan, fallow.project.Problem>
+    /// `.None` without `--type-aware`.
+    pub types: Option<fallow.type_aware.Status> = .None
 }
 
 pub const ANALYSES: [str; 4] = ["dead-code", "architecture", "duplication", "health"]
@@ -126,6 +128,8 @@ pub struct Input {
     candidates: Vec<fallow.dupes.Candidate>
     /// The coverage report, empty without the health analysis.
     pub coverage: fallow.health.files.Measured
+    /// The calls that the compiler resolved. Only the reachability of definitions uses them.
+    pub types: Option<fallow.type_aware.Resolved> = .None
 }
 
 /// Gives each finding that the plan edits its action.
@@ -181,6 +185,10 @@ priv fn read_batch(root: str, files: [fallow.project.File], mut sources: Vec<fal
 }
 
 pub fn prepare(root: str, c: fallow.config.Config, analyses: Vec<str>, detail: Detail) -> Input needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    scan_all(root, c, analyses, detail, detail is .Sites)?
+}
+
+priv fn scan_all(root: str, c: fallow.config.Config, analyses: Vec<str>, detail: Detail, keep_names: bool) -> Input needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
     let project = fallow.project.Project.open(root)?
     let sources: Vec<fallow.facts.Source> = []
     let facts: Vec<fallow.facts.Facts> = []
@@ -208,18 +216,22 @@ pub fn prepare(root: str, c: fallow.config.Config, analyses: Vec<str>, detail: D
     } else {
         fallow.graph.build(sources, facts, refs, project.packages)
     }
-    if !(detail is .Sites) { refs = [] }
+    if !keep_names { refs = [] }
     let path = if analyses.contains("health") { c.health.coverage.clone() } else { "" }
     let coverage = fallow.health.files.report(root, sources, path)?
     Input { project, sources, facts, graph, coverage, refs, clones, candidates }
 }
 
-pub fn run(root: str, c: fallow.config.Config, move analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+/// Reads the project for a report. `keep_names` keeps the names that `fallow.type_aware` compares.
+pub fn open(root: str, c: fallow.config.Config, analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>, keep_names: bool) -> Input needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
     let near = c.duplication.near && analyses.contains("duplication")
         && !skip_rules.contains("code-duplication") && (!only_rules_set || only_rules.contains("code-duplication"))
         && c.rules.get_cloned("code-duplication") != .Some("off")
-    let detail: Detail = if near { .Near } else { .Report }
-    let input = prepare(root, c, analyses, detail)?
+    scan_all(root, c, analyses, if near { .Near } else { .Report }, keep_names)?
+}
+
+pub fn run(root: str, c: fallow.config.Config, move analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let input = open(root, c, analyses, only_rules_set, only_rules, skip_rules, false)?
     evaluate(input, c, move analyses, only_rules_set, only_rules, skip_rules)
 }
 
@@ -250,7 +262,7 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
         let g: view fallow.graph.Graph = input.graph
         for d in g.defs { if !d.in_test && fallow.graph.is_named(d.kind) { definitions += 1 } }
         if want_dead {
-            let reach = fallow.dead.trace(g, fallow.dead.api(g, p.packages, c.internalPackages), p.packages)
+            let reach = fallow.dead.trace(g, input.types, fallow.dead.api(g, p.packages, c.internalPackages), p.packages)
             if want_health {
                 code = fallow.health.files.collect(g, reach, facts, sources, input.coverage, c)
                 let scores = fallow.health.files.findings(code.functions, c.health.maxCrap)
@@ -304,7 +316,8 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
     // A save can invalidate the edits. The findings still describe the files from the scan.
     let plan: Result<fallow.fix.Plan, fallow.project.Problem> = try fallow.fix.plan(p, sources, facts, input.graph, findings)
     if plan is .Ok(edits) { mark(mut findings, edits) }
-    Report { findings, near_clone_groups, checks: analyses, counts, packages, health, code, view: .None, plan }
+    let types: Option<fallow.type_aware.Status> = if input.types is .Some(t) { .Some(t.status.clone()) } else { .None }
+    Report { findings, near_clone_groups, checks: analyses, counts, packages, health, code, view: .None, plan, types }
 }
 
 test "a file of four MiB fills a batch on its own" {

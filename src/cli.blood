@@ -49,6 +49,7 @@ struct Options {
     plan: str
     plan_set: bool
     mutation: fallow.mutation.view.Options = fallow.mutation.view.Options {}
+    type_aware: bool = false
 }
 
 priv const HELP: str = """
@@ -110,6 +111,7 @@ priv const HELP: str = """
           --min-occurrences N     minimum copies per group (default: 2)
           --skip-local            show only groups that span directories
           --near                  show similar functions as advice
+          --type-aware            resolve method calls with the Blood compiler (bare, dead-code, health and watch)
           --max-cyclomatic N      maximum cyclomatic complexity before reporting
           --max-cognitive N       maximum cognitive complexity before reporting
           --max-crap N            maximum CRAP score before reporting (default: 30, 0 turns it off)
@@ -428,6 +430,10 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
                 forbid_value(a, inline)?
                 o.skip_local = true
             }
+            "--type-aware" => {
+                forbid_value(a, inline)?
+                o.type_aware = true
+            }
             "--near" => {
                 forbid_value(a, inline)?
                 o.near = true
@@ -687,12 +693,23 @@ priv fn mutation(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, s
     fallow.mutation.view.command(o.mutation, r, fallow.config.load(o.root, o.config)?)?
 }
 
+/// Asks the compiler for the calls. Without an answer, the run goes on by name and says why.
+priv fn resolve_types(o: Options, analyses: Vec<str>, mut input: fallow.analysis.Input) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
+    if !analyses.contains("dead-code") && !analyses.contains("health") { fail problem("`--type-aware` needs the analysis dead-code or health") }
+    let types = fallow.type_aware.resolve(o.root, input.sources, input.facts, input.refs, input.graph)
+    if !types.status.enabled { std.sys.Stdio.eprintln("blood-fallow: --type-aware has no effect: ${types.status.reason}") }
+    input.types = .Some(types)
+}
+
 /// Runs the command. Returns the text for stdout and the exit code.
 priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     if o.command == "help" { return (HELP.clone(), 0) }
     if o.command == "version" { return ("blood-fallow ${fallow.report.VERSION}\n", 0) }
     if o.command == "report" {
         return (fallow.report.replay(o.from_file, o.format, o.files, o.all)?, 0)
+    }
+    if o.type_aware && !(o.command == "combined" || o.command == "dead-code" || o.command == "health") {
+        fail problem("`--type-aware` applies only to bare runs, `dead-code`, `health` and `watch`")
     }
     if o.command != "health" && o.health.exclusive() is .Some(flag) { fail problem("`$flag` applies only to `health`") }
     if o.command != "fix" && (o.dry_run || o.plan_set) { fail problem("`--dry-run` and `--plan` are only supported by `fix`") }
@@ -740,7 +757,9 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
         let baseline = if c.baseline.is_empty() { "" } else { fallow.project.join(o.root, c.baseline) }
         o.files.validate([baseline, c.health.coverage.clone()])?
     }
-    let r = fallow.analysis.run(o.root, c, selected, o.only_rules_set, o.only_rules, o.skip_rules)?
+    let input = fallow.analysis.open(o.root, c, selected, o.only_rules_set, o.only_rules, o.skip_rules, o.type_aware)?
+    if o.type_aware { resolve_types(o, selected, mut input)? }
+    let r = fallow.analysis.evaluate(input, c, selected, o.only_rules_set, o.only_rules, o.skip_rules)
     if audit {
         let base = fallow.audit.base_report(o.root, o.changed_since, c, r.checks)?
         subtract(mut r, [f.id.clone() for f in base.findings], false)
