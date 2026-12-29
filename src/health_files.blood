@@ -121,16 +121,6 @@ priv fn concern(s: FileScore, max_crap: f64) -> f64 {
 
 priv fn is_test(d: fallow.graph.Def) -> bool { d.in_test || d.kind is .Test }
 
-/// The definitions that test code names itself.
-priv fn named_by_tests(g: fallow.graph.Graph, by_tests: Vec<bool>) -> Vec<bool> {
-    let out = Vec.filled<bool>(g.defs.len(), false)
-    for id in 0..g.defs.len() {
-        if !is_test(g.defs[id]) || !by_tests[id] { continue }
-        for e in g.edges[id] { out[e] = true }
-    }
-    out
-}
-
 /// Whether a comment or the configuration turns the rule off for the line.
 priv fn is_off(rule: str, line: u64, facts: fallow.facts.Facts, c: fallow.config.Config) -> bool {
     if (c.rules.get_cloned(rule) ?? "") == "off" { return true }
@@ -223,7 +213,6 @@ priv fn gaps(g: fallow.graph.Graph, reach: fallow.dead.Reach, files: Vec<Scored>
 
 /// The coverage of each function that the report measures, and an estimate for the others.
 priv fn cover(g: fallow.graph.Graph, reach: fallow.dead.Reach, facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, lines: fallow.health.coverage.Lines) -> Vec<FunctionScore> {
-    let named = named_by_tests(g, reach.by_tests)
     let touched = Vec.filled<bool>(sources.len(), false)
     for id in 0..g.defs.len() { if reach.by_tests[id] && !is_test(g.defs[id]) { touched[g.defs[id].file] = true } }
     let out: Vec<FunctionScore> = []
@@ -235,7 +224,7 @@ priv fn cover(g: fallow.graph.Graph, reach: fallow.dead.Reach, facts: Vec<fallow
             let id = base + facts[i].owners[n]
             // No name leads to the `impl` of a type from another package, so its file decides.
             let foreign = g.defs[id].kind is .Impl && g.defs[id].external
-            let guess = if named[id] && !(g.defs[id].kind is .Impl) {
+            let guess = if reach.direct[id] && !(g.defs[id].kind is .Impl) {
                 NAMED_BY_TEST
             } else if reach.by_tests[id] || (foreign && touched[i]) {
                 REACHED_BY_TEST

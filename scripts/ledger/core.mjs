@@ -568,6 +568,8 @@ const deadCodeRowErrors = (row, corpus, section) => {
   if (row.role !== pinned.role) {
     errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);
   }
+  const mode = pinned.internal_for_oracle ? "internal" : "default";
+  if (row.mode !== mode) errors.push(`${where}: mode must be ${mode}`);
   if (!isNonNegInt(row.parse_errors)) errors.push(`${where}: parse_errors must be a non-negative integer`);
   const d = row.dead;
   if (!d || typeof d !== "object") {
@@ -628,10 +630,10 @@ const deadCodeSectionErrors = (ledger, section) => {
   const data = ledger[section];
   const seenOracle = new Set();
   for (const row of data.projects) {
-    if (seenOracle.has(row.project)) {
-      errors.push(`${section} ${row.project}: duplicate project row`);
+    if (seenOracle.has(row?.project)) {
+      errors.push(`${section} ${row?.project}: duplicate project row`);
     }
-    seenOracle.add(row.project);
+    seenOracle.add(row?.project);
     errors.push(...deadCodeRowErrors(row, ledger.corpus ?? {}, section));
   }
   for (const [name, project] of Object.entries(ledger.corpus ?? {})) {
@@ -639,6 +641,8 @@ const deadCodeSectionErrors = (ledger, section) => {
       errors.push(`${section}: oracle corpus project ${name} has no measurement row`);
     }
   }
+  // A row without its counts has an error already, and the sums cannot use it.
+  if (!data.projects.every((row) => row?.dead && row.unused_file && row.test_only)) return errors;
   // Verify stored summary matches recomputed aggregates.
   for (const role of ["held_out", "tuning"]) {
     const expected = aggregateDeadCode(data.projects, ledger.corpus ?? {}, role);
@@ -679,8 +683,11 @@ export const ledgerErrors = (ledger) => {
     if (!isValidIsoDate(typed?.tool?.measured_on)) {
       errors.push("dead_code_type_aware.tool.measured_on must be a valid YYYY-MM-DD date");
     }
-    for (const key of ["commit", "blood_version", "platform"]) {
-      if (typeof typed?.tool?.[key] !== "string" || typed.tool[key] === "") {
+    if (!/^[0-9a-f]{40}$/.test(typed?.tool?.commit ?? "")) {
+      errors.push("dead_code_type_aware.tool.commit must be a full 40-character SHA");
+    }
+    for (const key of ["blood_version", "platform"]) {
+      if (typeof typed?.tool?.[key] !== "string" || typed.tool[key].trim() === "") {
         errors.push(`dead_code_type_aware.tool.${key} must be a string`);
       }
     }

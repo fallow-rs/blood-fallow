@@ -41,7 +41,8 @@ struct Answer { items: Vec<Target>, missing: Vec<str> = [] }
 @derive(std.Json)
 struct Known { name: str, file: str }
 
-/// What the compiler knows of the project. `ids` has the companions by the name that the compiler uses.
+/// What the compiler knows of the project. `ids` has the definitions to ask about, by the name that the
+/// compiler uses.
 struct Loaded { files: Set<str>, ids: Map<str, u64>, unresolved: u64 }
 
 /// The fields of `blood check --json`.
@@ -112,8 +113,14 @@ priv fn names_of(d: fallow.graph.Def) -> Vec<str> {
     if d.ns.is_empty() || d.path.starts_with("${d.ns}.") { [d.path.clone()] } else { ["${d.ns}.${d.path}", d.path.clone()] }
 }
 
-/// Reads which files and companions the compiler has. A name that is not unique gets no question.
-priv fn loaded(root: str, g: fallow.graph.Graph, paths: Vec<str>) -> Loaded needs { std.sys.Process } fails { Refusal } {
+priv fn is_method(g: fallow.graph.Graph, id: u64) -> bool {
+    g.defs[id].kind is .Fn && (g.owners[id].is_some() || fallow.graph.is_companion(g.defs[id].path))
+}
+
+/// Reads which files and definitions the compiler has. A name that is not unique gets no question. Another
+/// member of a workspace can use each definition, and the graph does not have its code. Thus a scan of one
+/// `member` asks about all definitions, and other scans ask only about companions.
+priv fn loaded(root: str, g: fallow.graph.Graph, paths: Vec<str>, member: bool) -> Loaded needs { std.sys.Process } fails { Refusal } {
     let result = blood(root, ["--frozen", "map", "--all", "--json"])?
     let all = std.json.decode<Vec<Known>>(result.stdout) ?? { fail failed("blood map", result, "") }
     let out = Loaded { files: Set.new(), ids: Map.new(), unresolved: 0 }
@@ -129,7 +136,7 @@ priv fn loaded(root: str, g: fallow.graph.Graph, paths: Vec<str>) -> Loaded need
             out.unresolved += 1
             continue
         }
-        if !(d.kind is .Fn) || (g.owners[id].is_none() && !fallow.graph.is_companion(d.path)) { continue }
+        if !is_method(g, id) && !(member && fallow.graph.is_named(d.kind)) { continue }
         let name = ""
         for n in names_of(d) { if name.is_empty() && known.contains("${paths[d.file]}:$n") { name = n.clone() } }
         if name.is_empty() || out.ids.contains(name) {
@@ -209,8 +216,11 @@ priv fn apply(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: V
     }
     for t in answers {
         let .Some(id) = known.ids.get_cloned(t.target) else { continue }
-        answered[id] = true
+        let method = is_method(g, id)
+        answered[id] = method
         for c in t.callers {
+            // The names already give the other uses in the project.
+            if !method && files.contains(c.file) { continue }
             let from: Vec<u64> = if files.get_view(c.file) is .Some(own) { at_line(g, own, c) } else { [] }
             if from.is_empty() { out.outside.push(id) }
             for s in from { if s != id { extra[s].push(id) } }
@@ -240,7 +250,7 @@ priv fn ask(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.fact
     check(full)?
     // The compiler gives paths from the root of the workspace.
     let paths = [fallow.project.join(prefix, s.path) for s in sources]
-    let known = loaded(full, g, paths)?
+    let known = loaded(full, g, paths, !prefix.is_empty())?
     let answers: Vec<Target> = []
     let batch: Vec<str> = []
     let size: u64 = 0

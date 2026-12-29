@@ -134,6 +134,23 @@ priv fn actions(text: str, expand: bool) -> str fails { fallow.project.Problem }
     "${out.finish().encode()}\n"
 }
 
+/// Reads the `type_aware` member. The decoder accepts absent and unknown members, but the schema does not.
+priv fn restore_types(text: str) -> fallow.type_aware.Status fails { fallow.project.Problem, std.json.Bad } {
+    let types = std.json.Cursor.new(text).field("type_aware")?.decode<fallow.type_aware.Status>()?
+    let member = std.json.Value.parse(text)?.get("type_aware") ?? { fail invalid() }
+    let .Object { keys, .. } = member else { fail invalid() }
+    let versioned = false
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key == "version" { versioned = true; continue }
+        if key == "reason" && !types.enabled && !types.reason.is_empty() { continue }
+        if key == "unresolved" && types.enabled && types.unresolved != .Some(0) { continue }
+        if key != "enabled" { fail invalid() }
+    }
+    if !versioned || types.enabled != types.version.is_some() { fail invalid() }
+    types
+}
+
 pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
@@ -144,10 +161,7 @@ pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs 
         let saved = std.json.decode<Saved>(full)?
         let list = restore_rows(saved)?
         let doc = std.json.Cursor.new(full)
-        let types = doc.field("type_aware")?.decode<fallow.type_aware.Status>()?
-        if types.enabled != types.version.is_some() || (types.enabled && !types.reason.is_empty()) || (!types.enabled && types.unresolved.is_some()) { fail invalid() }
-        // An absent `version` reads as null, but the protocol needs the member.
-        let _ = doc.field("type_aware")?.field("version")?
+        let types = restore_types(full)?
         let score: Option<u64> = .None
         if doc.get_field("health")? is .Some(h) {
             let n = h.field("score")?.as_f64()?

@@ -219,6 +219,17 @@ describe("type-aware section", () => {
     const unknown = build();
     delete unknown.dead_code_type_aware.tool;
     assert.ok(ledgerErrors(unknown).some((e) => e.includes("dead_code_type_aware.tool.commit")));
+    const blank = build();
+    blank.dead_code_type_aware.tool = { ...tool, commit: " " };
+    assert.ok(ledgerErrors(blank).some((e) => e.includes("dead_code_type_aware.tool.commit")));
+    for (const mode of [undefined, "internal"]) {
+      const wrong = build();
+      wrong.dead_code_type_aware.projects[0].mode = mode;
+      assert.ok(ledgerErrors(wrong).some((e) => e.includes("mode must be default")));
+    }
+    const hollow = build();
+    delete hollow.dead_code_type_aware.projects[0].dead;
+    assert.ok(ledgerErrors(hollow).some((e) => e.includes("missing dead counts")));
   });
 
   it("moves its rows when a project retires", () => {
@@ -244,6 +255,7 @@ describe("ledger validation, retirement, and transitions", () => {
         repo: "org/beta",
         commit: "b".repeat(40),
         kind: "lib",
+        internal_for_oracle: true,
         role: "tuning",
         oracle: true,
         tuned_by: [{ ref: "commit:b9244ba", date: "2026-12-29" }],

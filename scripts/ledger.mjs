@@ -485,8 +485,11 @@ const cmdCheck = (argv) => {
     }
   }
 
-  const expectedSummary = renderSummary(ledger);
-  if (!existsSync(values.summary)) {
+  // The summary of an invalid ledger has no meaning, and a malformed one cannot be rendered.
+  const expectedSummary = errors.length > 0 ? null : renderSummary(ledger);
+  if (expectedSummary === null) {
+    errors.push("the summary was not checked");
+  } else if (!existsSync(values.summary)) {
     errors.push(`${values.summary} is missing; run \`node scripts/ledger.mjs summary\``);
   } else {
     const actualSummary = readFileSync(values.summary, "utf8");

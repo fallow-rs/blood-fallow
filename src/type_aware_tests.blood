@@ -134,6 +134,50 @@ test "a call from a workspace member outside the root keeps a companion alive" {
 }
 
 @timeout(ms: 180000)
+test "a free function that another member calls keeps its methods alive, and watch sees that member" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-typed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        health_write(dir, [("workspace.blood", "Workspace { members: [\"app\", \"lib\"] }\n")])?
+        health_write("$dir/lib", [
+            ("package.blood", "Package { name: \"lib\" }\n")
+            ("l.blood", "namespace lib\npub struct A { pub n: u8 }\npub struct B { pub n: u8 }\npub fn A.size(a: A) -> u8 { a.n }\npub fn B.size(b: B) -> u8 { b.n }\npub fn route() -> u8 { A { n: 7 }.size() }\npub fn main() -> u8 { B { n: 1 }.size() }\n")
+        ])?
+        health_write("$dir/app", [
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"lib\" }] }\n")
+            ("a.blood", "namespace app\npub fn main() -> u8 { lib.route() }\n")
+        ])?
+        let types = typed_json("$dir/lib", ["--type-aware"])?
+        assert types.contains("\"enabled\":true") && typed_total(types) == 0
+        let typed = parse(["watch", "--type-aware", "-r", "$dir/lib"])?
+        let plain = parse(["watch", "-r", "$dir/lib"])?
+        let (before, by_name) = (snapshot(typed)?, snapshot(plain)?)
+        std.sys.write_text("$dir/app/a.blood", "namespace app\npub fn main() -> u8 { 0 }\n")?
+        assert snapshot(typed)? != before && snapshot(plain)? == by_name
+    }
+}
+
+@timeout(ms: 180000)
+test "health does not give a method the test of another type" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-typed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        health_write(dir, [
+            ("package.blood", TYPED_APP)
+            ("a.blood", "namespace app\npub struct A { pub n: u8 }\npub struct B { pub n: u8 }\npub fn A.size(a: A) -> u8 { a.n }\npub fn B.size(b: B) -> u8 { b.n }\npub fn main() -> u8 { B { n: 1 }.size() }\n")
+            ("a_tests.blood", "namespace app\ntest \"t\" { assert A { n: 7 }.size() == 7 }\n")
+        ])?
+        let (names, _) = run(parse(["health", "-r", dir.clone(), "--complexity", "--max-crap", "1", "--report-only"])?)?
+        let (types, _) = run(parse(["health", "-r", dir.clone(), "--complexity", "--max-crap", "1", "--report-only", "--type-aware"])?)?
+        assert names.lines().any({ l => l.contains("`app.B.size`") && l.contains("85%") })
+        assert types.lines().any({ l => l.contains("`app.B.size`") && l.contains(" 0%") })
+        assert types.lines().any({ l => l.contains("`app.A.size`") && l.contains("85%") })
+    }
+}
+
+@timeout(ms: 180000)
 test "a call from an item that shares its line, and from a file outside the batches, keeps a companion alive" {
     provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
         let temp = std.r#test.TempDir.with_prefix("fallow-typed")?
@@ -195,8 +239,13 @@ test "without compiler metadata the report says why and keeps the findings by na
         std.sys.write_text("/typed", names.replace("\"enabled\":false,\"version\":null", "\"enabled\":true,\"version\":\"0.0.26\""))?
         let (typed, _) = run(parse(["report", "--from", "/typed"])?)?
         assert typed.contains("\nTypes: resolved by Blood 0.0.26\n")
-        std.sys.write_text("/broken", names.replace("\"enabled\":false,\"version\":null", "\"enabled\":false"))?
-        assert typed_problem(["report", "--from", "/broken"])? != ""
+        for bad in [
+            "\"enabled\":false", "\"enabled\":false,\"version\":null,\"reason\":\"\"", "\"enabled\":false,\"version\":null,\"more\":1"
+            "\"enabled\":true,\"version\":\"1\",\"reason\":\"\"", "\"enabled\":true,\"version\":null", "\"enabled\":true,\"version\":\"1\",\"unresolved\":0"
+        ] {
+            std.sys.write_text("/broken", names.replace("\"enabled\":false,\"version\":null", bad))?
+            assert typed_problem(["report", "--from", "/broken"])? != ""
+        }
     }
 }
 

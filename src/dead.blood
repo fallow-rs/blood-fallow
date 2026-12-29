@@ -8,6 +8,8 @@ pub struct Reach {
     pub tested: Vec<bool>
     /// A test reaches the definition.
     pub by_tests: Vec<bool>
+    /// The code of a test uses the definition itself.
+    pub direct: Vec<bool>
 }
 
 pub fn is_main(d: fallow.graph.Def) -> bool {
@@ -72,7 +74,11 @@ pub fn trace(g: fallow.graph.Graph, types: Option<fallow.type_aware.Resolved>, a
     fallow.graph.follow(edges, tests, mut tested)
     let by_tests = Vec.filled<bool>(g.defs.len(), false)
     fallow.graph.follow(edges, tests, mut by_tests)
-    Reach { live, tested, by_tests }
+    let direct = Vec.filled<bool>(g.defs.len(), false)
+    for id in 0..g.defs.len() {
+        if by_tests[id] && (g.defs[id].in_test || g.defs[id].kind is .Test) { for e in edges[id] { direct[e] = true } }
+    }
+    Reach { live, tested, by_tests, direct }
 }
 
 pub fn check(g: fallow.graph.Graph, r: Reach, sources: Vec<fallow.facts.Source>) -> Vec<fallow.finding.Finding> {
