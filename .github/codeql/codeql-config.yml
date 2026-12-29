@@ -1,0 +1,4 @@
+# Test projects, not blood-fallow source.
+paths-ignore:
+  - tests/fixtures
+  - '**/node_modules'

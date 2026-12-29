@@ -310,3 +310,14 @@ test("CI builds the binaries with the same runners and script as a release", () 
   assert.deepEqual(legs(ci), legs(job("build")));
   for (const source of [ci, job("build")]) assert.match(source, /run: bash ci\/build-release\.sh/u);
 });
+
+test("the action of a published release runs on each runner that has a binary", () => {
+  const smoke = block(PUBLISHED, "action-smoke", 2);
+  assert.deepEqual(jobPermissions(smoke), ["contents: read"]);
+  assert.doesNotMatch(smoke, /install: path/u);
+  const runners = Array.from(
+    job("build").matchAll(/^ {10}- runner: (\S+)$/gmu),
+    (match) => match[1],
+  );
+  assert.ok(smoke.includes(`runner: [${runners.join(", ")}]`));
+});
