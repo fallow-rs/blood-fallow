@@ -14,7 +14,7 @@ blood build --release -o blood-fallow
 ./blood-fallow                              # all analyses on the current folder
 ./blood-fallow dead-code                    # unused code, unused files, and dependency hygiene
 ./blood-fallow architecture                 # namespace cycles and boundary rules
-./blood-fallow duplication --mode loose     # exact or loose code duplication
+./blood-fallow duplication --mode structural # copies with consistent local names
 ./blood-fallow health                       # score, complexity, hotspots, and refactoring targets
 ./blood-fallow audit --base main            # only findings introduced by your branch
 ./blood-fallow --format json --report-only  # JSON output without failing the exit code
@@ -26,7 +26,7 @@ blood build --release -o blood-fallow
 | --- | --- |
 | `dead-code` | definitions and files that nothing uses, test-only code, and unused or test-only dependencies |
 | `architecture` | namespaces that use each other in a cycle, and broken boundary rules |
-| `duplication` | repeated code (`--mode exact` or `--mode loose`) |
+| `duplication` | repeated code (`--mode exact`, `structural`, or `loose`) |
 | `health` | functions over the complexity, line, or CRAP limits, plus the [sections below](#health-sections) |
 | `audit` | findings introduced since `--changed-since` / `--base` |
 | `fix` | nothing new: it removes the findings with `auto_fixable: true` (see [Fix](#fix)) |
@@ -81,6 +81,32 @@ The config, hooks and CI files are optional.
 `schema` always prints JSON. The document contains a CLI manifest and a JSON Schema (draft 2020-12).
 Use `commands`, `global_flags` and `rules` to discover the CLI.
 Validate JSON reports, baseline files and error responses against the whole document.
+
+## Find repeated code
+
+```sh
+./blood-fallow duplication --mode structural --min-occurrences 3 --skip-local
+./blood-fallow duplication --near -f json
+```
+
+- `exact` compares token values. This is the default.
+- `structural` permits a consistent one-to-one rename of parameters and local variables within each copy.
+  Free names, member names, and literal values must match.
+- `loose` treats lowercase names alike and ignores literal values.
+
+Use `--min-tokens` and `--min-lines` to set the minimum size of a copy.
+Use `--min-occurrences` to set the minimum group size. The minimum and default are both 2.
+Use `--skip-local` to keep only groups with copies in different directories.
+These filters also apply to near matches.
+
+Use `--near` to compare whole functions in loose mode, independent of `--mode`.
+The detector compares sets of seven consecutive tokens. Each pair must share at least 80% of the union.
+A group that already covers all functions in a near match appears only once.
+To limit work on repetitive projects, the detector checks up to 256 candidate groups per function and 1,000,000 pairs per run.
+It can miss near matches after either limit.
+
+The human report lists near matches separately. JSON adds `near_clone_groups` with locations and the lowest similarity in each group.
+Near matches do not affect findings, gates, exit codes, or health scores.
 
 ## Check the impact of an edit
 
@@ -194,7 +220,14 @@ show only those sections, in all formats that have them (`human` and `json`).
   "rules": { "test-only": "off" },
   "boundaries": [{ "from": "app.view", "deny": ["app.store"], "reason": "use app.logic" }],
   "health": { "maxCyclomatic": 20, "maxCognitive": 25, "maxFunctionLines": 60, "maxCrap": 30, "coverage": "" },
-  "duplication": { "minTokens": 50, "minLines": 5, "mode": "exact" }
+  "duplication": {
+    "mode": "structural",
+    "minTokens": 50,
+    "minLines": 5,
+    "minOccurrences": 3,
+    "skipLocal": true,
+    "near": true
+  }
 }
 ```
 

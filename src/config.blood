@@ -7,7 +7,14 @@ pub const FILE: str = "blood-fallow.json"
 pub struct Health { maxCyclomatic: u64 = 20, maxCognitive: u64 = 25, maxFunctionLines: u64 = 60, maxCrap: f64 = 30.0, coverage: str = "" }
 
 @derive(std.Json)
-pub struct Duplication { minTokens: u64 = 50, minLines: u64 = 5, mode: str = "exact" }
+pub struct Duplication {
+    minTokens: u64 = 50
+    minLines: u64 = 5
+    mode: str = "exact"
+    minOccurrences: u64 = 2
+    skipLocal: bool = false
+    near: bool = false
+}
 
 @derive(std.Json)
 pub struct Layer { from: str, deny: Vec<str>, reason: str = "" }
@@ -35,17 +42,14 @@ pub fn severity(word: str) -> Option<fallow.finding.Severity> {
 }
 
 pub fn check_mode(mode: str, source: str) fails { fallow.project.Problem } {
-    if mode == "exact" || mode == "loose" { return }
+    if mode == "exact" || mode == "structural" || mode == "loose" { return }
     if mode == "strict" || mode == "mild" || mode == "weak" {
         fail fallow.project.Problem { message: "$source: duplication mode `$mode` was replaced; use `exact`" }
     }
     if mode == "semantic" {
         fail fallow.project.Problem { message: "$source: duplication mode `semantic` was replaced; use `loose`" }
     }
-    if mode == "structural" {
-        fail fallow.project.Problem { message: "$source: duplication mode `structural` is not yet implemented; use `exact` or `loose`" }
-    }
-    fail fallow.project.Problem { message: "$source: `mode` must be `exact` or `loose`" }
+    fail fallow.project.Problem { message: "$source: `mode` must be `exact`, `structural` or `loose`" }
 }
 
 pub fn validate(c: Config, source: str) fails { fallow.project.Problem } {
@@ -57,6 +61,7 @@ pub fn validate(c: Config, source: str) fails { fallow.project.Problem } {
     }
     check_mode(c.duplication.mode, source)?
     if c.duplication.minTokens < 1 { fail fallow.project.Problem { message: "$source: `minTokens` must be 1 or more" } }
+    if c.duplication.minOccurrences < 2 { fail fallow.project.Problem { message: "$source: `minOccurrences` must be 2 or more" } }
     if !fallow.health.number.is_limit(c.health.maxCrap) { fail fallow.project.Problem { message: "$source: `maxCrap` must be a number from 0 to 1000000000" } }
     if c.duplication.minLines < 1 { fail fallow.project.Problem { message: "$source: `minLines` must be 1 or more" } }
 }

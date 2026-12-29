@@ -340,6 +340,20 @@ pub fn functions(source: str, tokens: [fallow.lex.Token], item: Item) -> Vec<Fun
         out.push(Function { name: item.path.clone(), line: item.line, end_line: item.end_line, cyclomatic, cognitive })
         return out
     }
+    for op in operations(source, tokens, item) {
+        let (cyclomatic, cognitive) = measure(source, tokens, op.start, op.end)
+        let name = text_of(source, tokens[op.start + 1])
+        out.push(Function { name: "${item.path}.$name", line: tokens[op.start].line, end_line: tokens[op.end - 1].line, cyclomatic, cognitive })
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Span { pub start: u64, pub end: u64 }
+
+/// Each operation with a body starts at `fn`. The end excludes the next token.
+pub fn operations(source: str, tokens: [fallow.lex.Token], item: Item) -> Vec<Span> {
+    let out: Vec<Span> = []
     if !(item.kind is .Impl | .Layer | .Trait | .Service) { return out }
     let depth: i64 = 0
     let i = item.start
@@ -348,9 +362,7 @@ pub fn functions(source: str, tokens: [fallow.lex.Token], item: Item) -> Vec<Fun
         if depth == 1 && !tokens[i].inner && word_at(source, tokens, i) == "fn" && i + 1 < item.end && tokens[i + 1].kind is .Word {
             let end = operation_end(source, tokens, i, item.end)
             if end > i {
-                let (cyclomatic, cognitive) = measure(source, tokens, i, end)
-                let name = text_of(source, tokens[i + 1])
-                out.push(Function { name: "${item.path}.$name", line: tokens[i].line, end_line: tokens[end - 1].line, cyclomatic, cognitive })
+                out.push(Span { start: i, end })
                 i = end
                 continue
             }

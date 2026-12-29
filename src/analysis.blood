@@ -3,6 +3,7 @@ namespace fallow.analysis
 
 pub struct Report {
     pub findings: Vec<fallow.finding.Finding>
+    pub near_clone_groups: Option<Vec<fallow.dupes.NearGroup>>
     pub checks: Vec<str>
     pub counts: fallow.health.Counts
     pub packages: u64
@@ -146,7 +147,7 @@ pub fn load(root: str, c: fallow.config.Config, analyses: Vec<str>) -> Input nee
     let project = fallow.project.Project.open(root)?
     let sources = read_sources(project)?
     let loose = c.duplication.mode == "loose"
-    let marks = analyses.contains("duplication") || analyses.contains("health")
+    let marks = c.duplication.mode != "structural" && (analyses.contains("duplication") || analyses.contains("health"))
     let facts = std.tasks.par_map_dynamic(sources, 8) { s => fallow.facts.read(s, loose, marks) }
     let graph = if analyses.len() == 1 && analyses[0] == "duplication" {
         fallow.graph.Graph.empty()
@@ -164,9 +165,7 @@ pub fn run(root: str, c: fallow.config.Config, move analyses: Vec<str>, only_rul
 }
 
 pub fn clones(input: Input, c: fallow.config.Config) -> fallow.dupes.Clones {
-    fallow.dupes.check(input.facts, input.sources, fallow.dupes.Options {
-        min_tokens: c.duplication.minTokens, min_lines: c.duplication.minLines
-    })
+    fallow.dupes.check(input.facts, input.sources, c.duplication)
 }
 
 pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>) -> Report {
@@ -226,9 +225,15 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
     }
     for f in m.findings { all.push(f.clone()) }
     let duplicated: u64 = 0
+    let near_clone_groups: Option<Vec<fallow.dupes.NearGroup>> = .None
     if want_dupes {
         let d = clones(input, c)
         duplicated = d.duplicated_lines
+        if c.duplication.near && analyses.contains("duplication") {
+            let hidden = skip_rules.contains("code-duplication") || (only_rules_set && !only_rules.contains("code-duplication"))
+            let off = c.rules.get_cloned("code-duplication") == .Some("off")
+            near_clone_groups = .Some(if hidden || off { [] } else { fallow.dupes.near(facts, sources, c, d.findings) })
+        }
         for f in d.findings { all.push(f.clone()) }
     }
     let findings = settle(move all, facts, sources, c, analyses, only_rules_set, only_rules, skip_rules)
@@ -243,5 +248,5 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
     let packages = p.packages.len()
     let plan = fallow.fix.plan(p, sources, facts, input.graph, findings)
     mark(mut findings, plan)
-    Report { findings, checks: analyses, counts, packages, health, code, view: .None, plan }
+    Report { findings, near_clone_groups, checks: analyses, counts, packages, health, code, view: .None, plan }
 }

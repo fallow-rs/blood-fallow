@@ -30,7 +30,7 @@ priv const WORD: u64 = 11
 priv const LITERAL: u64 = 13
 
 /// The hash of a token. The semantic mode makes all lowercase names equal, and all literals.
-priv fn mark_hash(source: str, t: fallow.lex.Token, semantic: bool) -> u64 {
+pub fn mark_hash(source: str, t: fallow.lex.Token, semantic: bool) -> u64 {
     if !semantic { return t.hash }
     match t.kind {
         .Number | .Text | .Char => LITERAL

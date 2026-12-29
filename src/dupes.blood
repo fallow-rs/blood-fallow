@@ -1,19 +1,245 @@
-/// Finds repeated token sequences.
+/// Finds repeated token sequences and similar functions.
 namespace fallow.dupes
-
-pub struct Options { pub min_tokens: u64, pub min_lines: u64 }
 
 pub struct Clones { pub findings: Vec<fallow.finding.Finding>, pub duplicated_lines: u64 }
 
 @derive(Copy)
 struct Copy2 { first: u64, second: u64, len: u64 }
 
-/// All tokens of the project in one row. `files` gives the file of each token.
-struct Row { hashes: Vec<u64>, lines: Vec<u64>, files: Vec<u64> }
+/// A zero hash separates items. In structural mode, each local has a link to its previous use.
+struct Row {
+    hashes: Vec<u64> = []
+    lines: Vec<u64> = []
+    files: Vec<u64> = []
+    distance: Vec<u64> = []
+    /// Prefix counts exclude interpolation tokens from the size of a copy.
+    outer: Vec<u64> = []
+}
 
-priv fn row(facts: Vec<fallow.facts.Facts>) -> Row {
-    let r = Row { hashes: [], lines: [], files: [] }
+priv fn spans(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> Vec<fallow.syntax.Span> {
+    if item.kind is .Fn { return [fallow.syntax.Span { start: item.name_at - 1, end: item.end }] }
+    fallow.syntax.operations(source, tokens, item)
+}
+
+@derive(Copy)
+struct Binding { name: u64, depth: u64, last: u64 }
+
+@derive(Copy)
+enum Scope { None, Here, Body }
+
+priv fn local_name(source: str, t: fallow.lex.Token) -> bool {
+    if !(t.kind is .Word) { return false }
+    let c = source.byte(t.lo)
+    (c < 'A' || c > 'Z') && fallow.syntax.text_of(source, t) != "_"
+}
+
+/// Mark the names in a pattern, except for constructors, fields and the wildcard.
+priv fn pattern(source: str, tokens: [fallow.lex.Token], start: u64, scope: Scope, mut names: Vec<Scope>) {
+    for i in start..tokens.len() {
+        if i > start && tokens[i].nl && fallow.syntax.word_at(source, tokens, i - 1) != "," { break }
+        let w = fallow.syntax.text_of(source, tokens[i])
+        match w {
+            "if" | "=" | ":" | "in" | "{" | "=>" | "&&" | "||" => break
+            "_" | "mut" | "move" => continue
+            _ => {}
+        }
+        if local_name(source, tokens[i]) && fallow.syntax.word_at(source, tokens, i - 1) != "." && fallow.syntax.word_at(source, tokens, i + 1) != "." {
+            names[i] = scope
+        }
+    }
+}
+
+priv fn parameters(source: str, tokens: [fallow.lex.Token], start: u64, scope: Scope, mut names: Vec<Scope>) {
+    let stop = fallow.syntax.skip_brackets(source, tokens, start)
+    let i = start + 1
+    while i < stop {
+        if fallow.syntax.bracket(source, tokens[i]) > 0 {
+            i = fallow.syntax.skip_brackets(source, tokens, i)
+            continue
+        }
+        if tokens[i].kind is .Word && fallow.syntax.word_at(source, tokens, i + 1) == ":" { names[i] = scope }
+        i += 1
+    }
+}
+
+/// A closure lists its parameters before the arrow. A match arm can bind a variant payload.
+priv fn arrow(source: str, tokens: [fallow.lex.Token], at: u64, mut names: Vec<Scope>) {
+    let i = at - 1
+    if fallow.syntax.word_at(source, tokens, i) == ")" {
+        let depth: i64 = 1
+        while i > 0 && depth > 0 {
+            i -= 1
+            depth -= fallow.syntax.bracket(source, tokens[i])
+        }
+        let scope: Scope = if fallow.syntax.word_at(source, tokens, at + 1) == "{" { .Body } else { .Here }
+        pattern(source, tokens, i + 1, scope, mut names)
+        return
+    }
+    while i > 0 && local_name(source, tokens[i]) {
+        let prev = fallow.syntax.word_at(source, tokens, i - 1)
+        if prev == "." { break }
+        names[i] = .Here
+        if prev != "," || i < 2 { break }
+        i -= 2
+    }
+}
+
+priv fn binders(source: str, tokens: [fallow.lex.Token]) -> Vec<Scope> {
+    let names = Vec.filled<Scope>(tokens.len(), .None)
+    let header = true
+    for i in 1..tokens.len() {
+        if tokens[i].inner { continue }
+        let prev = fallow.syntax.word_at(source, tokens, i - 1)
+        if prev == "." { continue }
+        let w = fallow.syntax.text_of(source, tokens[i])
+        match w {
+            "(" if header => {
+                parameters(source, tokens, i, .Here, mut names)
+                header = false
+            }
+            "(" if prev == "loop" => parameters(source, tokens, i, .Body, mut names)
+            "let" => pattern(source, tokens, i + 1, .Here, mut names)
+            "for" => pattern(source, tokens, i + 1, .Body, mut names)
+            "is" if fallow.syntax.word_at(source, tokens, i + 1) == "." => pattern(source, tokens, i + 1, .Body, mut names)
+            "=>" => arrow(source, tokens, i, mut names)
+            _ => {}
+        }
+    }
+    names
+}
+
+priv fn previous(mut stack: Vec<Binding>, name: u64, i: u64) -> u64 {
+    let k = stack.len()
+    while k > 0 {
+        k -= 1
+        if stack[k].name == name {
+            let d = i - stack[k].last
+            stack[k].last = i
+            return d
+        }
+    }
+    std.u64.MAX
+}
+
+priv fn reference(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
+    let prev = fallow.syntax.word_at(source, tokens, i - 1)
+    let next = fallow.syntax.word_at(source, tokens, i + 1)
+    if prev == "." || next == ":" { return false }
+    if (prev != "{" && prev != ",") || (next != "," && next != "}") { return true }
+    // A shorthand field also names a member of its struct.
+    let at = i - 1
+    while at > 0 && fallow.syntax.word_at(source, tokens, at) != "{" { at -= 1 }
+    if at == 0 { return true }
+    let owner = tokens[at - 1]
+    !(owner.kind is .Word) || local_name(source, owner)
+}
+
+/// In a comprehension, the result expression precedes its local declaration.
+priv fn comprehension(source: str, tokens: [fallow.lex.Token], open: u64, mut names: Vec<Scope>, mut links: [u64]) {
+    let end = fallow.syntax.skip_brackets(source, tokens, open)
+    let at = open + 1
+    while at < end {
+        if fallow.syntax.word_at(source, tokens, at) == "for" { break }
+        at = fallow.syntax.skip_brackets(source, tokens, at)
+    }
+    if at >= end { return }
+    for k in at + 1..end {
+        if fallow.syntax.word_at(source, tokens, k) == "in" { break }
+        if !(names[k] is .Body) { continue }
+        names[k] = .None
+        let last = k
+        for j in open + 1..at {
+            if tokens[j].hash != tokens[k].hash || !reference(source, tokens, j) { continue }
+            links[j] = if last == k { 0 } else { j - last }
+            last = j
+        }
+        links[k] = k - last
+    }
+}
+
+priv fn close_scope(mut stack: Vec<Binding>, depth: u64) {
+    while !stack.is_empty() && stack[stack.len() - 1].depth >= depth { let _ = stack.pop() ?? break }
+}
+
+/// Record the distance to the previous use of the same binding. Restore outer names at a closing brace.
+priv fn locals(source: str, tokens: [fallow.lex.Token], mut links: [u64]) {
+    let names = binders(source, tokens)
+    let stack: Vec<Binding> = []
+    let depth: u64 = 0
+    for i in 1..tokens.len() {
+        let t = tokens[i]
+        let w = fallow.syntax.text_of(source, t)
+        if !t.inner && w == "[" { comprehension(source, tokens, i, mut names, mut links) }
+        if !t.inner && w == "{" { depth += 1 }
+        if !t.inner && w == "}" {
+            close_scope(mut stack, depth)
+            if depth > 0 { depth -= 1 }
+        }
+        if !(t.kind is .Word) || w == "_" || links[i] != std.u64.MAX { continue }
+        if !(names[i] is .None) {
+            let scope = if names[i] is .Body { depth + 1 } else { depth }
+            stack.push(Binding { name: t.hash, depth: scope, last: i })
+            links[i] = 0
+        } else if reference(source, tokens, i) {
+            links[i] = previous(mut stack, t.hash, i)
+        }
+    }
+}
+
+/// The lexer also emits the code inside a string. Keep the text between those tokens verbatim.
+priv fn literal(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
+    let t = tokens[i]
+    if !(t.kind is .Text) || i + 1 >= tokens.len() || !tokens[i + 1].inner { return t.hash }
+    let at = t.lo
+    let h = std.hash.fnv1a("")
+    for k in i + 1..tokens.len() {
+        let inner = tokens[k]
+        if inner.lo >= t.hi { break }
+        if inner.lo < at { continue }
+        h = std.hash.fnv1a_from(h, source[at..inner.lo])
+        h = std.hash.fnv1a_from(h, b"\xff")
+        at = inner.hi
+    }
+    std.hash.fnv1a_from(h, source[at..t.hi])
+}
+
+priv const LOCAL: u64 = 1
+
+priv fn structural(mut r: Row, file: u64, source: str, items: Vec<fallow.syntax.Item>) {
+    let tokens = fallow.lex.lex(source).tokens
+    let links = Vec.filled<u64>(tokens.len(), std.u64.MAX)
+    if r.outer.is_empty() { r.outer.push(0) }
+    let count = r.outer[r.outer.len() - 1]
+    for item in items {
+        if item.kind is .Test | .Const { continue }
+        for f in spans(source, tokens, item) {
+            locals(source, tokens[f.start..f.end], mut links.items.slice_mut(f.start, f.end))
+        }
+        for i in item.start..item.end {
+            let t = tokens[i]
+            let local = links[i] != std.u64.MAX
+            r.hashes.push(if local { LOCAL } else { literal(source, tokens, i) })
+            r.distance.push(if local { links[i] } else { 0 })
+            if !t.inner { count += 1 }
+            r.outer.push(count)
+            r.lines.push(t.line)
+            r.files.push(file)
+        }
+        r.hashes.push(0)
+        r.distance.push(0)
+        r.outer.push(count)
+        r.lines.push(item.end_line)
+        r.files.push(file)
+    }
+}
+
+priv fn row(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, mode: str) -> Row {
+    let r = Row {}
     for f in 0..facts.len() {
+        if mode == "structural" {
+            if !sources[f].in_test { structural(mut r, f, sources[f].text, facts[f].items) }
+            continue
+        }
         for m in facts[f].marks {
             r.hashes.push(m.hash)
             r.lines.push(m.line)
@@ -23,53 +249,125 @@ priv fn row(facts: Vec<fallow.facts.Facts>) -> Row {
     r
 }
 
+/// A local has the same value at its first use in any window, even if its declaration precedes it.
+priv fn token(r: Row, at: u64, offset: u64) -> u64 {
+    if !r.distance.is_empty() && r.distance[at] <= offset { return r.hashes[at] + r.distance[at] }
+    r.hashes[at]
+}
+
 priv const BASE: u64 = 0x100000001b3
 
 /// The hash of each window of `size` tokens. A window over an item boundary has the hash `0`.
 @overflow(wrap)
-priv fn windows(hashes: Vec<u64>, size: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
+priv fn windows(hashes: Vec<u64>, size: u64, distance: Vec<u64>) -> Vec<u64> {
+    if size > hashes.len() { return [] }
+    let out = Vec.filled<u64>(hashes.len() - size + 1, 0)
     let top: u64 = 1
-    for _ in 1..size { top = top * BASE }
+    let powers: Vec<u64> = []
+    let remove = Vec.filled<u64>(distance.len(), 0)
+    for _ in 1..size {
+        if !distance.is_empty() { powers.push(top) }
+        top = top * BASE
+    }
     let (h, run) = (0u64, 0u64)
     for i in 0..hashes.len() {
         if hashes[i] == 0 {
             h = 0
             run = 0
-        } else {
-            if run >= size { h = h - hashes[i - size] * top }
-            h = h * BASE + hashes[i]
-            run += 1
+            continue
         }
-        if i + 1 >= size { out.push(if run >= size { h | 1 } else { 0 }) }
+        if run >= size {
+            h = h - hashes[i - size] * top
+            if !distance.is_empty() { h -= remove[i - size] }
+        }
+        h = h * BASE + hashes[i]
+        let d = if distance.is_empty() { 0 } else { distance[i] }
+        if d > 0 && d < size {
+            // When the previous use leaves the window, this use becomes the first.
+            h += d
+            remove[i - d] = d * powers[size - 1 - d]
+        }
+        run += 1
+        if run >= size { out[i + 1 - size] = std.num.max(h, 1) }
     }
     out
 }
 
-/// Pairs each repeated run with the first place that has the same tokens.
-priv fn copies(r: Row, size: u64) -> Vec<Copy2> {
+priv fn tokens_in(r: Row, at: u64, len: u64) -> u64 {
+    if r.outer.is_empty() { len } else { r.outer[at + len] - r.outer[at] }
+}
+
+priv fn length(r: Row, at: u64, i: u64) -> u64 {
+    let len: u64 = 0
+    while i + len < r.hashes.len() && at + len < i && r.hashes[i + len] != 0 && token(r, i + len, len) == token(r, at + len, len) { len += 1 }
+    len
+}
+
+/// On a name conflict, resume just after the last use that imposed the old mapping.
+priv fn advance(r: Row, c: Copy2) -> u64 {
+    let end = c.second + c.len
+    if r.distance.is_empty() || end >= r.hashes.len() || r.hashes[end] != LOCAL || r.hashes[c.first + c.len] != LOCAL { return c.len }
+    let distance = std.u64.MAX
+    for d in [r.distance[end], r.distance[c.first + c.len]] {
+        if d > 0 && d <= c.len { distance = std.num.min(distance, d) }
+    }
+    if distance == std.u64.MAX { c.len } else { c.len - distance + 1 }
+}
+
+/// A longer pair must not hide a shorter block that occurs more often.
+priv fn frequent(mut w: Vec<u64>, minimum: u64) {
+    let counts: Map<u64, u64> = Map.new()
+    for h in w { counts.insert(h, (counts.get_cloned(h) ?? 0) + 1) }
+    for h in mut w { if (counts.get_cloned(h) ?? 0) < minimum { h = 0 } }
+}
+
+priv fn longest(r: Row, first: Copy2, more: Map<u64, Vec<u64>>, hash: u64) -> Copy2 {
+    let .Some(starts) = more.get_view(hash) else { return first }
+    let best = first
+    for at in starts {
+        let n = length(r, at, first.second)
+        if n > best.len { best = Copy2 { first: at, second: first.second, len: n } }
+        if first.second + n == r.hashes.len() || r.hashes[first.second + n] == 0 { break }
+    }
+    best
+}
+
+priv fn eligible(r: Row, c: Copy2, options: fallow.config.Duplication) -> bool {
+    tokens_in(r, c.second, c.len) >= options.minTokens && r.lines[c.second + c.len - 1] - r.lines[c.second] + 1 >= options.minLines
+}
+
+priv fn copies(r: Row, options: fallow.config.Duplication) -> Vec<Copy2> {
     let out: Vec<Copy2> = []
-    let w = windows(r.hashes, size)
-    let first: Map<u64, u64> = Map.new()
+    let w = windows(r.hashes, options.minTokens, r.distance)
+    if options.minOccurrences > 2 { frequent(mut w, options.minOccurrences) }
+    let starts: Map<u64, u64> = Map.new()
+    let more: Map<u64, Vec<u64>> = Map.new()
+    let keep_prefixes = !r.distance.is_empty() || options.minOccurrences > 2
     let i: u64 = 0
     while i < w.len() {
-        if w[i] == 0 {
+        let h = w[i]
+        if h == 0 {
             i += 1
             continue
         }
-        let .Some(at) = first.get_cloned(w[i]) else {
-            first.insert(w[i], i)
+        let .Some(at) = starts.get_cloned(h) else {
+            starts.insert(h, i)
             i += 1
             continue
         }
-        let len: u64 = 0
-        while i + len < r.hashes.len() && at + len < i && r.hashes[i + len] != 0 && r.hashes[i + len] == r.hashes[at + len] { len += 1 }
-        if len < size {
+        let first = Copy2 { first: at, second: i, len: length(r, at, i) }
+        let c = if keep_prefixes { longest(r, first, more, h) } else { first }
+        // Keep another representative when the common prefix ends inside this item.
+        if keep_prefixes && i + c.len < r.hashes.len() && r.hashes[i + c.len] != 0 {
+            more.push_entry(h, i)
+        }
+        if tokens_in(r, i, c.len) < options.minTokens {
             i += 1
             continue
         }
-        out.push(Copy2 { first: at, second: i, len })
-        i += len
+        if c.first != at && options.minOccurrences > 2 && eligible(r, first, options) { out.push(first) }
+        if eligible(r, c, options) { out.push(c) }
+        i += advance(r, c)
     }
     out
 }
@@ -78,29 +376,230 @@ priv fn place(r: Row, sources: Vec<fallow.facts.Source>, at: u64, len: u64) -> f
     fallow.finding.Place { path: sources[r.files[at]].path.clone(), line: r.lines[at], end_line: r.lines[at + len - 1] }
 }
 
-pub fn check(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, options: Options) -> Clones {
-    let r = row(facts)
-    let out = Clones { findings: [], duplicated_lines: 0 }
-    // Copies of the same first run belong to one finding.
-    let groups: Map<(u64, u64), u64> = Map.new()
-    let dirty: Set<(u64, u64)> = Set.new()
-    for c in copies(r, options.min_tokens) {
-        let second = place(r, sources, c.second, c.len)
-        let count = second.end_line - second.line + 1
-        if count < options.min_lines { continue }
-        for at in [c.first, c.second] { for k in at..at + c.len { let _ = dirty.insert((r.files[k], r.lines[k])) } }
-        if groups.get_cloned((c.first, c.len)) is .Some(n) {
-            out.findings[n].related.push(second)
-            continue
+struct Group { len: u64, starts: Vec<u64> }
+
+priv fn groups(r: Row, options: fallow.config.Duplication) -> Vec<Group> {
+    let index: Map<(u64, u64), u64> = Map.new()
+    let out: Vec<Group> = []
+    let by_start: Map<u64, Vec<Copy2>> = Map.new()
+    for c in copies(r, options) {
+        let key = (c.first, c.len)
+        if options.minOccurrences > 2 { by_start.push_entry(c.first, c) }
+        if index.get_cloned(key) is .Some(n) {
+            out[n].starts.push(c.second)
+        } else {
+            index.insert(key, out.len())
+            out.push(Group { len: c.len, starts: [c.first, c.second] })
         }
-        groups.insert((c.first, c.len), out.findings.len())
+    }
+    // A longer copy also contains each shorter prefix. Keep the longer group intact.
+    if options.minOccurrences > 2 {
+        for g in mut out {
+            let .Some(runs) = by_start.get_view(g.starts[0]) else { continue }
+            for c in runs {
+                if c.len <= g.len { continue }
+                if r.lines[c.second + g.len - 1] - r.lines[c.second] + 1 >= options.minLines { g.starts.push(c.second) }
+            }
+            g.starts.sort()
+        }
+    }
+    out
+}
+
+priv fn directory(path: str) -> str { std.path.parent(path) ?? "" }
+
+pub fn check(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, options: fallow.config.Duplication) -> Clones {
+    let r = row(facts, sources, options.mode)
+    let out = Clones { findings: [], duplicated_lines: 0 }
+    let dirty: Set<(u64, u64)> = Set.new()
+    for g in groups(r, options) {
+        if g.starts.len() < options.minOccurrences { continue }
+        let first = g.starts[0]
+        let origin = place(r, sources, first, g.len)
+        if options.skipLocal {
+            let dir = directory(origin.path)
+            if !g.starts.any({ at => directory(sources[r.files[at]].path) != dir }) { continue }
+        }
+        let second = place(r, sources, g.starts[1], g.len)
+        let count = second.end_line - second.line + 1
         let content: u64 = 7
-        for k in c.first..c.first + c.len { content = std.hash.mix64(content ^ r.hashes[k]) }
-        let origin = place(r, sources, c.first, c.len)
-        let f = fallow.finding.make("code-duplication", "$content", "$count lines (${c.len} tokens) are also in ${second.path}:${second.line}", origin)
-        f.related.push(second)
+        for k in 0..g.len { content = std.hash.mix64(content ^ token(r, first + k, k)) }
+        let size = tokens_in(r, first, g.len)
+        let f = fallow.finding.make("code-duplication", "$content", "$count lines ($size tokens) are also in ${second.path}:${second.line}", origin)
+        for at in g.starts {
+            if at != first { f.related.push(place(r, sources, at, g.len)) }
+            for k in at..at + g.len { let _ = dirty.insert((r.files[k], r.lines[k])) }
+        }
         out.findings.push(f)
     }
     out.duplicated_lines = dirty.len()
     out
+}
+
+@derive(std.Json)
+pub struct Instance { pub file: str, pub start_line: u64, pub end_line: u64 }
+
+@derive(std.Json)
+pub struct NearGroup {
+    pub instances: Vec<Instance>
+    pub token_count: u64
+    pub line_count: u64
+    pub similarity: f64
+    pub fingerprint: str
+}
+
+struct Candidate { instance: Instance, tokens: u64, shingles: Vec<u64>, content: u64 }
+
+/// Compare sets of seven consecutive tokens. Near matches always use loose mode.
+priv fn candidate(s: fallow.facts.Source, tokens: [fallow.lex.Token], f: fallow.syntax.Span, options: fallow.config.Duplication) -> Option<Candidate> {
+    let start_line = tokens[f.start].line
+    let end_line = tokens[f.end - 1].line
+    if end_line - start_line + 1 < options.minLines || f.end - f.start < options.minTokens { return .None }
+    let hashes = [fallow.facts.mark_hash(s.text, tokens[k], true) for k in f.start..f.end if !tokens[k].inner]
+    if hashes.len() < options.minTokens { return .None }
+    let shingles = windows(hashes, std.num.min(hashes.len(), 7), [])
+    shingles.sort()
+    shingles.dedup()
+    let instance = Instance { file: s.path.clone(), start_line, end_line }
+    let content = std.hash.fnv1a(s.path)
+    for k in f.start..f.end { content = std.hash.mix64(content ^ tokens[k].hash) }
+    .Some(Candidate { instance, tokens: hashes.len(), shingles, content })
+}
+
+priv fn candidates(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, config: fallow.config.Config) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for i in 0..sources.len() {
+        let s: view fallow.facts.Source = sources[i]
+        if s.in_test || facts[i].functions.is_empty() || config.ignore.any({ g => fallow.project.glob(g, s.path) }) { continue }
+        let tokens = fallow.lex.lex(s.text).tokens
+        for item in facts[i].items {
+            for f in spans(s.text, tokens, item) {
+                let line = tokens[f.start].line
+                if facts[i].suppressions.any({ rule => rule.rule == "code-duplication" && (rule.target == 0 || rule.target == line) }) { continue }
+                if candidate(s, tokens, f, config.duplication) is .Some(c) { out.push(c) }
+            }
+        }
+    }
+    out
+}
+
+/// The Jaccard similarity is the size of the intersection divided by the size of the union.
+priv fn similarity(a: Vec<u64>, b: Vec<u64>) -> f64 {
+    if std.num.min(a.len(), b.len()) * 5 < std.num.max(a.len(), b.len()) * 4 { return 0.0 }
+    let (i, j, common) = (0u64, 0u64, 0u64)
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            i += 1
+        } else if a[i] > b[j] {
+            j += 1
+        } else {
+            common += 1
+            i += 1
+            j += 1
+        }
+    }
+    common.to_f64() / (a.len() + b.len() - common).to_f64()
+}
+
+struct Cluster { members: Vec<u64>, score: f64 }
+
+priv const MAX_CANDIDATES: u64 = 256
+priv const MAX_CHECKS: u64 = 1_000_000
+
+priv fn minimum(items: Vec<Candidate>, hashes: Vec<u64>, group: Cluster, mut checks: u64) -> f64 {
+    let score = group.score
+    for other in group.members {
+        if checks >= MAX_CHECKS { return 0.0 }
+        checks += 1
+        score = std.num.min(score, similarity(hashes, items[other].shingles))
+        if score < 0.8 { break }
+    }
+    score
+}
+
+/// Limit the work for common token sequences, such as a repeated template.
+priv fn possible_groups(index: Map<u64, Vec<u64>>, hashes: Vec<u64>, prefix: u64) -> Set<u64> {
+    let ids: Set<u64> = Set.new()
+    for k in 0..prefix {
+        let .Some(bucket) = index.get_view(hashes[k]) else { continue }
+        for id in bucket {
+            let _ = ids.insert(id)
+            if ids.len() == MAX_CANDIDATES { return ids }
+        }
+    }
+    ids
+}
+
+/// The first common shingle must occur in the first 20% plus one of each sorted set.
+priv fn clusters(items: Vec<Candidate>) -> Vec<Cluster> {
+    let index: Map<u64, Vec<u64>> = Map.new()
+    let out: Vec<Cluster> = []
+    let checks: u64 = 0
+    for i in 0..items.len() {
+        if checks >= MAX_CHECKS { break }
+        let hashes: view Vec<u64> = items[i].shingles
+        let prefix = hashes.len() / 5 + 1
+        let possible = possible_groups(index, hashes, prefix)
+        let matched = for id in possible.items_view() {
+            let score = minimum(items, hashes, out[id], mut checks)
+            if score >= 0.8 {
+                out[id].members.push(i)
+                out[id].score = score
+                break true
+            }
+        } else { false }
+        if !matched {
+            for k in 0..prefix { index.push_entry(hashes[k], out.len()) }
+            out.push(Cluster { members: [i], score: 1.0 })
+        }
+    }
+    out
+}
+
+priv fn covers(p: fallow.finding.Place, f: Instance) -> bool {
+    p.path == f.file && p.line <= f.start_line && p.end_line >= f.end_line
+}
+
+/// Only a single group that covers every function can replace an advisory group.
+priv fn covered(findings: Vec<fallow.finding.Finding>, instances: Vec<Instance>) -> bool {
+    for f in findings {
+        if f.related.len() + 1 < instances.len() { continue }
+        if instances.all({ p => covers(f.place, p) || f.related.any({ other => covers(other, p) }) }) { return true }
+    }
+    false
+}
+
+pub fn near(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, config: fallow.config.Config, findings: Vec<fallow.finding.Finding>) -> Vec<NearGroup> {
+    let options = config.duplication
+    let items = candidates(facts, sources, config)
+    let out: Vec<NearGroup> = []
+    for group in clusters(items) {
+        if group.members.len() < options.minOccurrences { continue }
+        let instances = [items[i].instance.clone() for i in group.members]
+        if options.skipLocal {
+            let dir = directory(instances[0].file)
+            if !instances.any({ p => directory(p.file) != dir }) { continue }
+        }
+        if covered(findings, instances) { continue }
+        let parts = ["${items[i].content}" for i in group.members]
+        let fingerprint = fallow.finding.fingerprint(parts)
+        let token_count = std.u64.MAX
+        let line_count: u64 = 0
+        for i in group.members {
+            let p = items[i].instance
+            token_count = std.num.min(token_count, items[i].tokens)
+            line_count = std.num.max(line_count, p.end_line - p.start_line + 1)
+        }
+        out.push(NearGroup { instances, token_count, line_count, similarity: group.score, fingerprint })
+    }
+    out
+}
+
+pub fn introduced(current: Option<Vec<NearGroup>>, base: Option<Vec<NearGroup>>) -> Option<Vec<NearGroup>> {
+    let .Some(groups) = current else { return .None }
+    let known: Set<str> = Set.new()
+    if base is .Some(old) {
+        for group in old { let _ = known.insert(group.fingerprint.clone()) }
+    }
+    .Some([g.clone() for g in groups if !known.contains(g.fingerprint)])
 }
