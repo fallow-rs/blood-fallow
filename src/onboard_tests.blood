@@ -1,0 +1,310 @@
+namespace fallow.onboard.tests
+
+priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p/.git")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\" }")?
+    std.sys.write_text("/p/main.blood", "namespace app\npub fn main() {}\n")?
+    std.sys.write_text("/p/blood", "test executable")?
+}
+
+priv fn invoke(args: Vec<str>, expected: u8) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("PATH", "/p")
+        let argv: Vec<str> = ["--root", "/p"]
+        for a in args { argv.push(a.clone()) }
+        let code = fallow.cli.command(argv)
+        assert code == expected
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+test "init writes the default config and leaves the guide and Git hook optional" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let first = invoke(["init"], 0)?
+        assert first.contains("blood-fallow.json")
+        let c = fallow.config.load("/p", "/p/blood-fallow.json")?
+        assert c.health.maxCyclomatic == fallow.config.Health {}.maxCyclomatic
+        assert !std.sys.Fs.exists("/p/AGENTS.md")?
+        assert !std.sys.Fs.exists("/p/.git/hooks")?
+        std.sys.write_text("/p/blood-fallow.json", "{\"ignore\":[\"my-file\"]}")?
+        let again = invoke(["init", "--guide", "--hooks"], 0)?
+        assert again.contains("skipped")
+        assert fallow.config.load("/p", "")?.ignore.contains("my-file")
+        assert std.sys.Fs.read_text("/p/AGENTS.md")?.contains("blood-fallow")
+        assert std.sys.Fs.read_text("/p/.git/hooks/pre-commit")?.contains("blood-fallow")
+        std.sys.write_text("/p/AGENTS.md", "Keep this")?
+        std.sys.write_text("/p/.git/hooks/pre-commit", "custom")?
+        let _ = invoke(["init", "--guide", "--hooks"], 0)?
+        assert std.sys.Fs.read_text("/p/AGENTS.md")? == "Keep this"
+        assert std.sys.Fs.read_text("/p/.git/hooks/pre-commit")? == "custom"
+    }
+}
+
+test "doctor checks the package and config in both formats without writes" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let before = std.sys.Fs.list("/p")?
+        let human = invoke(["doctor"], 0)?
+        for item in ["package.blood", "blood-fallow.json", "/p/blood", "git", "claude", "codex", "CI"] {
+            assert human.contains(item)
+        }
+        let json = invoke(["doctor", "-fjson"], 0)?
+        let doc = std.json.Cursor.new(json)
+        assert doc.field("kind")?.as_str()? == "doctor"
+        assert doc.field("protocol_version")?.as_u64()? == 1
+        assert doc.field("exit_code")?.as_u64()? == 0
+        assert std.sys.Fs.list("/p")?.len() == before.len()
+        assert std.sys.Fs.list("/p/.git")?.is_empty()
+        for bad in ["{", "{\"duplication\":{\"minLines\":0}}"] {
+            std.sys.write_text("/p/blood-fallow.json", bad)?
+            let saved = std.sys.Fs.stat("/p/blood-fallow.json")?
+            assert invoke(["doctor"], 2)?.contains("blood-fallow.json")
+            let broken = invoke(["doctor", "-f", "json"], 2)?
+            assert std.json.Cursor.new(broken).field("exit_code")?.as_u64()? == 2
+            assert broken.contains("blood-fallow.json")
+            assert std.sys.Fs.stat("/p/blood-fallow.json")? == saved
+            assert std.sys.Fs.read_text("/p/blood-fallow.json")? == bad
+        }
+    }
+}
+
+test "doctor detects missing roots, empty workspaces, member packages and missing tools" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        assert invoke(["doctor"], 2)?.contains("/p")
+        fixture()?
+        std.sys.write_text("/p/workspace.blood", "Workspace { members: [\"app\"] }")?
+        assert invoke(["doctor"], 2)?.contains("workspace.blood")
+        std.sys.Fs.make_dir_all("/p/app")?
+        std.sys.write_text("/p/app/package.blood", "Package { name: \"app\" }")?
+        std.sys.write_text("/p/app/lib.blood", "namespace app\npub fn f() {}")?
+        assert invoke(["doctor"], 0)?.contains("workspace.blood")
+        std.sys.Fs.remove("/p/blood")?
+        assert invoke(["doctor"], 2)?.contains("PATH")
+    }
+}
+
+test "setup hooks installs, checks and removes each target without duplicate handlers" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        for target in ["git", "claude", "codex"] {
+            let path = match target {
+                "git" => "/p/.git/hooks/pre-commit"
+                "claude" => "/p/.claude/settings.json"
+                _ => "/p/.codex/hooks.json"
+            }
+            let args: Vec<str> = ["setup", "hooks", "--target", target.clone()]
+            let status = invoke(["setup", "hooks", target.clone(), "--status"], 0)?
+            assert status.contains("missing")
+            assert !std.sys.Fs.exists(path)?
+            let _ = invoke(["setup", "hooks", target.clone(), "--check"], 1)?
+            let _ = invoke(args, 0)?
+            let once = std.sys.Fs.read_text(path)?
+            assert once.contains("blood-fallow")
+            if target != "git" {
+                let event = std.json.Cursor.new(once).field("hooks")?.field("PreToolUse")?
+                assert event.index(0)?.field("hooks")?.index(0)?.field("command")?.as_str()?.contains("blood-fallow")
+            }
+            let _ = invoke(args, 0)?
+            assert std.sys.Fs.read_text(path)? == once
+            let installed = invoke(["setup", "hooks", target.clone(), "--check", "-fjson"], 0)?
+            assert std.json.Cursor.new(installed).field("hooks")?.index(0)?.field("installed")?.as_bool()?
+            let _ = invoke(["setup", "hooks", target.clone(), "--remove"], 0)?
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+test "setup hooks preserves custom files, unrelated settings and other handlers" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        std.sys.Fs.make_dir_all("/p/.git/hooks")?
+        std.sys.Fs.make_dir_all("/p/.claude")?
+        let hook = "/p/.git/hooks/pre-commit"
+        let settings = "/p/.claude/settings.json"
+        let prior = "{\"theme\":\"dark\",\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"command\":\"mine\"}]}],\"Stop\":[]}}"
+        std.sys.write_text(hook, "custom")?
+        std.sys.write_text(settings, prior)?
+        let _ = invoke(["setup", "hooks", "git", "--remove"], 0)?
+        assert std.sys.Fs.read_text(hook)? == "custom"
+        let _ = invoke(["setup", "hooks", "claude"], 0)?
+        let merged = std.sys.Fs.read_text(settings)?
+        assert merged.contains("mine") && merged.contains("blood-fallow")
+        let _ = invoke(["setup", "hooks", "claude", "--remove"], 0)?
+        assert std.json.Value.parse(std.sys.Fs.read_text(settings)?)? == std.json.Value.parse(prior)?
+        std.sys.write_text(settings, "broken")?
+        let _ = invoke(["setup", "hooks", "claude"], 2)?
+        assert std.sys.Fs.read_text(settings)? == "broken"
+    }
+}
+
+test "the CLI rejects misplaced options before it writes files" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let cases: Vec<Vec<str>> = [["setup"], ["setup", "hooks", "--check", "--remove"], ["doctor", "--hooks"],
+                     ["init", "--file", "abc"], ["init", "--save-baseline", "abc"], ["health", "--guide"],
+                     ["doctor", "-f", "sarif"], ["setup", "hooks", "--target", "bogus"]]
+        for args in cases {
+            let _ = invoke(args, 2)?
+        }
+        assert !std.sys.Fs.exists("/p/blood-fallow.json")?
+        assert !std.sys.Fs.exists("/p/.git/hooks")?
+    }
+}
+
+test "schema errors also use the JSON protocol" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for bad in ["--unknown", "--hooks", "extra"] {
+            let text = invoke(["schema", bad.clone()], 2)?
+            let doc = std.json.Cursor.new(text)
+            assert doc.field("error")?.as_bool()?
+            assert doc.field("exit_code")?.as_u64()? == 2
+        }
+    }
+}
+
+test "schema covers the CLI help, rule registry and protocol documents without a project" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let help = invoke(["--help"], 0)?
+        let text = invoke(["schema"], 0)?
+        assert invoke(["schema", "-fsarif"], 0)? == text
+        let _ = std.json.Value.parse(text)?
+        let doc = std.json.Cursor.new(text)
+        assert doc.field("$$schema")?.as_str()?.contains("2020-12")
+        for key in ["report", "baseline", "error", "finding", "fix", "doctor", "trace", "inspect-target", "guard", "explain"] {
+            let _ = doc.field("$$defs")?.field(key)?
+        }
+        let commands = doc.field("commands")?.decode<Vec<str>>()?
+        for name in ["combined", "help", "version", "audit", "trace", "inspect", "guard", "explain", "init", "doctor", "setup", "schema"] {
+            assert commands.contains(name)
+        }
+        for name in fallow.analysis.ANALYSES { assert commands.contains(name) }
+        let in_commands = false
+        for line in help.lines() {
+            if line.trim() == "commands:" {
+                in_commands = true
+                continue
+            }
+            if !in_commands { continue }
+            if line.trim().is_empty() { break }
+            assert commands.contains(line.trim().split(" ")[0])
+        }
+        let flags = doc.field("global_flags")?.decode<Vec<str>>()?
+        let words = help.replace(",", " ").replace("\n", " ").split(" ")
+        for flag in flags { assert words.contains(flag) }
+        for word in words {
+            if word.starts_with("-") && word.len() > 1 { assert flags.contains(word) }
+        }
+        let rules = doc.field("rules")?
+        let known = fallow.finding.rules()
+        for i in 0..known.len() {
+            let rule = known[i]
+            let row = rules.index(i)?
+            assert row.field("id")?.as_str()? == rule.name
+            assert row.field("default_severity")?.as_str()? == fallow.report.level(rule.severity)
+        }
+        assert (try rules.index(known.len())).is_err()
+    }
+}
+
+priv fn event(command: str, expected: u8) needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"tool_input\":{\"command\":${std.json.encode(command)}}}")
+        let code = fallow.cli.command(["-r", "/p", "setup", "hooks", "run"])
+        assert code == expected
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        if expected == 2 { assert std.sys.Stdio.Capture.stderr_text()?.contains("dead-private") }
+    }
+}
+
+test "the shell hook checks direct Git commits and pushes and leaves other commands alone" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        event("git commit -m ok", 0)?
+        std.sys.write_text("/p/main.blood", "namespace app\npub fn main() {}\npriv fn lost() {}\n")?
+        event("git commit -m test", 2)?
+        event("git push", 2)?
+        for shell in ["git commit;", "git commit&&git push", "git commit\n-m x", "\ngit commit -m x", "git add . && git commit", "git -C . commit"] {
+            event(shell, 2)?
+        }
+        event("echo 'git add . && git commit'", 0)?
+        event("git status", 0)?
+        event("echo git commit", 0)?
+    }
+}
+
+test "a link cannot redirect hook changes to another directory" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.symlink("/outside", "/p/.git/hooks")?
+        std.sys.Fs.symlink("/outside", "/p/.claude")?
+        let _ = invoke(["setup", "hooks", "git"], 1)?
+        let _ = invoke(["setup", "hooks", "claude"], 1)?
+        assert std.sys.Fs.list("/outside")?.is_empty()
+    }
+}
+
+test "a custom Git hook path disables the default destination" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        std.sys.write_text("/p/.git/config", "[core]\n\thooksPath = .githooks\n")?
+        let text = invoke(["setup", "hooks", "git"], 1)?
+        assert text.contains("hooksPath")
+        assert !std.sys.Fs.exists("/p/.git/hooks")?
+        assert !std.sys.Fs.exists("/p/.githooks")?
+    }
+}
+
+test "setup validates all settings before it writes and keeps modified hooks" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        std.sys.Fs.make_dir_all("/p/.codex")?
+        let path = "/p/.codex/hooks.json"
+        std.sys.write_text(path, "{\"hooks\":{\"PreToolUse\":false}}")?
+        let _ = invoke(["setup", "hooks"], 2)?
+        assert !std.sys.Fs.exists("/p/.git/hooks")?
+        assert !std.sys.Fs.exists("/p/.claude")?
+        std.sys.write_text(path, "{}")?
+        let _ = invoke(["setup", "hooks", "install"], 0)?
+        let edited = std.sys.Fs.read_text(path)?.replace("hooks run", "hooks run --custom")
+        std.sys.write_text(path, edited)?
+        let _ = invoke(["setup", "hooks", "uninstall"], 0)?
+        assert std.sys.Fs.read_text(path)? == edited
+    }
+}
+
+test "the shell hook prefers the workspace over a member and stops at the repository root" {
+    provide { std.sys.MemFs } {
+        fixture()?
+        std.sys.Fs.make_dir_all("/p/a/src")?
+        std.sys.write_text("/p/a/package.blood", "Package { name: \"a\" }")?
+        assert fallow.hooks.project_root("/p/a/src") == "/p/a"
+        std.sys.write_text("/p/workspace.blood", "Workspace { members: [\"a\"] }")?
+        assert fallow.hooks.project_root("/p/a/src") == "/p"
+        std.sys.Fs.make_dir_all("/p/a/.git")?
+        assert fallow.hooks.project_root("/p/a/src") == "/p/a"
+    }
+}
+
+test "setup recognizes the command after a settings edit and removes only its handler" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        std.sys.Fs.make_dir_all("/p/.claude")?
+        let path = "/p/.claude/settings.json"
+        let modified = """
+            {"hooks":{"PreToolUse":[{"hooks":[
+              {"command":"blood-fallow setup hooks run","timeout":60,"type":"command"},
+              {"command":"mine","type":"command"}
+            ],"matcher":"Bash"}]}}
+            """
+        std.sys.write_text(path, modified)?
+        let _ = invoke(["setup", "hooks", "claude", "--check"], 0)?
+        let _ = invoke(["setup", "hooks", "claude"], 0)?
+        assert std.sys.Fs.read_text(path)? == modified
+        let _ = invoke(["setup", "hooks", "claude", "--remove"], 0)?
+        let after = std.sys.Fs.read_text(path)?
+        assert !after.contains("blood-fallow")
+        assert after.contains("mine") && after.contains("Bash")
+    }
+}

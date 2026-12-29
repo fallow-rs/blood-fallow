@@ -1,0 +1,232 @@
+/// The capability manifest is also a JSON Schema for protocol v1 documents.
+namespace fallow.schema
+
+pub const INIT_FLAGS: [str; 3] = ["--guide", "--agents", "--hooks"]
+pub const HOOK_FLAGS: [str; 4] = ["--target", "--status", "--check", "--remove"]
+
+@derive(std.Json)
+struct Rule { id: str, analysis: str, default_severity: str, meaning: str, fix: str, fixable: bool }
+
+priv fn registry() -> Vec<Rule> {
+    let rules: Vec<Rule> = []
+    for r in fallow.finding.rules() {
+        rules.push(Rule {
+            id: r.name.clone(), analysis: r.check.clone(), default_severity: fallow.report.level(r.severity)
+            meaning: r.meaning.clone(), fix: r.fix.clone(), fixable: fallow.fix.is_fixable(r.name)
+        })
+    }
+    rules
+}
+
+priv fn manifest(rules: Vec<Rule>, kinds: Vec<str>) -> str {
+    let commands = kinds.clone()
+    for name in ["trace", "inspect", "guard", "fix", "explain", "init", "doctor", "setup", "schema", "help", "version"] {
+        commands.push(name.clone())
+    }
+    let flags: Vec<str> = [
+        "-r", "--root", "-c", "--config", "-f", "--format", "-q", "--quiet",
+        "--only-analyses", "--skip-analyses", "--only-rules", "--skip-rules", "--changed-since", "--base",
+        "--baseline", "--save-baseline", "--no-baseline", "--mode", "--min-tokens", "--min-lines",
+        "--max-cyclomatic", "--max-cognitive", "--report-only", "--fail-on-findings", "--ci", "--all",
+        "--max-crap", "--coverage", "--score", "--complexity", "--file-scores", "--hotspots",
+        "--targets", "--coverage-gaps", "--top", "--sort", "--since", "--min-commits",
+        "--file", "--symbol", "--path", "--dependency", "--trace", "--dry-run", "--plan", "-v", "-V", "--version", "-h", "--help"
+    ]
+    for flag in INIT_FLAGS { flags.push(flag.clone()) }
+    for flag in HOOK_FLAGS { flags.push(flag.clone()) }
+    """
+    "manifest_version":"2",${fallow.report.HEADER},
+    "commands":${std.json.encode(commands)},"global_flags":${std.json.encode(flags)},
+    "subcommands":{"setup":["hooks"],"setup hooks":["install","status","uninstall","run"]},
+    "hook_targets":["git","claude","codex","all"],
+    "output_formats":["human","json","compact","github-annotations","sarif"],
+    "exit_codes":{"0":"pass","1":"gate failed","2":"invalid input or execution error"},
+    "severity_levels":["error","warn","off"],"rules":${std.json.encode(rules)},
+    "rule_groups":{"unused-deps":["unused-dependency"],"misplaced-deps":["test-only-dependency"],"suppressions":["stale-suppression"]}
+    """
+}
+
+priv fn reports(kinds: Vec<str>, analyses: Vec<str>, names: Vec<str>) -> str {
+    """
+    "report":{
+      "required":["kind","exit_code","checks","total_issues","findings","gate_outcomes"],
+      "properties":{
+        "kind":{"enum":${std.json.encode(kinds)}},"exit_code":{"enum":[0,1]},
+        "checks":{"type":"array","items":{"enum":${std.json.encode(analyses)}}},
+        "total_issues":{"$$ref":"#/$$defs/count"},"findings":{"$$ref":"#/$$defs/findings"},
+        "gate_outcomes":{"type":"object","additionalProperties":{"$$ref":"#/$$defs/gate"}},
+        "health":{"$$ref":"#/$$defs/health"},
+        "sections":{"type":"array","items":{"enum":["score","complexity","file_scores","hotspots","targets","coverage_gaps"]}},
+        "coverage":{"type":"object","required":["source","files_matched","files_total"],
+          "properties":{"source":{"type":"string"},"files_matched":{"$$ref":"#/$$defs/count"},"files_total":{"$$ref":"#/$$defs/count"}}},
+        "file_scores":{"type":"array","items":{"type":"object",
+          "required":["path","fan_in","fan_out","dead_code_ratio","complexity_density","maintainability_index","total_cyclomatic",
+                      "total_cognitive","function_count","lines","crap_max","crap_above_threshold"],
+          "properties":{"path":{"type":"string"}},"additionalProperties":{"type":"number"}}},
+        "hotspots":{"type":"array","items":{"type":"object",
+          "required":["path","score","commits","weighted_commits","lines_added","lines_deleted","complexity_density","fan_in","trend"],
+          "properties":{"path":{"type":"string"},"trend":{"type":"string"}},"additionalProperties":{"type":"number"}}},
+        "hotspot_summary":{"type":"object","required":["status","since","min_commits","files_analyzed","files_excluded","shallow_clone"],
+          "properties":{"status":{"enum":["measured","unavailable"]},"reason":{"type":"string"},"since":{"type":"string"},
+                        "shallow_clone":{"type":"boolean"}},"additionalProperties":{"$$ref":"#/$$defs/count"}},
+        "targets":{"type":"array","items":{"type":"object",
+          "required":["path","priority","efficiency","recommendation","category","effort","confidence","factors"],
+          "properties":{"priority":{"type":"number"},"efficiency":{"type":"number"},
+            "factors":{"type":"array","items":{"type":"object","required":["metric","value","threshold","detail"]}},
+            "complex_functions":{"type":"array","items":{"type":"object","required":["name","line","cognitive"]}}},
+          "additionalProperties":{"type":"string"}}},
+        "target_thresholds":{"type":"object","required":["fan_in_p95","fan_in_p75","fan_in_p25","fan_out_p95","fan_out_p90"],
+          "additionalProperties":{"$$ref":"#/$$defs/count"}},
+        "coverage_gaps":{"type":"object","required":["summary","files","exports"],"properties":{
+          "summary":{"type":"object","required":["runtime_files","covered_files","file_coverage_pct","untested_files","untested_exports"],
+                     "additionalProperties":{"type":"number"}},
+          "files":{"type":"array","items":{"type":"object","required":["path","value_export_count"]}},
+          "exports":{"type":"array","items":{"type":"object","required":["path","export_name","line"]}}
+        }}
+      }
+    },
+    "count":{"type":"integer","minimum":0},
+    "gate":{"type":"object","required":["status","enforced","observed","threshold"],"properties":{
+      "status":{"enum":["pass","fail"]},"enforced":{"type":"boolean"},
+      "observed":{"$$ref":"#/$$defs/count"},"threshold":{"const":0}
+    }},
+    "health":{"type":"object","required":["language","formula_version","score","grade","metrics","penalties"],"properties":{
+      "language":{"const":"blood"},"formula_version":{"const":1},"score":{"type":"number"},"grade":{"enum":["A","B","C","D","F"]},
+      "metrics":{"type":"object","required":["total_files","definitions","functions","critical_functions","large_functions","lines","duplicated_lines"],
+                 "additionalProperties":{"$$ref":"#/$$defs/count"}},
+      "penalties":{"type":"object","required":["dead_code","complexity","unit_size","unused_deps","boundary_violations","duplication"],
+                   "additionalProperties":{"type":"number"}}
+    }},
+    "location":{"type":"object","required":["path","line","end_line"],"properties":{
+      "path":{"type":"string"},"line":{"$$ref":"#/$$defs/count"},"end_line":{"$$ref":"#/$$defs/count"}
+    }},
+    "findings":{"type":"array","items":{"$$ref":"#/$$defs/finding"}},
+    "finding":{"type":"object","required":["id","check","rule","severity","message","location","actions"],"properties":{
+      "id":{"type":"string"},"check":{"type":"string"},"rule":{"enum":${std.json.encode(names)}},
+      "severity":{"enum":["error","warn"]},"message":{"type":"string"},"location":{"$$ref":"#/$$defs/location"},
+      "metrics":{"type":"object","required":["cyclomatic","cognitive","lines","crap","coverage_pct","coverage_source"],
+                 "properties":{"coverage_source":{"type":"string"}},"additionalProperties":{"type":"number"}},
+      "related_locations":{"type":"array","items":{"$$ref":"#/$$defs/location"}},
+      "actions":{"type":"array","items":{"type":"object","required":["type","auto_fixable","description"],
+        "properties":{"description":{"type":"string"}},"oneOf":[
+          {"properties":{"type":{"const":"manual"},"auto_fixable":{"const":false}}},
+          {"properties":{"type":{"$$ref":"#/$$defs/edit_type"},"auto_fixable":{"const":true}}}
+        ]}}
+    }}
+    """
+}
+
+priv const QUERIES: str = """
+    "definition":{"type":"object","required":["symbol","kind","path","line","end_line"],"properties":{
+      "symbol":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},
+      "line":{"$$ref":"#/$$defs/count"},"end_line":{"$$ref":"#/$$defs/count"}
+    }},
+    "definitions":{"type":"array","items":{"$$ref":"#/$$defs/definition"}},
+    "trace":{"required":["kind","exit_code"],"properties":{"kind":{"const":"trace"},"exit_code":{"const":0},
+      "definition":{"$$ref":"#/$$defs/definition"},"callers":{"$$ref":"#/$$defs/definitions"},"callees":{"$$ref":"#/$$defs/definitions"},
+      "status":{"enum":["live","dead","test-only"]},"reason":{"type":"string"},
+      "from":{"type":"string"},"to":{"type":"string"},"reachable":{"type":"boolean"},"hops":{"$$ref":"#/$$defs/count"},
+      "path":{"type":"array","items":{"type":"object","required":["from","to"],"additionalProperties":{"type":"string"}}},
+      "dependency":{"type":"string"},"declarations":{"$$ref":"#/$$defs/strings"},"warning":{"type":"string"},
+      "sites":{"type":"array","items":{"type":"object","required":["package","path","line","symbol","in_test"]}},
+      "fingerprint":{"type":"string"},"locations":{"type":"array","items":{"$$ref":"#/$$defs/location"}}
+    },"oneOf":[
+      {"required":["definition","status","reason","callers","callees"]},
+      {"required":["from","to","reachable","hops","path","reason"]},
+      {"required":["dependency","declarations","sites"]},{"required":["fingerprint","locations"]}
+    ]},
+    "inspect-target":{"required":["kind","exit_code","file","definitions","references","complexity","findings"],"properties":{
+      "kind":{"const":"inspect-target"},"exit_code":{"const":0},"file":{"type":"string"},"definitions":{"$$ref":"#/$$defs/definitions"},
+      "references":{"type":"array","items":{"type":"object","required":["from","to","path","line"]}},
+      "complexity":{"type":"array","items":{"type":"object","required":["name","line","end_line","cyclomatic","cognitive"]}},
+      "findings":{"$$ref":"#/$$defs/findings"}
+    }},
+    "guard":{"required":["kind","exit_code","files"],"properties":{"kind":{"const":"guard"},"exit_code":{"const":0},
+      "files":{"type":"array","items":{"type":"object","required":["path","rules","violations"],
+        "properties":{"path":{"type":"string"},"rules":{"type":"array","items":{"type":"object","required":["from","deny"]}},
+          "violations":{"$$ref":"#/$$defs/findings"}}}}
+    }},
+    "explain":{"required":["kind","rules"],"properties":{"kind":{"const":"explain"},
+      "rules":{"type":"array","items":{"type":"object","required":["rule","analysis","default_severity","meaning","fix"],
+        "additionalProperties":{"type":"string"}}}
+    }}
+    """
+
+priv const FIX: str = """
+    "edit_type":{"enum":["remove-dependency","move-to-test-deps","remove-suppression","remove-definition"]},
+    "fix":{"required":["kind","exit_code","dry_run","fixes","total_fixed","skipped","policy","plan"],"properties":{
+      "kind":{"const":"fix"},"exit_code":{"const":0},"dry_run":{"type":"boolean"},
+      "total_fixed":{"$$ref":"#/$$defs/count"},"skipped":{"$$ref":"#/$$defs/count"},
+      "fixes":{"type":"array","items":{"type":"object","required":["type","finding_id","rule","path","line","message"],
+        "properties":{"type":{"$$ref":"#/$$defs/edit_type"},"line":{"$$ref":"#/$$defs/count"},
+                      "applied":{"type":"boolean"},"skipped":{"type":"boolean"}},"additionalProperties":{"type":"string"}}},
+      "policy":{"type":"object","required":["root","skip_rules","config_hash"],"properties":{
+        "root":{"type":"string"},"config_hash":{"type":"string"},"skip_rules":{"$$ref":"#/$$defs/strings"},
+        "only_rules":{"anyOf":[{"type":"null"},{"$$ref":"#/$$defs/strings"}]}
+      }},
+      "plan":{"type":"object","required":["files"],"properties":{"files":{"type":"array","items":{
+        "type":"object","required":["path","content_hash","edits"],"properties":{
+          "path":{"type":"string"},"content_hash":{"type":"string"},
+          "edits":{"type":"array","items":{"type":"object","required":["start","end","replacement"],"properties":{
+            "start":{"$$ref":"#/$$defs/count"},"end":{"$$ref":"#/$$defs/count"},"replacement":{"type":"string"}
+          }}}
+        }
+      }}}}
+    }}
+    """
+
+priv const SETUP: str = """
+    "init":{"required":["kind","exit_code","files"],"properties":{
+      "kind":{"const":"init"},"exit_code":{"const":0},"files":{"$$ref":"#/$$defs/strings"}
+    }},
+    "doctor":{"required":["kind","exit_code","checks"],"properties":{
+      "kind":{"const":"doctor"},"exit_code":{"enum":[0,2]},
+      "checks":{"type":"array","items":{"type":"object","required":["name","status","message"],
+        "properties":{"name":{"type":"string"},"status":{"enum":["ok","info","error"]},"message":{"type":"string"}}}}
+    }},
+    "hooks":{"required":["kind","exit_code","hooks"],"properties":{
+      "kind":{"const":"hooks"},"exit_code":{"enum":[0,1]},
+      "hooks":{"type":"array","items":{"type":"object","required":["target","path","status","installed"],
+        "properties":{"target":{"enum":["git","claude","codex"]},"path":{"type":"string"},"status":{"type":"string"},"installed":{"type":"boolean"}}}}
+    }}
+    """
+
+pub fn document() -> str {
+    let rules = registry()
+    let names = [r.id.clone() for r in rules]
+    let analyses = [a.clone() for a in fallow.analysis.ANALYSES]
+    let kinds = analyses.clone()
+    kinds.push("combined")
+    kinds.push("audit")
+    """
+    {
+      "$$schema":"https://json-schema.org/draft/2020-12/schema",
+      "title":"blood-fallow JSON output",
+      ${manifest(rules, kinds)},
+      "type":"object",
+      "oneOf":[
+        {"$$ref":"#/$$defs/baseline"},
+        {"allOf":[{"$$ref":"#/$$defs/header"},{"oneOf":[
+          {"$$ref":"#/$$defs/report"},{"$$ref":"#/$$defs/error"},{"$$ref":"#/$$defs/explain"},
+          {"$$ref":"#/$$defs/trace"},{"$$ref":"#/$$defs/inspect-target"},{"$$ref":"#/$$defs/guard"},
+          {"$$ref":"#/$$defs/init"},{"$$ref":"#/$$defs/doctor"},{"$$ref":"#/$$defs/hooks"},{"$$ref":"#/$$defs/fix"}
+        ]}]}
+      ],
+      "$$defs":{
+        "strings":{"type":"array","items":{"type":"string"}},
+        "baseline":{"type":"object","required":["schema_version","ids"],"additionalProperties":false,
+          "properties":{"schema_version":{"const":1},"ids":{"$$ref":"#/$$defs/strings"}}},
+        "header":{"type":"object","required":["protocol_version","schema_version","version","language","type_aware"],
+          "properties":{"protocol_version":{"const":1},"schema_version":{"const":1},"version":{"type":"string"},
+            "language":{"const":"blood"},"type_aware":{"const":{"enabled":false,"version":null}}}},
+        "error":{"required":["error","message","exit_code"],
+          "properties":{"error":{"const":true},"message":{"type":"string"},"exit_code":{"const":2}}},
+        ${reports(kinds, analyses, names)},
+        $QUERIES,
+        $FIX,
+        $SETUP
+      }
+    }
+
+    """
+}

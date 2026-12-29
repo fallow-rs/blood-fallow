@@ -1,0 +1,298 @@
+namespace fallow.hooks
+
+pub const TARGETS: [str; 3] = ["git", "claude", "codex"]
+priv const PRE_COMMIT: str = "#!/bin/sh\nexec blood-fallow --format compact\n"
+priv const HANDLER: str = "blood-fallow setup hooks run"
+priv const EVENT: str = "PreToolUse"
+
+@derive(Copy)
+pub enum Action { Install, Status, Check, Remove }
+
+@derive(std.Json)
+pub struct Status {
+    pub target: str
+    pub path: str
+    pub status: str
+    pub installed: bool
+}
+
+enum Edit { Keep, Create(str, u32), Replace(str), Remove }
+
+struct Change { result: Status, edit: Edit }
+
+priv fn problem(move message: str) -> fallow.project.Problem { fallow.project.Problem { message } }
+
+/// Exclusive creation also protects a dangling link at the destination.
+pub fn create(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let result = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    if result is .Err(e) { fail e }
+}
+
+pub fn executable(stat: std.sys.Stat) -> bool {
+    // Virtual files have no mode bits.
+    stat.kind is .File && (stat.mode == 0 || (stat.mode & 0o111) != 0)
+}
+
+priv fn redirected(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
+    let path = fallow.project.join(root, ".git/config")
+    if !std.sys.Fs.exists(path)? { return false }
+    if !(std.sys.Fs.stat(path)?.kind is .File) { fail problem("$path is not a regular file") }
+    let text = std.sys.Fs.read_text(path) ?? { fail problem("cannot read $path as UTF-8") }
+    let core = false
+    for raw in text.lines() {
+        let line = std.text.ascii_lower_str(raw.trim())
+        if line.starts_with("[") { core = line.starts_with("[core]") }
+        if core && line.split("=")[0].trim() == "hookspath" { return true }
+    }
+    false
+}
+
+priv fn git(root: str, path: str, action: Action) -> (str, Edit) needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
+    if redirected(root)? { return ("skipped: local core.hooksPath", .Keep) }
+    if !std.sys.Fs.exists(path)? {
+        if action is .Install { return ("installed", .Create(PRE_COMMIT.clone(), 0o755)) }
+        return ("missing", .Keep)
+    }
+    let stat = std.sys.Fs.stat(path)?
+    if !(stat.kind is .File) || std.sys.Fs.read(path)? != std.bytes.of_str(PRE_COMMIT) {
+        return ("skipped custom hook", .Keep)
+    }
+    if action is .Remove { return ("removed", .Remove) }
+    if !executable(stat) { return ("not executable", .Keep) }
+    ("installed", .Keep)
+}
+
+/// Preserve every other key, including its position and its original numeric values.
+priv fn replace_field(obj: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.ObjectBuilder { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+    let found = false
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == name {
+                found = true
+                if value.len() > 0 { out.push(name, value) }
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    if !found && value.len() > 0 { out.push(name, value) }
+    out.finish()
+}
+
+priv fn field(obj: std.json.Value, name: str, fallback: std.json.Value, path: str) -> std.json.Value fails { fallow.project.Problem } {
+    let .Object { keys, values } = obj else { fail problem("$path needs a JSON object") }
+    let result: Option<std.json.Value> = .None
+    for i in 0..keys.len() {
+        if keys[i] != name { continue }
+        if result.is_some() { fail problem("$path has a duplicate $name key") }
+        result = .Some(values[i].clone())
+    }
+    result ?? fallback.clone()
+}
+
+/// A settings editor can reorder keys or add timeouts and other handlers to the group.
+priv fn without_handler(group: std.json.Value, mut keep: Vec<std.json.Value>) -> bool {
+    let list = group.get("hooks") ?? std.json.Value.Null
+    let .List { items } = list else {
+        keep.push(group.clone())
+        return false
+    }
+    let rest: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let handler = items[i]
+        let command = handler.get("command") ?? std.json.Value.Null
+        let kind = handler.get("type") ?? std.json.Value.Null
+        if command.as_str() == .Some(HANDLER.clone()) && kind.as_str() == .Some("command") { continue }
+        rest.push(handler.clone())
+    }
+    if rest.len() == items.len() {
+        keep.push(group.clone())
+        return false
+    }
+    if !rest.is_empty() { keep.push(replace_field(group, "hooks", .List { items: rest.items })) }
+    true
+}
+
+priv fn settings(text: str, path: str, target: str, action: Action) -> (str, Edit) fails { fallow.project.Problem } {
+    let doc = std.json.Value.parse(text) ?? { fail problem("invalid JSON in $path") }
+    let hooks = field(doc, "hooks", .Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }, path)?
+    let entries = field(hooks, EVENT, .List { items: Vec.new<std.json.Value>().items }, path)?
+    let .List { items } = entries else { fail problem("$path needs an array at hooks.$EVENT") }
+    let matcher = if target == "codex" { "^Bash$$" } else { "Bash" }
+    let row = "{\"matcher\":\"$matcher\",\"hooks\":[{\"type\":\"command\",\"command\":\"$HANDLER\"}]}"
+    let handler = std.json.Value.parse(row) ?? { fail problem("invalid hook definition") }
+    let keep: Vec<std.json.Value> = []
+    let installed = false
+    for i in 0..items.len() {
+        if without_handler(items[i], mut keep) { installed = true }
+    }
+    if action is .Install && !installed {
+        keep.push(handler)
+    } else if !(action is .Remove && installed) {
+        return (if installed { "installed" } else { "missing" }, .Keep)
+    }
+    let changed = replace_field(hooks, EVENT, .List { items: keep.items })
+    let next = replace_field(doc, "hooks", changed)
+    if next.len() == 0 { return ("removed", .Remove) }
+    let status = if action is .Remove { "removed" } else { "installed" }
+    (status, .Replace("${std.json.encode_pretty(next)}\n"))
+}
+
+priv fn prepare(root: str, target: str, action: Action) -> Change needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
+    let rel = match target {
+        "git" => ".git/hooks/pre-commit"
+        "claude" => ".claude/settings.json"
+        _ => ".codex/hooks.json"
+    }
+    let path = fallow.project.join(root, rel)
+    let result = Status { target: target.clone(), path: path.clone(), status: "", installed: false }
+    let parts = rel.split("/")
+    let dir = root.clone()
+    for i in 0..parts.len() - 1 {
+        dir = fallow.project.join(dir, parts[i])
+        if std.sys.Fs.exists(dir)? {
+            if !(std.sys.Fs.stat(dir)?.kind is .Dir) {
+                result.status = "skipped: $dir is not a directory"
+                return Change { result, edit: .Keep }
+            }
+        } else if parts[i] == ".git" {
+            result.status = "missing .git directory"
+            return Change { result, edit: .Keep }
+        }
+    }
+    let (status, edit) = if target == "git" {
+        git(root, path, action)?
+    } else {
+        let exists = std.sys.Fs.exists(path)?
+        if exists && !(std.sys.Fs.stat(path)?.kind is .File) { fail problem("$path is not a regular file") }
+        let text = if exists { std.sys.Fs.read_text(path) ?? { fail problem("cannot read $path as UTF-8") } } else { "{}" }
+        let (state, change) = settings(text, path, target, action)?
+        if !exists && change is .Replace(body) {
+            (state, Edit.Create(body.clone(), 0o600))
+        } else {
+            (state, change)
+        }
+    }
+    result.installed = status == "installed"
+    result.status = status
+    Change { result, edit }
+}
+
+priv fn apply(change: Change) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = change.result.path
+    match change.edit {
+        .Keep => {}
+        .Create(body, mode) => {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+            create(path, body, mode)?
+        }
+        .Replace(body) => std.sys.write_text(path, body)?
+        .Remove => std.sys.Fs.remove(path)?
+    }
+}
+
+/// Only Git knows the effective path after includes, global and per-worktree settings.
+priv fn custom_path(root: str) -> bool needs { std.sys.Process } fails { fallow.project.Problem } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    cmd.args = ["config", "--get", "core.hooksPath"]
+    let out = std.sys.Process.run_status(cmd) ?? { fail problem("cannot run git config in $root") }
+    match out.status {
+        .Code(0) => !out.stdout.is_empty()
+        .Code(1) => false
+        _ => fail problem("cannot read the Git config in $root: ${out.stderr.trim()}")
+    }
+}
+
+/// Doctor reads local files only. It cannot confirm which path Git uses.
+pub fn local(root: str, target: str) -> Status needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let result = try { prepare(root, target, .Status)?.result } catch {
+        std.sys.IoError { path, kind } => fail problem("$path: ${kind.message()}")
+        _ => ?
+    }
+    if target == "git" && result.installed {
+        result.installed = false
+        result.status = "file present, run setup hooks git --check to verify the Git path"
+    }
+    result
+}
+
+pub fn update(root: str, target: str, action: Action) -> Vec<Status> needs { std.sys.Fs, std.sys.Process } fails { fallow.project.Problem } {
+    try {
+        let changes: Vec<Change> = []
+        for name in TARGETS {
+            if target != "all" && target != name { continue }
+            let change = prepare(root, name, action)?
+            if name == "git" && (change.result.installed || change.edit is .Remove) && custom_path(root)? {
+                change.result.installed = false
+                change.result.status = "skipped: Git uses core.hooksPath"
+                change.edit = .Keep
+            }
+            changes.push(change)
+        }
+        if changes.is_empty() { fail problem("unknown hook target $target") }
+        for change in changes { apply(change)? }
+        [c.result.clone() for c in changes]
+    } catch {
+        std.sys.IoError { path, kind } => fail problem("$path: ${kind.message()}")
+        _ => ?
+    }
+}
+
+priv fn write_command(part: str) -> bool {
+    let words = [w.clone() for w in part.replace("\t", " ").split(" ") if !w.is_empty()]
+    if words.len() < 2 || words[0] != "git" { return false }
+    let at: u64 = if words.len() >= 4 && words[1] == "-C" && words[2] == "." { 3 } else { 1 }
+    words[at] == "commit" || words[at] == "push"
+}
+
+/// Ignore separators inside quoted arguments and escaped characters.
+priv fn has_write(command: str) -> bool {
+    let start: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < command.len() {
+        let b = command.byte(i)
+        if b == '\\' && quote != '\'' {
+            i += 2
+            continue
+        }
+        if quote != 0 {
+            if quote == b { quote = 0 }
+        } else if b == '\'' || b == '"' {
+            quote = b
+        } else if b == ';' || b == '&' || b == '|' || b == '\n' {
+            if write_command(command[start..i]) { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    write_command(command[start..command.len()])
+}
+
+/// A shell event supplies data only. Never run the command from the event.
+pub fn git_write() -> bool needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(1048576) ?? { return false }
+    let input = std.json.Cursor.new(bytes.view_of()).field("tool_input") ?? { return false }
+    has_write(input.str_or("command", "") ?? "")
+}
+
+/// Prefer an enclosing workspace. Stop at a Git boundary even inside a larger workspace.
+pub fn project_root(dir: str) -> str needs { std.sys.Fs } {
+    let root = std.sys.Fs.resolve(dir) ?? { return dir.clone() }
+    let package: Option<str> = .None
+    loop {
+        if std.sys.Fs.exists(fallow.project.join(root, "workspace.blood")) ?? false { return root }
+        if package.is_none() && (std.sys.Fs.exists(fallow.project.join(root, "package.blood")) ?? false) {
+            package = .Some(root.clone())
+        }
+        if std.sys.Fs.exists(fallow.project.join(root, ".git")) ?? false { break }
+        let parent = std.path.parent(root) ?? { break }
+        if parent == root { break }
+        root = parent
+    }
+    package ?? dir.clone()
+}

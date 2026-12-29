@@ -1,0 +1,186 @@
+namespace fallow.onboard
+
+priv const GUIDE: str = """
+    # Blood project checks
+
+    Run `blood-fallow doctor` to check the setup.
+    Run `blood test` after a change.
+    Run `blood-fallow` before a commit.
+    Use `blood-fallow explain RULE` to read the fix for a finding.
+
+    """
+
+priv fn problem(move message: str) -> fallow.project.Problem { fallow.project.Problem { message } }
+
+pub fn owner(flag: str) -> Option<str> {
+    for name in fallow.schema.INIT_FLAGS { if flag == name { return .Some("init") } }
+    for name in fallow.schema.HOOK_FLAGS { if flag == name { return .Some("setup") } }
+    .None
+}
+
+priv fn accepts(command: str, flag: str) -> bool {
+    match flag {
+        "--ci" => command == "schema"
+        "-c" | "--config" => command == "doctor"
+        "-r" | "--root" | "-f" | "--format" | "-q" | "--quiet" => true
+        _ => owner(flag) == .Some(command.clone())
+    }
+}
+
+priv fn envelope(kind: str, fields: str, code: u8) -> str {
+    "{${fallow.report.HEADER},\"kind\":\"$kind\",\"exit_code\":$code,$fields}\n"
+}
+
+priv fn starter(root: str, file: str, body: str) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let path = fallow.project.join(root, file)
+    try {
+        fallow.hooks.create(path, body, 0o644)?
+        "created $path"
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .Exists => "skipped existing $path"
+        std.sys.IoError { kind, .. } => fail problem("cannot create $path: ${kind.message()}")
+    }
+}
+
+priv fn init(root: str, flags: Vec<str>, json: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { fallow.project.Problem } {
+    let config = "${std.json.encode_pretty(fallow.config.Config {})}\n"
+    let files: Vec<str> = [starter(root, fallow.config.FILE, config)?]
+    if flags.contains("--guide") || flags.contains("--agents") {
+        files.push(starter(root, "AGENTS.md", GUIDE)?)
+    }
+    if flags.contains("--hooks") {
+        for h in fallow.hooks.update(root, "git", .Install)? { files.push("${h.status} ${h.path}") }
+    }
+    if json { envelope("init", "\"files\":${std.json.encode(files)}", 0) } else { "${std.text.join(files, "\n")}\n" }
+}
+
+@derive(std.Json)
+struct Check { name: str, status: str, message: str }
+
+priv fn check(name: str, status: str, move message: str) -> Check {
+    Check { name: name.clone(), status: status.clone(), message }
+}
+
+priv fn discovery(root: str) -> Check needs { std.sys.Fs } {
+    let p = try { fallow.project.Project.open(root)? } catch {
+        fallow.project.Problem { message } => return check("project", "error", message)
+    }
+    for pkg in p.packages {
+        if pkg.name.is_empty() { return check("project", "error", "${fallow.project.join(pkg.dir, "package.blood")} needs a package name") }
+    }
+    let file = if std.sys.Fs.exists(fallow.project.join(root, "workspace.blood")) ?? false { "workspace.blood" } else { "package.blood" }
+    check("project", "ok", "$file, packages: ${p.packages.len()}, source files: ${p.files.len()}")
+}
+
+priv fn configuration(root: str, config: str) -> Check needs { std.sys.Fs } {
+    let _ = try { fallow.config.load(root, config)? } catch {
+        fallow.project.Problem { message } => return check("config", "error", message)
+    }
+    let path = if config.is_empty() { fallow.project.join(root, fallow.config.FILE) } else { config.clone() }
+    if std.sys.Fs.exists(path) ?? false { check("config", "ok", path) } else { check("config", "info", "no $path, defaults apply") }
+}
+
+/// Resolve links on PATH without starting the compiler or its installer.
+priv fn toolchain() -> Check needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("PATH") is .Some(path) {
+        for dir in path.split(":") {
+            let bin = fallow.project.join(dir, "blood")
+            let full = std.sys.Fs.resolve(bin) ?? { continue }
+            let stat = std.sys.Fs.stat(full) ?? { continue }
+            if fallow.hooks.executable(stat) { return check("blood", "ok", bin.clone()) }
+        }
+    }
+    check("blood", "error", "no executable blood on PATH")
+}
+
+priv fn ci(root: str) -> Check needs { std.sys.Fs } {
+    let dir = fallow.project.join(root, ".github/workflows")
+    let paths: Vec<str> = [fallow.project.join(root, ".gitlab-ci.yml")]
+    for item in std.sys.Fs.list(dir) ?? [] {
+        if item.kind is .File && (item.name.ends_with(".yml") || item.name.ends_with(".yaml")) {
+            paths.push(fallow.project.join(dir, item.name))
+        }
+    }
+    for path in paths {
+        let text = std.sys.Fs.read_text(path) ?? { continue }
+        if text.contains("blood-fallow") { return check("CI", "ok", path.clone()) }
+    }
+    check("CI", "info", "no blood-fallow reference in GitHub Actions or GitLab CI")
+}
+
+priv fn doctor(root: str, config: str, json: bool) -> (str, u8) needs { std.sys.Fs, std.sys.Env } {
+    let checks: Vec<Check> = []
+    if (try std.sys.Fs.list(root)).is_ok() {
+        checks.push(check("root", "ok", root.clone()))
+        checks.push(discovery(root))
+        checks.push(configuration(root, config))
+        for target in fallow.hooks.TARGETS {
+            try {
+                let h = fallow.hooks.local(root, target)?
+                checks.push(check(target, if h.installed { "ok" } else { "info" }, "${h.path} (${h.status})"))
+            } catch {
+                fallow.project.Problem { message } => checks.push(check(target, "error", message))
+            }
+        }
+        checks.push(ci(root))
+    } else {
+        checks.push(check("root", "error", "cannot read directory $root"))
+    }
+    checks.push(toolchain())
+    let code: u8 = if checks.any({ c => c.status == "error" }) { 2 } else { 0 }
+    if json { return (envelope("doctor", "\"checks\":${std.json.encode(checks)}", code), code) }
+    let out = ""
+    for c in checks { out.push("[${c.status}] ${c.name}: ${c.message}\n") }
+    (out, code)
+}
+
+priv fn request(args: Vec<str>, flags: Vec<str>, selection: str) -> (str, fallow.hooks.Action) fails { fallow.project.Problem } {
+    if args.is_empty() || args[0] != "hooks" { fail problem("use setup hooks") }
+    let target = selection.clone()
+    let actions: Vec<str> = [f.clone() for f in flags if f == "--status" || f == "--check" || f == "--remove"]
+    for i in 1..args.len() {
+        match args[i] {
+            "install" => actions.push("install")
+            "status" => actions.push("--status")
+            "uninstall" => actions.push("--remove")
+            _ => {
+                if !target.is_empty() { fail problem("select one hook target") }
+                target = args[i].clone()
+            }
+        }
+    }
+    if actions.len() > 1 { fail problem("select one hook action") }
+    let action: fallow.hooks.Action = match actions.get_cloned(0) ?? "install" {
+        "--status" => .Status
+        "--check" => .Check
+        "--remove" => .Remove
+        _ => .Install
+    }
+    (if target.is_empty() { "all" } else { target }, action)
+}
+
+priv fn setup(args: Vec<str>, flags: Vec<str>, selection: str, root: str, json: bool) -> (str, u8) needs { std.sys.Process, std.sys.Fs } fails { fallow.project.Problem } {
+    let (target, action) = request(args, flags, selection)?
+    let _ = std.sys.Fs.list(root) ?? { fail problem("cannot read directory $root") }
+    let hooks = fallow.hooks.update(root, target, action)?
+    let code: u8 = if (action is .Check || action is .Install) && hooks.any({ h => !h.installed }) { 1 } else { 0 }
+    if json { return (envelope("hooks", "\"hooks\":${std.json.encode(hooks)}", code), code) }
+    let out = ""
+    for h in hooks { out.push("${h.target}: ${h.status} (${h.path})\n") }
+    (out, code)
+}
+
+pub fn run(command: str, args: Vec<str>, flags: Vec<str>, target: str, root: str, config: str, format: fallow.report.Format) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { fallow.project.Problem } {
+    for flag in flags {
+        if !accepts(command, flag) { fail problem("$command does not accept $flag") }
+    }
+    if command != "setup" && !args.is_empty() { fail problem("unexpected argument ${args[0]}") }
+    if command == "schema" { return (fallow.schema.document(), 0) }
+    if !(format is .Human | .Json) { fail problem("use --format human or --format json with $command") }
+    let json = format is .Json
+    match command {
+        "init" => (init(root, flags, json)?, 0)
+        "doctor" => doctor(root, config, json)
+        _ => setup(args, flags, target, root, json)?
+    }
+}
