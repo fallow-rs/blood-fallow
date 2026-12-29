@@ -551,16 +551,16 @@ export const performanceErrors = (row) => {
 
 const isNonNegInt = (v) => Number.isInteger(v) && v >= 0;
 
-const deadCodeRowErrors = (row, corpus) => {
+const deadCodeRowErrors = (row, corpus, section) => {
   const errors = [];
-  const where = `dead_code ${row?.project ?? "(unknown)"}`;
+  const where = `${section} ${row?.project ?? "(unknown)"}`;
   const pinned = corpus[row?.project];
   if (!pinned) {
     errors.push(`${where}: project is not in corpus`);
     return errors;
   }
   if (pinned.oracle !== true) {
-    errors.push(`${where}: project has oracle=false and must not appear in dead_code.projects`);
+    errors.push(`${where}: project has oracle=false and must not appear in ${section}.projects`);
   }
   if (row.commit !== pinned.commit) {
     errors.push(`${where}: measured at ${row.commit}, but corpus pins ${pinned.commit}`);
@@ -622,6 +622,34 @@ const deadCodeRowErrors = (row, corpus) => {
   return errors;
 };
 
+/** Validates the rows and the stored summary of `dead_code` or `dead_code_type_aware`. */
+const deadCodeSectionErrors = (ledger, section) => {
+  const errors = [];
+  const data = ledger[section];
+  const seenOracle = new Set();
+  for (const row of data.projects) {
+    if (seenOracle.has(row.project)) {
+      errors.push(`${section} ${row.project}: duplicate project row`);
+    }
+    seenOracle.add(row.project);
+    errors.push(...deadCodeRowErrors(row, ledger.corpus ?? {}, section));
+  }
+  for (const [name, project] of Object.entries(ledger.corpus ?? {})) {
+    if (project?.oracle === true && !seenOracle.has(name)) {
+      errors.push(`${section}: oracle corpus project ${name} has no measurement row`);
+    }
+  }
+  // Verify stored summary matches recomputed aggregates.
+  for (const role of ["held_out", "tuning"]) {
+    const expected = aggregateDeadCode(data.projects, ledger.corpus ?? {}, role);
+    const actual = data.summary?.[role];
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+      errors.push(`${section}.summary.${role} does not match ${section}.projects; run summary/measure`);
+    }
+  }
+  return errors;
+};
+
 /** Validates the full ledger JSON object. Returns a list of error strings. */
 export const ledgerErrors = (ledger) => {
   if (!ledger || typeof ledger !== "object" || Array.isArray(ledger)) {
@@ -639,25 +667,22 @@ export const ledgerErrors = (ledger) => {
     errors.push("dead_code.projects must be an array");
     return errors;
   }
-  const seenOracle = new Set();
-  for (const row of ledger.dead_code.projects) {
-    if (seenOracle.has(row.project)) {
-      errors.push(`dead_code ${row.project}: duplicate project row`);
+  errors.push(...deadCodeSectionErrors(ledger, "dead_code"));
+  // A ledger from before `--type-aware` does not have this section.
+  const typed = ledger.dead_code_type_aware;
+  if (typed !== undefined) {
+    if (!typed || !Array.isArray(typed.projects)) {
+      errors.push("dead_code_type_aware.projects must be an array");
+    } else {
+      errors.push(...deadCodeSectionErrors(ledger, "dead_code_type_aware"));
     }
-    seenOracle.add(row.project);
-    errors.push(...deadCodeRowErrors(row, ledger.corpus ?? {}));
-  }
-  for (const [name, project] of Object.entries(ledger.corpus ?? {})) {
-    if (project?.oracle === true && !seenOracle.has(name)) {
-      errors.push(`dead_code: oracle corpus project ${name} has no measurement row`);
+    if (!isValidIsoDate(typed?.tool?.measured_on)) {
+      errors.push("dead_code_type_aware.tool.measured_on must be a valid YYYY-MM-DD date");
     }
-  }
-  // Verify stored summary matches recomputed aggregates.
-  for (const role of ["held_out", "tuning"]) {
-    const expected = aggregateDeadCode(ledger.dead_code.projects, ledger.corpus ?? {}, role);
-    const actual = ledger.dead_code.summary?.[role];
-    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-      errors.push(`dead_code.summary.${role} does not match dead_code.projects; run summary/measure`);
+    for (const key of ["commit", "blood_version", "platform"]) {
+      if (typeof typed?.tool?.[key] !== "string" || typed.tool[key] === "") {
+        errors.push(`dead_code_type_aware.tool.${key} must be a string`);
+      }
     }
   }
   if (!Array.isArray(ledger.rules_inventory)) {
@@ -761,20 +786,26 @@ export const retireProject = (ledger, name, { ref, date }) => {
   };
   const syncRole = (rows) =>
     (rows ?? []).map((row) => (row.project === name ? { ...row, role: "tuning" } : row));
-  const updatedDeadProjects = syncRole(ledger.dead_code?.projects);
+  const syncSection = (section) => {
+    const projects = syncRole(section?.projects);
+    return {
+      ...section,
+      projects,
+      summary: {
+        held_out: aggregateDeadCode(projects, updatedCorpus, "held_out"),
+        tuning: aggregateDeadCode(projects, updatedCorpus, "tuning"),
+      },
+    };
+  };
   return {
     ok: true,
     ledger: {
       ...ledger,
       corpus: updatedCorpus,
-      dead_code: {
-        ...ledger.dead_code,
-        projects: updatedDeadProjects,
-        summary: {
-          held_out: aggregateDeadCode(updatedDeadProjects, updatedCorpus, "held_out"),
-          tuning: aggregateDeadCode(updatedDeadProjects, updatedCorpus, "tuning"),
-        },
-      },
+      dead_code: syncSection(ledger.dead_code),
+      ...(ledger.dead_code_type_aware
+        ? { dead_code_type_aware: syncSection(ledger.dead_code_type_aware) }
+        : {}),
       rules_inventory: syncRole(ledger.rules_inventory),
       performance: syncRole(ledger.performance),
     },
@@ -791,6 +822,52 @@ const formatMiB = (bytes) =>
 
 const formatKiB = (bytes) =>
   Number.isFinite(bytes) && bytes > 0 ? `${(bytes / 1024).toFixed(1)} KiB` : "n/a";
+
+const SPLIT_HEADER = [
+  "| Split | Projects | Rule group | Compiler | Reported | TP | FP | FN | Precision | Recall | Parse errors |",
+  "|---|---|---|---|---|---|---|---|---|---|---|",
+];
+
+const splitRows = (role, a) => {
+  const covered = a.dead.covered_by_unused_file ? ` (+${a.dead.covered_by_unused_file} via unused-file)` : "";
+  return [
+    `| \`${role}\` | ${a.projects} | \`dead-public\` / \`dead-private\` | ${a.dead.compiler} | ${a.dead.reported_definitions} | ${a.dead.true_positives_direct}${covered} | ${a.dead.false_positives} | ${a.dead.false_negatives} | ${formatRate(a.dead.precision)} | ${formatRate(a.dead.recall)} | ${a.parse_errors} |`,
+    `| \`${role}\` | ${a.projects} | \`unused-file\` | - | ${a.unused_file.reported} | ${a.unused_file.verified} | ${a.unused_file.false_positives} | - | ${formatRate(a.unused_file.precision)} | - | ${a.parse_errors} |`,
+    `| \`${role}\` | ${a.projects} | \`test-only\` | ${a.test_only.compiler} | ${a.test_only.reported} | ${a.test_only.true_positives} | ${a.test_only.false_positives} | ${a.test_only.false_negatives} | ${formatRate(a.test_only.precision)} | ${formatRate(a.test_only.recall)} | ${a.parse_errors} |`,
+  ];
+};
+
+const formatDeadTp = (dead) =>
+  dead.covered_by_unused_file > 0
+    ? `${dead.true_positives_direct} (+${dead.covered_by_unused_file})`
+    : `${dead.true_positives_direct}`;
+
+/** Renders the `dead-code --type-aware` tables, or nothing for a ledger without them. */
+const typeAwareLines = (section) => {
+  if (!section) return [];
+  const { tool, summary, projects } = section;
+  const lines = [
+    "",
+    "## Dead code with `--type-aware`",
+    "",
+    `Measured on ${tool.measured_on} with \`blood-fallow\` commit \`${tool.commit.slice(0, 12)}\` and \`${tool.blood_version}\` on \`${tool.platform}\`.`,
+    "The Blood compiler resolves the method calls here, so the oracle is not independent for those calls.",
+    "The entry points and the reachability rules are those of blood-fallow.",
+    "",
+    ...SPLIT_HEADER,
+    ...splitRows("held_out", summary.held_out),
+    ...splitRows("tuning", summary.tuning),
+    "",
+    "| Project | Role | Mode | Compiler dead | Dead TP | Dead FP | Dead FN | Unused files (ok/fp) | Test-only TP/FP/FN |",
+    "|---|---|---|---|---|---|---|---|---|",
+  ];
+  for (const row of projects) {
+    lines.push(
+      `| ${row.project} | \`${row.role}\` | \`${row.mode}\` | ${row.dead.compiler} | ${formatDeadTp(row.dead)} | ${row.dead.false_positives} | ${row.dead.false_negatives} | ${row.unused_file.verified}/${row.unused_file.false_positives} | ${row.test_only.true_positives}/${row.test_only.false_positives}/${row.test_only.false_negatives} |`,
+    );
+  }
+  return lines;
+};
 
 /** Renders the deterministic Markdown summary from a ledger object. */
 export const renderSummary = (ledger) => {
@@ -813,14 +890,9 @@ export const renderSummary = (ledger) => {
     "Ranges are exact 95% Clopper-Pearson intervals.",
     "Held-out projects were never used to tune blood-fallow.",
     "",
-    "| Split | Projects | Rule group | Compiler | Reported | TP | FP | FN | Precision | Recall | Parse errors |",
-    "|---|---|---|---|---|---|---|---|---|---|---|",
-    `| \`held_out\` | ${ho.projects} | \`dead-public\` / \`dead-private\` | ${ho.dead.compiler} | ${ho.dead.reported_definitions} | ${ho.dead.true_positives_direct}${ho.dead.covered_by_unused_file ? ` (+${ho.dead.covered_by_unused_file} via unused-file)` : ""} | ${ho.dead.false_positives} | ${ho.dead.false_negatives} | ${formatRate(ho.dead.precision)} | ${formatRate(ho.dead.recall)} | ${ho.parse_errors} |`,
-    `| \`held_out\` | ${ho.projects} | \`unused-file\` | - | ${ho.unused_file.reported} | ${ho.unused_file.verified} | ${ho.unused_file.false_positives} | - | ${formatRate(ho.unused_file.precision)} | - | ${ho.parse_errors} |`,
-    `| \`held_out\` | ${ho.projects} | \`test-only\` | ${ho.test_only.compiler} | ${ho.test_only.reported} | ${ho.test_only.true_positives} | ${ho.test_only.false_positives} | ${ho.test_only.false_negatives} | ${formatRate(ho.test_only.precision)} | ${formatRate(ho.test_only.recall)} | ${ho.parse_errors} |`,
-    `| \`tuning\` | ${tu.projects} | \`dead-public\` / \`dead-private\` | ${tu.dead.compiler} | ${tu.dead.reported_definitions} | ${tu.dead.true_positives_direct}${tu.dead.covered_by_unused_file ? ` (+${tu.dead.covered_by_unused_file} via unused-file)` : ""} | ${tu.dead.false_positives} | ${tu.dead.false_negatives} | ${formatRate(tu.dead.precision)} | ${formatRate(tu.dead.recall)} | ${tu.parse_errors} |`,
-    `| \`tuning\` | ${tu.projects} | \`unused-file\` | - | ${tu.unused_file.reported} | ${tu.unused_file.verified} | ${tu.unused_file.false_positives} | - | ${formatRate(tu.unused_file.precision)} | - | ${tu.parse_errors} |`,
-    `| \`tuning\` | ${tu.projects} | \`test-only\` | ${tu.test_only.compiler} | ${tu.test_only.reported} | ${tu.test_only.true_positives} | ${tu.test_only.false_positives} | ${tu.test_only.false_negatives} | ${formatRate(tu.test_only.precision)} | ${formatRate(tu.test_only.recall)} | ${tu.parse_errors} |`,
+    ...SPLIT_HEADER,
+    ...splitRows("held_out", ho),
+    ...splitRows("tuning", tu),
     "",
     "### Per-project dead-code oracle results",
     "",
@@ -829,12 +901,8 @@ export const renderSummary = (ledger) => {
   ];
 
   for (const row of dc.projects) {
-    const tpCell =
-      row.dead.covered_by_unused_file > 0
-        ? `${row.dead.true_positives_direct} (+${row.dead.covered_by_unused_file})`
-        : `${row.dead.true_positives_direct}`;
     lines.push(
-      `| ${row.project} | \`${row.role}\` | \`${row.mode}\` | ${row.files} | ${row.dead.compiler} | ${tpCell} | ${row.dead.false_positives} | ${row.dead.false_negatives} | ${row.unused_file.verified}/${row.unused_file.false_positives} | ${row.test_only.true_positives}/${row.test_only.false_positives}/${row.test_only.false_negatives} | ${row.parse_errors} |`,
+      `| ${row.project} | \`${row.role}\` | \`${row.mode}\` | ${row.files} | ${row.dead.compiler} | ${formatDeadTp(row.dead)} | ${row.dead.false_positives} | ${row.dead.false_negatives} | ${row.unused_file.verified}/${row.unused_file.false_positives} | ${row.test_only.true_positives}/${row.test_only.false_positives}/${row.test_only.false_negatives} | ${row.parse_errors} |`,
     );
   }
 
@@ -853,6 +921,8 @@ export const renderSummary = (ledger) => {
       `Held-out missed dead items by kind: ${missedEntries.map(([k, n]) => `${k} (${n})`).join(", ")}.`,
     );
   }
+
+  lines.push(...typeAwareLines(ledger.dead_code_type_aware));
 
   // Rules inventory table (default check run)
   if (inv.length > 0) {

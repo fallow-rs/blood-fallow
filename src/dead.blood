@@ -58,14 +58,20 @@ pub fn roots(g: fallow.graph.Graph, api: Vec<bool>, packages: Vec<fallow.project
 }
 
 /// `api` says for each package whether its public definitions are an API.
-pub fn trace(g: fallow.graph.Graph, api: Vec<bool>, packages: Vec<fallow.project.Package>) -> Reach {
+/// `types` has the edges from the compiler, when it gave them.
+pub fn trace(g: fallow.graph.Graph, types: Option<fallow.type_aware.Resolved>, api: Vec<bool>, packages: Vec<fallow.project.Package>) -> Reach {
     let (roots, tests) = roots(g, api, packages)
+    let edges: view Vec<Vec<u64>> = g.edges
+    if types is .Some(t) && t.status.enabled {
+        edges = t.edges
+        for id in t.outside { roots.push(id) }
+    }
     let live = Vec.filled<bool>(g.defs.len(), false)
-    fallow.graph.reach(g, roots, mut live)
+    fallow.graph.follow(edges, roots, mut live)
     let tested = live.clone()
-    fallow.graph.reach(g, tests, mut tested)
+    fallow.graph.follow(edges, tests, mut tested)
     let by_tests = Vec.filled<bool>(g.defs.len(), false)
-    fallow.graph.reach(g, tests, mut by_tests)
+    fallow.graph.follow(edges, tests, mut by_tests)
     Reach { live, tested, by_tests }
 }
 

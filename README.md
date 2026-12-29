@@ -33,6 +33,8 @@ blood build --release -o blood-fallow
 | `fix` | nothing new: it removes the findings with `auto_fixable: true` (see [Fix](#fix)) |
 | `mutation` | small code changes that your tests do not detect (see [Mutation testing](#mutation-testing)) |
 
+Method calls match by name unless you add [`--type-aware`](#resolve-method-calls-with-the-compiler).
+
 Filter analyses in bare or `audit` mode with `--only-analyses` and `--skip-analyses`. Filter rules
 with `--only-rules` and `--skip-rules` (including the v4 groups `unused-deps`, `misplaced-deps`,
 and `suppressions`).
@@ -167,6 +169,29 @@ The config, hooks and CI files are optional.
 `schema` always prints JSON. The document contains a CLI manifest and a JSON Schema (draft 2020-12).
 Use `commands`, `global_flags` and `rules` to discover the CLI.
 Validate JSON reports, baseline files and error responses against the whole document.
+
+## Resolve method calls with the compiler
+
+```sh
+./blood-fallow dead-code --type-aware
+./blood-fallow --type-aware -f json
+```
+
+By default, blood-fallow compiles nothing. A call `x.close()` then keeps each `close` companion alive.
+With `--type-aware`, blood-fallow asks the Blood compiler which code calls each companion.
+A `close` that no code calls for its own type is then a finding, together with the code that only it uses.
+
+- The flag applies to bare runs, `dead-code`, `health` and `watch`. The other commands refuse it.
+- It needs `blood` on `PATH` and a project that passes `blood check`. It runs Blood with `--frozen`, so it
+  uses no network and does not change the project. Run `blood pkg fetch` first to get the dependencies.
+- When Blood gives no answer, the run continues with matches by name. The exit code follows those findings.
+  A line on stderr, the human report and the JSON report give the reason.
+- JSON reports have `"type_aware":{"enabled":true,"version":"0.0.26"}` when the compiler gave the calls.
+  Without an answer, `enabled` is `false` and `reason` tells why.
+- Only the dead-code and test-only results, and the health numbers that use them, change. Cycles, boundary
+  rules, dependencies, fan-in and `fix` still use names.
+- `fix` finds only what the default mode finds. Delete the other definitions by hand.
+- Use the same mode for a baseline and for the runs that read it.
 
 ## Find repeated code
 
@@ -405,8 +430,8 @@ See [`benchmarks/ledger-summary.md`](benchmarks/ledger-summary.md) for the curre
 
 ## Limits
 
-- blood-fallow resolves names, not types. A call `x.close()` keeps each `close` companion alive that
-  the package can see. Such definitions can be dead without a finding.
+- By default, blood-fallow resolves names, not types. A call `x.close()` keeps each `close` companion alive
+  that the package can see. Such definitions can be dead without a finding. Use `--type-aware` to find them.
   Fan-in, fan-out, and test reach use the same names, so they can be too high.
 - `dead-code` does not report unused dependencies from other Git repositories.
 - `fix` does not delete files, so an `unused-file` finding needs a person.

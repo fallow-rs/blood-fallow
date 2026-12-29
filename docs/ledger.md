@@ -71,11 +71,23 @@ Matching compares `(file, symbol_name)` pairs after POSIX path normalization:
 
 Confidence intervals are two-sided 95% exact Clopper-Pearson intervals.
 
+## `dead-code --type-aware`
+
+`dead_code_type_aware` has the same measurements for `dead-code --type-aware`, with its own commit,
+platform and date. `measure` runs this mode directly after the oracle, while the refreshed lock file
+is in place. It stops with an error when the report has `"enabled": false`.
+
+This mode reads the resolved callers from `blood show --callers --json`. It does not read
+`blood lint --dead`. The entry points and the reachability rules are those of blood-fallow, but both
+sides use the name resolution of the compiler. The oracle is thus independent for the default mode, and
+only in part for this mode.
+
 ## Commands
 
 ```sh
 blood build --release -o blood-fallow
 node scripts/ledger.mjs measure
+node scripts/ledger.mjs measure --type-aware-only  # keep the other sections
 node scripts/ledger.mjs check
 node --test scripts/ledger/core.test.mjs
 ```

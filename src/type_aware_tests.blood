@@ -1,0 +1,184 @@
+/// Runs `--type-aware` on real projects with Blood, and on projects in memory without a compiler.
+namespace fallow.cli
+
+priv const TYPED_APP: str = "Package { name: \"app\", entry: \"app.main\" }\n"
+
+priv const TYPED_CODE: str = """
+    namespace app
+    pub struct File { pub n: u64 }
+    pub struct Sock { pub n: u64 }
+    pub fn File.close(f: File) -> u64 { f.n }
+    pub fn Sock.close(s: Sock) -> u64 { only_sock(s.n) }
+    priv fn only_sock(n: u64) -> u64 { n }
+    pub fn File.peek(f: File) -> u64 { f.n }
+    pub fn Sock.peek(s: Sock) -> u64 { s.n }
+    pub fn main() -> u8 {
+        let f = File { n: 1 }
+        let s = Sock { n: 2 }
+        if f.close() + s.n > 9 { 1 } else { 0 }
+    }
+
+    """
+
+priv const TYPED_TESTS: str = "namespace app\ntest \"t\" { assert Sock { n: 1 }.peek() == 1 }\n"
+
+/// The JSON report of `dead-code`, with the exit code 0.
+priv fn typed_json(dir: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    let all: Vec<str> = ["dead-code", "--root", dir.clone(), "--report-only", "-f", "json"]
+    for a in args { all.push(a.clone()) }
+    let (text, code) = run(parse(all)?)?
+    assert code == 0
+    text
+}
+
+/// The message of a refused command, or `""`.
+priv fn typed_problem(args: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    try {
+        let _ = run(parse([a.clone() for a in args])?)?
+        ""
+    } catch {
+        fallow.project.Problem { message } => message.clone()
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}
+
+priv fn typed_has(json: str, rule: str, symbol: str) -> bool {
+    json.split("{\"id\"").any({ f => f.contains("\"rule\":\"$rule\"") && f.contains("`$symbol`") })
+}
+
+priv fn typed_total(json: str) -> u64 { json.split("{\"id\"").len() - 1 }
+
+@timeout(ms: 180000)
+test "type-aware analysis separates companions with the same name" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-typed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        health_write(dir, [("package.blood", TYPED_APP), ("a.blood", TYPED_CODE), ("a_tests.blood", TYPED_TESTS)])?
+        let before = mutation_snapshot(dir)?
+        let names = typed_json(dir, [])?
+        assert names.contains("\"type_aware\":{\"enabled\":false,\"version\":null},")
+        assert typed_total(names) == 2 && typed_has(names, "test-only", "app.File.peek") && typed_has(names, "test-only", "app.Sock.peek")
+        let types = typed_json(dir, ["--type-aware"])?
+        assert types.contains("\"type_aware\":{\"enabled\":true,\"version\":\"0.") && !types.contains("\"reason\"")
+        assert typed_total(types) == 4
+        assert typed_has(types, "dead-public", "app.Sock.close") && typed_has(types, "dead-private", "app.only_sock")
+        assert typed_has(types, "dead-public", "app.File.peek") && typed_has(types, "test-only", "app.Sock.peek")
+        assert mutation_snapshot(dir)? == before
+        assert typed_json(dir, [])? == names
+    }
+}
+
+priv const TYPED_TRAITS: str = """
+    namespace app
+    pub trait Shape { fn area(x: Self) -> u64 }
+    pub struct Square { pub side: u64 }
+    pub struct Ghost { pub side: u64 }
+    impl Shape for Square { fn area(x: Square) -> u64 { x.scaled() } }
+    pub fn Square.scaled(x: Square) -> u64 { x.side * x.side }
+    pub fn Ghost.scaled(x: Ghost) -> u64 { x.side }
+    pub fn Ghost.area(x: Ghost) -> u64 { x.side }
+    pub fn total<T: Shape>(x: T) -> u64 { x.area() }
+    @derive(Eq, Show)
+    pub struct Tag { pub n: u64 }
+    pub fn Tag.text(t: Tag) -> str { "tag" }
+    pub fn Ghost.text(x: Ghost) -> str { "ghost" }
+    pub fn Tag.next(t: Tag) -> Tag { Tag { n: t.n + 1 } }
+    pub fn main() -> u8 {
+        let g = Ghost { side: 1 }
+        let xs: Vec<Tag> = [Tag { n: 1 }]
+        let more = xs.filter { t => t.next().n > 1 }
+        let label = "$${xs[0].text()}"
+        if total(Square { side: 2 }) + g.side + more.len() + label.len() > 99 { 1 } else { 0 }
+    }
+
+    """
+
+@timeout(ms: 180000)
+test "type-aware analysis keeps the code that a trait, a closure or a string calls" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-typed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        health_write(dir, [("package.blood", TYPED_APP), ("a.blood", TYPED_TRAITS)])?
+        assert typed_total(typed_json(dir, [])?) == 0
+        let types = typed_json(dir, ["--type-aware"])?
+        assert types.contains("\"enabled\":true")
+        assert typed_total(types) == 3
+        for name in ["scaled", "area", "text"] { assert typed_has(types, "dead-public", "app.Ghost.$name") }
+    }
+}
+
+@timeout(ms: 180000)
+test "a call from a workspace member outside the root keeps a companion alive" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-typed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        health_write(dir, [("workspace.blood", "Workspace { members: [\"app\", \"lib\"] }\n"), ("blood-fallow.json", "{\"internalPackages\":[\"lib\"]}")])?
+        health_write("$dir/lib", [
+            ("package.blood", "Package { name: \"lib\" }\n")
+            ("blood-fallow.json", "{\"internalPackages\":[\"lib\"]}")
+            ("l.blood", "namespace lib\npub struct A { pub n: u64 }\npub struct B { pub n: u64 }\npub struct C { pub n: u64 }\npub fn A.shut(a: A) -> u64 { a.n }\npub fn B.shut(b: B) -> u64 { b.n }\npub fn C.shut(c: C) -> u64 { c.n }\npub fn use_b(b: B, c: C) -> u64 { b.shut() + c.n }\ntest \"t\" { assert use_b(B { n: 1 }, C { n: 1 }) == 2 }\n")
+        ])?
+        health_write("$dir/app", [
+            ("package.blood", "Package { name: \"app\", deps: [Dep { name: \"lib\" }] }\n")
+            ("a.blood", "namespace app\npub fn main() -> u8 { lib.A { n: 1 }.shut().to_u8() }\n")
+        ])?
+        let types = typed_json("$dir/lib", ["--type-aware"])?
+        assert types.contains("\"enabled\":true")
+        assert !types.contains("`lib.A.shut`") && typed_has(types, "test-only", "lib.B.shut") && typed_has(types, "dead-public", "lib.C.shut")
+        let whole = typed_json(dir, ["--type-aware"])?
+        assert !whole.contains("`lib.A.shut`") && typed_has(whole, "dead-public", "lib.C.shut")
+    }
+}
+
+@timeout(ms: 180000)
+test "a project that does not compile gets the analysis by name and a reason" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-typed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        health_write(dir, [("package.blood", TYPED_APP), ("a.blood", TYPED_CODE.replace("f.close()", "f.missing() + f.close()"))])?
+        let names = typed_json(dir, [])?
+        let types = typed_json(dir, ["--type-aware"])?
+        assert types.contains("\"type_aware\":{\"enabled\":false,\"version\":null,\"reason\":\"blood check failed")
+        assert typed_total(types) == typed_total(names) && !types.contains("`app.Sock.close`")
+    }
+}
+
+test "without compiler metadata the report says why and keeps the findings by name" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [("package.blood", TYPED_APP), ("a.blood", TYPED_CODE), ("a_tests.blood", TYPED_TESTS)])?
+        let names = typed_json("/p", [])?
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        let types = typed_json("/p", ["--type-aware"])?
+        assert types.contains("\"type_aware\":{\"enabled\":false,\"version\":null,\"reason\":\"")
+        assert names.split("\"kind\":")[1] == types.split("\"kind\":")[1]
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--type-aware")
+        // The human report and a saved report give the reason too.
+        std.sys.write_text("/saved", types)?
+        let (human, _) = run(parse(["dead-code", "-r/p", "--type-aware"])?)?
+        assert human.contains("\nTypes: not resolved (")
+        let (again, _) = run(parse(["report", "--from", "/saved"])?)?
+        assert again == human
+        let (plain, _) = run(parse(["dead-code", "-r/p"])?)?
+        assert !plain.contains("Types:")
+        std.sys.write_text("/typed", names.replace("\"enabled\":false,\"version\":null", "\"enabled\":true,\"version\":\"0.0.26\""))?
+        let (typed, _) = run(parse(["report", "--from", "/typed"])?)?
+        assert typed.contains("\nTypes: resolved by Blood 0.0.26\n")
+    }
+}
+
+test "only commands that find dead code accept --type-aware" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [("package.blood", TYPED_APP), ("a.blood", TYPED_CODE)])?
+        for name in ["architecture", "duplication", "audit", "fix"] {
+            assert typed_problem([name.clone(), "-r/p", "--type-aware"])?.contains("--type-aware")
+        }
+        assert typed_problem(["-r/p", "--type-aware", "--only-analyses", "duplication"])?.contains("--type-aware")
+        for args in [["mutation", "-r/p", "--type-aware"], ["trace", "app.main", "--type-aware"]] { assert typed_problem(args)? != "" }
+        for name in ["health", "dead-code"] { assert typed_problem([name.clone(), "-r/p", "--type-aware"])? == "" }
+        assert typed_problem(["-r/p", "--type-aware"])? == ""
+    }
+}

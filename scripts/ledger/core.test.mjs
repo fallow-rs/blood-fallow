@@ -161,6 +161,74 @@ describe("compareOracle", () => {
   });
 });
 
+describe("type-aware section", () => {
+  const corpus = {
+    demo: { repo: "org/demo", commit: "1".repeat(40), kind: "app", role: "held_out", oracle: true, tuned_by: [] },
+  };
+  const compiler = {
+    dead: [{ name: "app.Sock.close", binding: "app.Sock.close", kind: "fn", file: "a.blood", line: 5 }],
+    test_only: [],
+  };
+  const found = {
+    findings: [
+      { rule: "dead-public", message: "nothing uses function `app.Sock.close`", location: { path: "a.blood", line: 5 } },
+    ],
+  };
+  const section = (report) => {
+    const projects = [
+      { project: "demo", commit: "1".repeat(40), role: "held_out", mode: "default", files: 1, lines: 9, ...compareOracle(compiler, report) },
+    ];
+    return {
+      summary: {
+        held_out: aggregateDeadCode(projects, corpus, "held_out"),
+        tuning: aggregateDeadCode(projects, corpus, "tuning"),
+      },
+      projects,
+    };
+  };
+  const tool = { commit: "3".repeat(40), blood_version: "blood 0.0.26", platform: "linux-x64", measured_on: "2026-12-29" };
+  const build = () => ({
+    schema_version: SCHEMA_VERSION,
+    tool: { name: "blood-fallow", version: "0.1.0", ...tool },
+    binary_size: { platform: "linux-x64", release_bytes: 1 },
+    corpus,
+    dead_code: section({ findings: [] }),
+    dead_code_type_aware: { tool, ...section(found) },
+    rules_inventory: [],
+    performance: [],
+  });
+
+  it("validates and renders the section, and accepts a ledger without it", () => {
+    const ledger = build();
+    assert.deepEqual(ledgerErrors(ledger), []);
+    const text = renderSummary(ledger);
+    assert.ok(text.includes("## Dead code with `--type-aware`"));
+    assert.ok(text.includes("| 1 | 1 | 1 | 0 | 0 | 100.0% (2.5 to 100.0) | 100.0% (2.5 to 100.0) |"));
+    const { dead_code_type_aware: _, ...older } = ledger;
+    assert.deepEqual(ledgerErrors(older), []);
+    assert.ok(!renderSummary(older).includes("--type-aware"));
+  });
+
+  it("rejects a stale summary, a missing row and a missing origin", () => {
+    const stale = build();
+    stale.dead_code_type_aware.summary.held_out.dead.compiler = 9;
+    assert.ok(ledgerErrors(stale).some((e) => e.startsWith("dead_code_type_aware.summary.held_out")));
+    const missing = build();
+    missing.dead_code_type_aware.projects = [];
+    assert.ok(ledgerErrors(missing).some((e) => e.includes("dead_code_type_aware: oracle corpus project demo")));
+    const unknown = build();
+    delete unknown.dead_code_type_aware.tool;
+    assert.ok(ledgerErrors(unknown).some((e) => e.includes("dead_code_type_aware.tool.commit")));
+  });
+
+  it("moves its rows when a project retires", () => {
+    const result = retireProject(build(), "demo", { ref: "https://github.com/org/demo/pull/1", date: "2026-12-29" });
+    assert.equal(result.ok, true);
+    assert.equal(result.ledger.dead_code_type_aware.projects[0].role, "tuning");
+    assert.deepEqual(ledgerErrors(result.ledger), []);
+  });
+});
+
 describe("ledger validation, retirement, and transitions", () => {
   const makeLedger = () => {
     const corpus = {

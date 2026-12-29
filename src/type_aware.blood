@@ -1,0 +1,226 @@
+/// Replaces guesses by name with the calls that the Blood compiler resolved.
+///
+/// The graph of names lets `x.close()` reach each companion called `close`. Here the compiler gives the
+/// callers of each companion, so `x.close()` reaches only the `close` of the type of `x`. A name that is
+/// written in full, such as `File.close(f)`, stays an edge. All reachability rules stay in `fallow.dead`.
+namespace fallow.type_aware
+
+/// The `type_aware` member of a report.
+@derive(std.Json)
+pub struct Status {
+    pub enabled: bool
+    pub version: Option<str>
+    /// Why the compiler gave no calls. Then the findings are the same as without `--type-aware`.
+    @std.Json(omit_empty)
+    pub reason: str = ""
+}
+
+pub struct Resolved {
+    pub status: Status
+    /// The edges for `fallow.dead.trace`, empty when the compiler gave no calls.
+    pub edges: Vec<Vec<u64>>
+    /// Definitions with a caller outside the project, for example in another member of the workspace.
+    pub outside: Vec<u64>
+}
+
+/// The fields of `blood show --callers --json`.
+@derive(std.Json)
+struct Caller { name: str, file: str, line: u64 }
+
+@derive(std.Json)
+struct Target { target: str, binding: str, count: u64, callers: Vec<Caller> }
+
+@derive(std.Json)
+struct Answer { items: Vec<Target>, missing: Vec<str> = [] }
+
+/// The fields of `blood check --json`.
+@derive(std.Json)
+struct Verdict { ok: bool, message: str = "", diagnostics: Vec<str> = [] }
+
+/// Why the compiler gave no calls.
+struct Refusal { reason: str }
+
+/// The size of the names in one command. Systems limit the arguments of a program.
+priv const BATCH_BYTES: u64 = 65536
+
+priv fn first_line(text: str) -> str {
+    let lines = text.trim().lines()
+    if lines.is_empty() { "" } else { lines[0].trim().clone() }
+}
+
+/// Runs Blood without network access and without changes to the project.
+priv fn blood(root: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Refusal } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot run blood: ${kind.message()}" }
+    }
+}
+
+priv fn failed(step: str, out: std.sys.Output, detail: str) -> Refusal {
+    let why = first_line(detail)
+    if why.is_empty() { why = first_line(out.stderr) }
+    if why.is_empty() { why = "no readable answer" }
+    Refusal { reason: "$step failed: $why" }
+}
+
+/// Fails when a definition has an error, because the compiler does not know all calls then.
+priv fn check(root: str) needs { std.sys.Process } fails { Refusal } {
+    let out = blood(root, ["--frozen", "check", "--json"])?
+    let v = std.json.decode<Verdict>(out.stdout) ?? { fail failed("blood check", out, "") }
+    if v.ok && out.status is .Code(0) { return }
+    fail failed("blood check", out, if v.diagnostics.is_empty() { v.message.clone() } else { v.diagnostics[0].clone() })
+}
+
+/// `blood 0.0.26 (#9278c48e, ...)` gives `0.0.26`.
+priv fn version(root: str) -> str needs { std.sys.Process } fails { Refusal } {
+    let out = blood(root, ["--version"])?
+    let words = first_line(out.stdout).split(" ")
+    if words.len() < 2 || words[0] != "blood" { fail failed("blood --version", out, "") }
+    words[1].clone()
+}
+
+/// The callers of the definitions `names`. The answer must account for each name.
+priv fn callers(root: str, names: Vec<str>) -> Vec<Target> needs { std.sys.Process } fails { Refusal } {
+    let args: Vec<str> = ["--frozen", "show", "--callers", "--json"]
+    for n in names { args.push(n.clone()) }
+    let out = blood(root, args)?
+    // The answer for one name has no list around it.
+    if names.len() == 1 {
+        if (try std.json.decode<Target>(out.stdout)).ok() is .Some(t) { return [t] }
+        if out.stdout.contains("\"error\":\"not_found\"") { return [] }
+        fail failed("blood show", out, "")
+    }
+    let answer = std.json.decode<Answer>(out.stdout) ?? { fail failed("blood show", out, "") }
+    if answer.items.len() + answer.missing.len() != names.len() { fail failed("blood show", out, "the answer is not complete") }
+    answer.items
+}
+
+/// The companions to ask about, by path. The compiler answers by path, so a path must be unique.
+priv fn companions(g: fallow.graph.Graph) -> Map<str, u64> {
+    let seen: Map<str, u64> = Map.new()
+    for d in g.defs { if fallow.graph.is_named(d.kind) { seen.insert(d.path.clone(), (seen.get_cloned(d.path) ?? 0) + 1) } }
+    let out: Map<str, u64> = Map.new()
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if d.kind is .Fn && (g.owners[id].is_some() || fallow.graph.is_companion(d.path)) && seen.get_cloned(d.path) == .Some(1) { out.insert(d.path.clone(), id) }
+    }
+    out
+}
+
+/// Whether the dotted name in `from..to` has the type of the companion `path`, such as `File.close` for
+/// `app.File.close`. After that name, other words can follow.
+priv fn is_written(source: str, tokens: [fallow.lex.Token], from: u64, to: u64, path: str) -> bool {
+    let k = from + 3
+    while k <= to {
+        let name = fallow.syntax.chain_text(source, tokens, from, k)
+        if path == name || path.ends_with(".$name") { return true }
+        k += 2
+    }
+    false
+}
+
+/// For each item of a file, the companions that only a method call by name reaches.
+priv fn guesses(g: fallow.graph.Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, answered: Vec<bool>) -> Vec<Set<u64>> {
+    let l = fallow.lex.lex(source.text)
+    let out: Vec<Set<u64>> = []
+    for item in facts.items {
+        let maybe: Set<u64> = Set.new()
+        let sure: Set<u64> = Set.new()
+        fallow.graph.names(g, source.package, source.text, l.tokens, item) { from, to, targets, _ =>
+            for id in targets {
+                if !answered[id] { continue }
+                if is_written(source.text, l.tokens, from, to, g.defs[id].path) { let _ = sure.insert(id) } else { let _ = maybe.insert(id) }
+            }
+        }
+        for id in sure.items_view() { let _ = maybe.remove(id) }
+        out.push(maybe)
+    }
+    out
+}
+
+/// The definitions of one file at a line. The line of a definition with attributes is its first
+/// attribute, and a derived `impl` has the line of the attribute too. One line can have more definitions.
+priv fn at_line(g: fallow.graph.Graph, ids: Vec<u64>, c: Caller) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids {
+        let d = g.defs[id]
+        if d.end_line < c.line { continue }
+        if !out.is_empty() && d.line > c.line { break }
+        out.push(id)
+    }
+    for id in out { if g.defs[id].path == c.name { return [id] } }
+    out
+}
+
+/// Applies the answers of the compiler to the edges of the graph. `prefix` is the folder of the project in
+/// the workspace, because the compiler gives paths from there.
+priv fn apply(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, prefix: str, ids: Map<str, u64>, answers: Vec<Target>, mut out: Resolved) needs { std.tasks.Tasks } {
+    let answered = Vec.filled<bool>(g.defs.len(), false)
+    let extra: Vec<Vec<u64>> = [[] for _ in 0..g.defs.len()]
+    let files: Map<str, Vec<u64>> = Map.new()
+    let base: u64 = 0
+    for f in 0..sources.len() {
+        files.insert(fallow.project.join(prefix, sources[f].path), [id for id in base..base + facts[f].items.len()])
+        base += facts[f].items.len()
+    }
+    for t in answers {
+        if t.count != t.callers.len() || (t.binding != t.target && !t.binding.ends_with(":${t.target}")) { continue }
+        let .Some(id) = ids.get_cloned(t.target) else { continue }
+        answered[id] = true
+        for c in t.callers {
+            let from: Vec<u64> = if files.get_view(c.file) is .Some(own) { at_line(g, own, c) } else { [] }
+            if from.is_empty() { out.outside.push(id) }
+            for s in from { if s != id { extra[s].push(id) } }
+        }
+    }
+    let order = [i for i in 0..sources.len()]
+    let dropped = std.tasks.par_map_dynamic(order, 8) { f => guesses(g, sources[f], facts[f], answered) }
+    let at: u64 = 0
+    for file in dropped {
+        for drop in file {
+            let edges = [e for e in g.edges[at] if !drop.contains(e)]
+            for e in extra[at] { if !edges.contains(e) { edges.push(e) } }
+            out.edges.push(edges)
+            at += 1
+        }
+    }
+}
+
+priv fn ask(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph) -> Resolved needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refusal } {
+    let full = std.sys.Fs.resolve(root) ?? { fail Refusal { reason: "cannot resolve `$root`" } }
+    let workspace = fallow.mutation.run.workspace(full)
+    let prefix = if full == workspace { "" } else { std.path.relative(workspace, full) }
+    let number = version(full)?
+    check(full)?
+    let ids = companions(g)
+    let answers: Vec<Target> = []
+    let batch: Vec<str> = []
+    let size: u64 = 0
+    for name in ids.keys_view() {
+        if size + name.len() > BATCH_BYTES {
+            for t in callers(full, batch)? { answers.push(t.clone()) }
+            batch.clear()
+            size = 0
+        }
+        batch.push(name.clone())
+        size += name.len() + 1
+    }
+    if !batch.is_empty() { for t in callers(full, batch)? { answers.push(t.clone()) } }
+    let out = Resolved { status: Status { enabled: true, version: .Some(number) }, edges: [], outside: [] }
+    apply(g, sources, facts, prefix, ids, answers, mut out)
+    out
+}
+
+/// Asks the compiler for the callers of all companions. When it cannot answer, the status has the reason.
+pub fn resolve(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph) -> Resolved needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    try { ask(root, sources, facts, g)? } catch {
+        Refusal { reason } => Resolved { status: Status { enabled: false, version: .None, reason: reason.clone() }, edges: [], outside: [] }
+    }
+}
+
+/// The line of the human report.
+pub fn Status.line(s: Status) -> str {
+    if s.version is .Some(v) { "Types: resolved by Blood $v\n" } else if s.reason.is_empty() { "" } else { "Types: not resolved (${s.reason}); method calls match by name\n" }
+}

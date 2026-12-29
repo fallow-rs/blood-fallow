@@ -144,16 +144,15 @@ pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs 
         let saved = std.json.decode<Saved>(full)?
         let list = restore_rows(saved)?
         let doc = std.json.Cursor.new(full)
-        let types = doc.field("type_aware")?
-        if types.field("enabled")?.as_bool()? { fail invalid() }
-        types.field("version")?.as_null()?
+        let types = doc.field("type_aware")?.decode<fallow.type_aware.Status>()?
+        if types.enabled != types.version.is_some() || (types.enabled && !types.reason.is_empty()) { fail invalid() }
         let score: Option<u64> = .None
         if doc.get_field("health")? is .Some(h) {
             let n = h.field("score")?.as_f64()?
             if !std.f64.is_finite(n) || n < 0.0 || n > 100.0 { fail invalid() }
             score = .Some(std.f64.round(n * 10.0).to_u64())
         }
-        let c = Context { kind: saved.kind.clone(), near: saved.near_clone_groups.clone(), total: saved.total_issues, summary: saved.summary, score, exit_code: saved.exit_code }
+        let c = Context { kind: saved.kind.clone(), near: saved.near_clone_groups.clone(), total: saved.total_issues, summary: saved.summary, score, exit_code: saved.exit_code, types: .Some(types) }
         c.prefix = files.prefix.clone() ?? prefix(saved.report_path_prefix)?
         let top: Option<u64> = if c.summary is .Some(s) { s.top } else { .None }
         let sections = fallow.health.view.restore(doc, top)?

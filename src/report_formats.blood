@@ -18,6 +18,7 @@ struct Context {
     near: Option<Vec<fallow.dupes.NearGroup>>
     score: Option<u64>
     exit_code: u8
+    types: Option<fallow.type_aware.Status> = .None
 }
 
 priv fn context(r: fallow.analysis.Report, kind: str, exit_code: u8) -> Context {
@@ -26,7 +27,7 @@ priv fn context(r: fallow.analysis.Report, kind: str, exit_code: u8) -> Context 
         errors: errors(r.findings), top: if r.view is .Some(v) { v.top } else { .None }
     }
     let score: Option<u64> = if has(r, "score") && r.health is .Some(h) { .Some(h.score) } else { .None }
-    Context { kind: kind.clone(), near: r.near_clone_groups.clone(), total: r.findings.len(), summary: .Some(summary), score, exit_code }
+    Context { kind: kind.clone(), near: r.near_clone_groups.clone(), total: r.findings.len(), summary: .Some(summary), score, exit_code, types: r.types.clone() }
 }
 
 priv fn climate_location(p: fallow.finding.Place) -> str {
