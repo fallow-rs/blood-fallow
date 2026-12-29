@@ -42,7 +42,7 @@ priv fn invalid() -> fallow.project.Problem {
 
 priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow.project.Problem } {
     if saved.protocol_version != 1 || saved.schema_version != 1 || saved.language != "blood" || saved.exit_code > 1 { fail invalid() }
-    let names = [name.clone() for name in fallow.analysis.ANALYSES]
+    let names: Vec<str> = if saved.kind == "security" { ["security"] } else { [name.clone() for name in fallow.analysis.ANALYSES] }
     if !names.contains(saved.kind) && saved.kind != "combined" && saved.kind != "audit" { fail invalid() }
     if saved.checks.is_empty() || saved.total_issues < saved.findings.len() { fail invalid() }
     if saved.total_issues > saved.findings.len() {
@@ -61,6 +61,7 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
     let list: Vec<fallow.finding.Finding> = []
     for row in saved.findings {
         if !rules.any({ r => r.name == row.rule && r.check == row.check }) { fail invalid() }
+        if row.check == "security" && saved.kind != "security" { fail invalid() }
         let severity: fallow.finding.Severity = match row.severity {
             "warn" => .Warn
             "error" => .Error

@@ -50,6 +50,7 @@ struct Options {
     plan_set: bool
     mutation: fallow.mutation.view.Options = fallow.mutation.view.Options {}
     type_aware: bool = false
+    candidates: bool = false
 }
 
 priv const HELP: str = """
@@ -79,6 +80,10 @@ priv const HELP: str = """
       setup hooks run            read a PreToolUse event on stdin
       schema            print the output schema and CLI capabilities as JSON
       mutation [PATH...]         small code changes that the tests do not detect (runs the tests)
+      security          security candidates that need review (only with this command)
+      flags             environment variables, fixed switches and flag checks
+      lsp               serve an editor on stdin and stdout (Language Server Protocol)
+      mcp               serve a coding tool on stdin and stdout (Model Context Protocol)
       explain RULE...   the meaning of one or more rules and their fixes
 
     When no command is given, blood-fallow runs dead-code, architecture, duplication,
@@ -142,6 +147,9 @@ priv const HELP: str = """
           --sort KEY              sort functions by cyclomatic (default), cognitive, lines, or severity
           --since WINDOW          Git history for hotspots, for example 90d, 6m, or 2025-06-01 (default: 12m)
           --min-commits N         minimum commits for a hotspot (default: 3)
+
+    security options:
+          --candidates            also run the rules with lower confidence
 
     mutation options (default scope: the functions changed since the base ref):
           --plan                  show the mutants and run no tests
@@ -328,6 +336,10 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
             "--dry-run" => {
                 forbid_value(a, inline)?
                 o.dry_run = true
+            }
+            "--candidates" => {
+                forbid_value(a, inline)?
+                o.candidates = true
             }
             "--plan" | "--skipped" if o.command == "mutation" => {
                 forbid_value(a, inline)?
@@ -551,7 +563,21 @@ priv fn validate_rules_for_analysis(analysis: str, selected: Vec<str>) fails { f
     }
 }
 
+/// The rules to skip. `security` also skips the candidate rules without `--candidates`.
+priv fn skipped_rules(o: Options) -> Vec<str> fails { fallow.project.Problem } {
+    let out = o.skip_rules.clone()
+    if o.command != "security" { return out }
+    if !(o.format is .Human | .Json | .Sarif) { fail problem("`security` supports only the formats human, json and sarif") }
+    if o.candidates { return out }
+    for name in o.only_rules {
+        if fallow.security.is_candidate(name) { fail problem("rule `$name` needs `--candidates`") }
+    }
+    for name in fallow.security.CANDIDATES { out.push(name.clone()) }
+    out
+}
+
 priv fn run_analyses(o: Options) -> Vec<str> {
+    if o.command == "security" { return ["security"] }
     let only = o.only_analyses.clone()
     let skip = o.skip_analyses.clone()
     // On audit, dead-code couples with architecture (matching fallow v4).
@@ -701,6 +727,29 @@ priv fn resolve_types(o: Options, analyses: Vec<str>, mut input: fallow.analysis
     input.types = .Some(types)
 }
 
+/// Refuses an output file that is an input from the configuration.
+priv fn protect_inputs(o: Options, c: fallow.config.Config) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    if c.baseline.is_empty() && c.health.coverage.is_empty() { return }
+    let baseline = if c.baseline.is_empty() { "" } else { fallow.project.join(o.root, c.baseline) }
+    o.files.validate([baseline, c.health.coverage.clone()])?
+}
+
+/// Runs `flags`. It has no gate, so only the options about input and output apply.
+priv fn flags(o: Options) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    for flag in o.flags {
+        let known = match flag {
+            "-r" | "--root" | "-c" | "--config" | "-f" | "--format" | "-q" | "--quiet" | "-o" | "--output-file" | "--pretty" => true
+            _ => false
+        }
+        if !known { fail problem("`$flag` does not apply to `flags`") }
+    }
+    if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
+    if !(o.format is .Human | .Json) { fail problem("`flags` supports only the formats human and json") }
+    let c = settings(o)?
+    protect_inputs(o, c)?
+    fallow.flags.render(fallow.flags.find(o.root, c)?, o.format)?
+}
+
 /// Runs the command. Returns the text for stdout and the exit code.
 priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     if o.command == "help" { return (HELP.clone(), 0) }
@@ -711,6 +760,7 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     if o.type_aware && !(o.command == "combined" || o.command == "dead-code" || o.command == "health") {
         fail problem("`--type-aware` applies only to bare runs, `dead-code`, `health` and `watch`")
     }
+    if o.command != "security" && o.candidates { fail problem("`--candidates` applies only to `security`") }
     if o.command != "health" && o.health.exclusive() is .Some(flag) { fail problem("`$flag` applies only to `health`") }
     if o.command != "fix" && (o.dry_run || o.plan_set) { fail problem("`--dry-run` and `--plan` are only supported by `fix`") }
     if o.command == "init" || o.command == "doctor" || o.command == "setup" || o.command == "schema" {
@@ -726,8 +776,10 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     if fallow.lookup.request(o.command, o.operands, o.query)? is .Some(q) { return (lookup(o, q)?, 0) }
     if o.command == "explain" { return (explain(o.operands, o.format)?, 0) }
     if o.command == "fix" { return (fix(o)?, 0) }
+    let skip = skipped_rules(o)?
+    if o.command == "flags" { return (flags(o)?, 0) }
     let audit = o.command == "audit"
-    let standalone = is_analysis(o.command)
+    let standalone = is_analysis(o.command) || o.command == "security"
     if o.command != "combined" && !audit && !standalone {
         if legacy_hint(o.command) is .Some(hint) { fail problem(hint) }
         fail problem("there is no command `${o.command}`; see --help")
@@ -753,13 +805,10 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     let selected = run_analyses(o)
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
     let c = settings(o)?
-    if !c.baseline.is_empty() || !c.health.coverage.is_empty() {
-        let baseline = if c.baseline.is_empty() { "" } else { fallow.project.join(o.root, c.baseline) }
-        o.files.validate([baseline, c.health.coverage.clone()])?
-    }
-    let input = fallow.analysis.open(o.root, c, selected, o.only_rules_set, o.only_rules, o.skip_rules, o.type_aware)?
+    protect_inputs(o, c)?
+    let input = fallow.analysis.open(o.root, c, selected, o.only_rules_set, o.only_rules, skip, o.type_aware)?
     if o.type_aware { resolve_types(o, selected, mut input)? }
-    let r = fallow.analysis.evaluate(input, c, selected, o.only_rules_set, o.only_rules, o.skip_rules)
+    let r = fallow.analysis.evaluate(input, c, selected, o.only_rules_set, o.only_rules, skip)
     if audit {
         let base = fallow.audit.base_report(o.root, o.changed_since, c, r.checks)?
         subtract(mut r, [f.id.clone() for f in base.findings], false)
@@ -789,7 +838,7 @@ priv fn validate_output(o: Options) needs { std.sys.Fs } fails { fallow.project.
     } else if !o.from_file.is_empty() { fail problem("use --from with report") }
     if o.command == "watch" && o.save_baseline_set { fail problem("save the baseline before watch starts") }
     if o.command != "watch" && o.flags.contains("--once") { fail problem("use --once with watch") }
-    let report = o.command == "report" || o.command == "watch" || o.command == "combined" || o.command == "audit" || (is_analysis(o.command) && o.query.is_none())
+    let report = o.command == "report" || o.command == "watch" || o.command == "combined" || o.command == "audit" || o.command == "security" || (is_analysis(o.command) && o.query.is_none())
     if !report && o.files.prefix.is_some() { fail problem("use --report-path-prefix with an analysis report") }
     if !report && (o.files.lean || !o.files.json.is_empty() || !o.files.sarif.is_empty()) {
         fail problem("use --lean, --json-file and --sarif-file with an analysis report")
@@ -819,6 +868,38 @@ priv fn wants_json(args: Vec<str>) -> bool {
         }
     }
     false
+}
+
+/// Answers a request of a server with the same steps as a command. The server gives the project.
+priv fn answer(server: Options, root: str, args: Vec<str>) -> fallow.rpc.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let argv: Vec<str> = ["--root=$root", "--quiet"]
+    if server.config_set { argv.push("--config=${server.config}") }
+    if !args.any({ a => a.starts_with("--format=") }) { argv.push("--format=json") }
+    for a in args { argv.push(a.clone()) }
+    try {
+        let o = parse(argv)?
+        validate_output(o)?
+        let (text, _) = run(o)?
+        fallow.rpc.Reply { ok: true, text }
+    } catch {
+        fallow.project.Problem { message } => fallow.rpc.Reply { ok: false, text: message }
+        std.sys.IoError { kind, .. } => fallow.rpc.Reply { ok: false, text: kind.message() }
+    }
+}
+
+/// Runs `lsp` or `mcp` until the client ends the session.
+priv fn serve(o: Options) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    for flag in o.flags {
+        match flag {
+            "-r" | "--root" | "-c" | "--config" | "-q" | "--quiet" => {}
+            _ => fail problem("`$flag` does not apply to `${o.command}`")
+        }
+    }
+    if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
+    if o.command == "mcp" { return fallow.mcp.serve({ args => answer(o, o.root, args) })? }
+    // Editors use absolute paths.
+    let root = if o.root.starts_with("/") { o.root.clone() } else { std.sys.Fs.resolve(o.root) ?? o.root.clone() }
+    fallow.lsp.serve(root, o.root_set, { root, args => answer(o, root, args) })?
 }
 
 pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
@@ -851,6 +932,7 @@ pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
             }
             return code
         }
+        if o.command == "lsp" || o.command == "mcp" { return serve(o)? }
         validate_output(o)?
         if o.command == "watch" {
             o.command = "combined"

@@ -1,0 +1,235 @@
+namespace fallow.security.tests
+
+struct Seen { rule: str, line: u64, path: str }
+
+@derive(std.Json)
+struct Row { rule: str, location: fallow.finding.Place }
+
+priv const MANIFEST: str = "Package { name: \"app\", entry: \"app.main\", caps: [] }"
+
+priv fn write(files: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p")?
+    for (path, text) in files { std.sys.write_text("/p/$path", text)? }
+}
+
+priv fn invoke(args: Vec<str>, expected: u8) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let argv: Vec<str> = ["-r/p"]
+        for a in args { argv.push(a.clone()) }
+        assert fallow.cli.command(argv) == expected
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+priv fn seen(args: Vec<str>) -> Vec<Seen> needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    let argv: Vec<str> = ["--report-only", "-fjson"]
+    for a in args { argv.push(a.clone()) }
+    let list = std.json.Cursor.new(invoke(argv, 0)?).field("findings")?
+    let out: Vec<Seen> = []
+    for row in list.decode<Vec<Row>>()? { out.push(Seen { rule: row.rule.clone(), line: row.location.line, path: row.location.path.clone() }) }
+    out
+}
+
+priv fn names_of(list: Vec<Seen>) -> Vec<str> { [f.rule.clone() for f in list] }
+
+/// The lines of `body` with a finding of `rule`. The body starts on line 2.
+priv fn lines(rule: str, body: str) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    write([("package.blood", MANIFEST), ("a.blood", "namespace app\n$body\n")])?
+    [f.line for f in seen(["security", "--candidates"])? if f.rule == rule]
+}
+
+/// The manifest findings of `rule`.
+priv fn manifest(rule: str, text: str, body: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    write([("package.blood", text.clone()), ("a.blood", "namespace app\n$body\n")])?
+    let n: u64 = 0
+    for f in seen(["security", "--candidates"])? { if f.rule == rule && f.path == "package.blood" { n += 1 } }
+    n
+}
+
+// The parts are separate, so this file has no text in the format of a secret.
+priv fn token() -> str { "${"ghp_"}a8Kd02LmQx7Zp4Rt9Wv1Yc6Bn3Hs5Jf0GeTu" }
+
+priv fn key_body() -> str { "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj" }
+
+test "hardcoded-secret finds known formats and leaves out examples and parsers" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let aws = "${"AKIA"}Q3ZK7T2MW9XB4RVD"
+        let mark = "${"PRIVATE"} KEY-----"
+        assert lines("hardcoded-secret", "pub fn main() { a(\"${token()}\") }")? == [2]
+        assert lines("hardcoded-secret", "pub fn main() { a(\"Bearer ${token()}\") }")? == [2]
+        assert lines("hardcoded-secret", "const K: str = \"$aws\"")? == [2]
+        assert lines("hardcoded-secret", "const K: str = \"-----BEGIN $mark\\n${key_body()}\"")? == [2]
+        assert lines("hardcoded-secret", "const K: str = \"-----BEGIN $mark\"")?.is_empty()
+        assert lines("hardcoded-secret", "const K: str = \"AKIA${"IOSFODNN7EXAMPLE"}\"")?.is_empty()
+        assert lines("hardcoded-secret", "const K: str = \"ghp_${"x".repeat(36)}\"")?.is_empty()
+        assert lines("hardcoded-secret", "pub fn main() { s.starts_with(\"ghp_\") }")?.is_empty()
+        assert lines("hardcoded-secret", "test \"t\" { a(\"${token()}\") }")?.is_empty()
+        assert lines("hardcoded-secret", "// ${token()}\npub fn main() {}")?.is_empty()
+    }
+}
+
+test "a report never contains the secret" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        write([("package.blood", MANIFEST), ("a.blood", "namespace app\npub fn main() { a(\"${token()}\") }\n")])?
+        for format in ["human", "json", "sarif"] {
+            let text = invoke(["security", "-f$format"], 1)?
+            assert text.contains("hardcoded-secret")
+            assert !text.contains(token())
+        }
+    }
+}
+
+test "cleartext-transport needs a request to another machine" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let rule = "cleartext-transport"
+        assert lines(rule, "pub fn main() { std.http.Client.get(\"http://api.shop.io/v1\") }")? == [2]
+        assert lines(rule, "pub fn main() { client.fetch(\"http://api.shop.io/v1\") }")? == [2]
+        assert lines(rule, "pub fn main() { let c = std.sys.command(\"curl\")\n c.args.push(\"http://api.shop.io/v1\") }")? == [3]
+        assert lines(rule, "pub fn main() { let c = std.sys.command(\"wget\")\n std.sys.arg(mut c, \"http://api.shop.io/v1\") }")? == [3]
+        assert lines(rule, "pub fn main() { let c = std.sys.command(\"curl\")\n c.args = [\"-s\", \"http://api.shop.io/v1\"]\n let x = [\"http://api.shop.io/v2\"] }")? == [3]
+        assert lines(rule, "pub fn main() { let c = std.sys.command(\"echo\")\n c.args.push(\"http://api.shop.io/v1\") }")?.is_empty()
+        assert lines(rule, "pub fn main() { clients.get(\"http://api.shop.io/v1\") }")?.is_empty()
+        for url in ["https://api.shop.io", "http://localhost:80", "http://127.0.0.1/x", "http://10.0.0.2/x", "http://192.168.1.4", "http://172.20.0.1", "http://db.internal/x", "http://example.com", "http://[::1]:80/", "http://$$host/x"] {
+            assert lines(rule, "pub fn main() { std.http.Client.get(\"$url\") }")?.is_empty()
+        }
+        assert lines(rule, "pub fn main() { map.get(\"http://api.shop.io/v1\") }")?.is_empty()
+        assert lines(rule, "test \"t\" { std.http.Client.get(\"http://api.shop.io/v1\") }")?.is_empty()
+    }
+}
+
+test "cleartext-url is a candidate and leaves out XML names and comparisons" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let rule = "cleartext-url"
+        assert lines(rule, "const U: str = \"http://api.shop.io/v1\"")? == [2]
+        assert lines(rule, "const U: str = \"http://www.w3.org/2000/svg\"")?.is_empty()
+        assert lines(rule, "pub fn main() { u.starts_with(\"http://api.shop.io\") }")?.is_empty()
+        assert lines(rule, "pub fn main() { u == \"http://api.shop.io\" }")?.is_empty()
+    }
+}
+
+test "secret-like-value finds secret names and passwords in URLs" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let rule = "secret-like-value"
+        assert lines(rule, "const DB_PASSWORD: str = \"h7Gk2pQz9\" + \"\"")? == [2]
+        assert lines(rule, "const U: str = \"postgres://root:h7Gk2pQz9@db.shop.io/x\"")? == [2]
+        assert lines(rule, "const DB_PASSWORD: str = \"the password is wrong\"")?.is_empty()
+        assert lines(rule, "const DB_TITLE: str = \"h7Gk2pQz9kk\"")?.is_empty()
+        assert lines(rule, "const U: str = \"postgres://root:password@db.shop.io/x\"")?.is_empty()
+        assert lines(rule, "const U: str = \"postgres://root:h7Gk2pQz9@localhost/x\"")?.is_empty()
+    }
+}
+
+test "unsafe-block and shell-interpolation are candidates" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        assert lines("unsafe-block", "pub fn main() {\n provide { std.Unsafe } { a() }\n}")? == [3]
+        assert lines("unsafe-block", "pub fn main() needs { std.Unsafe } { provide { std.sys.MemFs } { a() } }")?.is_empty()
+        assert lines("shell-interpolation", "pub fn main(x: str) { let c = std.sys.command(\"sh\")\n c.args = [\"-c\", \"ls $$x\"] }")? == [3]
+        assert lines("shell-interpolation", "pub fn main(x: str) { let c = std.sys.command(\"/bin/sh\")\n std.sys.arg(mut c, \"-c\")\n std.sys.arg(mut c, \"ls $$x\") }")? == [4]
+        assert lines("shell-interpolation", "pub fn main(x: str) { let c = std.sys.command(\"sh\")\n c.args = [\"-c\", \"ls\", \"sh\", \"a$$x\"] }")?.is_empty()
+        assert lines("shell-interpolation", "pub fn main() { let c = std.sys.command(\"sh\")\n c.args = [\"-c\", \"ls\"] }")?.is_empty()
+        assert lines("shell-interpolation", "pub fn main(x: str) { let c = std.sys.command(\"git\")\n c.args = [\"-c\", \"a=$$x\"] }")?.is_empty()
+    }
+}
+
+test "unsafe-c-function reads the C names of extern services" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let rule = "unsafe-c-function"
+        assert lines(rule, "pub extern service C {\n fn copy(a: u64, b: u64) -> u64 = \"strcpy\"\n}")? == [3]
+        assert lines(rule, "pub extern service C {\n fn copy(a: u64) -> u64 = \"strlcpy\"\n}")?.is_empty()
+        assert lines(rule, "pub fn main() { let a = \"system\" }")?.is_empty()
+    }
+}
+
+test "capability-overgrant compares caps with the uses of the code" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let rule = "capability-overgrant"
+        let net = "Package { name: \"app\", caps: [.Fs, .Net] }"
+        assert manifest(rule, net, "pub fn main() { std.sys.Fs.read_text(\"a\") }")? == 1
+        assert manifest(rule, net, "pub fn main() needs { std.sys.Fs, std.sys.Net } {}")? == 0
+        assert manifest(rule, net, "pub fn main() { std.sys.Fs.read_text(\"a\")\n std.sys.Dns.lookup(\"a\") }")? == 0
+        // A parse error hides the uses.
+        assert manifest(rule, net, "pub fn main() { \"a }")? == 0
+        // A dependency that this scan cannot read can need each capability.
+        assert manifest(rule, "Package { name: \"app\", caps: [.Fs, .Net], deps: [Dep { name: \"kit\", path: \"../kit\" }] }", "pub fn main() { kit.go() }")? == 0
+        assert manifest(rule, "Package { name: \"app\", caps: [] }", "pub fn main() {}")? == 0
+    }
+}
+
+test "test-only-capability and unlimited-capabilities are candidates" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let fs = "Package { name: \"app\", caps: [.Fs] }"
+        assert manifest("test-only-capability", fs, "pub fn main() {}\ntest \"t\" { std.sys.Fs.read_text(\"a\") }")? == 1
+        assert manifest("capability-overgrant", fs, "pub fn main() {}\ntest \"t\" { std.sys.Fs.read_text(\"a\") }")? == 0
+        assert manifest("unlimited-capabilities", "Package { name: \"app\" }", "pub fn main() {}")? == 1
+        assert manifest("unlimited-capabilities", fs, "pub fn main() {}")? == 0
+    }
+}
+
+test "ffi-overgrant compares ffi.symbols with the C names" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let rule = "ffi-overgrant"
+        let text = "Package { name: \"app\", caps: [], ffi: Ffi { symbols: [\"abs\", \"sq*\"] } }"
+        let code = "pub extern service C {\n fn abs(a: i32) -> i32\n fn root(a: f64) -> f64 = \"sqrt\"\n}"
+        assert manifest(rule, text, code)? == 0
+        assert manifest(rule, text, "pub extern service C {\n fn abs(a: i32) -> i32\n}")? == 1
+        assert manifest(rule, text, "pub fn main() {}")? == 2
+    }
+}
+
+test "only the security command runs the security rules" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        write([
+            ("package.blood", "Package { name: \"app\", entry: \"app.main\", caps: [.Net] }")
+            ("a.blood", "namespace app\npub fn main() { std.http.Client.get(\"http://api.shop.io/v1\")\n a(\"${token()}\") }\nconst U: str = \"http://api.shop.io/v2\"\n")
+        ])?
+        let names = [r.name.clone() for r in fallow.finding.rules() if r.check == "security"]
+        let commands: Vec<Vec<str>> = [["--all"], ["dead-code"], ["architecture"], ["duplication"], ["health"], ["watch", "--once"]]
+        for args in mut commands {
+            args.push("--report-only")
+            args.push("-fjson")
+            let text = invoke(args, 0)?
+            for name in names { assert !text.contains(name) }
+            assert !text.contains("\"security\"")
+        }
+        let sarif = invoke(["--report-only", "-fsarif"], 0)?
+        for name in names { assert !sarif.contains(name) }
+        let _ = invoke(["--only-analyses", "security"], 2)?
+        let _ = invoke(["audit", "--only-analyses", "security"], 2)?
+        let _ = invoke(["dead-code", "--candidates"], 2)?
+        for args in [["trace", "app.main"], ["explain", "dead-private"], ["fix", "--dry-run"]] { let _ = invoke([args[0].clone(), args[1].clone(), "--candidates"], 2)? }
+        let _ = invoke(["dead-code", "--only-rules", "hardcoded-secret"], 2)?
+        let found = names_of(seen(["security"])?)
+        assert found.contains("hardcoded-secret") && found.contains("cleartext-transport")
+        for name in found { assert names.contains(name) && !fallow.security.is_candidate(name) }
+        assert names_of(seen(["security", "--candidates"])?).contains("cleartext-url")
+    }
+}
+
+test "security supports filters, gates, baselines, suppressions and three formats" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let code = "namespace app\npub fn main() {\n // fallow-ignore-next-line cleartext-transport\n std.http.Client.get(\"http://api.shop.io/v1\")\n a(\"${token()}\")\n}\n// fallow-ignore-next-line cleartext-url\nconst U: str = \"http://api.shop.io/v2\"\n"
+        write([("package.blood", MANIFEST), ("a.blood", code)])?
+        let want: Vec<str> = ["hardcoded-secret"]
+        // A comment for a candidate rule is not stale when the rule does not run.
+        assert names_of(seen(["security"])?) == want
+        assert names_of(seen(["security", "--candidates"])?) == want
+        assert seen(["security", "--skip-rules", "hardcoded-secret"])?.is_empty()
+        let _ = invoke(["security", "--only-rules", "cleartext-url"], 2)?
+        let _ = invoke(["security", "--only-rules", "cleartext-url", "--candidates"], 0)?
+        let _ = invoke(["security"], 1)?
+        let _ = invoke(["security", "--save-baseline=/base"], 1)?
+        let _ = invoke(["security", "--baseline=/base"], 0)?
+        for format in ["compact", "markdown", "codeclimate", "badge"] { let _ = invoke(["security", "-f$format"], 2)? }
+        assert invoke(["security", "-fjson", "-o/saved"], 1)?.is_empty()
+        let saved = std.sys.Fs.read_text("/saved")?
+        let doc = std.json.Cursor.new(saved)
+        assert doc.field("kind")?.as_str()? == "security"
+        assert doc.field("checks")?.index(0)?.as_str()? == "security"
+        assert doc.field("gate_outcomes")?.field("security")?.field("status")?.as_str()? == "fail"
+        let sarif = invoke(["security", "-fsarif"], 1)?
+        let _ = std.json.Value.parse(sarif)?
+        assert sarif.contains("\"id\":\"hardcoded-secret\"") && !sarif.contains("\"id\":\"dead-public\"")
+        assert invoke(["report", "--from=/saved", "-fhuman"], 0)?.contains("hardcoded-secret")
+        assert invoke(["report", "--from=/saved", "-fcodeclimate"], 0)?.contains("\"Security\"")
+    }
+}

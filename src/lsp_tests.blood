@@ -1,0 +1,152 @@
+namespace fallow.lsp
+
+priv fn frame(body: str) -> str { "Content-Length: ${body.len()}\r\n\r\n$body" }
+
+/// The messages that the server sends for `input`.
+priv fn session(args: Vec<str>, input: str, expected: u8) -> Vec<std.json.Value> needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    let text = provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let argv: Vec<str> = ["lsp"]
+        for a in args { argv.push(a.clone()) }
+        assert fallow.cli.command(argv) == expected
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    let out: Vec<std.json.Value> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\r\n\r\n", at) ?? { return [] }
+        assert text[at..end].starts_with("Content-Length: ")
+        let size = std.text.parse_u64(text[at + 16..end]) ?? { return [] }
+        out.push(std.json.Value.parse(text[end + 4..end + 4 + size])?)
+        at = end + 4 + size
+    }
+    out
+}
+
+priv fn cli(args: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let argv: Vec<str> = ["-r/p", "-fjson"]
+        for a in args { argv.push(a.clone()) }
+        assert fallow.cli.command(argv) == 0
+        std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+    }
+}
+
+priv fn get(v: std.json.Value, path: str) -> std.json.Value {
+    let out = v.clone()
+    for key in path.split(".") {
+        let next: std.json.Value = if (try std.text.parse_u64(key)).ok() is .Some(i) { out.at(i) ?? .Null } else { fallow.rpc.member(out, key) }
+        out = next
+    }
+    out
+}
+
+priv fn text(v: std.json.Value, path: str) -> str { get(v, path).as_str() ?? "" }
+
+priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+    std.sys.write_text("/p/a b.blood", "namespace app\npub fn main() {}\npriv fn lost() {}\n")?
+}
+
+priv const START: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///p\",\"capabilities\":{}}}"
+priv const READY: str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"
+priv const STOP: str = "{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"shutdown\"}"
+priv const EXIT: str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"
+
+priv fn call(id: u64, method: str, params: str) -> str { frame("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}") }
+
+priv fn full(middle: str) -> str { "${frame(START)}${frame(READY)}$middle${frame(STOP)}${frame(EXIT)}" }
+
+test "a session initializes, publishes the CLI findings and shuts down" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let m = session([], full(""), 0)?
+        assert m.len() == 3
+        assert get(m[0], "id").as_u64() == .Some(1)
+        assert text(m[0], "result.serverInfo.name") == "blood-fallow"
+        assert get(m[0], "result.capabilities.hoverProvider").as_bool() == .Some(true)
+        assert text(m[1], "method") == "textDocument/publishDiagnostics"
+        assert text(m[1], "params.uri") == "file:///p/a%20b.blood"
+        let finding = get(cli(["--report-only"])?, "findings.0")
+        assert text(m[1], "params.diagnostics.0.code") == text(finding, "rule")
+        assert text(m[1], "params.diagnostics.0.message") == text(finding, "message")
+        assert get(m[1], "params.diagnostics.0.range.start.line").as_u64() == .Some(2)
+        assert get(m[1], "params.diagnostics").len() == 1
+        assert text(m[2], "id") == "end" && get(m[2], "result").is_null()
+    }
+}
+
+test "commands and hover give the CLI answers" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let run = "workspace/executeCommand"
+        let input = call(2, run, "{\"command\":\"blood-fallow.trace\",\"arguments\":[{\"symbol\":\"app.lost\"}]}")
+        input.push(call(3, run, "{\"command\":\"blood-fallow.inspect\",\"arguments\":[{\"file\":\"file:///p/a%20b.blood\"}]}"))
+        input.push(call(4, run, "{\"command\":\"blood-fallow.guard\",\"arguments\":[{\"files\":[\"a b.blood\"]}]}"))
+        input.push(call(5, run, "{\"command\":\"blood-fallow.explain\",\"arguments\":[{\"rules\":[\"dead-private\"]}]}"))
+        input.push(call(6, "textDocument/hover", "{\"textDocument\":{\"uri\":\"file:///p/a%20b.blood\"},\"position\":{\"line\":2,\"character\":0}}"))
+        input.push(call(7, "textDocument/hover", "{\"textDocument\":{\"uri\":\"file:///p/a%20b.blood\"},\"position\":{\"line\":0,\"character\":0}}"))
+        input.push(call(8, run, "{\"command\":\"blood-fallow.trace\",\"arguments\":[{\"symbol\":\"nothing.here\"}]}"))
+        input.push(call(9, run, "{\"command\":\"rm\"}"))
+        let m = session([], full(input), 0)?
+        assert get(m[2], "result") == cli(["trace", "app.lost"])?
+        assert get(m[3], "result") == cli(["inspect", "--file", "a b.blood"])?
+        assert get(m[4], "result") == cli(["guard", "a b.blood"])?
+        assert get(m[5], "result") == cli(["explain", "dead-private"])?
+        assert text(m[6], "result.contents.value").contains("dead-private")
+        assert get(m[7], "result").is_null()
+        assert get(m[8], "error.code").as_i64() == .Some(-32803)
+        assert get(m[9], "error.code").as_i64() == .Some(-32602)
+    }
+}
+
+test "a save clears the findings of a clean file and a broken project keeps them" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let save = frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{}}")
+        let m = session([], full(save), 0)?
+        assert m.len() == 4 && get(m[2], "params.diagnostics").len() == 1
+        let s = Session { root: "/p", fixed: true }
+        provide { std.sys.Stdio.Capture } {
+            let bad = fallow.rpc.Reply { ok: true, text: "{\"findings\":[{\"rule\":\"r\",\"severity\":\"error\",\"message\":\"m\",\"location\":{\"path\":\"x.blood\",\"line\":1,\"end_line\":1}}]}" }
+            publish(mut s, { _, _ => bad.clone() })?
+            std.sys.Stdio.Capture.clear_stdout()
+            publish(mut s, { _, _ => fallow.rpc.Reply { ok: false, text: "broken" } })?
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("window/logMessage")
+            std.sys.Stdio.Capture.clear_stdout()
+            publish(mut s, { _, _ => fallow.rpc.Reply { ok: true, text: "{\"findings\":[]}" } })?
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("\"uri\":\"file:///p/x.blood\",\"diagnostics\":[]")
+        }
+    }
+}
+
+test "the server follows the order of a session and reports bad messages" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let m = session([], std.text.join([call(1, "textDocument/hover", "{}"), frame("{"), frame("{\"id\":4}"), frame(START), frame(START), call(5, "no/method", "{}"), frame(STOP), call(6, "textDocument/hover", "{}"), frame(EXIT)], ""), 0)?
+        let codes = [get(v, "error.code").as_i64() ?? 0 for v in m]
+        assert codes == [-32002, -32700, -32600, 0, -32600, -32601, 0, -32600]
+        assert get(m[1], "id").is_null()
+        assert session([], "${frame(START)}${frame(EXIT)}", 1)?.len() == 1
+        assert session([], "", 1)?.is_empty()
+        assert session([], "Content-Length: x\r\n\r\n{}", 1)?.is_empty()
+        assert session([], "Content-Length: 99\r\n\r\n{}", 1)?.is_empty()
+        let _ = session(["--format", "json"], "", 2)?
+        let _ = session(["extra"], "", 2)?
+    }
+}
+
+test "the root on the command line has priority" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let start = START.replace("file:///p", "file:///other")
+        let other = full("").replace(frame(START), frame(start))
+        assert text(session(["-r/p"], other, 0)?[1], "params.uri") == "file:///p/a%20b.blood"
+        assert text(session([], other, 0)?[1], "method") == "window/logMessage"
+        for fields in ["\"rootUri\":null,\"rootPath\":\"/p\"", "\"rootUri\":\"file:///other\",\"workspaceFolders\":[{\"uri\":\"file:///p\",\"name\":\"p\"}]"] {
+            let input = full("").replace(frame(START), frame(START.replace("\"rootUri\":\"file:///p\"", fields)))
+            assert text(session([], input, 0)?[1], "params.uri") == "file:///p/a%20b.blood"
+        }
+    }
+}

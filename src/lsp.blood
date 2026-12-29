@@ -1,0 +1,177 @@
+/// A Language Server Protocol server on stdin and stdout. It publishes the findings of the saved
+/// files. `run` answers a command line for a project folder.
+namespace fallow.lsp
+
+@derive(std.Json)
+struct Row {
+    rule: str
+    severity: str
+    message: str
+    location: fallow.finding.Place
+    related_locations: Vec<fallow.finding.Place> = []
+}
+
+@derive(std.Json)
+struct Findings { findings: Vec<Row> }
+
+struct Mark { uri: str, line: u64, rule: str }
+
+struct Session {
+    root: str
+    /// The command line gives the root, so the client cannot change it.
+    fixed: bool
+    ready: bool = false
+    stopped: bool = false
+    /// The published findings.
+    marks: Vec<Mark> = []
+}
+
+priv fn uri_of(root: str, path: str) -> str {
+    let out = "file://"
+    let full = fallow.project.join(if root.len() > 1 && root.ends_with("/") { root[0..root.len() - 1].clone() } else { root.clone() }, path)
+    let parts = full.split("/")
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        std.enc.push_percent(mut out, parts[i], .Component)
+    }
+    out
+}
+
+/// The path of a local `file:` URI.
+priv fn path_of(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") { return .None }
+    let out = ""
+    try { std.enc.push_percent_decode(mut out, uri[7..uri.len()])? } catch { std.Malformed { .. } => return .None }
+    if out.starts_with("/") { .Some(out) } else { .None }
+}
+
+/// The first workspace folder, then the older root fields.
+priv fn client_root(params: std.json.Value) -> Option<str> {
+    if params.get_view("workspaceFolders") is .Some(folders) && folders.at_view(0) is .Some(first) && fallow.rpc.text_field(first, "uri") is .Some(uri) { return path_of(uri) }
+    if fallow.rpc.text_field(params, "rootUri") is .Some(uri) { return path_of(uri) }
+    fallow.rpc.text_field(params, "rootPath")
+}
+
+priv fn capabilities() -> str {
+    let names = ["\"blood-fallow.${t.name}\"" for t in fallow.tools.all()]
+    "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":0,\"save\":{\"includeText\":false}},\"hoverProvider\":true,\"executeCommandProvider\":{\"commands\":[${std.text.join(names, ",")}]}},\"serverInfo\":{\"name\":\"blood-fallow\",\"version\":\"${fallow.report.VERSION}\"}}"
+}
+
+/// The first line of the place. A long function does not get a mark on each line.
+priv fn range(p: fallow.finding.Place) -> str {
+    let line = if p.line == 0 { 0 } else { p.line - 1 }
+    "{\"start\":{\"line\":$line,\"character\":0},\"end\":{\"line\":${line + 1},\"character\":0}}"
+}
+
+priv fn diagnostic(root: str, f: Row) -> str {
+    let severity: u64 = if f.severity == "error" { 1 } else { 2 }
+    let related = ["{\"location\":{\"uri\":${std.json.encode(uri_of(root, p.path))},\"range\":${range(p)}},\"message\":\"related location\"}" for p in f.related_locations]
+    let more = if related.is_empty() { "" } else { ",\"relatedInformation\":[${std.text.join(related, ",")}]" }
+    "{\"range\":${range(f.location)},\"severity\":$severity,\"source\":\"blood-fallow\",\"code\":\"${f.rule}\",\"message\":${std.json.encode(f.message)}$more}"
+}
+
+/// Runs the checks and sends the findings of each file. A file without findings gets an empty list.
+priv fn publish(mut s: Session, run: (str, Vec<str>) -> fallow.rpc.Reply) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let reply = run(s.root, ["--report-only"])
+    let report: Option<Findings> = .None
+    if reply.ok { report = (try std.json.decode<Findings>(reply.text)).ok() }
+    let .Some(all) = report else {
+        // The last findings stay, because a save can leave the project incomplete.
+        fallow.rpc.send_frame(fallow.rpc.notification("window/logMessage", "{\"type\":2,\"message\":${std.json.encode("blood-fallow: ${reply.text.trim()}")}}"))?
+        return
+    }
+    let rows: Map<str, Vec<str>> = Map.new()
+    for m in s.marks { rows.insert(m.uri.clone(), []) }
+    s.marks = []
+    for f in all.findings {
+        let uri = uri_of(s.root, f.location.path)
+        let list = rows.get_cloned(uri) ?? []
+        list.push(diagnostic(s.root, f))
+        rows.insert(uri.clone(), list)
+        s.marks.push(Mark { uri, line: f.location.line, rule: f.rule.clone() })
+    }
+    for uri in rows.keys_view() {
+        let list = rows.get_cloned(uri) ?? []
+        fallow.rpc.send_frame(fallow.rpc.notification("textDocument/publishDiagnostics", "{\"uri\":${std.json.encode(uri)},\"diagnostics\":[${std.text.join(list, ",")}]}"))?
+    }
+}
+
+/// The explanations of the findings on the line.
+priv fn hover(s: Session, params: std.json.Value, run: (str, Vec<str>) -> fallow.rpc.Reply) -> str {
+    let .Some(document) = params.get_view("textDocument") else { return "null" }
+    let .Some(raw) = fallow.rpc.text_field(document, "uri") else { return "null" }
+    let line: Option<u64> = if params.get_view("position") is .Some(p) && p.get_view("line") is .Some(n) { n.as_u64() } else { .None }
+    let (.Some(path), .Some(at)) = (path_of(raw), line) else { return "null" }
+    // Editors encode the same path in different ways.
+    let uri = uri_of("", path)
+    let args: Vec<str> = ["explain"]
+    for m in s.marks { if m.uri == uri && m.line == at + 1 && !args.contains(m.rule) { args.push(m.rule.clone()) } }
+    if args.len() == 1 { return "null" }
+    args.push("--format=human")
+    let reply = run(s.root, args)
+    if !reply.ok { return "null" }
+    "{\"contents\":{\"kind\":\"plaintext\",\"value\":${std.json.encode(reply.text.trim())}}}"
+}
+
+/// `workspace/executeCommand` takes the same arguments as the MCP tool, in one object.
+priv fn execute(s: Session, id: str, params: std.json.Value, run: (str, Vec<str>) -> fallow.rpc.Reply) -> str {
+    let command = fallow.rpc.text_field(params, "command") ?? ""
+    let name = if command.starts_with("blood-fallow.") { command[13..command.len()].clone() } else { "" }
+    if !fallow.tools.all().any({ t => t.name == name }) { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "there is no command `$command`") }
+    let input: std.json.Value = .Null
+    if params.get_view("arguments") is .Some(list) && list.at_view(0) is .Some(first) { input = first.to_owned() }
+    let args = try { fallow.tools.arguments(name, input)? } catch {
+        fallow.tools.Invalid { message } => return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, message)
+    }
+    let reply = run(s.root, args)
+    if reply.ok { fallow.rpc.result(id, reply.text.trim()) } else { fallow.rpc.failure(id, REQUEST_FAILED, reply.text.trim()) }
+}
+
+priv const REQUEST_FAILED: i64 = -32803
+
+priv fn answer(mut s: Session, id: str, r: fallow.rpc.Request, run: (str, Vec<str>) -> fallow.rpc.Reply) -> str {
+    if s.stopped { return fallow.rpc.failure(id, fallow.rpc.INVALID_REQUEST, "the server is shut down") }
+    if r.method == "initialize" {
+        if s.ready { return fallow.rpc.failure(id, fallow.rpc.INVALID_REQUEST, "the server is initialized") }
+        if !s.fixed && client_root(r.params) is .Some(root) { s.root = root }
+        s.ready = true
+        return fallow.rpc.result(id, capabilities())
+    }
+    if !s.ready { return fallow.rpc.failure(id, fallow.rpc.NOT_READY, "the server is not initialized") }
+    match r.method {
+        "shutdown" => {
+            s.stopped = true
+            fallow.rpc.result(id, "null")
+        }
+        "textDocument/hover" => fallow.rpc.result(id, hover(s, r.params, run))
+        "workspace/executeCommand" => execute(s, id, r.params, run)
+        _ => fallow.rpc.failure(id, fallow.rpc.NO_METHOD, "there is no method `${r.method}`")
+    }
+}
+
+/// Serves until the client sends `exit`. The exit code is 0 only after `shutdown`.
+pub fn serve(root: str, fixed: bool, run: (str, Vec<str>) -> fallow.rpc.Reply) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let reader = fallow.rpc.Reader.new()
+    let s = Session { root: root.clone(), fixed }
+    loop {
+        let text = match reader.frame()? {
+            .Message(body) => body.clone()
+            .Bad => ""
+            .End | .Lost => return if s.stopped { 0 } else { 1 }
+        }
+        let parsed = try { fallow.rpc.parse(text)? } catch {
+            fallow.rpc.Refused { code, id, message } => {
+                fallow.rpc.send_frame(fallow.rpc.failure(id, code, message))?
+                continue
+            }
+        }
+        let .Some(r) = parsed else { continue }
+        if r.id is .Some(id) {
+            fallow.rpc.send_frame(answer(mut s, id, r, run))?
+            continue
+        }
+        if r.method == "exit" { return if s.stopped { 0 } else { 1 } }
+        if !s.ready || s.stopped { continue }
+        if r.method == "initialized" || r.method == "textDocument/didSave" { publish(mut s, run)? }
+    }
+}

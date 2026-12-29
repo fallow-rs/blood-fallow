@@ -1,0 +1,115 @@
+namespace fallow.mcp.tests
+
+priv fn session(input: str, expected: u8) -> Vec<std.json.Value> needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    let text = provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        assert fallow.cli.command(["mcp", "-r/p"]) == expected
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    let out: Vec<std.json.Value> = []
+    for line in text.lines() { out.push(std.json.Value.parse(line)?) }
+    out
+}
+
+priv fn cli(args: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let argv: Vec<str> = ["-r/p", "-fjson"]
+        for a in args { argv.push(a.clone()) }
+        assert fallow.cli.command(argv) == 0
+        std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+    }
+}
+
+priv fn get(v: std.json.Value, path: str) -> std.json.Value {
+    let out = v.clone()
+    for key in path.split(".") {
+        let next: std.json.Value = if (try std.text.parse_u64(key)).ok() is .Some(i) { out.at(i) ?? .Null } else { fallow.rpc.member(out, key) }
+        out = next
+    }
+    out
+}
+
+priv fn text(v: std.json.Value, path: str) -> str { get(v, path).as_str() ?? "" }
+
+priv fn request(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n" }
+
+priv fn tool(name: str, input: str) -> str { request(7, "tools/call", "{\"name\":\"$name\",\"arguments\":$input}") }
+
+priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"kit\" }] }")?
+    std.sys.write_text("/p/a.blood", "namespace app\npub fn main() { app.b.go()\n kit.run()\n std.sys.Env.var(\"HOME\") }\npriv fn lost() {}\n")?
+    std.sys.write_text("/p/b.blood", "namespace app.b\npub fn go() {}\n")?
+}
+
+test "initialize, ping, notifications and tools/list follow the protocol" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let input = request(1, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}")
+        input.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n\n")
+        input.push(request(2, "ping", "{}"))
+        input.push(request(3, "tools/list", "{}"))
+        input.push(request(4, "initialize", "{\"protocolVersion\":\"1999-01-01\"}"))
+        input.push(request(5, "resources/list", "{}"))
+        input.push("{\n[]\n")
+        let m = session(input, 0)?
+        assert m.len() == 7
+        assert text(m[0], "result.protocolVersion") == "2025-06-18"
+        assert text(m[0], "result.serverInfo.name") == "blood-fallow"
+        assert get(m[0], "result.capabilities.tools").is_object()
+        assert get(m[1], "result").is_object() && get(m[1], "id").as_u64() == .Some(2)
+        let tools = get(m[2], "result.tools")
+        let names = [text(tools, "$i.name") for i in 0..tools.len()]
+        assert names == ["check", "trace", "inspect", "guard", "explain", "security", "flags"]
+        for i in 0..tools.len() { assert text(tools, "$i.inputSchema.type") == "object" }
+        assert text(m[3], "result.protocolVersion") == "2025-11-25"
+        assert get(m[4], "error.code").as_i64() == .Some(-32601)
+        assert get(m[5], "error.code").as_i64() == .Some(-32700)
+        assert get(m[6], "error.code").as_i64() == .Some(-32600)
+    }
+}
+
+test "each tool gives the same document as the command line" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let pairs: Vec<(str, str, Vec<str>)> = [
+            ("check", "{}", ["--report-only"])
+            ("check", "{\"analysis\":\"dead-code\"}", ["dead-code", "--report-only"])
+            ("trace", "{\"symbol\":\"app.b.go\"}", ["trace", "app.b.go"])
+            ("trace", "{\"from\":\"app\",\"to\":\"app.b\"}", ["trace", "--path", "app", "app.b"])
+            ("trace", "{\"dependency\":\"kit\"}", ["trace", "--dependency", "kit"])
+            ("inspect", "{\"file\":\"a.blood\"}", ["inspect", "--file", "a.blood"])
+            ("inspect", "{\"symbol\":\"app.b.go\"}", ["inspect", "--symbol", "app.b.go"])
+            ("guard", "{\"files\":[\"a.blood\",\"b.blood\"]}", ["guard", "a.blood", "b.blood"])
+            ("explain", "{\"rules\":[\"dead-public\"]}", ["explain", "dead-public"])
+            ("security", "{\"candidates\":true}", ["security", "--candidates", "--report-only"])
+            ("security", "{}", ["security", "--report-only"])
+            ("flags", "{}", ["flags"])
+        ]
+        for (name, input, args) in pairs {
+            let m = session(tool(name, input), 0)?
+            let want = cli(args)?
+            assert get(m[0], "result.structuredContent") == want
+            assert get(m[0], "result.isError").as_bool() == .Some(false)
+            assert std.json.Value.parse(text(m[0], "result.content.0.text"))? == want
+        }
+    }
+}
+
+test "a tool cannot get options and reports its errors" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        for (name, input) in [
+            ("trace", "{\"symbol\":\"--output-file=/x\"}"), ("guard", "{\"files\":[\"-o/x\"]}"), ("explain", "{\"rules\":[\"\"]}")
+            ("guard", "{\"files\":[]}"), ("guard", "{\"files\":[1]}"), ("guard", "{}"), ("trace", "{}"), ("trace", "{\"symbol\":1}")
+            ("trace", "{\"symbol\":\"a\",\"root\":\"/\"}"), ("check", "{\"analysis\":\"security\"}"), ("security", "{\"candidates\":1}")
+            ("explain", "{\"rules\":[\"nothing\"]}"), ("trace", "{\"symbol\":\"nothing\"}"), ("inspect", "[]"), ("flags", "{\"a\":\"b\"}")
+        ] {
+            let m = session(tool(name, input), 0)?
+            assert get(m[0], "result.isError").as_bool() == .Some(true)
+            assert !text(m[0], "result.content.0.text").is_empty()
+            assert get(m[0], "result.structuredContent").is_null()
+        }
+        assert !std.sys.Fs.exists("/x")?
+        assert get(session(tool("fix", "{}"), 0)?[0], "error.code").as_i64() == .Some(-32602)
+    }
+}

@@ -1,0 +1,116 @@
+namespace fallow.flags.tests
+
+priv fn invoke(args: Vec<str>, expected: u8) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let argv: Vec<str> = ["flags", "-r/p"]
+        for a in args { argv.push(a.clone()) }
+        assert fallow.cli.command(argv) == expected
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+@derive(std.Json)
+struct Doc { kind: str, total_flags: u64, dynamic_reads: u64, flags: Vec<fallow.flags.Flag> }
+
+priv fn find(code: str) -> Doc needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+    std.sys.write_text("/p/a.blood", "namespace app\n$code\n")?
+    std.json.decode<Doc>(invoke(["-fjson"], 0)?)?
+}
+
+priv fn one(code: str) -> fallow.flags.Flag needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad, std.sys.IoError } {
+    let d = find(code)?
+    assert d.kind == "flags" && d.total_flags == 1 && d.flags.len() == 1
+    d.flags[0].clone()
+}
+
+test "environment variables have the reachability of their uses" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let live = one("pub fn main() { let a = std.sys.Env.var(\"APP_HOME\") }")?
+        assert live.name == "APP_HOME" && live.kind == "environment" && live.status == "active" && !live.toggle
+        assert live.sites[0].path == "a.blood" && live.sites[0].line == 2 && live.sites[0].symbol == "app.main"
+        assert one("pub fn main() {}\npriv fn lost() { std.sys.Env.var(\"APP_HOME\") }")?.status == "unused"
+        assert one("pub fn main() {}\ntest \"t\" { std.sys.Env.var(\"APP_HOME\") }")?.status == "test-only"
+        assert one("pub fn main() { if std.sys.Env.var(\"APP_NEW\").is_some() { a() } }")?.toggle
+        assert !one("pub fn main() { if std.sys.Env.var(\"HOME\") is .Some(h) { a(h) } }")?.toggle
+        assert one("pub fn main() { std.sys.Env.var(\"ENABLE_SYNC\") }")?.toggle
+        let both = one("pub fn main() { std.sys.Env.var(\"A\") }\npriv fn lost() { std.os.env(\"A\") }")?
+        assert both.status == "active" && both.sites.len() == 2 && both.sites[1].reachability == "dead"
+    }
+}
+
+test "a name from a variable is counted and other calls are not flags" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let d = find("pub fn main(k: str) { std.sys.Env.var(k)\n std.sys.Env.var(\"A_$$k\")\n map.var(\"B\")\n let s = \"std.sys.Env.var\" }")?
+        assert d.dynamic_reads == 2 && d.flags.is_empty()
+    }
+}
+
+test "fixed switches show the branch that never runs" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let off = one("const NEW_UI: bool = false\npub fn main() {\n if NEW_UI {\n  a()\n }\n}")?
+        assert off.name == "app.NEW_UI" && off.kind == "constant" && off.status == "always-off"
+        assert off.sites[0].dead_branch is .Some(b) && b.line == 4 && b.end_line == 6
+        let on = one("const NEW_UI: bool = true\npub fn main() {\n if NEW_UI {\n  a()\n } else {\n  b()\n }\n}")?
+        assert on.status == "always-on" && on.sites[0].dead_branch is .Some(b) && b.line == 6 && b.end_line == 8
+        let no = one("const NEW_UI: bool = true\npub fn main() {\n if !NEW_UI {\n  a()\n }\n}")?
+        assert no.sites[0].dead_branch is .Some(b) && b.line == 4
+        assert one("const FEATURE_X: bool = true\npub fn main() {}")?.status == "unused"
+        // No condition reads it and its name shows no switch.
+        assert find("const DEFAULT: bool = true\npub fn main() { a(DEFAULT) }")?.flags.is_empty()
+        assert find("const SIZE: u64 = 4\npub fn main() { if SIZE == 4 { a() } }")?.flags.is_empty()
+    }
+}
+
+test "flag checks need a fixed name" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = one("pub fn main(c: Config) { if c.flags.is_enabled(\"new-ui\") { a() } }")?
+        assert f.name == "new-ui" && f.kind == "check" && f.status == "active" && f.toggle
+        assert find("pub fn main(c: Config) { if c.is_enabled() { a() } }")?.flags.is_empty()
+    }
+}
+
+test "flags has a human format, no gate and no analysis options" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let _ = find("const NEW_UI: bool = false\npub fn main() {\n if NEW_UI {\n  a()\n }\n std.sys.Env.var(\"APP_HOME\")\n}")?
+        let text = invoke([], 0)?
+        for word in ["Environment variables", "APP_HOME", "Fixed constants", "always-off", "lines 4-6 never run"] { assert text.contains(word) }
+        for args in [["-fsarif"], ["--fail-on-findings"], ["--only-rules=dead-public"], ["extra"], ["--candidates"]] { let _ = invoke([a.clone() for a in args], 2)? }
+        std.sys.write_text("/p/blood-fallow.json", "{\"ignore\":[\"a.blood\"]}")?
+        assert invoke([], 0)?.contains("No flags.")
+    }
+}
+
+test "a local name hides a constant and a dead branch hides its uses" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for body in ["pub fn main() {\n let SYNC = true\n if SYNC { a() } }", "pub fn main(SYNC: bool) { if SYNC { a() } }", "pub fn main() { for SYNC in x { if SYNC { a() } } }"] {
+            assert find("const SYNC: bool = false\n$body")?.flags.is_empty()
+        }
+        let d = find("const ENABLE_SYNC: bool = false\npub fn main() {\n if ENABLE_SYNC { std.sys.Env.var(\"SYNC_URL\") }\n std.sys.Env.var(\"HOME\")\n}")?
+        for f in d.flags {
+            let want = match f.name { "HOME" => "active", "SYNC_URL" => "unused", _ => "always-off" }
+            assert f.status == want
+        }
+        assert d.flags.len() == 3
+    }
+}
+
+test "fixed names keep their flags with a comma, in a string and before a pattern" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let d = find("const SYNC: bool = true\npub fn main() {\n std.sys.Env.var(\"A\",)\n is_enabled(\"SAVE\", user)\n let s = \"User: $${std.sys.Env.var(\"USER\") ?? \"?\"}\"\n if SYNC && std.sys.Env.var(\"VALUE\") is .Some(x) { a(x) }\n}")?
+        assert d.dynamic_reads == 0
+        let names = [f.name.clone() for f in d.flags]
+        for name in ["A", "SAVE", "USER", "VALUE", "app.SYNC"] { assert names.contains(name) }
+    }
+}
+
+test "flags does not replace the configured baseline" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let _ = find("pub fn main() {}")?
+        std.sys.write_text("/p/base.json", "{}")?
+        std.sys.write_text("/p/blood-fallow.json", "{\"baseline\":\"base.json\"}")?
+        let _ = invoke(["-o/p/base.json"], 2)?
+        assert std.sys.Fs.read_text("/p/base.json")? == "{}"
+    }
+}

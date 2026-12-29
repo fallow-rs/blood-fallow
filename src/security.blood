@@ -1,0 +1,631 @@
+/// Finds security candidates in the tokens of a file and in the manifests. It runs only for the
+/// `security` command.
+namespace fallow.security
+
+/// The rules for `--candidates`. A finding of these rules needs more review than the default rules.
+pub const CANDIDATES: [str; 6] = ["cleartext-url", "secret-like-value", "unsafe-block", "shell-interpolation", "unlimited-capabilities", "test-only-capability"]
+
+pub fn is_candidate(rule: str) -> bool {
+    for name in CANDIDATES { if name == rule { return true } }
+    false
+}
+
+/// The security data of one file.
+pub struct File {
+    pub findings: Vec<fallow.finding.Finding> = []
+    /// The capabilities that production code and tests can need, as `mask` bits.
+    uses: u64 = 0
+    test_uses: u64 = 0
+    /// The words and strings of a file with C declarations.
+    symbols: Set<str> = Set.new()
+}
+
+priv const FS: u64 = 1
+priv const NET: u64 = 2
+priv const PROCESS: u64 = 4
+priv const ENV: u64 = 8
+priv const STDIO: u64 = 16
+priv const TTY: u64 = 32
+priv const CLOCK: u64 = 64
+priv const RANDOM: u64 = 128
+priv const DB: u64 = 256
+priv const SCHEDULER: u64 = 512
+priv const ALL: u64 = 1023
+
+priv fn mask(word: str) -> u64 {
+    match word {
+        "Fs" => FS
+        "Net" => NET
+        "Process" => PROCESS
+        "Env" => ENV
+        "Stdio" => STDIO
+        "Tty" => TTY
+        "Clock" => CLOCK
+        "Random" => RANDOM
+        "Db" => DB
+        "Scheduler" => SCHEDULER
+        _ => 0
+    }
+}
+
+/// The capabilities that a name can need. A name that is not certain counts as a use, so a finding
+/// is left out.
+priv fn type_mask(word: str) -> u64 {
+    match word {
+        "SystemFs" | "AtomicFile" | "FdLineReader" | "TlsRoots" => FS
+        "TempDir" | "TempFile" => FS | ENV
+        "EpochLock" | "PairedRun" | "lock_path_within" => FS | CLOCK
+        "Dns" | "Unix" | "Uring" | "UringWake" => NET
+        "sendfile" => NET | FS
+        "SystemProcess" | "PipeChild" | "IoChild" | "ReadPipeChild" | "Signals" | "SignalWatcher" | "SigpipeGuard" | "HwCounters" | "PerfSampler" => PROCESS
+        "SystemEnv" => ENV
+        "ColorMode" => ENV | STDIO
+        "SystemStdio" | "StdinLineReader" | "StdoutWriter" => STDIO
+        "stdin_stat" => FS | STDIO
+        "Tty" => TTY | STDIO
+        "Timer" | "TimerHeap" | "wait_timers" => CLOCK
+        "Uuid" | "Sequence" => CLOCK | RANDOM
+        "SecureMap" | "Secret" | "SipKey" => RANDOM
+        "Tasks" | "PoolTasks" | "Threads" | "Thread" | "Task" | "CancelToken" | "fork" | "scope" | "race" => SCHEDULER
+        // Each capability with a file descriptor also gives access to `Poll`.
+        "Poll" | "IoSlot" | "wait_any" => FS | NET | PROCESS | TTY
+        _ => mask(word)
+    }
+}
+
+/// The capabilities behind one word of a name that starts with `std` or `cli`.
+priv fn std_mask(word: str) -> u64 {
+    match word {
+        "cli" => ENV | STDIO | PROCESS | FS
+        "test" => FS | ENV | PROCESS
+        "perf" => FS | CLOCK | PROCESS
+        "fs_ops" | "which" | "which_for" => FS | ENV
+        "tasks" | "sync" => SCHEDULER
+        "time" => CLOCK
+        "crypto" | "rand" => RANDOM | FS
+        "uuid" => CLOCK | RANDOM
+        "os" | "env_knob" | "host_is_windows" | "shell_command" | "shell_command_for" | "raw_shell_command_for" => ENV
+        "io" => FS | STDIO
+        "bind_udp" | "dial_udp" => NET
+        "write_text" | "resolve" | "set_file_mode" | "set_file_nocache" | "stdin_size" | "advise_file" | "close_quiet" => FS
+        "mmap_shm_rw_fd" | "write_at_non_append_fd" | "win_system_trust_roots" | "allows_native_watch" => FS
+        "decode_secure_map" | "decode_secure_map_bytes" => RANDOM
+        "allows_native_spawn" | "ignore_sigpipe_scoped" => PROCESS
+        _ => if word.starts_with("run_") || word.starts_with("spawn_") {
+            PROCESS
+        } else if word.starts_with("pal_watch_") {
+            FS
+        } else if word.ends_with("_dir") || word.ends_with("_dir_for") {
+            ENV
+        } else {
+            0
+        }
+    }
+}
+
+priv fn at(source: str, tokens: [fallow.lex.Token], i: u64) -> view str from { source } { fallow.syntax.word_at(source, tokens, i) }
+
+priv fn before(source: str, tokens: [fallow.lex.Token], i: u64) -> view str from { source } { if i == 0 { source[0..0] } else { at(source, tokens, i - 1) } }
+
+priv fn needs_of(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> u64 {
+    let out: u64 = 0
+    let i = from
+    while i < to {
+        if !(tokens[i].kind is .Word) {
+            i += 1
+            continue
+        }
+        let end = std.num.min(fallow.syntax.chain_end(source, tokens, i), to)
+        let first = at(source, tokens, i)
+        let library = first == "std" || first == "cli"
+        let k = i
+        while k < end {
+            let w = at(source, tokens, k)
+            out |= type_mask(w)
+            if library { out |= std_mask(w) }
+            k += 2
+        }
+        i = end
+    }
+    out
+}
+
+priv fn is_symbol(text: str) -> bool {
+    if text.is_empty() || text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn lower(s: str) -> str {
+    let out = ""
+    out.push(s)
+    std.text.ascii_lower_str(out)
+}
+
+/// Reads the capability uses and the source findings of one file.
+pub fn scan(s: fallow.facts.Source, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>) -> File {
+    let out = File {}
+    for item in items {
+        let test_code = s.in_test || item.kind is .Test
+        let uses = needs_of(s.text, tokens, item.start, item.end)
+        if test_code {
+            out.test_uses |= uses
+            continue
+        }
+        out.uses |= uses
+        let v = Visit { s, tokens, item }
+        strings(v, mut out.findings)
+        unsafe_blocks(v, mut out.findings)
+        c_functions(v, mut out.findings)
+        shell(v, mut out.findings)
+    }
+    let native = tokens.any({ t =>
+        let w = fallow.syntax.text_of(s.text, t)
+        w == "extern" || w == "export" || w == "c_fn" || w == "objc" || w == "objc_class"
+    })
+    if native {
+        for t in tokens {
+            let text = if t.kind is .Text { fallow.project.unquote(s.text, t) } else { fallow.syntax.text_of(s.text, t).to_owned() }
+            if is_symbol(text) { let _ = out.symbols.insert(text) }
+        }
+    }
+    out
+}
+
+/// One production item.
+struct Visit { s: view fallow.facts.Source, tokens: [fallow.lex.Token], item: view fallow.syntax.Item }
+
+priv fn report(v: Visit, rule: str, detail: str, message: str, line: u64, mut out: Vec<fallow.finding.Finding>) {
+    let identity = "$detail:${v.item.path}@${v.s.path}"
+    let place = fallow.finding.Place { path: v.s.path.clone(), line, end_line: line }
+    out.push(fallow.finding.make(rule.clone(), identity, message.clone(), place).for_symbol(v.item.path))
+}
+
+priv fn strings(v: Visit, mut out: Vec<fallow.finding.Finding>) {
+    for i in v.item.start..v.item.end {
+        let t = v.tokens[i]
+        if !(t.kind is .Text) || t.hi - t.lo < 10 { continue }
+        let text = fallow.project.unquote(v.s.text, t)
+        if secret_kind(text) is .Some(kind) {
+            report(v, "hardcoded-secret", kind, "the source contains $kind", t.line, mut out)
+        } else if has_password(text) {
+            report(v, "secret-like-value", "url", "the URL contains a password", t.line, mut out)
+        } else if secret_name(v, i) is .Some(name) && looks_random(text, 5) && !text.contains(" ") && !text.contains("$$") {
+            report(v, "secret-like-value", name, "`$name` has a fixed value that looks like a secret", t.line, mut out)
+        }
+        let .Some(host) = remote_host(text) else { continue }
+        if is_transport(v, i) {
+            report(v, "cleartext-transport", host, "the connection to `$host` has no encryption", t.line, mut out)
+        } else if !is_namespace(v, i, host) {
+            report(v, "cleartext-url", host, "the URL for `$host` has no encryption", t.line, mut out)
+        }
+    }
+}
+
+struct Pattern { prefix: str, kind: str, min: u64, max: u64 }
+
+priv const PATTERNS: [Pattern; 17] = [
+    Pattern { prefix: "AKIA", kind: "an AWS access key ID", min: 16, max: 16 }
+    Pattern { prefix: "ASIA", kind: "an AWS access key ID", min: 16, max: 16 }
+    Pattern { prefix: "ghp_", kind: "a GitHub token", min: 36, max: 36 }
+    Pattern { prefix: "gho_", kind: "a GitHub token", min: 36, max: 36 }
+    Pattern { prefix: "ghu_", kind: "a GitHub token", min: 36, max: 36 }
+    Pattern { prefix: "ghs_", kind: "a GitHub token", min: 36, max: 36 }
+    Pattern { prefix: "ghr_", kind: "a GitHub token", min: 36, max: 76 }
+    Pattern { prefix: "github_pat_", kind: "a GitHub token", min: 60, max: 90 }
+    Pattern { prefix: "glpat-", kind: "a GitLab token", min: 20, max: 60 }
+    Pattern { prefix: "xoxb-", kind: "a Slack token", min: 30, max: 90 }
+    Pattern { prefix: "xoxp-", kind: "a Slack token", min: 30, max: 90 }
+    Pattern { prefix: "sk_live_", kind: "a Stripe key", min: 24, max: 120 }
+    Pattern { prefix: "rk_live_", kind: "a Stripe key", min: 24, max: 120 }
+    Pattern { prefix: "AIza", kind: "a Google API key", min: 35, max: 35 }
+    Pattern { prefix: "npm_", kind: "an npm token", min: 36, max: 36 }
+    Pattern { prefix: "sk-ant-", kind: "an Anthropic API key", min: 40, max: 160 }
+    Pattern { prefix: "sk-proj-", kind: "an OpenAI API key", min: 40, max: 200 }
+]
+
+priv fn is_key_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+/// Digits, letters and at least `kinds` different bytes, and no words that mark an example.
+priv fn looks_random(text: str, kinds: u64) -> bool {
+    let (digit, letter) = (false, false)
+    let seen: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { digit = true } else if is_key_byte(c) { letter = true }
+        if !seen.contains(c) { seen.push(c) }
+    }
+    if !digit || !letter || seen.len() < kinds { return false }
+    let small = lower(text)
+    for word in ["example", "xxxx", "0000", "1234567", "abcdefg", "placeholder", "changeme", "your", "dummy", "fake", "redacted"] {
+        if small.contains(word) { return false }
+    }
+    true
+}
+
+/// The kind of a secret with a known format. The message never contains the secret.
+priv fn secret_kind(text: str) -> Option<str> {
+    for p in PATTERNS {
+        let from: u64 = 0
+        while (try text.find_from(p.prefix, from)).ok() is .Some(start) {
+            from = start + p.prefix.len()
+            if start > 0 && is_key_byte(text.byte(start - 1)) { continue }
+            let end = from
+            while end < text.len() && is_key_byte(text.byte(end)) { end += 1 }
+            let size = end - from
+            if size >= p.min && size <= p.max && looks_random(text[from..end], 8) { return .Some(p.kind.clone()) }
+        }
+    }
+    if is_private_key(text) { return .Some("a private key") }
+    .None
+}
+
+/// A header alone is part of a parser. A key also has a body in base64.
+priv fn is_private_key(text: str) -> bool {
+    let mark = "PRIVATE KEY-----"
+    let head = text.find("-----BEGIN ") ?? { return false }
+    let start = (text.find_from(mark, head) ?? { return false }) + mark.len()
+    let n: u64 = 0
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if c == '\n' || c == '\r' || c == ' ' { continue }
+        if !(is_key_byte(c) || c == '+' || c == '/' || c == '=') || c == '-' { break }
+        n += 1
+    }
+    n >= 64
+}
+
+/// `scheme://user:password@host` with a fixed password.
+priv fn has_password(text: str) -> bool {
+    let start = (text.find("://") ?? { return false }) + 3
+    let stop = start
+    while stop < text.len() && text.byte(stop) != '/' && text.byte(stop) > ' ' { stop += 1 }
+    let part: view str = text[start..stop]
+    let sign = part.find("@") ?? { return false }
+    let colon = part.find(":") ?? { return false }
+    if colon + 1 >= sign || part[0..sign].contains("$$") || is_local(host_of(part)) { return false }
+    let word = lower(part[colon + 1..sign])
+    !(word.contains("pass") || word.contains("secret") || word.contains("pw") || word.contains("*") || word.contains("<") || word.contains("xxx"))
+}
+
+/// The name of the constant, variable or field that gets the string at `i`.
+priv fn secret_name(v: Visit, i: u64) -> Option<str> {
+    let source: view str = v.s.text
+    let k = i
+    let sign = before(source, v.tokens, k)
+    if sign != "=" && sign != ":" { return .None }
+    k -= 1
+    if sign == "=" {
+        // Skip a type such as `: str` or `: view str`.
+        let limit = if k > v.item.start + 4 { k - 4 } else { v.item.start }
+        for n in limit..k { if at(source, v.tokens, n) == ":" { k = n } }
+    }
+    if k <= v.item.start || !(v.tokens[k - 1].kind is .Word) { return .None }
+    let name = at(source, v.tokens, k - 1).to_owned()
+    let small = lower(name)
+    for word in ["password", "passwd", "secret", "api_key", "apikey", "access_key", "private_key", "auth_token", "access_token"] {
+        if small.contains(word) { return .Some(name) }
+    }
+    .None
+}
+
+/// The host after an optional login, without the port.
+priv fn host_of(part: str) -> str {
+    let from = if (try part.find("@")).ok() is .Some(sign) { sign + 1 } else { 0 }
+    if from < part.len() && part.byte(from) == '[' {
+        let end = part.find_from("]", from) ?? part.len()
+        return part[from + 1..end].clone()
+    }
+    let end = from
+    while end < part.len() && part.byte(end) != ':' { end += 1 }
+    lower(part[from..end])
+}
+
+priv fn is_local(host: str) -> bool {
+    if host == "localhost" || host == "::1" || host == "0.0.0.0" || host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.") || host.starts_with("169.254.") { return true }
+    if host.starts_with("172.") {
+        let second = host.split(".")[1]
+        return (std.text.parse_u64(second) ?? 0) >= 16 && (std.text.parse_u64(second) ?? 0) <= 31
+    }
+    for tail in [".localhost", ".local", ".internal", ".test", ".invalid", ".example", "example.com", "example.org", "example.net"] {
+        if host.ends_with(tail) { return true }
+    }
+    false
+}
+
+/// The host of a cleartext URL to another machine. A host from a variable is not known.
+priv fn remote_host(text: str) -> Option<str> {
+    let url = text.trim()
+    for scheme in ["http://", "ws://", "ftp://"] {
+        if !url.starts_with(scheme) { continue }
+        let end = scheme.len()
+        while end < url.len() {
+            let c = url.byte(end)
+            if c == '/' || c == '?' || c == '#' || c <= ' ' || c == '"' || c == '<' || c == '\\' { break }
+            end += 1
+        }
+        let host = host_of(url[scheme.len()..end])
+        if !host.contains(".") || host.starts_with(".") || host.ends_with(".") || is_local(host) { return .None }
+        for i in 0..host.len() { if !(is_key_byte(host.byte(i)) || host.byte(i) == '.') { return .None } }
+        return .Some(host)
+    }
+    .None
+}
+
+priv fn is_client(word: str) -> bool {
+    let w = lower(word)
+    w == "http" || w == "https" || w == "ws" || w == "websocket" || w == "browser" || w.ends_with("client")
+}
+
+/// Whether the call that ends before `open` sends a request.
+priv fn sends(source: str, tokens: [fallow.lex.Token], open: u64) -> bool {
+    if open == 0 || !(tokens[open - 1].kind is .Word) { return false }
+    let leaf = at(source, tokens, open - 1)
+    let start = open - 1
+    let client = false
+    while start >= 2 && at(source, tokens, start - 1) == "." && tokens[start - 2].kind is .Word {
+        start -= 2
+        if is_client(at(source, tokens, start)) { client = true }
+    }
+    match leaf {
+        "fetch" | "fetch_text" | "fetch_bytes" | "fetch_json" | "download" | "http_get" | "http_post" | "dial" => true
+        "get" | "post" | "put" | "patch" | "delete" | "head" | "request" | "open" | "send" | "stream" | "connect" => client
+        _ => at(source, tokens, open) == "{" && leaf.ends_with("Request")
+    }
+}
+
+/// Whether the string at `i` is an argument of a request, or of `curl` or `wget`.
+priv fn is_transport(v: Visit, i: u64) -> bool {
+    let source: view str = v.s.text
+    let depth: i64 = 0
+    let levels: u64 = 0
+    let k = i
+    while k > v.item.start && levels < 3 {
+        k -= 1
+        depth += fallow.syntax.bracket(source, v.tokens[k])
+        if depth != 1 { continue }
+        if sends(source, v.tokens, k) { return true }
+        depth = 0
+        levels += 1
+    }
+    program(v, i) is .Some(name) && (name == "curl" || name == "wget")
+}
+
+/// The variable of the command that gets the string at `i` as an argument: `std.sys.arg(mut x, "a")`,
+/// `x.args.push("a")` or `x.args = ["a"]`.
+priv fn command_of(v: Visit, i: u64) -> Option<str> {
+    let source: view str = v.s.text
+    let depth: i64 = 0
+    let k = i
+    while k > v.item.start && depth != 1 {
+        k -= 1
+        depth += fallow.syntax.bracket(source, v.tokens[k])
+    }
+    if depth != 1 || k < v.item.start + 5 { return .None }
+    if at(source, v.tokens, k) == "[" {
+        if at(source, v.tokens, k - 1) != "=" || at(source, v.tokens, k - 2) != "args" || at(source, v.tokens, k - 3) != "." { return .None }
+        return .Some(at(source, v.tokens, k - 4).to_owned())
+    }
+    if at(source, v.tokens, k) != "(" { return .None }
+    if at(source, v.tokens, k - 1) == "arg" && at(source, v.tokens, k + 1) == "mut" { return .Some(at(source, v.tokens, k + 2).to_owned()) }
+    if at(source, v.tokens, k - 1) != "push" || at(source, v.tokens, k - 3) != "args" || at(source, v.tokens, k - 4) != "." { return .None }
+    .Some(at(source, v.tokens, k - 5).to_owned())
+}
+
+/// The fixed program of the command that gets the string at `i`, from the last `let x = std.sys.command("...")`.
+priv fn program(v: Visit, i: u64) -> Option<str> {
+    let source: view str = v.s.text
+    let .Some(name) = command_of(v, i) else { return .None }
+    let k = i
+    while k > v.item.start + 1 {
+        k -= 1
+        if at(source, v.tokens, k) != name || at(source, v.tokens, k - 1) != "let" { continue }
+        if at(source, v.tokens, k + 1) != "=" { return .None }
+        let end = fallow.syntax.chain_end(source, v.tokens, k + 2)
+        if end + 1 >= v.item.end || at(source, v.tokens, end - 1) != "command" || !(v.tokens[end + 1].kind is .Text) { return .None }
+        return .Some(fallow.project.unquote(v.s.text, v.tokens[end + 1]))
+    }
+    .None
+}
+
+/// A URL that names an XML vocabulary or is only compared. No request goes to it.
+priv fn is_namespace(v: Visit, i: u64, host: str) -> bool {
+    if host == "www.w3.org" || host.starts_with("schemas.") || host.starts_with("ns.") || host == "purl.org" || host.ends_with("json-schema.org") { return true }
+    let source: view str = v.s.text
+    let next = at(source, v.tokens, i + 1)
+    let sign = before(source, v.tokens, i)
+    if sign == "==" || sign == "!=" || next == "==" || next == "!=" || next == "=>" { return true }
+    if sign != "(" || i < 2 { return false }
+    let call = at(source, v.tokens, i - 2)
+    call == "starts_with" || call == "ends_with" || call == "contains" || call == "find" || call == "replace"
+}
+
+priv fn unsafe_blocks(v: Visit, mut out: Vec<fallow.finding.Finding>) {
+    for i in v.item.start..v.item.end {
+        if at(v.s.text, v.tokens, i) != "provide" || at(v.s.text, v.tokens, i + 1) != "{" { continue }
+        let end = std.num.min(fallow.syntax.skip_brackets(v.s.text, v.tokens, i + 1), v.item.end)
+        for k in i + 2..end {
+            if at(v.s.text, v.tokens, k) != "Unsafe" { continue }
+            report(v, "unsafe-block", "provide", "`${v.item.path}` provides `std.Unsafe`", v.tokens[i].line, mut out)
+            break
+        }
+    }
+}
+
+priv fn is_unsafe_c(name: str) -> bool {
+    match name {
+        "gets" | "strcpy" | "strcat" | "sprintf" | "vsprintf" | "system" | "popen" | "mktemp" | "tmpnam" => true
+        _ => false
+    }
+}
+
+/// `extern service` operations with a C function that has no safe use, or that starts a shell.
+priv fn c_functions(v: Visit, mut out: Vec<fallow.finding.Finding>) {
+    if !(v.item.kind is .Service) { return }
+    let native = false
+    for i in v.item.start..v.item.name_at { if at(v.s.text, v.tokens, i) == "extern" { native = true } }
+    if !native { return }
+    for i in v.item.name_at..v.item.end {
+        if !(v.tokens[i].kind is .Text) || before(v.s.text, v.tokens, i) != "=" { continue }
+        let name = fallow.project.unquote(v.s.text, v.tokens[i])
+        if is_unsafe_c(name) { report(v, "unsafe-c-function", name, "`${v.item.path}` binds the C function `$name`", v.tokens[i].line, mut out) }
+    }
+}
+
+priv fn is_shell(program: str) -> bool {
+    let name = fallow.graph.last_name(program.replace("/", "."))
+    name == "sh" || name == "bash" || name == "zsh"
+}
+
+/// `sh -c` with a script that contains an interpolation. Only the string directly after `-c` is the script.
+priv fn shell(v: Visit, mut out: Vec<fallow.finding.Finding>) {
+    let script = ""
+    for i in v.item.start..v.item.end {
+        if !(v.tokens[i].kind is .Text) || v.tokens[i].inner { continue }
+        let .Some(name) = command_of(v, i) else { continue }
+        if at(v.s.text, v.tokens, i) == "\"-c\"" {
+            if program(v, i) is .Some(p) && is_shell(p) { script = name }
+            continue
+        }
+        if script != name { continue }
+        script = ""
+        if i + 1 < v.item.end && v.tokens[i + 1].inner { report(v, "shell-interpolation", "sh", "`${v.item.path}` puts a value into a shell script", v.tokens[i].line, mut out) }
+    }
+}
+
+struct Cap { word: str, line: u64 }
+
+/// The value of a manifest field, as a token range.
+priv fn field(source: str, tokens: [fallow.lex.Token], name: str) -> Option<fallow.syntax.Span> {
+    let depth: i64 = 0
+    for i in 0..tokens.len() {
+        depth += fallow.syntax.bracket(source, tokens[i])
+        if depth != 1 || at(source, tokens, i) != name || at(source, tokens, i + 1) != ":" { continue }
+        let from = i + 2
+        let k = from
+        while k < tokens.len() && fallow.syntax.bracket(source, tokens[k]) == 0 && tokens[k].line == tokens[from].line { k += 1 }
+        let end = if k < tokens.len() && fallow.syntax.bracket(source, tokens[k]) == 1 { fallow.syntax.skip_brackets(source, tokens, k) } else { k }
+        return .Some(fallow.syntax.Span { start: from, end })
+    }
+    .None
+}
+
+priv fn caps(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> Vec<Cap> {
+    let out: Vec<Cap> = []
+    for i in from..to {
+        let w = at(source, tokens, i)
+        if before(source, tokens, i) == "." && mask(w) != 0 { out.push(Cap { word: w.to_owned(), line: tokens[i].line }) }
+    }
+    out
+}
+
+priv fn mask_of(list: Vec<Cap>) -> u64 {
+    let out: u64 = 0
+    for c in list { out |= mask(c.word) }
+    out
+}
+
+@derive(Copy)
+struct Use { live: u64, tests: u64 }
+
+/// What a package can need for itself and for its dependencies.
+priv fn package_use(p: fallow.project.Project, own: Vec<Use>, start: u64) -> Use {
+    let out = Use { live: 0, tests: 0 }
+    let seen = Vec.filled<bool>(p.packages.len(), false)
+    seen[start] = true
+    let open: Vec<u64> = [start]
+    while (try open.pop()).ok() is .Some(id) {
+        let k: view fallow.project.Package = p.packages[id]
+        let tokens = fallow.lex.lex(k.source).tokens
+        out.live |= own[id].live
+        out.tests |= own[id].tests
+        for name in ["deps", "test_deps", "grants"] {
+            if field(k.source, tokens, name) is .Some(s) { out.live |= mask_of(caps(k.source, tokens, s.start, s.end)) }
+        }
+        if id != start && field(k.source, tokens, "caps") is .Some(s) { out.live |= mask_of(caps(k.source, tokens, s.start, s.end)) }
+        for d in k.deps {
+            let known = false
+            for i in 0..p.packages.len() {
+                if p.packages[i].name != d.name { continue }
+                known = true
+                if !seen[i] {
+                    seen[i] = true
+                    open.push(i)
+                }
+            }
+            // The compiler refuses a fetched package that needs more than its `caps` and `grants`.
+            let text = k.source[d.lo..d.hi]
+            if !known && (!(d.git || text.contains(".Blood")) || !p.granted.is_empty()) { out.live = ALL }
+        }
+    }
+    out
+}
+
+priv fn manifest_finding(rule: str, path: str, detail: str, message: str, line: u64) -> fallow.finding.Finding {
+    fallow.finding.make(rule.clone(), "$detail@$path", message.clone(), fallow.finding.Place { path: path.clone(), line, end_line: line })
+}
+
+priv fn check_caps(path: str, k: fallow.project.Package, tokens: [fallow.lex.Token], use: Use, mut out: Vec<fallow.finding.Finding>) {
+    let .Some(s) = field(k.source, tokens, "caps") else {
+        if !tokens.is_empty() {
+            out.push(manifest_finding("unlimited-capabilities", path, k.name, "package `${k.name}` has no `caps` field, so it can use all host access", tokens[0].line))
+        }
+        return
+    }
+    for c in caps(k.source, tokens, s.start, s.end) {
+        let bit = mask(c.word)
+        if use.live & bit != 0 { continue }
+        if use.tests & bit != 0 {
+            out.push(manifest_finding("test-only-capability", path, c.word, "only the tests of `${k.name}` use `.${c.word}`", c.line))
+        } else {
+            out.push(manifest_finding("capability-overgrant", path, c.word, "`${k.name}` can use `.${c.word}`, but no code needs it", c.line))
+        }
+    }
+}
+
+/// Compares each entry of `ffi.symbols` with the C names in the package.
+priv fn check_symbols(path: str, k: fallow.project.Package, tokens: [fallow.lex.Token], files: Vec<File>, mine: Vec<u64>, mut out: Vec<fallow.finding.Finding>) {
+    let .Some(s) = field(k.source, tokens, "ffi") else { return }
+    let part = tokens[s.start..s.end]
+    let .Some(list) = field(k.source, part, "symbols") else { return }
+    for i in list.start..list.end {
+        if !(part[i].kind is .Text) { continue }
+        let name = fallow.project.unquote(k.source, part[i])
+        let stem = if name.ends_with("*") { name[0..name.len() - 1].clone() } else { name.clone() }
+        // The compiler adds the block runtime and indirect calls itself.
+        if !is_symbol(stem) || stem.starts_with("_Block") { continue }
+        let used = mine.any({ f =>
+            if name == stem { files[f].symbols.contains(stem) } else { files[f].symbols.items_view().any({ x => x.starts_with(stem) }) }
+        })
+        if !used { out.push(manifest_finding("ffi-overgrant", path, name, "`${k.name}` can link the C symbol `$name`, but no code names it", part[i].line)) }
+    }
+}
+
+/// All security findings, from the files and the manifests.
+pub fn check(p: fallow.project.Project, files: Vec<File>, facts: Vec<fallow.facts.Facts>) -> Vec<fallow.finding.Finding> {
+    let out: Vec<fallow.finding.Finding> = []
+    let own: Vec<Use> = [Use { live: 0, tests: 0 } for _ in 0..p.packages.len()]
+    let mine: Vec<Vec<u64>> = [[] for _ in 0..p.packages.len()]
+    for i in 0..files.len() {
+        let id = p.files[i].package
+        for f in files[i].findings { out.push(f.clone()) }
+        // The use of a file with a syntax error is not known.
+        own[id].live |= if facts[i].failure.is_some() { ALL } else { files[i].uses }
+        own[id].tests |= files[i].test_uses
+        mine[id].push(i)
+    }
+    for id in 0..p.packages.len() {
+        let k: view fallow.project.Package = p.packages[id]
+        let path = fallow.project.join(k.dir, "package.blood")
+        let tokens = fallow.lex.lex(k.source).tokens
+        check_caps(path, k, tokens, package_use(p, own, id), mut out)
+        if !mine[id].any({ f => facts[f].failure.is_some() }) { check_symbols(path, k, tokens, files, mine[id], mut out) }
+    }
+    out
+}

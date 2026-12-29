@@ -1,0 +1,302 @@
+/// Lists the switches of a project: environment variables, fixed boolean constants and flag checks.
+/// It compares each use with the definitions that production code and tests reach.
+namespace fallow.flags
+
+@derive(std.Json)
+pub struct Site {
+    pub path: str
+    pub line: u64
+    pub symbol: str
+    /// `live`, `test-only` or `dead`.
+    pub reachability: str
+    /// The condition of an `if` or a `while` tests the value.
+    pub conditional: bool
+    /// The lines that a fixed value never runs, or `null`.
+    pub dead_branch: Option<Lines> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct Lines { pub line: u64, pub end_line: u64 }
+
+@derive(std.Json)
+pub struct Flag {
+    pub name: str
+    /// `environment`, `constant` or `check`.
+    pub kind: str
+    /// `active`, `always-on`, `always-off`, `test-only` or `unused`.
+    pub status: str
+    /// The name or the use shows a switch, not only a setting.
+    pub toggle: bool
+    pub sites: Vec<Site>
+}
+
+pub struct Report {
+    pub flags: Vec<Flag>
+    /// Reads of an environment variable whose name is not a fixed string.
+    pub dynamic_reads: u64
+}
+
+/// One use, before the uses of the same flag come together.
+struct Use { name: str, kind: str, item: u64, line: u64, skipped: bool, conditional: bool, dead_branch: Option<Lines> }
+
+struct Found { uses: Vec<Use>, dynamic: u64 }
+
+@derive(Copy)
+struct Constant { id: u64, on: bool }
+
+priv fn at(source: str, tokens: [fallow.lex.Token], i: u64) -> view str from { source } { fallow.syntax.word_at(source, tokens, i) }
+
+/// Whether the name has a word that shows a switch.
+pub fn is_toggle(name: str) -> bool {
+    let words = std.text.ascii_lower_str(name).replace("-", "_").replace(".", "_").split("_")
+    words.any({ w => w == "feature" || w == "features" || w == "ff" || w == "flag" || w == "flags" || w == "enable" || w == "enabled" || w == "disable" || w == "disabled" || w == "experimental" })
+}
+
+/// Whether the token at `i` is in the condition of an `if` or a `while`.
+priv fn in_condition(source: str, tokens: [fallow.lex.Token], from: u64, i: u64) -> bool {
+    let k = i
+    let depth: i64 = 0
+    while k > from {
+        // A condition can continue on the next line only inside brackets or after an operator.
+        if tokens[k].nl && depth == 0 && !(tokens[k - 1].kind is .Punct) && !(tokens[k].kind is .Punct) { return false }
+        k -= 1
+        let w = at(source, tokens, k)
+        if w == "{" || w == "}" { return false }
+        depth += fallow.syntax.bracket(source, tokens[k])
+        if tokens[k].kind is .Word && (w == "if" || w == "while") { return true }
+    }
+    false
+}
+
+/// Whether the condition at `i` only reads the value into a name, as `if x is .Some(v)` does.
+priv fn binds(source: str, tokens: [fallow.lex.Token], i: u64, to: u64) -> bool {
+    let k = i
+    while k + 4 < to && at(source, tokens, k) != "{" && at(source, tokens, k) != "&&" && at(source, tokens, k) != "||" {
+        if at(source, tokens, k) == "is" && at(source, tokens, k + 1) == "." && at(source, tokens, k + 3) == "(" {
+            return tokens[k + 4].kind is .Word && at(source, tokens, k + 4) != "_"
+        }
+        k += 1
+    }
+    false
+}
+
+/// The tokens that a constant never runs, for `if NAME {` and `if !NAME {`.
+priv fn dead_branch(source: str, tokens: [fallow.lex.Token], from: u64, to: u64, on: bool) -> Option<fallow.syntax.Span> {
+    if from < 2 || at(source, tokens, to) != "{" { return .None }
+    let negated = at(source, tokens, from - 1) == "!"
+    let head = from - if negated { 2 } else { 1 }
+    if at(source, tokens, head) != "if" { return .None }
+    let first = fallow.syntax.skip_brackets(source, tokens, to)
+    let open = to
+    if on != negated {
+        // The first branch always runs, so only an `else` is dead.
+        if at(source, tokens, first) != "else" || at(source, tokens, first + 1) != "{" { return .None }
+        open = first + 1
+    }
+    let end = fallow.syntax.skip_brackets(source, tokens, open)
+    .Some(fallow.syntax.Span { start: open, end })
+}
+
+/// Whether the item declares `name` as a local variable, a parameter or a loop variable.
+priv fn is_local(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, name: str) -> bool {
+    let binds = false
+    for i in item.start..item.end {
+        let w = at(source, tokens, i)
+        if w == "let" || w == "for" { binds = true }
+        if w == "=" || w == "in" { binds = false }
+        if w != name || i == item.name_at || (i > item.start && at(source, tokens, i - 1) == ".") { continue }
+        let next = at(source, tokens, i + 1)
+        if binds || next == ":" || next == "=>" { return true }
+        // A pattern such as `.Some(NAME)`.
+        if i >= item.start + 3 && at(source, tokens, i - 1) == "(" && at(source, tokens, i - 3) == "." && (i == item.start + 3 || !(tokens[i - 4].kind is .Word)) { return true }
+    }
+    false
+}
+
+/// Whether a string token is one fixed value.
+priv fn is_fixed(source: str, t: fallow.lex.Token) -> bool {
+    if source.byte(t.lo) == 'r' { return true }
+    let i = t.lo
+    while i + 1 < t.hi {
+        let b = source.byte(i)
+        let next = source.byte(i + 1)
+        if b == '\\' || (b == '$' && next == '$') {
+            i += 2
+            continue
+        }
+        if b == '$' && (next == '{' || next == '_' || (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z')) { return false }
+        i += 1
+    }
+    true
+}
+
+/// `std.sys.Env.var("X")`, `std.os.env("X")` and their variants.
+priv fn reads_environment(chain: str) -> bool {
+    for name in ["Env.var", "Env.var_bytes", "Env.var_non_empty", "Env.var_strict"] {
+        if chain == name || chain == "sys.$name" || chain == "std.sys.$name" { return true }
+    }
+    chain == "std.os.env" || chain == "std.os.env_bytes"
+}
+
+priv fn checks_flag(chain: str) -> bool {
+    match fallow.graph.last_name(chain) {
+        "is_enabled" | "is_feature_enabled" | "feature_enabled" | "flag_enabled" | "has_feature" | "is_flag_enabled" => true
+        _ => false
+    }
+}
+
+priv fn read_file(s: fallow.facts.Source, items: Vec<fallow.syntax.Item>, base: u64, constants: Map<str, Constant>) -> Found {
+    let out = Found { uses: [], dynamic: 0 }
+    let l = fallow.lex.lex(s.text)
+    for n in 0..items.len() {
+        let item: view fallow.syntax.Item = items[n]
+        let i = item.start
+        let dead: Vec<fallow.syntax.Span> = []
+        while i < item.end {
+            if !(l.tokens[i].kind is .Word) {
+                i += 1
+                continue
+            }
+            let end = std.num.min(fallow.syntax.chain_end(s.text, l.tokens, i), item.end)
+            let chain = fallow.syntax.chain_text(s.text, l.tokens, i, end)
+            let member = i > item.start && at(s.text, l.tokens, i - 1) == "."
+            let line = l.tokens[i].line
+            let skipped = dead.any({ d => i >= d.start && i < d.end })
+            let conditional = in_condition(s.text, l.tokens, item.start, i) && !binds(s.text, l.tokens, i, item.end)
+            let called = at(s.text, l.tokens, end) == "("
+            let env = called && !member && reads_environment(chain)
+            if env || (called && checks_flag(chain)) {
+                let fixed = end + 1 < item.end && l.tokens[end + 1].kind is .Text && is_fixed(s.text, l.tokens[end + 1])
+                if fixed && (at(s.text, l.tokens, end + 2) == ")" || at(s.text, l.tokens, end + 2) == ",") {
+                    let name = fallow.project.unquote(s.text, l.tokens[end + 1])
+                    if !name.is_empty() { out.uses.push(Use { name, kind: if env { "environment" } else { "check" }, item: base + n, line, skipped, conditional, dead_branch: .None }) }
+                } else if env {
+                    out.dynamic += 1
+                }
+            } else if !member && i != item.name_at {
+                let near = "${item.ns}.$chain"
+                let name = if constants.contains(near) { near } else { chain.clone() }
+                if constants.get_view(name) is .Some(c) && c.id != base + n && !is_local(s.text, l.tokens, item, chain) {
+                    let branch = dead_branch(s.text, l.tokens, i, end, c.on)
+                    let lines: Option<Lines> = .None
+                    if branch is .Some(b) {
+                        lines = .Some(Lines { line: l.tokens[b.start].line, end_line: l.tokens[b.end - 1].line })
+                        dead.push(b)
+                    }
+                    out.uses.push(Use { name, kind: "constant", item: base + n, line, skipped, conditional, dead_branch: lines })
+                }
+            }
+            i = end
+        }
+    }
+    out
+}
+
+/// The top-level constants with the value `true` or `false`.
+priv fn constants(input: fallow.analysis.Input) -> Map<str, Constant> {
+    let out: Map<str, Constant> = Map.new()
+    let id: u64 = 0
+    for f in 0..input.sources.len() {
+        let s: view fallow.facts.Source = input.sources[f]
+        let l = fallow.lex.lex(s.text)
+        for item in input.facts[f].items {
+            let here = id
+            id += 1
+            if !(item.kind is .Const) || item.end < item.start + 3 || at(s.text, l.tokens, item.end - 2) != "=" { continue }
+            let value = at(s.text, l.tokens, item.end - 1)
+            if value == "true" || value == "false" { out.insert(item.path.clone(), Constant { id: here, on: value == "true" }) }
+        }
+    }
+    out
+}
+
+priv fn status_of(sites: Vec<Site>, value: Option<bool>) -> str {
+    if !sites.any({ s => s.reachability != "dead" }) { return "unused" }
+    if !sites.any({ s => s.reachability == "live" }) { return "test-only" }
+    if value is .Some(on) { if on { "always-on" } else { "always-off" } } else { "active" }
+}
+
+pub fn find(root: str, c: fallow.config.Config) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let input = fallow.analysis.load(root, c, ["dead-code"])?
+    let g: view fallow.graph.Graph = input.graph
+    let packages: view Vec<fallow.project.Package> = input.project.packages
+    let reach = fallow.dead.trace(g, .None, fallow.dead.api(g, packages, c.internalPackages), packages)
+    let fixed = constants(input)
+    let bases: Vec<u64> = []
+    let size: u64 = 0
+    for f in input.facts {
+        bases.push(size)
+        size += f.items.len()
+    }
+    let order = [i for i in 0..input.sources.len()]
+    let found = std.tasks.par_map_dynamic(order, 8) { i => read_file(input.sources[i], input.facts[i].items, bases[i], fixed) }
+    let out = Report { flags: [], dynamic_reads: 0 }
+    let index: Map<str, u64> = Map.new()
+    for f in 0..found.len() {
+        let path: view str = input.sources[f].path
+        if c.ignore.any({ x => fallow.project.glob(x, path) }) { continue }
+        out.dynamic_reads += found[f].dynamic
+        for u in found[f].uses {
+            let key = "${u.kind}:${u.name}"
+            let slot = index.get_cloned(key) ?? out.flags.len()
+            if slot == out.flags.len() {
+                index.insert(key, slot)
+                out.flags.push(Flag { name: u.name.clone(), kind: u.kind.clone(), status: "", toggle: u.kind == "check" || is_toggle(u.name), sites: [] })
+            }
+            let state = if u.skipped { "dead" } else if reach.live[u.item] { "live" } else if reach.tested[u.item] { "test-only" } else { "dead" }
+            if u.conditional { out.flags[slot].toggle = true }
+            out.flags[slot].sites.push(Site { path: path.to_owned(), line: u.line, symbol: g.defs[u.item].path.clone(), reachability: state, conditional: u.conditional, dead_branch: u.dead_branch })
+        }
+    }
+    // A constant without a use has only its definition as a site.
+    for name in fixed.keys_view() {
+        let .Some(k) = fixed.get_view(name) else { continue }
+        let d = g.defs[k.id]
+        let path: view str = input.sources[d.file].path
+        if index.contains("constant:$name") || !is_toggle(name) || c.ignore.any({ x => fallow.project.glob(x, path) }) { continue }
+        let state = if reach.live[k.id] { "live" } else if reach.tested[k.id] { "test-only" } else { "dead" }
+        let site = Site { path: path.to_owned(), line: d.line, symbol: d.path.clone(), reachability: state, conditional: false }
+        out.flags.push(Flag { name: name.clone(), kind: "constant", status: "", toggle: true, sites: [site] })
+    }
+    // A fixed value that no condition reads and whose name shows no switch is an ordinary constant.
+    out.flags.retain { f => f.kind != "constant" || f.toggle }
+    for f in mut out.flags {
+        let value: Option<bool> = if f.kind == "constant" && fixed.get_view(f.name) is .Some(k) { .Some(k.on) } else { .None }
+        f.status = status_of(f.sites, value)
+    }
+    out.flags.sort_by { a, b => if a.kind != b.kind { a.kind.cmp(b.kind) } else { a.name.cmp(b.name) } }
+    out
+}
+
+priv fn human(r: Report) -> str {
+    let out = "blood-fallow flags\n"
+    let kind = ""
+    for f in r.flags {
+        if f.kind != kind {
+            kind = f.kind.clone()
+            out.push(match f.kind {
+                "environment" => "\nEnvironment variables\n"
+                "constant" => "\nFixed constants\n"
+                _ => "\nFlag checks\n"
+            })
+        }
+        let mark = if f.toggle { ", switch" } else { "" }
+        out.push("  ${f.name}  ${f.status}$mark\n")
+        for s in f.sites {
+            let state = if s.reachability == "live" { "" } else { " (${s.reachability})" }
+            let branch = if s.dead_branch is .Some(b) { ", lines ${b.line}-${b.end_line} never run" } else { "" }
+            out.push("    ${s.path}:${s.line}  ${s.symbol}$state$branch\n")
+        }
+    }
+    if r.flags.is_empty() { out.push("\nNo flags.\n") }
+    if r.dynamic_reads > 0 { out.push("\nEnvironment reads without a fixed name: ${r.dynamic_reads}\n") }
+    out
+}
+
+pub fn render(r: Report, format: fallow.report.Format) -> str fails { fallow.project.Problem } {
+    match format {
+        .Human => human(r)
+        .Json => "{${fallow.report.HEADER},\"kind\":\"flags\",\"exit_code\":0,\"total_flags\":${r.flags.len()},\"dynamic_reads\":${r.dynamic_reads},\"flags\":${std.json.encode(r.flags)}}\n"
+        _ => fail fallow.project.Problem { message: "`flags` supports only the formats human and json" }
+    }
+}
