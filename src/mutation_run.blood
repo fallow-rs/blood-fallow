@@ -1,0 +1,423 @@
+/// Runs the tests of each mutant in a temporary copy of the project. The project itself stays as it is.
+namespace fallow.mutation.run
+
+priv const SECOND: u64 = 1_000_000_000
+/// The limit for the steps before the first mutant.
+priv const SETUP_SECONDS: u64 = 600
+priv const KILL: i32 = 9
+/// SIGSTOP.
+priv const STOP: i32 = if std.os.linux() { 19 } else { 17 }
+
+pub struct Outcome {
+    /// `killed`, `timeout`, `survived`, `no_coverage`, `compile_error`, `runtime_error` or `pending`.
+    pub status: str
+    /// The first test that failed, or the reason for the status.
+    pub detail: str
+    /// The number of tests that Blood selects for the function, or 0 when the command did not ask.
+    pub tests: u64
+}
+
+@derive(std.Json)
+struct Observation { stop: str }
+
+@derive(std.Json)
+struct Choice { name: str, observation: Option<Observation> = .None }
+
+@derive(std.Json)
+struct Refusal { name: str, why: str }
+
+/// The fields of `blood test --json` that tell the result.
+@derive(std.Json)
+pub struct Answer { evaluated: str, choices: Vec<Choice>, refusals: Vec<Refusal>, passed: u64, failed: u64 }
+
+enum Reply { Done(Answer, u64), TooSlow, Broken(str) }
+
+/// The temporary folder of a run.
+struct Lab {
+    dir: str
+    /// The copy of the workspace that no test sees.
+    clean: str
+    /// The workspace for one run of the tests, and the project in it.
+    tree: str
+    tmp: str
+    store: str
+    prefix: str
+}
+
+/// The tests that reach a function, as names for `blood test`. No test does when `names` is empty.
+struct Reach { names: Vec<str>, tests: u64 }
+
+struct Baseline { evaluated: str, test_seconds: u64 }
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+/// The nearest folder with a `workspace.blood`, because a member can use its siblings.
+pub fn workspace(root: str) -> str needs { std.sys.Fs } {
+    let dir = root.clone()
+    loop {
+        if std.sys.Fs.exists(fallow.project.join(dir, "workspace.blood")) ?? false { return dir }
+        let up = std.path.parent(dir) ?? { return root.clone() }
+        if up == dir || up.is_empty() { return root.clone() }
+        dir = up
+    }
+}
+
+priv fn is_below(path: str, dir: str) -> bool { path == dir || path.starts_with(if dir.ends_with("/") { dir.clone() } else { "$dir/" }) }
+
+/// A repository folder can point back to the real checkout, so a test must not find it.
+priv fn is_repository(name: str) -> bool { name == ".git" || name == ".hg" || name == ".jj" || name == ".svn" }
+
+/// A link into the project gets its target in the copy. A linked file from another place becomes a copy. A
+/// linked folder from another place stays out, because a test could write to the real folder.
+priv fn copy_link(from: str, to: str, base: str, tree: str, quiet: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(from) ?? { return }
+    if is_below(target, base) {
+        std.sys.Fs.symlink(fallow.project.join(tree, std.path.relative(base, target)), to)?
+    } else if std.sys.Fs.stat(target)?.kind is .File {
+        let _ = std.sys.Fs.copy_file_with(target, to, std.sys.CopyOptions {})?
+    } else {
+        say(quiet, "the copy has no $from, because this link goes to a folder outside the project")
+    }
+}
+
+/// Copies the project to `clean`. The links in it are for the place `tree`.
+priv fn copy_project(base: str, clean: str, tree: str, quiet: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let open: Vec<str> = [""]
+    while (try open.pop()).ok() is .Some(dir) {
+        std.sys.Fs.make_dir_all(fallow.project.join(clean, dir))?
+        for e in std.sys.Fs.list(fallow.project.join(base, dir))? {
+            if is_repository(e.name) { continue }
+            let path = fallow.project.join(dir, e.name)
+            let (from, to) = (fallow.project.join(base, path), fallow.project.join(clean, path))
+            match e.kind {
+                .Dir => open.push(path)
+                .File => {
+                    let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+                }
+                .Symlink => copy_link(from, to, base, tree, quiet)?
+                .Other => {}
+            }
+        }
+    }
+}
+
+/// Gives the next run a project and a temporary folder without the files of the run before it.
+priv fn renew(lab: Lab) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A test can also write next to its project.
+    for e in std.sys.Fs.list(lab.dir)? {
+        let path = fallow.project.join(lab.dir, e.name)
+        if path != lab.clean && path != lab.store { std.sys.Fs.remove_tree(path)? }
+    }
+    std.sys.Fs.make_dir_all(lab.tmp)?
+    let open: Vec<str> = [""]
+    while (try open.pop()).ok() is .Some(dir) {
+        std.sys.Fs.make_dir_all(fallow.project.join(lab.tree, dir))?
+        for e in std.sys.Fs.list(fallow.project.join(lab.clean, dir))? {
+            let path = fallow.project.join(dir, e.name)
+            let (from, to) = (fallow.project.join(lab.clean, path), fallow.project.join(lab.tree, path))
+            if e.kind is .Dir { open.push(path) } else if e.kind is .Symlink { std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)? } else {
+                let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+            }
+        }
+    }
+}
+
+/// Makes a folder that no other user can read or prepare. 448 is mode 0700.
+priv fn create(base: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { fallow.project.Problem } {
+    let wanted = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let temp = std.sys.Fs.resolve(if wanted.is_empty() { "/tmp" } else { wanted.clone() }) ?? { fail problem("cannot find the temporary folder `$wanted`") }
+    if is_below(temp, base) { fail problem("the temporary folder $temp is in the project; set `TMPDIR` to another folder") }
+    let n: u64 = 0
+    loop {
+        let dir = fallow.project.join(temp, "blood-fallow-mutation-${std.sys.Process.pid()}-$n")
+        try {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            return dir
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .Exists) || n == 100 { fail problem("cannot create $dir: ${kind.message()}") }
+            }
+        }
+        n += 1
+    }
+}
+
+pub fn parse(text: str) -> Option<Answer> {
+    let start = text.find("{") ?? { return .None }
+    (try std.json.decode<Answer>(text[start..text.len()])).ok()
+}
+
+/// The output of a system tool, or `""`.
+priv fn tool(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if (try std.sys.Process.run_status(cmd)).ok() is .Some(out) { out.stdout.clone() } else { "" }
+}
+
+/// The processes that Blood started for a run, in the output of `ps` with the columns pid, ppid, pgid and
+/// args. The first one is the child of `parent` with the store of the run. The others come from it, also
+/// when they have their own process group.
+pub fn started(list: str, parent: u64, store: str) -> Vec<u64> {
+    let rows: Vec<(u64, u64, u64)> = []
+    let out: Vec<u64> = []
+    for line in list.lines() {
+        let words = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        if words.len() < 4 { continue }
+        let row = (std.num.parse_u64(words[0]) ?? 0, std.num.parse_u64(words[1]) ?? 0, std.num.parse_u64(words[2]) ?? 0)
+        if row.0 < 2 { continue }
+        if row.1 == parent && line.contains(" --db $store test ") { out.push(row.0) }
+        rows.push(row)
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        for (pid, ppid, group) in rows { if (ppid == out[i] || group == out[i]) && !out.contains(pid) { out.push(pid) } }
+        i += 1
+    }
+    out
+}
+
+/// Stops the processes of the run. A stopped process cannot start another one, so the list is complete
+/// when a new look finds nothing more.
+priv fn stop(store: str) needs { std.sys.Process } {
+    let known: Vec<u64> = []
+    for _ in 0..100 {
+        let more = false
+        for pid in started(tool("ps", ["-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "args="]), std.sys.Process.pid().to_u64(), store) {
+            if known.contains(pid) { continue }
+            known.push(pid)
+            more = true
+            let _ = (try std.sys.Process.kill(pid, STOP)).ok()
+        }
+        if !more { break }
+    }
+    for pid in known { let _ = (try std.sys.Process.kill(pid, KILL)).ok() }
+}
+
+/// Runs the command. Stops it after `seconds`, and when a signal comes.
+priv fn watch(lab: Lab, cmd: std.sys.Command, seconds: u64, signals: std.sys.SignalWatcher) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    let end = std.perf.now_ns() + seconds * SECOND
+    let stopped = false
+    let late = false
+    let result = scope {
+        let task = fork { try std.sys.Process.run_status(cmd) }
+        while !task.is_finished() {
+            if (try std.sys.Signals.wait(signals, .Some(SECOND / 50))).ok() is .Some(.Some(_)) { stopped = true }
+            if !late && std.perf.now_ns() >= end { late = true }
+            if stopped || late { stop(lab.store) }
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    if stopped { fail problem("a signal stopped the command") }
+    if late { return .None }
+    match result {
+        .Ok(out) => if out.timed_out { .None } else { .Some(out) }
+        .Err(std.sys.IoError { kind, path }) => if kind is .TimedOut { .None } else { fail std.sys.IoError { kind, path } }
+    }
+}
+
+/// Runs `blood test` in the copy. The store and the files of the tests are also in the folder.
+priv fn blood(lab: Lab, args: [str], variables: [str], seconds: u64, signals: std.sys.SignalWatcher) -> Reply needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let cmd = std.sys.command("env")
+    cmd.cwd = lab.tree.clone()
+    cmd.args = []
+    // These variables can name the real project.
+    for name in ["OLDPWD", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"] {
+        cmd.args.push("-u")
+        cmd.args.push(name.clone())
+    }
+    cmd.args.push("PWD=${lab.tree}")
+    cmd.args.push("TMPDIR=${lab.tmp}")
+    // Git must not find a repository around the temporary folder.
+    cmd.args.push("GIT_CEILING_DIRECTORIES=${lab.dir}/run")
+    for v in variables { cmd.args.push(v.clone()) }
+    for a in ["blood", "--json", "--db", lab.store.clone(), "test", "--all-reaching"] { cmd.args.push(a.clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    // `watch` stops the command first, together with all programs that it started.
+    std.sys.timeout(mut cmd, (seconds + 30) * SECOND)
+    let done = try { watch(lab, cmd, seconds, signals)? } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot run blood: ${kind.message()}")
+        fallow.project.Problem { message } => fail problem(message)
+    }
+    let .Some(out) = done else { return .TooSlow }
+    if out.status is .Code(127) { fail problem("`mutation` needs `blood` on PATH to run the tests") }
+    if parse(out.stdout) is .Some(a) { return .Done(a.clone(), out.elapsed_ms) }
+    .Broken(first_line(if out.stderr.trim().is_empty() { "${out.status}" } else { out.stderr.clone() }))
+}
+
+priv fn first_line(text: str) -> str {
+    for line in text.lines() { if !line.trim().is_empty() { return line.trim().clone() } }
+    ""
+}
+
+/// Finds the tests that reach a function, without running them. A test that calls an operation reaches its
+/// type and its trait, so only the tests that reach all known targets count.
+priv fn reach(lab: Lab, targets: Vec<str>, signals: std.sys.SignalWatcher) -> Reach needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let found: Option<Reach> = .None
+    let common: Vec<str> = []
+    for t in targets {
+        let is_file = t.starts_with("./")
+        // The file selects more tests than the names in it.
+        if is_file && found.is_some() { break }
+        let name = if is_file { fallow.project.join(lab.prefix, t[2..t.len()].clone()) } else { t.clone() }
+        match blood(lab, ["--list", name.clone()], [], SETUP_SECONDS, signals)? {
+            .TooSlow => fail problem("`blood test --list` took more than $SETUP_SECONDS seconds")
+            .Broken(why) => fail problem("`blood test --list $name` failed: $why")
+            .Done(a, _) => {
+                for r in a.refusals {
+                    if r.why != "unknown test target" && r.why != "no matching tests" { fail problem("the project does not compile without a mutant: ${first_line(r.why)}") }
+                }
+                if a.refusals.any({ r => r.why == "unknown test target" }) { continue }
+                let tests = [c.name.clone() for c in a.choices]
+                common = if found.is_none() { tests.clone() } else { [c.clone() for c in common if tests.contains(c)] }
+                // One name is shorter than the names of all its tests.
+                let names: Vec<str> = if common.is_empty() { [] } else if common.len() == tests.len() { [name.clone()] } else { common.clone() }
+                if found is .Some(before) { if common.len() == before.tests { names = before.names.clone() } }
+                found = .Some(Reach { names, tests: common.len() })
+            }
+        }
+    }
+    found ?? Reach { names: [], tests: 0 }
+}
+
+/// The tests that did not pass, at most three of them.
+priv fn failures(a: Answer) -> str {
+    let names: Vec<str> = []
+    for c in a.choices {
+        if c.observation is .Some(o) { if o.stop != "Complete" { names.push("`${c.name}`") } }
+    }
+    let shown = std.text.join(names.slice(0, std.num.min(names.len(), 3)), ", ")
+    if names.len() > 3 { "$shown and ${names.len() - 3} more" } else { shown }
+}
+
+/// Runs the tests without a mutant. A test that fails here cannot detect a mutant.
+priv fn baseline(lab: Lab, names: Vec<str>, signals: std.sys.SignalWatcher) -> Baseline needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+    // A result from a cache does not show how long the tests take.
+    match blood(lab, names, ["BLOOD_NO_VERDICT_CACHE=1"], SETUP_SECONDS, signals)? {
+        .TooSlow => fail problem("the tests took more than $SETUP_SECONDS seconds without a mutant")
+        .Broken(why) => fail problem("`blood test` failed without a mutant: $why")
+        .Done(a, ms) => {
+            if a.failed > 0 { fail problem("the tests must pass without a mutant; failed: ${failures(a)}") }
+            if !a.refusals.is_empty() { fail problem("the tests do not compile without a mutant: ${first_line(a.refusals[0].why)}") }
+            Baseline { evaluated: a.evaluated.clone(), test_seconds: ms * 3 / 2000 + 5 }
+        }
+    }
+}
+
+/// Whether all tests ended and passed.
+priv fn passes(a: Answer) -> bool { a.refusals.is_empty() && a.failed == 0 && a.passed > 0 && !a.choices.any({ c => c.observation is .Some(o) && o.stop != "Complete" }) }
+
+/// The result of one mutant. `original` is the state of the code without a mutant.
+pub fn judge(a: Answer, original: str, tests: u64) -> Outcome {
+    if !a.refusals.is_empty() {
+        let why = a.refusals[0].why
+        let compiler = a.refusals.any({ r => r.why.contains("] rejected ") })
+        return Outcome { status: if compiler { "compile_error" } else { "runtime_error" }, detail: first_line(why), tests }
+    }
+    if a.evaluated == original { return Outcome { status: "runtime_error", detail: "Blood did not read the mutant", tests } }
+    let slow = ""
+    for c in a.choices {
+        let .Some(o) = c.observation else { continue }
+        if o.stop == "Timeout" { slow = c.name.clone() } else if o.stop != "Complete" { return Outcome { status: "killed", detail: c.name.clone(), tests } }
+    }
+    if !slow.is_empty() { return Outcome { status: "timeout", detail: slow, tests } }
+    if a.failed == 0 && a.passed > 0 { return Outcome { status: "survived", detail: "", tests } }
+    Outcome { status: "runtime_error", detail: "Blood gave no test result", tests }
+}
+
+/// Replaces a file of the copy. The old file can be read-only.
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn limited(r: Reach, b: Baseline, cap: u64) -> Vec<str> {
+    let args: Vec<str> = ["-x", "--timeout", "${std.num.min(b.test_seconds, cap)}"]
+    for name in r.names { args.push(name.clone()) }
+    args
+}
+
+priv fn attempt(lab: Lab, m: fallow.mutation.Mutant, source: str, r: Reach, b: Baseline, cap: u64, signals: std.sys.SignalWatcher) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    renew(lab)?
+    put(fallow.project.join(fallow.project.join(lab.tree, lab.prefix), m.path), m.apply(source))?
+    let reply = blood(lab, limited(r, b, cap), [], cap, signals)?
+    match reply {
+        .Done(a, _) => judge(a, b.evaluated, r.tests)
+        .TooSlow => Outcome { status: "pending", detail: "mutant-time-cap", tests: r.tests }
+        .Broken(why) => Outcome { status: "runtime_error", detail: why, tests: r.tests }
+    }
+}
+
+/// Whether a test calls the operation of the mutant. An assertion that is false goes into the operation, and a
+/// test that calls it cannot pass.
+priv fn is_called(lab: Lab, m: fallow.mutation.Mutant, source: str, r: Reach, b: Baseline, cap: u64, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    renew(lab)?
+    put(fallow.project.join(fallow.project.join(lab.tree, lab.prefix), m.path), "${source[0..m.enter]}\n    assert false\n${source[m.enter..source.len()]}")?
+    match blood(lab, limited(r, b, cap), [], cap, signals)? {
+        .Done(a, _) => a.evaluated == b.evaluated || !passes(a)
+        _ => true
+    }
+}
+
+priv fn say(quiet: bool, text: str) needs { std.sys.Stdio } { if !quiet { std.sys.Stdio.eprintln(text) } }
+
+priv fn run_in(lab: Lab, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, str>, limit: u64, cap: u64, quiet: bool, signals: std.sys.SignalWatcher) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    let count = std.num.min(limit, mutants.len())
+    let known: Map<str, Reach> = Map.new()
+    let names: Vec<str> = []
+    renew(lab)?
+    for i in 0..count {
+        let m = mutants[i]
+        let key = std.text.join(m.targets, "\n")
+        if known.contains(key) { continue }
+        let r = reach(lab, m.targets, signals)?
+        for name in r.names { if !names.contains(name) { names.push(name.clone()) } }
+        known.insert(key, r)
+    }
+    let b = if names.is_empty() { Baseline { evaluated: "", test_seconds: 0 } } else { baseline(lab, names, signals)? }
+    let out: Vec<Outcome> = []
+    // The operations that a test calls, or not.
+    let called: Map<str, bool> = Map.new()
+    for i in 0..mutants.len() {
+        let m = mutants[i]
+        if i >= count {
+            out.push(Outcome { status: "pending", detail: "max-mutants", tests: 0 })
+            continue
+        }
+        let r = known.get_cloned(std.text.join(m.targets, "\n")) ?? Reach { names: [], tests: 0 }
+        let source = sources.get_cloned(m.path) ?? ""
+        let o = if r.names.is_empty() { Outcome { status: "no_coverage", detail: "", tests: 0 } } else { attempt(lab, m, source, r, b, cap, signals)? }
+        if o.status == "survived" && m.enter > 0 {
+            let key = "${m.path}:${m.enter}"
+            let known_call = called.get_cloned(key) ?? is_called(lab, m, source, r, b, cap, signals)?
+            called.insert(key, known_call)
+            if !known_call { o = Outcome { status: "no_coverage", detail: "", tests: 0 } }
+        }
+        say(quiet, "[${i + 1}/$count] ${o.status} ${m.path}:${m.line} ${m.operator}")
+        out.push(o)
+    }
+    out
+}
+
+/// Runs the first `limit` mutants, each at most `cap` seconds. The result has the order of `mutants`.
+pub fn run(root: str, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, str>, limit: u64, cap: u64, quiet: bool, signals: std.sys.SignalWatcher) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let project = std.sys.Fs.resolve(root) ?? { fail problem("cannot resolve `$root`") }
+    let base = workspace(project)
+    let dir = create(base)?
+    let lab = Lab { dir: dir.clone(), clean: "$dir/clean", tree: "$dir/run/tree", tmp: "$dir/run/tmp", store: "$dir/store", prefix: if project == base { "" } else { std.path.relative(base, project) } }
+    try {
+        say(quiet, "copying $base to $dir")
+        copy_project(base, lab.clean, lab.tree, quiet)?
+        let out = run_in(lab, mutants, sources, limit, cap, quiet, signals)?
+        std.sys.Fs.remove_tree(dir)?
+        out
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = (try std.sys.Fs.remove_tree(dir)).ok()
+            fail problem("cannot use the temporary copy in $path: ${kind.message()}")
+        }
+        fallow.project.Problem { message } => {
+            let _ = (try std.sys.Fs.remove_tree(dir)).ok()
+            fail problem(message)
+        }
+    }
+}

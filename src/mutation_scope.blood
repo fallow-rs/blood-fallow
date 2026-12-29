@@ -1,0 +1,125 @@
+/// Selects the code that gets mutants: the functions that a change touches, some paths, or all code.
+namespace fallow.mutation.scope
+
+/// Changed lines. Deleted lines leave a gap between `from` and `to`. `attribute` tells that the change removes
+/// an attribute, which belongs to the function after it.
+@derive(Copy, Eq, Show)
+pub struct Lines { pub from: u64, pub to: u64, pub gap: bool, pub attribute: bool = false }
+
+pub struct Scope {
+    /// `changed`, `paths` or `all`.
+    pub mode: str
+    pub base: str
+    /// The merge base of HEAD and `base`.
+    pub commit: str
+    pub paths: Vec<str>
+    /// The changed lines of each file, only for `changed`.
+    touched: Map<str, Vec<Lines>>
+}
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+/// Whether the change touches the lines `first..=last`. Both sides of a gap must be in the range.
+pub fn Lines.touches(l: Lines, first: u64, last: u64) -> bool {
+    if l.attribute && l.from <= last && (l.to == first || l.to + 1 == first) { return true }
+    if l.gap { l.from >= first && l.to <= last } else { l.from <= last && l.to >= first }
+}
+
+/// Reads one side of a hunk header, such as `12,3`.
+priv fn span(text: str) -> (u64, u64) {
+    let parts = text.split(",")
+    let start = std.num.parse_u64(parts[0]) ?? 0
+    (start, if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 1 } else { 1 })
+}
+
+/// The new lines in a diff of one file without context lines.
+pub fn hunks(diff: str) -> Vec<Lines> {
+    let out: Vec<Lines> = []
+    for line in diff.split("\n") {
+        if line.starts_with("-") && !out.is_empty() {
+            let old = line[1..line.len()].trim()
+            if old.starts_with("@") && !old.starts_with("@@") { out[out.len() - 1].attribute = true }
+        }
+        if !line.starts_with("@@ ") { continue }
+        let words = line.split(" ")
+        if words.len() < 3 || !words[2].starts_with("+") { continue }
+        let (start, count) = span(words[2][1..words[2].len()])
+        out.push(if count == 0 { Lines { from: start, to: start + 1, gap: true } } else { Lines { from: start, to: start + count - 1, gap: false } })
+    }
+    out
+}
+
+/// The changed files of `git diff --name-status -z`: the new path, and the old path of a renamed file.
+pub fn changed_files(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let fields = text.split("\0")
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let moved = fields[i].starts_with("R") || fields[i].starts_with("C")
+        if moved && i + 2 < fields.len() { out.push((fields[i + 2].clone(), fields[i + 1].clone())) }
+        if !moved && !fields[i].starts_with("D") { out.push((fields[i + 1].clone(), fields[i + 1].clone())) }
+        i += if moved { 3 } else { 2 }
+    }
+    out
+}
+
+/// The options keep the settings of the user out of the output.
+priv fn diff(root: str, more: [str]) -> str needs { std.sys.Process } fails { fallow.project.Problem } {
+    let args: Vec<str> = ["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "-M", "--relative"]
+    for a in more { args.push(a.clone()) }
+    fallow.audit.git_output(root, args)?
+}
+
+/// The changes since the merge base of HEAD and `base`, also those without a commit.
+priv fn changed(root: str, base: str, known: Vec<str>) -> Scope needs { std.sys.Process } fails { fallow.project.Problem } {
+    if base.starts_with("-") { fail problem("`$base` is not a Git revision") }
+    let commit = fallow.audit.git_output(root, ["merge-base", "HEAD", base.clone()])?.trim().clone()
+    let touched: Map<str, Vec<Lines>> = Map.new()
+    for (path, old) in changed_files(diff(root, ["--name-status", "-z", commit.clone(), "--"])?) {
+        if !known.contains(path) { continue }
+        let lines = hunks(diff(root, ["--unified=0", "--inter-hunk-context=0", commit.clone(), "--", old.clone(), path.clone()])?)
+        touched.insert(path.clone(), lines)
+    }
+    for path in fallow.audit.git_output(root, ["ls-files", "--others", "--exclude-standard", "-z"])?.split("\0") {
+        if known.contains(path) { touched.insert(path.clone(), [Lines { from: 0, to: std.u64.MAX, gap: false }]) }
+    }
+    Scope { mode: "changed", base: base.clone(), commit, paths: [], touched }
+}
+
+/// Each path must select one or more files, so a typing error does not pass as a clean run.
+priv fn named(root: str, operands: Vec<str>, known: Vec<str>) -> Scope needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let base = std.sys.Fs.resolve(root) ?? { fail problem("cannot resolve `$root`") }
+    let paths: Vec<str> = []
+    for raw in operands {
+        let full = if raw.starts_with("/") { raw.clone() } else { fallow.project.join(root, raw) }
+        let target = std.sys.Fs.resolve(full) ?? { fail problem("there is no file or folder `$raw`") }
+        let path = if target == base { "" } else { std.path.relative(base, target) }
+        if !known.any({ k => holds(path, k) }) { fail problem("`$raw` has no source file that can get mutants; test files and the files in `ignore` cannot") }
+        paths.push(path)
+    }
+    Scope { mode: "paths", base: "", commit: "", paths, touched: Map.new() }
+}
+
+priv fn holds(path: str, file: str) -> bool { path.is_empty() || file == path || file.starts_with("$path/") }
+
+/// `known` has the source files that can get mutants.
+pub fn read(root: str, base: str, all: bool, operands: Vec<str>, known: Vec<str>) -> Scope needs { std.sys.Fs, std.sys.Process } fails { fallow.project.Problem } {
+    if all { return Scope { mode: "all", base: "", commit: "", paths: [], touched: Map.new() } }
+    if operands.is_empty() { changed(root, base, known)? } else { named(root, operands, known)? }
+}
+
+/// Whether the file can have selected functions.
+pub fn Scope.has_file(s: Scope, path: str) -> bool {
+    match s.mode {
+        "all" => true
+        "paths" => s.paths.any({ p => holds(p, path) })
+        _ => s.touched.contains(path)
+    }
+}
+
+pub fn Scope.selects(s: Scope, path: str, first: u64, last: u64) -> bool {
+    if s.mode != "changed" { return s.has_file(path) }
+    let .Some(lines) = s.touched.get_view(path) else { return false }
+    for l in lines { if l.touches(first, last) { return true } }
+    false
+}

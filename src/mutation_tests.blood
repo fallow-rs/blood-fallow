@@ -1,0 +1,204 @@
+namespace fallow.mutation.tests
+
+/// The mutants of one function body, as `operator original -> replacement [reason]`.
+priv fn mutants(body: str) -> Vec<str> { of("pub fn f(a: u64, b: u64) {\n$body\n}\n") }
+
+priv fn of(source: str) -> Vec<str> {
+    let (list, _) = fallow.mutation.plan("a.blood", "namespace app\n$source", { _, _ => true })
+    let out: Vec<str> = []
+    for m in list { out.push("${m.operator} ${m.original} -> ${m.replacement}${if m.skip_reason.is_empty() { "" } else { " [${m.skip_reason}]" }}") }
+    out
+}
+
+test "comparisons flip and type arguments stay" {
+    assert mutants("let x = a < b") == ["relational-operator < -> <="]
+    assert mutants("let x = a >= b") == ["relational-operator >= -> >"]
+    assert mutants("let x = a != b") == ["relational-operator != -> =="]
+    for code in ["a<b", "a>b", "a<=b", "a>=b", "a==b", "a!=b", "a <b", "g(a)<b"] { assert mutants("let x = $code").len() == 1 }
+    for code in ["a>>b", "a << b", "g<u64>(a)"] { assert mutants("let x = $code") == [] }
+    assert mutants("let x = Map.new<str,[u8; 2]>()") == ["numeric-literal 2 -> 3"]
+    for code in ["both(a<b, c>b)", "both(a<b, c>=b)", "both(a < b, c > b)"] { assert mutants("let x = $code").len() == 2 }
+    for code in ["Vec<Vec<u64>>= g()", "Vec< u64 > = g()", "Map<str, u64>= g()"] { assert mutants("let x: $code") == [] }
+    assert mutants("let x: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()") == []
+}
+
+test "conditions become their negation" {
+    assert mutants("if g(a) && h(b) { return }") == ["negate-condition g(a) && h(b) -> !(g(a) && h(b))"]
+    assert mutants("while a.more() { return }") == ["negate-condition a.more() -> !(a.more())"]
+    assert mutants("let x = [i for i in a if g(i)]") == ["negate-condition g(i) -> !(g(i))"]
+    assert mutants("match a { x if g(x) => 'a', _ => 'b' }") == ["negate-condition g(x) -> !(g(x))"]
+}
+
+test "a condition that binds a name has no negation" {
+    assert mutants("if a is .Some(v) { return }") == []
+    assert mutants("if a is .Timeout { ms } { return }") == []
+    assert mutants("if a is .Some(_) { return }") == ["negate-condition a is .Some(_) -> !(a is .Some(_))"]
+    assert mutants("if a is .Red | .Blue { return }") == ["negate-condition a is .Red | .Blue -> !(a is .Red | .Blue)"]
+}
+
+test "constants change and names of fields stay" {
+    assert mutants("let x = true") == ["boolean-literal true -> false"]
+    assert mutants("let x = 0") == ["numeric-literal 0 -> 1"]
+    assert mutants("let x = 1u8") == ["numeric-literal 1u8 -> 0u8"]
+    assert mutants("let x = 1_000") == ["numeric-literal 1_000 -> 1001"]
+    assert mutants("let x = 0.5") == ["numeric-literal 0.5 -> 0.0"]
+    assert mutants("let x = 0.0") == ["numeric-literal 0.0 -> 1.0"]
+    assert mutants("let x = 0.0f64") == ["numeric-literal 0.0f64 -> 1.0f64"]
+    assert mutants("let x = 0.0e3") == ["numeric-literal 0.0e3 -> 1.0"]
+    assert mutants("let x = 1.5e-3f32") == ["numeric-literal 1.5e-3f32 -> 0.0f32"]
+    assert mutants("let x = p.0") == []
+    assert mutants("let x = 0xff") == []
+    assert mutants("let x = \"$${a > 1}\"") == []
+}
+
+test "statements with an effect go away" {
+    assert mutants("a.push(b)?") == ["removed-call a.push(b)? -> "]
+    assert mutants("for x in a { save(x) }") == ["removed-call save(x) -> "]
+    assert mutants("a.b[c] = d") == ["removed-assignment a.b[c] = d -> "]
+    assert mutants("a += b\nreturn") == ["removed-assignment a += b -> "]
+    assert mutants("a = g()\n    .h()\nb.i()") == ["removed-assignment a = g()\n    .h() -> ", "removed-call b.i() -> "]
+    assert mutants("run<u64>(a)\nlet x = g(a)") == ["removed-call run<u64>(a) -> "]
+    assert mutants("a.each { x => x }\neach(a) { x => x }") == ["removed-call each(a) { x => x } -> "]
+}
+
+test "values and declarations are not statements with an effect" {
+    assert mutants("let x = g(a)\nreturn (x)") == []
+    assert mutants("let x = [\n    g(a)\n    g(b)\n]") == []
+    assert mutants("match a {\n    .A => g(a)\n    B.C(x) => g(x)\n}") == []
+    assert of("pub fn f() -> u64 { g() }\n") == []
+    assert mutants("let x = try { g(a)? } catch { E { .. } => return }") == []
+    assert of("pub fn f() -> u64 {\n    h()\n    g()\n}\n") == ["removed-call h() -> "]
+    assert of("pub fn f() -> Option<u64> {\n    h()\n    .Some(g())\n}\n") == ["removed-call h() -> "]
+}
+
+test "a call that gives the value of a branch stays" {
+    assert of("pub fn f(a: bool) -> u64 { if a { g() } else { h() } }\n") == ["negate-condition a -> !(a)"]
+    assert of("pub fn f(a: E) -> u64 {\n    match a {\n        .A => { g() }\n        .B => if h() { i() } else { j() }\n    }\n}\n") == ["negate-condition h() -> !(h())"]
+    assert mutants("let x = if a { g() } else { h() }") == ["negate-condition a -> !(a)"]
+    assert mutants("ns.sort_by { x, y => if x != y { x.cmp(y) } else { y.cmp(x) } }") == ["negate-condition x != y -> !(x != y) [duplicate]", "relational-operator != -> =="]
+    assert mutants("v.with { x =>\n    g(x)\n    h(x)\n    i(x)\n}\nreturn") == ["removed-call h(x) -> "]
+    assert mutants("defer { g(a) }\nreturn") == ["removed-call g(a) -> "]
+    assert mutants("if a { g() } else { h() }") == ["negate-condition a -> !(a)", "removed-call g() -> ", "removed-call h() -> "]
+    assert of("pub fn f(a: E) -> u64 {\n    match a { .A => { g() }, .B => { h() } }\n    for x in a { i(x) }\n    1\n}\n") == ["removed-call g() -> ", "removed-call h() -> ", "removed-call i(x) -> ", "numeric-literal 1 -> 0"]
+}
+
+test "a mutant has the whole string with its code" {
+    assert mutants("a = \"x $$b\"\nreturn") == ["removed-assignment a = \"x $$b\" -> "]
+    assert mutants("g(\"$${h(b)}\")\nreturn") == ["removed-call g(\"$${h(b)}\") -> "]
+    assert mutants("a = \"$${h(b)}\" + c\nreturn") == ["removed-assignment a = \"$${h(b)}\" + c -> "]
+    assert mutants("if a.c(b) && b == \"$$b\" { return }")[0] == "negate-condition a.c(b) && b == \"$$b\" -> !(a.c(b) && b == \"$$b\")"
+}
+
+test "equivalent mutants have a reason" {
+    assert mutants("let x = if a < b { a } else { b }") == ["negate-condition a < b -> !(a < b)", "relational-operator < -> <= [equal-branches]"]
+    assert mutants("if a > b { b = a }") == ["negate-condition a > b -> !(a > b)", "relational-operator > -> >= [equal-branches]", "removed-assignment b = a -> "]
+    assert mutants("let x = if a < b { b } else { c }") == ["negate-condition a < b -> !(a < b)", "relational-operator < -> <="]
+    assert mutants("if a == b { return }") == ["negate-condition a == b -> !(a == b) [duplicate]", "relational-operator == -> !="]
+    assert mutants("if g(a) && a == b { return }").len() == 2
+    assert mutants("while true { return }") == ["boolean-literal true -> false", "negate-condition true -> !(true) [duplicate]"]
+    assert mutants("let x = Vec.with_capacity<u64>(16)") == ["numeric-literal 16 -> 17 [capacity-hint]"]
+    assert mutants("p.reserve(16)") == ["removed-call p.reserve(16) -> ", "numeric-literal 16 -> 17"]
+    assert mutants("let a: Vec<u64> = []\na.reserve(16)") == ["removed-call a.reserve(16) ->  [capacity-hint]", "numeric-literal 16 -> 17 [capacity-hint]"]
+    assert mutants("let x = reserve(16)\nlet y = Pool.with_capacity(4)") == ["numeric-literal 16 -> 17", "numeric-literal 4 -> 5"]
+    assert mutants("dbg(a)") == ["removed-call dbg(a) ->  [debug-output]"]
+}
+
+test "only function bodies have mutants" {
+    assert of("const N: u64 = 5\nstruct S { n: u64 = 3 }\ntest \"t\" { assert 1 < 2 }\n") == []
+    assert of("@budget(max_heap_allocs: 0)\npub fn f(x: u64) -> u64 needs { A } fails { B } { x }\n") == []
+    assert of("pub fn f(x: u64) -> u64\n    requires x > 0\n    ensures { r => r > 0 }\n{ x }\n") == []
+    assert of("impl Show for P {\n    fn show(p: P) -> bool { p.n > 3 }\n    fn n(p: P) -> u64 { 2 }\n}\n") == ["relational-operator > -> >=", "numeric-literal 3 -> 4", "numeric-literal 2 -> 3"]
+}
+
+test "a mutant names its place, its tests and its change" {
+    let source = "namespace app\n\nimpl Sz for P {\n    fn sz(p: P) -> bool { p.n > q }\n}\n"
+    let (list, functions) = fallow.mutation.plan("src/a.blood", source, { _, _ => true })
+    assert functions == 1 && list.len() == 1
+    let m = list[0]
+    assert m.function == "app.P.sz" && m.line == 4 && m.column == 31
+    assert m.targets == ["app.P", "app.Sz", "./src/a.blood"]
+    assert m.apply(source).contains("p.n >= q")
+    assert m.diff(source) == "@@ -4,1 +4,1 @@\n-    fn sz(p: P) -> bool { p.n > q }\n+    fn sz(p: P) -> bool { p.n >= q }\n"
+}
+
+test "a change of an attribute selects its function" {
+    let source = "namespace app\n@overflow(wrap)\npub fn a() -> u64 { 7 }\nimpl Sz for P {\n    fn b(p: P) -> u64 { 2 }\n    @overflow(wrap)\n    fn c(p: P) -> u64 { 3 }\n}\n"
+    let cases: Vec<(u64, str)> = [(2, "app.a"), (5, "app.P.b"), (6, "app.P.c"), (7, "app.P.c")]
+    for (line, name) in cases {
+        let (list, _) = fallow.mutation.plan("a.blood", source, { first, last => first <= line && last >= line })
+        assert [m.function.clone() for m in list] == [name.clone()]
+    }
+}
+
+test "only the processes that the run started are stopped" {
+    let list = """
+        5 1 5 blood-fallow mutation
+        10 5 10 /home/a b/bin/blood --json --db /t/a b/store test --all-reaching
+        11 10 11 /t/a b/run/tmp/x/selected.bin 0
+        12 11 12 sleep 15
+        13 1 12 helper without a parent
+        14 5 5 ps -A
+        20 1 20 /t/a b/run/tree/sleep 12
+        21 1 21 blood --json --db /t/a b/store test
+        22 5 22 blood --json --db /t/a b/store2 test
+        """
+    assert fallow.mutation.run.started(list, 5, "/t/a b/store") == [10, 11, 12, 13]
+    assert fallow.mutation.run.started(list, 6, "/t/a b/store") == []
+}
+
+test "the lines select the functions, and ids stay when other code moves" {
+    let one = "namespace app\npub fn f(a: u64) -> bool { a > g }\npub fn h(a: u64) -> bool { a > g }\n"
+    let (list, functions) = fallow.mutation.plan("a.blood", one, { from, to => from <= 3 && to >= 3 })
+    assert functions == 1 && list.len() == 1 && list[0].function == "app.h"
+    let (moved, _) = fallow.mutation.plan("a.blood", one.replace("namespace app\n", "namespace app\n\n// New.\n"), { _, _ => true })
+    assert moved.len() == 2 && moved[1].id == list[0].id && moved[0].id != moved[1].id
+}
+
+test "Git hunks and file lists give the changed lines" {
+    let text = "@@ -3,2 +4,3 @@ fn f\n-@@ -1 +1 @@\n+x\n@@ -9 +10 @@\n@@ -12,2 +12,0 @@\n"
+    let lines = fallow.mutation.scope.hunks(text)
+    assert lines.len() == 3
+    assert lines[0].from == 4 && lines[0].to == 6 && !lines[0].gap
+    assert lines[1].from == 10 && lines[1].to == 10
+    assert lines[2].from == 12 && lines[2].to == 13 && lines[2].gap
+    // A deletion between two functions touches neither of them.
+    assert lines[2].touches(12, 13) && !lines[2].touches(5, 12) && !lines[2].touches(13, 20)
+    assert lines[0].touches(6, 9) && !lines[0].touches(7, 9)
+    assert fallow.mutation.scope.changed_files("M\0a.blood\0R090\0old.blood\0new.blood\0D\0gone.blood\0A\0b c.blood\0") == [("a.blood", "a.blood"), ("new.blood", "old.blood"), ("b c.blood", "b c.blood")]
+    assert fallow.mutation.scope.changed_files("") == []
+}
+
+test "durations have a unit and a limit" {
+    assert fallow.mutation.view.seconds("90s") == .Some(90)
+    assert fallow.mutation.view.seconds("10m") == .Some(600)
+    assert fallow.mutation.view.seconds("1h") == .Some(3600)
+    for bad in ["", "9", "s", "0s", "-1s", "1d", "1.5m", "25h", "99999999999999999999s"] { assert fallow.mutation.view.seconds(bad).is_none() }
+}
+
+/// The status for an answer of `blood test --json` with these fields.
+priv fn verdict(stops: [str], why: str, evaluated: str) -> str {
+    let choices: Vec<str> = []
+    let failed: u64 = 0
+    for stop in stops {
+        if stop != "Complete" { failed += 1 }
+        choices.push("{\"name\":\"t$stop\",\"path\":\"a\",\"observation\":${if stop == "none" { "null" } else { "{\"stop\":\"$stop\",\"ran\":1}" }}}")
+    }
+    let refusals = if why.is_empty() { "" } else { "{\"name\":\"x\",\"why\":${std.json.encode(why)}}" }
+    let text = "note\n{\"evaluated\":\"$evaluated\",\"choices\":[${std.text.join(choices, ",")}],\"refusals\":[$refusals],\"passed\":${stops.len() - failed},\"failed\":$failed,\"ok\":true}"
+    let .Some(a) = fallow.mutation.run.parse(text) else { return "no answer" }
+    let o = fallow.mutation.run.judge(a, "base", 2)
+    "${o.status} ${o.detail}"
+}
+
+test "the answer of Blood gives the status of a mutant" {
+    assert verdict(["Complete", "Complete"], "", "new") == "survived "
+    assert verdict(["Complete", "Failed", "none"], "", "new") == "killed tFailed"
+    assert verdict(["Timeout"], "", "new") == "timeout tTimeout"
+    assert verdict(["Timeout", "Failed"], "", "new") == "killed tFailed"
+    assert verdict([], "[check] rejected type_mismatch: no\n --> a", "new") == "compile_error [check] rejected type_mismatch: no"
+    assert verdict([], "the disk is full", "new") == "runtime_error the disk is full"
+    // The tests ran on the code without the mutant, or did not run.
+    assert verdict(["Complete"], "", "base").starts_with("runtime_error")
+    assert verdict([], "", "new").starts_with("runtime_error")
+    assert fallow.mutation.run.parse("not JSON").is_none()
+}

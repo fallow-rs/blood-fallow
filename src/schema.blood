@@ -20,7 +20,7 @@ priv fn registry() -> Vec<Rule> {
 
 priv fn manifest(rules: Vec<Rule>, kinds: Vec<str>) -> str {
     let commands = kinds.clone()
-    for name in ["watch", "report", "trace", "inspect", "guard", "fix", "explain", "init", "doctor", "setup", "schema", "help", "version"] {
+    for name in ["watch", "report", "trace", "inspect", "guard", "fix", "mutation", "explain", "init", "doctor", "setup", "schema", "help", "version"] {
         commands.push(name.clone())
     }
     let flags: Vec<str> = [
@@ -32,7 +32,8 @@ priv fn manifest(rules: Vec<Rule>, kinds: Vec<str>) -> str {
         "--max-cyclomatic", "--max-cognitive", "--report-only", "--fail-on-findings", "--ci", "--all",
         "--max-crap", "--coverage", "--score", "--complexity", "--file-scores", "--hotspots",
         "--targets", "--coverage-gaps", "--top", "--sort", "--since", "--min-commits",
-        "--file", "--symbol", "--path", "--dependency", "--trace", "--dry-run", "--plan", "-v", "-V", "--version", "-h", "--help"
+        "--file", "--symbol", "--path", "--dependency", "--trace", "--dry-run", "--plan",
+        "--skipped", "--max-mutants", "--mutant-time-cap", "-v", "-V", "--version", "-h", "--help"
     ]
     for flag in INIT_FLAGS { flags.push(flag.clone()) }
     for flag in HOOK_FLAGS { flags.push(flag.clone()) }
@@ -215,6 +216,43 @@ priv const SETUP: str = """
     }}
     """
 
+priv fn mutations() -> str {
+    let operators = std.json.encode([o.clone() for o in fallow.mutation.OPERATORS])
+    let reasons = std.json.encode([r.clone() for r in fallow.mutation.REASONS])
+    """
+    "mutation_scope":{"type":"object","required":["mode","base","commit","paths","functions"],"properties":{
+      "mode":{"enum":["changed","paths","all"]},"base":{"type":"string"},"commit":{"type":"string"},
+      "paths":{"$$ref":"#/$$defs/strings"},"functions":{"$$ref":"#/$$defs/count"}
+    }},
+    "ratio":{"type":["number","null"],"minimum":0,"maximum":1},
+    "mutant":{"type":"object","required":["mutant_id","file","line","column","span","operator","function","original","replacement","diff"],
+      "properties":{"line":{"$$ref":"#/$$defs/count"},"column":{"$$ref":"#/$$defs/count"},"operator":{"enum":$operators},
+        "span":{"type":"array","minItems":2,"maxItems":2,"items":{"$$ref":"#/$$defs/count"}},
+        "disposition":{"enum":["planned","pending"]},
+        "status":{"enum":["killed","timeout","survived","no_coverage","compile_error","runtime_error","pending"]},
+        "tests":{"$$ref":"#/$$defs/count"}},
+      "additionalProperties":{"type":"string"}},
+    "mutation-plan":{"required":["kind","exit_code","scope","counts","mutants"],"properties":{
+      "kind":{"const":"mutation-plan"},"exit_code":{"const":0},"scope":{"$$ref":"#/$$defs/mutation_scope"},
+      "counts":{"type":"object","required":["total","planned","pending","skipped","skipped_by_reason"],
+        "properties":{"skipped_by_reason":{"type":"object","additionalProperties":{"$$ref":"#/$$defs/count"}}},
+        "additionalProperties":{"$$ref":"#/$$defs/count"}},
+      "mutants":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/mutant"},{"required":["disposition"]}]}},
+      "skipped":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/mutant"},{"required":["reason"],"properties":{"reason":{"enum":$reasons}}}]}}
+    }},
+    "mutation":{"required":["kind","exit_code","scope","completion","summary","mutants","gate_outcomes"],"properties":{
+      "kind":{"const":"mutation"},"exit_code":{"enum":[0,1]},"scope":{"$$ref":"#/$$defs/mutation_scope"},
+      "completion":{"enum":["complete","partial"]},
+      "summary":{"type":"object","required":["counts","score","coverage"],"properties":{
+        "counts":{"type":"object","additionalProperties":{"$$ref":"#/$$defs/count"},
+          "required":["total","killed","timeout","survived","no_coverage","compile_error","runtime_error","pending"]},
+        "score":{"$$ref":"#/$$defs/ratio"},"coverage":{"$$ref":"#/$$defs/ratio"}}},
+      "mutants":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/mutant"},{"required":["status","tests"]}]}},
+      "gate_outcomes":{"type":"object","required":["mutation-survivors"],"additionalProperties":{"$$ref":"#/$$defs/gate"}}
+    }}
+    """
+}
+
 pub fn document() -> str {
     let rules = registry()
     let names = [r.id.clone() for r in rules]
@@ -233,7 +271,8 @@ pub fn document() -> str {
         {"allOf":[{"$$ref":"#/$$defs/header"},{"oneOf":[
           {"$$ref":"#/$$defs/report"},{"$$ref":"#/$$defs/error"},{"$$ref":"#/$$defs/explain"},
           {"$$ref":"#/$$defs/trace"},{"$$ref":"#/$$defs/inspect-target"},{"$$ref":"#/$$defs/guard"},
-          {"$$ref":"#/$$defs/init"},{"$$ref":"#/$$defs/doctor"},{"$$ref":"#/$$defs/hooks"},{"$$ref":"#/$$defs/fix"}
+          {"$$ref":"#/$$defs/init"},{"$$ref":"#/$$defs/doctor"},{"$$ref":"#/$$defs/hooks"},{"$$ref":"#/$$defs/fix"},
+          {"$$ref":"#/$$defs/mutation-plan"},{"$$ref":"#/$$defs/mutation"}
         ]}]}
       ],
       "$$defs":{
@@ -248,6 +287,7 @@ pub fn document() -> str {
         ${reports(kinds, analyses, names)},
         $QUERIES,
         $FIX,
+        ${mutations()},
         $SETUP
       }
     }

@@ -19,6 +19,7 @@ blood build --release -o blood-fallow
 ./blood-fallow audit --base main            # only findings introduced by your branch
 ./blood-fallow --format json --report-only  # JSON output without failing the exit code
 ./blood-fallow fix --dry-run                # show the edits and change no files
+./blood-fallow mutation --plan              # show the mutants of your changes and run no tests
 ./blood-fallow explain dead-public
 ```
 
@@ -30,6 +31,7 @@ blood build --release -o blood-fallow
 | `health` | functions over the complexity, line, or CRAP limits, plus the [sections below](#health-sections) |
 | `audit` | findings introduced since `--changed-since` / `--base` |
 | `fix` | nothing new: it removes the findings with `auto_fixable: true` (see [Fix](#fix)) |
+| `mutation` | small code changes that your tests do not detect (see [Mutation testing](#mutation-testing)) |
 
 Filter analyses in bare or `audit` mode with `--only-analyses` and `--skip-analyses`. Filter rules
 with `--only-rules` and `--skip-rules` (including the v4 groups `unused-deps`, `misplaced-deps`,
@@ -293,6 +295,73 @@ show only those sections, in all formats that have them (`human` and `json`).
   stays as it is. It does not run the compiler, so run `blood check` and `blood test` after it.
 - One run can show more dead code. Run `fix` again until it has no edits.
 
+## Mutation testing
+
+`blood-fallow mutation` makes one small change (a mutant) at a time and runs the tests that reach the
+changed function. A mutant that no test detects survives. The command runs only when you ask for it,
+and it needs `blood` on `PATH`.
+
+```sh
+./blood-fallow mutation --plan                  # show the mutants and run no tests
+./blood-fallow mutation --plan --skipped        # also show the equivalent mutants
+./blood-fallow mutation --base main             # test the functions that your branch changes
+./blood-fallow mutation src/lex.blood           # test some files or folders
+./blood-fallow mutation --all --max-mutants 50  # test all production code, at most 50 mutants
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--plan` | shows the planned mutants and the number of skipped mutants, and runs no tests |
+| `--skipped` | with `--plan`, also shows each skipped mutant |
+| `--changed-since`, `--base` | takes the functions changed since the merge base with this Git ref (default `origin/main`), also in files without a commit |
+| `PATH...` | takes all functions in these files or folders |
+| `--all` | takes all functions of production code |
+| `--max-mutants <N>` | tests only the first N mutants |
+| `--mutant-time-cap <TIME>` | stops a mutant after this time, for example `90s` or `10m` (default `3m`) |
+| `--report-only` | keeps exit code 0 when mutants survive |
+
+| Operator | Change |
+| --- | --- |
+| `relational-operator` | `<` and `<=`, `>` and `>=`, `==` and `!=` change places |
+| `negate-condition` | the condition of an `if`, a `while`, or a guard becomes its opposite |
+| `boolean-literal` | `true` and `false` change places |
+| `numeric-literal` | `1` becomes `0`, and another whole number becomes the next number; a fraction becomes `0.0`, and `0.0` becomes `1.0` |
+| `removed-call` | a call whose result is not used goes away |
+| `removed-assignment` | an assignment to an existing variable or field goes away |
+
+A plan leaves out the mutants that no test can detect. The reasons are `duplicate` (another mutant
+gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=`), `capacity-hint`
+(`Vec.with_capacity(n)`, or `xs.reserve(n)` when the function shows that `xs` is a collection of
+`std`), and `debug-output` (a `dbg` call).
+
+| Status | Meaning |
+| --- | --- |
+| `killed` | a test failed, so the tests detect the change |
+| `timeout` | a test did not end in time; this also counts as detected |
+| `survived` | all tests that reach the function passed |
+| `no_coverage` | no test reaches the function |
+| `compile_error` | the mutant does not compile |
+| `runtime_error` | Blood gave no test result |
+| `pending` | `--max-mutants` or `--mutant-time-cap` stopped the mutant |
+
+- The score is the detected part of the `killed`, `timeout`, and `survived` mutants.
+- Exit code 1 means that one or more mutants survived. The other statuses do not fail the run. Exit
+  code 2 means invalid input, an unknown ref, or tests that do not pass without a mutant.
+- The mutants go into a copy in the temporary folder (`TMPDIR`, or `/tmp`), and the command removes
+  the copy at the end, also when you stop the command with Ctrl-C. It never writes to your project. The
+  copy has no `.git` folder and no link to a folder outside the project. Git in a test does not find a
+  repository around the temporary folder.
+- `--mutant-time-cap` and Ctrl-C stop all programs that the run started. When Blood itself stops a slow
+  test, a program that the test started can go on, as in `blood test`.
+- Each mutant starts with a new copy, so the files of one test run do not change the next one.
+- The tests run with your permissions, as in `blood test`. A test that writes to an absolute path or to
+  a network service also does that for a mutant.
+- A test can run for 1.5 times the duration of all selected tests without a mutant, plus 5 seconds.
+- Blood selects tests by definition. For an operation in an `impl`, `layer`, `trait`, or `service`
+  block, the tests that reach both the type and the trait run. When such a mutant survives, one more run shows
+  whether a test calls the operation. If not, the status is `no_coverage`.
+- If the manifest has `batches`, the files of a batch with the mark `.Test` get no mutants.
+
 ## Configure
 
 `blood-fallow.json` in the project root is optional (or pass `-c` / `--config <FILE>`).
@@ -341,4 +410,4 @@ See [`benchmarks/ledger-summary.md`](benchmarks/ledger-summary.md) for the curre
   Fan-in, fan-out, and test reach use the same names, so they can be too high.
 - `dead-code` does not report unused dependencies from other Git repositories.
 - `fix` does not delete files, so an `unused-file` finding needs a person.
-- There is no mutation testing yet.
+- `mutation` reads tokens, not types, so some mutants do not compile. They do not count in the score.

@@ -48,6 +48,7 @@ struct Options {
     dry_run: bool
     plan: str
     plan_set: bool
+    mutation: fallow.mutation.view.Options = fallow.mutation.view.Options {}
 }
 
 priv const HELP: str = """
@@ -76,6 +77,7 @@ priv const HELP: str = """
       setup hooks [TARGET]       install or inspect Git, Claude Code and Codex hooks
       setup hooks run            read a PreToolUse event on stdin
       schema            print the output schema and CLI capabilities as JSON
+      mutation [PATH...]         small code changes that the tests do not detect (runs the tests)
       explain RULE...   the meaning of one or more rules and their fixes
 
     When no command is given, blood-fallow runs dead-code, architecture, duplication,
@@ -98,7 +100,7 @@ priv const HELP: str = """
           --skip-analyses LIST    skip these analyses
           --only-rules LIST       report only these rules or groups (standalone analyses and fix)
           --skip-rules LIST       exclude these rules or groups (standalone analyses and fix)
-          --changed-since REF     git base ref for audit (alias: --base, default: origin/main)
+          --changed-since REF     git base ref for audit and mutation (alias: --base, default: origin/main)
           --baseline FILE         leave out the findings in FILE (dead-code only in bare mode)
           --save-baseline FILE    write the current findings to FILE (dead-code only in bare mode)
           --no-baseline           ignore baseline configured in blood-fallow.json
@@ -138,6 +140,13 @@ priv const HELP: str = """
           --sort KEY              sort functions by cyclomatic (default), cognitive, lines, or severity
           --since WINDOW          Git history for hotspots, for example 90d, 6m, or 2025-06-01 (default: 12m)
           --min-commits N         minimum commits for a hotspot (default: 3)
+
+    mutation options (default scope: the functions changed since the base ref):
+          --plan                  show the mutants and run no tests
+          --skipped               also show the equivalent mutants that --plan leaves out
+          --all                   use all production code, not only changed functions
+          --max-mutants N         test only the first N mutants
+          --mutant-time-cap TIME  maximum time for one mutant, for example 90s or 10m (default: 3m)
 
     exit codes: 0 pass, 1 an enforced gate failed, 2 invalid input or execution error
 
@@ -317,6 +326,14 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
             "--dry-run" => {
                 forbid_value(a, inline)?
                 o.dry_run = true
+            }
+            "--plan" | "--skipped" if o.command == "mutation" => {
+                forbid_value(a, inline)?
+                o.mutation.ask(a)
+            }
+            "--max-mutants" | "--mutant-time-cap" => {
+                set_once(a, o.mutation.given.contains(a))?
+                o.mutation.set(a, take_value(a, inline, args, mut i, false)?)?
             }
             "--plan" => {
                 set_once("--plan", o.plan_set)?
@@ -639,6 +656,24 @@ priv fn fix(o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
     fallow.report.render_fix(plan, o.format, false)
 }
 
+/// Runs `mutation`. Its gate is the surviving mutants, so the options about findings do not apply.
+priv fn mutation(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
+    for flag in o.flags {
+        let known = match flag {
+            "-r" | "--root" | "-c" | "--config" | "-f" | "--format" | "-q" | "--quiet" | "--changed-since" | "--base" | "--all" | "--report-only" => true
+            "--plan" | "--skipped" | "--max-mutants" | "--mutant-time-cap" | "-o" | "--output-file" | "--pretty" => true
+            _ => false
+        }
+        if !known { fail problem("`$flag` does not apply to `mutation`") }
+    }
+    if !(o.format is .Human | .Json) { fail problem("`mutation` supports only the formats human and json") }
+    let r = fallow.mutation.view.Request {
+        root: o.root.clone(), base: o.changed_since.clone(), base_set: o.changed_since_set, all: o.all, paths: o.operands.clone()
+        json: o.format is .Json, enforced: !o.report_only, quiet: o.quiet
+    }
+    fallow.mutation.view.command(o.mutation, r, fallow.config.load(o.root, o.config)?)?
+}
+
 /// Runs the command. Returns the text for stdout and the exit code.
 priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     if o.command == "help" { return (HELP.clone(), 0) }
@@ -656,6 +691,8 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
             fail problem("use $flag with $owner")
         }
     }
+    if o.command == "mutation" { return mutation(o)? }
+    if !o.mutation.given.is_empty() { fail problem("`${o.mutation.given[0]}` applies only to `mutation`") }
     if fallow.lookup.request(o.command, o.operands, o.query)? is .Some(q) { return (lookup(o, q)?, 0) }
     if o.command == "explain" { return (explain(o.operands, o.format)?, 0) }
     if o.command == "fix" { return (fix(o)?, 0) }
