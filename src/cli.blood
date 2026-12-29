@@ -4,6 +4,8 @@ namespace fallow.cli
 struct Options {
     command: str
     operands: Vec<str>
+    flags: Vec<str> = []
+    hook_target: str = ""
     query: Option<fallow.lookup.Query> = .None
     root: str
     root_set: bool
@@ -62,6 +64,11 @@ priv const HELP: str = """
       inspect --symbol SYMBOL    the same details for one definition
       guard FILE...     boundary rules and violations for each file
       fix               remove dead definitions, dependencies, and stale suppressions
+      init              create blood-fallow.json with optional --guide and --hooks
+      doctor            check the project, toolchain, hooks and CI
+      setup hooks [TARGET]       install or inspect Git, Claude Code and Codex hooks
+      setup hooks run            read a PreToolUse event on stdin
+      schema            print the output schema and CLI capabilities as JSON
       explain RULE...   the meaning of one or more rules and their fixes
 
     When no command is given, blood-fallow runs dead-code, architecture, duplication,
@@ -93,6 +100,12 @@ priv const HELP: str = """
           --fail-on-findings      promote warnings and fail on any finding
           --ci                    equivalent to --format sarif --fail-on-findings --quiet
           --all                   show every finding in the human format
+          --guide, --agents       create AGENTS.md with init
+          --hooks                 install the Git pre-commit hook with init
+          --target TARGET         git, claude, codex or all (default)
+          --status                show hook status without changes
+          --check                 return 1 for a missing hook
+          --remove                remove the selected hooks
       -v, -V, --version           print version
       -h, --help                  print this help
 
@@ -221,7 +234,13 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
             continue
         }
         let (a, inline) = split_opt(raw)
+        o.flags.push(a.clone())
         match a {
+            "--guide" | "--agents" | "--hooks" | "--status" | "--check" | "--remove" => forbid_value(a, inline)?
+            "--target" => {
+                set_once(a, !o.hook_target.is_empty())?
+                o.hook_target = take_value(a, inline, args, mut i, false)?
+            }
             "--report-only" => {
                 forbid_value(a, inline)?
                 o.report_only = true
@@ -562,6 +581,14 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     if o.command == "version" { return ("blood-fallow ${fallow.report.VERSION}\n", 0) }
     if o.command != "health" && o.health.exclusive() is .Some(flag) { fail problem("`$flag` applies only to `health`") }
     if o.command != "fix" && (o.dry_run || o.plan_set) { fail problem("`--dry-run` and `--plan` are only supported by `fix`") }
+    if o.command == "init" || o.command == "doctor" || o.command == "setup" || o.command == "schema" {
+        return fallow.onboard.run(o.command, o.operands, o.flags, o.hook_target, o.root, o.config, o.format)?
+    }
+    for flag in o.flags {
+        if fallow.onboard.owner(flag) is .Some(owner) {
+            fail problem("use $flag with $owner")
+        }
+    }
     if fallow.lookup.request(o.command, o.operands, o.query)? is .Some(q) { return (lookup(o, q)?, 0) }
     if o.command == "explain" { return (explain(o.operands, o.format)?, 0) }
     if o.command == "fix" { return (fix(o)?, 0) }
@@ -609,21 +636,42 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
 
 priv fn wants_json(args: Vec<str>) -> bool {
     for i in 0..args.len() {
-        let a = args[i]
-        if a == "--format=json" || a == "-fjson" { return true }
-        if (a == "--format" || a == "-f") && i + 1 < args.len() && args[i + 1] == "json" { return true }
+        match args[i] {
+            "--format=json" | "-fjson" => return true
+            "--format" | "-f" => if i + 1 < args.len() && args[i + 1] == "json" { return true }
+            // A path or lookup target can also have the name "schema".
+            "schema" => {
+                if (try parse(args.slice(0, i + 1))).ok() is .Some(o) && o.command == "schema" { return true }
+            }
+            _ => {}
+        }
     }
     false
 }
 
 pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
-    let format: fallow.report.Format = if wants_json(args) { .Json } else { .Human }
     try {
-        let (text, code) = run(parse(args)?)?
+        let o = parse(args)?
+        if o.command == "setup" && o.operands == ["hooks", "run"] {
+            for flag in o.flags {
+                if flag != "-r" && flag != "--root" { fail problem("setup hooks run does not accept $flag") }
+            }
+            if !fallow.hooks.git_write() { return 0 }
+            o.command = "combined"
+            o.operands.clear()
+            o.root = fallow.hooks.project_root(o.root)
+            o.format = .Compact
+            let (summary, status) = run(o)?
+            if status == 0 { return 0 }
+            std.sys.Stdio.eprintln(summary.trim())
+            return 2
+        }
+        let (text, code) = run(o)?
         std.sys.Stdio.write_out(text)?
         code
     } catch {
         fallow.project.Problem { message } => {
+            let format: fallow.report.Format = if wants_json(args) { .Json } else { .Human }
             std.sys.Stdio.eprintln("blood-fallow: $message")
             let _ = (try std.sys.Stdio.write_out(fallow.report.failure(format, message))).ok()
             2

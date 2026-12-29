@@ -40,6 +40,48 @@ The output formats (`-f` / `--format`) are `human`, `json`, `compact`, `github-a
 error. Error-severity findings fail by default in every format; pass `--report-only` to keep exit 0
 or `--fail-on-findings` (or `--ci`) to fail on warnings too.
 
+## Set up a project
+
+```sh
+./blood-fallow init
+./blood-fallow init --guide --hooks
+./blood-fallow doctor
+./blood-fallow doctor -f json
+./blood-fallow setup hooks --status
+./blood-fallow setup hooks --target git
+./blood-fallow setup hooks claude
+./blood-fallow setup hooks codex --check
+./blood-fallow setup hooks --remove
+./blood-fallow schema
+```
+
+`init` writes the default settings to `blood-fallow.json`.
+Use `--guide` for a project guide and `--hooks` for the Git pre-commit hook.
+`init` skips existing files. Use `--root DIR` to select another project.
+
+`doctor` reads local files and checks for an executable `blood` on `PATH`.
+It checks the root, package or workspace, source files, config, hooks and CI files.
+It accepts `human` and `json`. A broken project, invalid config or missing tool returns 2.
+The config, hooks and CI files are optional.
+
+`setup hooks` installs all targets by default. Select `git`, `claude` or `codex` to change only one.
+`--status` lists the hooks. `--check` returns 1 if any selected hook is missing or inactive.
+`--remove` removes only the hooks that blood-fallow recognizes.
+
+- Put `blood-fallow` on `PATH` before you use the hooks.
+- Git runs the checks on the working tree before a commit, including unstaged edits.
+  The installer needs a local `.git` directory and the default Git hook path.
+  It skips custom pre-commit hooks. Use `setup hooks git --check` to verify the hook path with Git.
+- Claude Code and Codex use `.claude/settings.json` and `.codex/hooks.json`.
+  The installer keeps other settings and hooks.
+  The shell hook checks direct `git commit` and `git push` commands, including commands after shell separators.
+  It uses the enclosing workspace when you run a command in a member package.
+  It reads the command from a `PreToolUse` event and never executes it.
+
+`schema` always prints JSON. The document contains a CLI manifest and a JSON Schema (draft 2020-12).
+Use `commands`, `global_flags` and `rules` to discover the CLI.
+Validate JSON reports, baseline files and error responses against the whole document.
+
 ## Check the impact of an edit
 
 ```sh
