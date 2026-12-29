@@ -43,6 +43,40 @@ Held-out projects were never used to tune blood-fallow.
 
 Held-out missed dead items by kind: fn (97), struct (19), enum (5), const (4), service (1).
 
+## Dead code with `--type-aware`
+
+Measured on 2026-12-29 with `blood-fallow` commit `6ccbbecd7900` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
+The Blood compiler resolves the method calls here, so the oracle is not independent for those calls.
+The entry points and the reachability rules are those of blood-fallow.
+
+| Split | Projects | Rule group | Compiler | Reported | TP | FP | FN | Precision | Recall | Parse errors |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `held_out` | 10 | `dead-public` / `dead-private` | 527 | 457 | 457 (+50 via unused-file) | 0 | 20 | 100.0% (99.2 to 100.0) | 96.2% (94.2 to 97.7) | 0 |
+| `held_out` | 10 | `unused-file` | - | 3 | 3 | 0 | - | 100.0% (29.2 to 100.0) | - | 0 |
+| `held_out` | 10 | `test-only` | 764 | 683 | 679 | 4 | 85 | 99.4% (98.5 to 99.8) | 88.9% (86.4 to 91.0) | 0 |
+| `tuning` | 6 | `dead-public` / `dead-private` | 86 | 2 | 2 | 0 | 84 | 100.0% (15.8 to 100.0) | 2.3% (0.3 to 8.1) | 0 |
+| `tuning` | 6 | `unused-file` | - | 0 | 0 | 0 | - | n/a | - | 0 |
+| `tuning` | 6 | `test-only` | 33 | 34 | 33 | 1 | 0 | 97.1% (84.7 to 99.9) | 100.0% (89.4 to 100.0) | 0 |
+
+| Project | Role | Mode | Compiler dead | Dead TP | Dead FP | Dead FN | Unused files (ok/fp) | Test-only TP/FP/FN |
+|---|---|---|---|---|---|---|---|---|
+| batatui | `held_out` | `default` | 9 | 9 | 0 | 0 | 0/0 | 15/0/0 |
+| bloodyframes | `held_out` | `default` | 154 | 101 (+50) | 0 | 3 | 3/0 | 274/2/51 |
+| bone-native | `held_out` | `internal` | 331 | 318 | 0 | 13 | 0/0 | 235/2/33 |
+| blood-scanner | `held_out` | `internal` | 2 | 2 | 0 | 0 | 0/0 | 2/0/1 |
+| retina | `held_out` | `internal` | 16 | 13 | 0 | 3 | 0/0 | 76/0/0 |
+| blooddb | `held_out` | `default` | 2 | 2 | 0 | 0 | 0/0 | 1/0/0 |
+| blooddesk | `held_out` | `default` | 12 | 12 | 0 | 0 | 0/0 | 3/0/0 |
+| humanize | `held_out` | `internal` | 0 | 0 | 0 | 0 | 0/0 | 73/0/0 |
+| bpdf | `held_out` | `default` | 1 | 0 | 0 | 1 | 0/0 | 0/0/0 |
+| microgpt-blood | `held_out` | `default` | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 |
+| bandage | `tuning` | `default` | 0 | 0 | 0 | 0 | 0/0 | 25/0/0 |
+| blood-cloc | `tuning` | `default` | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 |
+| bloodwork | `tuning` | `default` | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 |
+| lancet | `tuning` | `default` | 2 | 2 | 0 | 0 | 0/0 | 1/0/0 |
+| lava | `tuning` | `internal` | 84 | 0 | 0 | 84 | 0/0 | 7/1/0 |
+| urubu | `tuning` | `default` | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 |
+
 ## Full check inventory (default mode)
 
 | Project | Role | Files | Lines | Health | Dead | Deps | Cycles | Size | Complexity | Dupes | Parse |
