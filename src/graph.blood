@@ -30,6 +30,8 @@ pub struct Graph {
     /// and in test code.
     pub unknown: Vec<Set<u64>>
     pub unknown_test: Vec<Set<u64>>
+    /// The type of each function such as `Line.total`.
+    pub owners: Vec<Option<u64>>
     paths: Index
     methods: Index
     /// `visible[a][b]`: package `a` is package `b`, or depends on it, also through others.
@@ -101,7 +103,7 @@ priv fn resolve(g: Graph, source: str, tokens: [fallow.lex.Token], ns: u64, from
 }
 
 priv fn is_call(source: str, tokens: [fallow.lex.Token], at: u64) -> bool {
-    if at >= tokens.len() || tokens[at].nl { return false }
+    if at >= tokens.len() { return false }
     let w = fallow.syntax.text_of(source, tokens[at])
     w == "(" || w == "<" || w == "{"
 }
@@ -126,23 +128,37 @@ priv fn methods(g: Graph, package: u64, hash: u64, mut out: Vec<u64>) {
     for id in found { if g.visible[package][g.defs[id].package] { out.push(id) } }
 }
 
+/// The names that an item uses without a dot. Each local variable is one of them.
+priv fn names_alone(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for i in item.start..item.end {
+        if !(tokens[i].kind is .Word) || fallow.syntax.word_at(source, tokens, i + 1) == "." { continue }
+        if i > 0 && fallow.syntax.word_at(source, tokens, i - 1) == "." { continue }
+        out.insert(tokens[i].hash)
+    }
+    out
+}
+
 /// Visit each name with its token range, resolved definitions and dependency status.
 pub fn names(g: Graph, package: u64, source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, visit: (u64, u64, [u64], bool) -> ()) {
     let out: Vec<u64> = []
     let ns = if item.ns.is_empty() { BASIS } else { std.hash.fnv1a("${item.ns}.") }
+    let alone = names_alone(source, tokens, item)
     let i = item.start
     while i < item.end {
         if !(tokens[i].kind is .Word) {
             i += 1
             continue
         }
-        let end = fallow.syntax.chain_end(source, tokens, i)
+        let end = std.num.min(fallow.syntax.chain_end(source, tokens, i), item.end)
         let member = i > item.start && fallow.syntax.word_at(source, tokens, i - 1) == "."
         let words = (end - i + 1) / 2
         let label = words == 1 && fallow.syntax.word_at(source, tokens, end) == ":"
         out.clear()
         let known = if member || label { 0 } else { resolve(g, source, tokens, ns, i, end, mut out) }
-        if known < words && (words > 1 || member) && is_call(source, tokens, end) { methods(g, package, tokens[end - 1].hash, mut out) }
+        // In `t.bar()`, a local `t` wins over a namespace `t`.
+        let local = words > 1 && alone.contains(tokens[i].hash)
+        if (known < words || local) && (words > 1 || member) && is_call(source, tokens, end) { methods(g, package, tokens[end - 1].hash, mut out) }
         visit(i, end, out, known == 0 && !member && !label)
         i = end
     }
@@ -213,7 +229,18 @@ priv fn visibility(packages: Vec<fallow.project.Package>) -> Vec<Vec<bool>> {
 }
 
 pub fn Graph.empty() -> Graph {
-    Graph { defs: [], edges: [], unknown: [], unknown_test: [], paths: Index.new(), methods: Index.new(), visible: [], offsets: [] }
+    Graph { defs: [], edges: [], unknown: [], unknown_test: [], owners: [], paths: Index.new(), methods: Index.new(), visible: [], offsets: [] }
+}
+
+/// The type before the last name. `fn foo.bar` does not get its namespace, because `foo` can also be
+/// a namespace, so the type `foo` of the same namespace counts too.
+priv fn owner_of(types: Map<str, u64>, d: Def) -> Option<u64> {
+    if !is_named(d.kind) { return .None }
+    let at = last_dot(d.path)
+    if at < 2 { return .None }
+    let owner = d.path[0..at - 1]
+    if types.get_cloned(owner) is .Some(id) { return .Some(id) }
+    types.get_cloned("${d.ns}.$owner")
 }
 
 pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], packages: Vec<fallow.project.Package>) -> Graph needs { std.tasks.Tasks } {
@@ -225,13 +252,19 @@ pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], packag
             let id = g.defs.len()
             if is_named(item.kind) {
                 g.paths.add(hash_name(item.path), id)
-                if is_companion(item.path) { g.methods.add(hash_name(last_name(item.path)), id) }
             }
             g.defs.push(Def {
                 path: item.path.clone(), ns: item.ns.clone(), kind: item.kind, visibility: item.visibility, external: item.external, bencher: item.bencher
                 file: f, package: sources[f].package, in_test: sources[f].in_test, line: item.line, end_line: item.end_line
             })
         }
+    }
+    let types: Map<str, u64> = Map.new()
+    for id in 0..g.defs.len() { if g.defs[id].kind is .Struct | .Enum | .Type | .Trait | .Service { types.insert(g.defs[id].path.clone(), id) } }
+    for id in 0..g.defs.len() {
+        let owner = owner_of(types, g.defs[id])
+        if g.defs[id].kind is .Fn && (owner.is_some() || is_companion(g.defs[id].path)) { g.methods.add(hash_name(last_name(g.defs[id].path)), id) }
+        g.owners.push(owner)
     }
     for _ in 0..packages.len() {
         g.unknown.push(Set.new())

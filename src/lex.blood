@@ -207,9 +207,13 @@ priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
     }
 }
 
+/// The index after the UTF-8 byte order mark, if there is one.
+pub fn text_start(s: [u8]) -> u64 { if byte_at(s, 0) == 0xEF && byte_at(s, 1) == 0xBB && byte_at(s, 2) == 0xBF { 3 } else { 0 } }
+
 pub fn lex(s: [u8]) -> Lexed {
     let out = Lexed { tokens: [], comments: [], lines: 0, failure: .None }
-    let c = Cursor { at: 0, line: 1, nl: true }
+    // A byte order mark is not a part of the first word.
+    let c = Cursor { at: text_start(s), line: 1, nl: true }
     scan(s, mut out, mut c, false)
     out.lines = if s.len() > 0 && s[s.len() - 1] == '\n' { c.line - 1 } else { c.line }
     out

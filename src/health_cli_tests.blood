@@ -24,13 +24,13 @@ priv fn health_write(dir: str, files: Vec<(str, str)>) needs { std.sys.Fs } fail
     for (path, text) in files { std.sys.write_text("$dir/$path", text)? }
 }
 
-priv fn health_run(dir: str, args: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
+priv fn health_run(dir: str, args: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     let all: Vec<str> = ["health", "--root", dir.clone()]
     for a in args { all.push(a.clone()) }
     run(parse(all)?)?
 }
 
-priv fn health_refused(args: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+priv fn health_refused(args: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let r: Option<(str, u8)> = try health_run("/p", args)
     r.is_none()
 }
@@ -48,7 +48,7 @@ priv fn expect_sections(json: str, want: [str]) {
 priv fn health_at(text: str, part: str) -> u64 { text.find(part) ?? std.u64.MAX }
 
 test "health shows each default section in JSON and in the human format" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         health_write("/p", health_app())?
         let (json, code) = health_run("/p", ["-f", "json"])?
         assert code == 0
@@ -61,7 +61,7 @@ test "health shows each default section in JSON and in the human format" {
 }
 
 test "a section flag shows only its section" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         health_write("/p", health_app())?
         let titles = ["Health: ", "warn complexity", "File scores", "Hotspots", "Refactoring targets", "Coverage gaps"]
         let cases: Vec<(str, str, Vec<str>)> = [
@@ -85,7 +85,7 @@ test "a section flag shows only its section" {
 }
 
 test "the gate reads only the sections of the run, and --top never changes it" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         health_write("/p", health_app())?
         let (_, all) = health_run("/p", ["--fail-on-findings"])?
         let (_, scores) = health_run("/p", ["--fail-on-findings", "--file-scores"])?
@@ -100,7 +100,7 @@ test "the gate reads only the sections of the run, and --top never changes it" {
 }
 
 test "--sort orders the functions and --top keeps the first ones" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         let long = "pub fn long() {\n${std.text.repeat("    app.b.low(1)\n", 70)}}\n"
         health_write("/p", [
             ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
@@ -119,7 +119,7 @@ test "--sort orders the functions and --top keeps the first ones" {
 }
 
 test "health flags have checks" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         health_write("/p", health_app())?
         for args in [["--sort", "size"], ["--top", "x"], ["--since", "6x"], ["--min-commits", "-1"], ["--max-crap", "nan"], ["--max-crap", "x"], ["--score=1", "-q"]] {
             assert health_refused(args)
@@ -136,7 +136,7 @@ test "health flags have checks" {
 }
 
 test "--max-crap reports each function at or above the limit" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         health_write("/p", health_app())?
         let (low, _) = health_run("/p", ["--only-rules", "high-crap-score", "--complexity"])?
         // 6^2 + 6
@@ -222,7 +222,7 @@ test "a folder without Git history has no hotspots and still has the other secti
 }
 
 test "--coverage starts at the project root" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         health_write("/p", health_app())?
         std.sys.write_text("/p/c.lcov", "SF:b.blood\nDA:3,1\nend_of_record\n")?
         let (json, _) = health_run("/p", ["--coverage", "c.lcov", "-f", "json"])?
@@ -231,7 +231,7 @@ test "--coverage starts at the project root" {
 }
 
 test "severity puts the function that is over more limits first" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         let nested = "pub fn nested(x: u64) -> u64 {\n${std.text.repeat("if x > 1 {\n", 8)}${std.text.repeat("}\n", 8)}0\n}\n"
         health_write("/p", [
             ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")
@@ -248,7 +248,7 @@ test "severity puts the function that is over more limits first" {
 }
 
 test "an explicit --top is the limit of the human format" {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         let (body, calls) = ("", "")
         for i in 0..20 {
             body.push(health_fn("f$i", 6))

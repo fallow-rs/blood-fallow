@@ -12,6 +12,8 @@ pub struct Report {
     pub code: fallow.health.files.Code
     /// The sections of the `health` command.
     pub view: Option<fallow.health.view.View>
+    /// The edits for the findings that `fix` can remove.
+    pub plan: fallow.fix.Plan
 }
 
 pub const ANALYSES: [str; 4] = ["dead-code", "architecture", "duplication", "health"]
@@ -23,7 +25,8 @@ priv fn read_sources(p: fallow.project.Project) -> Vec<fallow.facts.Source> need
         let bytes = try { std.sys.Fs.read(path)? } catch {
             std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
         }
-        out.push(fallow.facts.Source { path: f.path.clone(), text: std.text.from_utf8_lossy(bytes), package: f.package, in_test: f.in_test })
+        let intact = std.bytes.is_valid_utf8(bytes)
+        out.push(fallow.facts.Source { path: f.path.clone(), text: std.text.from_utf8_lossy(bytes), package: f.package, in_test: f.in_test, intact })
     }
     out
 }
@@ -130,6 +133,15 @@ pub struct Input {
     pub coverage: fallow.health.files.Measured
 }
 
+/// Gives each finding that the plan edits its action.
+priv fn mark(mut findings: Vec<fallow.finding.Finding>, plan: fallow.fix.Plan) {
+    let actions: Map<str, str> = Map.new()
+    for f in plan.fixes { if f.skip_reason.is_empty() { actions.insert("${f.finding_id}:${f.line}", f.action.clone()) } }
+    for i in 0..findings.len() {
+        if actions.get_cloned("${findings[i].id}:${findings[i].place.line}") is .Some(action) { findings[i].action = action }
+    }
+}
+
 pub fn load(root: str, c: fallow.config.Config, analyses: Vec<str>) -> Input needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
     let project = fallow.project.Project.open(root)?
     let sources = read_sources(project)?
@@ -184,7 +196,7 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
         let g: view fallow.graph.Graph = input.graph
         for d in g.defs { if !d.in_test && fallow.graph.is_named(d.kind) { definitions += 1 } }
         if want_dead {
-            let reach = fallow.dead.trace(g, fallow.dead.api(g, p.packages, c.internalPackages))
+            let reach = fallow.dead.trace(g, fallow.dead.api(g, p.packages, c.internalPackages), p.packages)
             if want_health {
                 code = fallow.health.files.collect(g, reach, facts, sources, input.coverage, c)
                 for f in fallow.health.files.findings(code.functions, c.health.maxCrap) { all.push(f.clone()) }
@@ -228,5 +240,8 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
         files: sources.len(), violations: if use_filtered { count(findings, "boundary-violation") } else { violation_count }, lines, duplicated_lines: duplicated
     }
     let health: Option<fallow.health.Health> = if want_health { .Some(fallow.health.score(counts)) } else { .None }
-    Report { findings, checks: analyses, counts, packages: p.packages.len(), health, code, view: .None }
+    let packages = p.packages.len()
+    let plan = fallow.fix.plan(p, sources, facts, input.graph, findings)
+    mark(mut findings, plan)
+    Report { findings, checks: analyses, counts, packages, health, code, view: .None, plan }
 }

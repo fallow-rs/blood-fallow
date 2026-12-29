@@ -36,12 +36,18 @@ pub fn api(g: fallow.graph.Graph, packages: Vec<fallow.project.Package>, interna
     out
 }
 
+/// Whether a manifest names the function. `entry: "start"` finds `app.start` too.
+pub fn is_entry(packages: Vec<fallow.project.Package>, d: fallow.graph.Def) -> bool {
+    d.kind is .Fn && packages.any({ p => !p.entry.is_empty() && (d.path == p.entry || d.path.ends_with(".${p.entry}")) })
+}
+
 /// The entry points for production code and tests.
-pub fn roots(g: fallow.graph.Graph, api: Vec<bool>) -> (Vec<u64>, Vec<u64>) {
+pub fn roots(g: fallow.graph.Graph, api: Vec<bool>, packages: Vec<fallow.project.Package>) -> (Vec<u64>, Vec<u64>) {
     let roots: Vec<u64> = []
     let tests: Vec<u64> = []
     for id in 0..g.defs.len() {
         let d = g.defs[id]
+        if is_entry(packages, d) { roots.push(id) }
         if d.in_test || d.kind is .Test {
             if d.kind is .Test || d.external || is_program(d) { tests.push(id) }
         } else if d.external || is_program(d) || (api[d.package] && !(d.visibility is .Priv) && fallow.graph.is_named(d.kind)) {
@@ -51,8 +57,9 @@ pub fn roots(g: fallow.graph.Graph, api: Vec<bool>) -> (Vec<u64>, Vec<u64>) {
     (roots, tests)
 }
 
-pub fn trace(g: fallow.graph.Graph, api: Vec<bool>) -> Reach {
-    let (roots, tests) = roots(g, api)
+/// `api` says for each package whether its public definitions are an API.
+pub fn trace(g: fallow.graph.Graph, api: Vec<bool>, packages: Vec<fallow.project.Package>) -> Reach {
+    let (roots, tests) = roots(g, api, packages)
     let live = Vec.filled<bool>(g.defs.len(), false)
     fallow.graph.reach(g, roots, mut live)
     let tested = live.clone()

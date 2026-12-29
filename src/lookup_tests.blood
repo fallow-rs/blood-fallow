@@ -294,3 +294,32 @@ test "a source path distinguishes identical full symbol names" {
         assert std.json.Cursor.new(text).field("file")?.as_str()? == "main.blood"
     }
 }
+
+test "trace knows the program of a manifest" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"start\" }")?
+        std.sys.write_text("/p/app.blood", "namespace app\npub fn start() { work() }\npriv fn work() {}\n")?
+        let text = both(["trace", "app.work"], "trace", ["live", "Entry point app.start -> app.work"])?
+        assert std.json.Cursor.new(text).field("status")?.as_str()? == "live"
+    }
+}
+
+test "a lookup rejects the options of fix" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let _ = invoke(["trace", "draw", "--dry-run"], "human", 2)?
+        let _ = invoke(["guard", "main.blood", "--plan", "p.json"], "human", 2)?
+    }
+}
+
+test "a run without a graph still plans comments" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.blood", "Package { name: \"app\" }")?
+        std.sys.write_text("/p/app.blood", "namespace app\npub struct T {}\nimpl app.T { pub fn a() {} }\n// fallow-ignore-next-line code-duplication\npub fn main() {}\n")?
+        let text = invoke(["duplication"], "json", 0)?
+        assert text.contains("stale-suppression")
+        assert text.contains("\"auto_fixable\":true")
+    }
+}

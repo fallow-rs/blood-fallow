@@ -1,0 +1,154 @@
+/// Checks an approved preview and writes the files of a plan.
+namespace fallow.apply
+
+@derive(std.Json)
+struct Files { files: Vec<fallow.fix.FileEdits> }
+
+/// The fields that tell what a saved preview is about.
+@derive(std.Json)
+struct Approved { protocol_version: u64, version: str, kind: str, dry_run: bool, plan: Files }
+
+priv const MAX_BYTES: u64 = 67_108_864
+
+priv const AGAIN: str = "no files were changed; run `blood-fallow fix --dry-run --format json` again with the same options and review the new preview"
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+/// Reads a saved preview. `-` is stdin.
+priv fn read(path: str) -> (Approved, str) needs { std.sys.Fs, std.sys.Stdio } fails { fallow.project.Problem } {
+    let bytes = try {
+        if path == "-" { std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(MAX_BYTES)?) } else { std.sys.Fs.read(path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot read $path: ${kind.message()}")
+    }
+    if bytes.len() > MAX_BYTES { fail problem("$path is larger than 64 MiB") }
+    let approved = try { std.json.decode_bytes<Approved>(bytes)? } catch {
+        std.json.Bad { .. } => fail problem("$path is not a preview from `blood-fallow fix --dry-run --format json`")
+    }
+    if approved.kind != "fix" || !approved.dry_run || approved.protocol_version != 1 {
+        fail problem("$path is not a preview from `blood-fallow fix --dry-run --format json`")
+    }
+    let text = try { std.json.format_pretty(std.text.from_utf8_lossy(bytes))? } catch {
+        std.json.Bad { .. } => fail problem("$path is not valid JSON")
+    }
+    (approved, text)
+}
+
+/// Fails unless the preview in `path` is the preview of `p`, for the same file contents.
+pub fn approve(path: str, root: str, p: fallow.fix.Plan) needs { std.sys.Fs, std.sys.Stdio } fails { fallow.project.Problem } {
+    let (approved, text) = read(path)?
+    if approved.version != fallow.report.VERSION { fail problem("another version made the preview; $AGAIN") }
+    for f in approved.plan.files {
+        // Only a path that the current analysis also edits is read as a target.
+        let known = p.files.any({ n => n.path == f.path && n.content_hash == f.content_hash })
+        if !known && is_changed(root, p, f) { fail problem("`${f.path}` changed since the preview; $AGAIN") }
+    }
+    let current = (try std.json.format_pretty(fallow.report.render_fix(p, .Json, true))).ok()
+    if current != .Some(text) { fail problem("the options or the edits are not the same as in the preview; $AGAIN") }
+}
+
+priv fn is_changed(root: str, p: fallow.fix.Plan, f: fallow.fix.FileEdits) -> bool needs { std.sys.Fs } {
+    if p.files.any({ n => n.path == f.path }) { return true }
+    let bytes = (try std.sys.Fs.read(fallow.project.join(root, f.path))).ok() ?? { return true }
+    fallow.edit.content_hash(bytes) != f.content_hash
+}
+
+struct Staged { path: str, temp: str, before: str, after: str }
+
+/// Removes the extra files. A file with a text that this program does not know stays, and the result
+/// names it.
+priv fn drop_temps(staged: Vec<Staged>) -> Vec<str> needs { std.sys.Fs } {
+    let kept: Vec<str> = []
+    for s in staged {
+        if holds(s.temp, s.before) || holds(s.temp, s.after) { let _ = (try std.sys.Fs.remove(s.temp)).ok() } else { kept.push(s.temp.clone()) }
+    }
+    kept
+}
+
+/// Copies `path` with its mode to a new file in the same folder. It never replaces a file.
+priv fn reserve(path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let n: u64 = 0
+    loop {
+        let temp = "$path.${std.sys.Process.pid()}-$n.tmp"
+        try {
+            let _ = std.sys.Fs.copy_file_with(path, temp, std.sys.CopyOptions { overwrite: .FailIfExists })?
+            return temp
+        } catch {
+            std.sys.IoError { kind, path: at } => {
+                if !(kind is .Exists) || n == 100 { fail std.sys.IoError { kind, path: at } }
+            }
+        }
+        n += 1
+    }
+}
+
+/// Writes the new text of each file next to the file.
+priv fn stage(root: str, p: fallow.fix.Plan, mut staged: Vec<Staged>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for i in 0..p.files.len() {
+        let path = fallow.project.join(root, p.files[i].path)
+        let temp = reserve(path)?
+        let after = fallow.edit.apply(p.texts[i], p.files[i].edits)
+        staged.push(Staged { path, temp: temp.clone(), before: p.texts[i].clone(), after: after.clone() })
+        std.sys.write_text(temp, after)?
+    }
+}
+
+priv fn holds(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read(path)).ok() ?? { return false }
+    fallow.edit.content_hash(bytes) == fallow.edit.content_hash(text)
+}
+
+/// Exchanges the file and its new version in one step, and then checks both. A save at any moment
+/// before the exchange is thus in `temp`, and the exchange back returns it.
+priv fn promote(s: Staged) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    if !holds(s.path, s.before) || !holds(s.temp, s.after) { fail problem("`${s.path}` changed during the run") }
+    try {
+        std.sys.Fs.exchange(s.temp, s.path)?
+        if holds(s.path, s.after) && holds(s.temp, s.before) { return }
+        std.sys.Fs.exchange(s.temp, s.path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot write ${s.path}: ${kind.message()}")
+    }
+    fail problem("`${s.path}` changed during the run")
+}
+
+/// Gives the first `n` files their old text back. A file that someone changed since then stays.
+priv fn restore(staged: Vec<Staged>, n: u64) -> Vec<str> needs { std.sys.Fs } {
+    let lost: Vec<str> = []
+    for k in 0..n {
+        let s = staged[k]
+        if (try std.sys.Fs.exchange(s.temp, s.path)).ok().is_some() {
+            if holds(s.temp, s.after) { continue }
+            let _ = (try std.sys.Fs.exchange(s.temp, s.path)).ok()
+        }
+        lost.push(s.path.clone())
+    }
+    lost
+}
+
+/// Writes all files of the plan, or none.
+pub fn write(root: str, p: fallow.fix.Plan) needs { std.sys.Fs, std.sys.Process } fails { fallow.project.Problem } {
+    let staged: Vec<Staged> = []
+    let done: u64 = 0
+    try {
+        stage(root, p, mut staged)?
+        for s in staged { if !holds(s.path, s.before) { fail problem("`${s.path}` changed during the run") } }
+        while done < staged.len() {
+            promote(staged[done])?
+            done += 1
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            for s in staged { let _ = (try std.sys.Fs.remove(s.temp)).ok() }
+            fail problem("cannot write $path: ${kind.message()}; no files were changed")
+        }
+        fallow.project.Problem { message } => {
+            let lost = restore(staged, done)
+            let kept = drop_temps(staged)
+            let more = if kept.is_empty() { "" } else { "; look at the text in ${std.text.join(kept, ", ")}" }
+            fail problem(if lost.is_empty() { "$message; $AGAIN$more" } else { "$message; undo the edits by hand in ${std.text.join(lost, ", ")}$more" })
+        }
+    }
+    let kept = drop_temps(staged)
+    if !kept.is_empty() { fail problem("the files have their edits, but a file was saved during the run; look at the text in ${std.text.join(kept, ", ")}") }
+}

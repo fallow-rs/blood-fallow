@@ -43,6 +43,12 @@ pub struct Suppression {
     pub line: u64
     /// `0` for the whole file.
     pub target: u64
+    /// The bytes of the rule name.
+    pub lo: u64
+    pub hi: u64
+    /// The bytes of the comment that holds the name.
+    pub from: u64
+    pub to: u64
 }
 
 pub fn ItemKind.label(k: ItemKind) -> str {
@@ -103,10 +109,10 @@ pub fn bracket(source: str, t: fallow.lex.Token) -> i64 {
     0
 }
 
-/// The end of a dotted name at `i`: the index after its last word.
+/// The end of a dotted name at `i`: the index after its last word. A line break can come before a dot.
 pub fn chain_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
     let k = i + 1
-    while k + 1 < tokens.len() && word_at(source, tokens, k) == "." && tokens[k + 1].kind is .Word && !tokens[k].nl { k += 2 }
+    while k + 1 < tokens.len() && word_at(source, tokens, k) == "." && tokens[k + 1].kind is .Word { k += 2 }
     k
 }
 
@@ -119,7 +125,7 @@ pub fn chain_text(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -
 /// The index after the attribute whose `@` is at `i`.
 priv fn attr_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
     let k = chain_end(source, tokens, i + 1)
-    if word_at(source, tokens, k) != "(" || tokens[k].nl { return k }
+    if word_at(source, tokens, k) != "(" { return k }
     skip_brackets(source, tokens, k)
 }
 
@@ -164,13 +170,21 @@ priv fn head(source: str, tokens: [fallow.lex.Token], start: u64) -> Head {
     out
 }
 
-priv fn starts_item(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
+/// Whether the token at `i` can start an item.
+pub fn starts_item(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
     let w = word_at(source, tokens, i)
     if w == "@" { return true }
     if !(tokens[i].kind is .Word) { return false }
     if is_modifier(w) || w == "namespace" { return true }
     // `test` and `type` are also ordinary words, so the next token decides.
     keyword(w).is_some() && word_at(source, tokens, i + 1) != "." && word_at(source, tokens, i + 1) != ":"
+}
+
+/// Whether the token at `i` goes on after a line break, as in `->` and then a function type.
+priv fn is_open(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
+    if !(tokens[i].kind is .Punct) { return false }
+    let w = word_at(source, tokens, i)
+    !(w == "}" || w == ")" || w == "]" || w == ";" || w == ">" || w == "?")
 }
 
 /// The type after `for`, or the first type of an inherent `impl`.
@@ -191,11 +205,13 @@ priv fn starts(source: str, tokens: [fallow.lex.Token]) -> Vec<u64> {
     for i in 0..tokens.len() {
         let t = tokens[i]
         let after_semi = i > 0 && word_at(source, tokens, i - 1) == ";"
-        if depth == 0 && (t.nl || after_semi) && !t.inner && i >= attrs_to && starts_item(source, tokens, i) {
+        if depth == 0 && (t.nl || after_semi) && !t.inner && i >= attrs_to && !(i > 0 && is_open(source, tokens, i - 1)) && starts_item(source, tokens, i) {
             out.push(i)
-            // Attributes on their own lines belong to the item after them.
+            // Attributes and modifiers on their own lines belong to the item after them.
             let k = i
-            while word_at(source, tokens, k) == "@" { k = attr_end(source, tokens, k) }
+            loop {
+                if word_at(source, tokens, k) == "@" { k = attr_end(source, tokens, k) } else if is_modifier(word_at(source, tokens, k)) { k += 1 } else { break }
+            }
             attrs_to = k + 1
         }
         depth += bracket(source, t)
@@ -375,25 +391,25 @@ pub fn suppressions(source: str, comments: [fallow.lex.Comment]) -> Vec<Suppress
         let next = text.starts_with(NEXT_LINE)
         if !next && !text.starts_with(WHOLE_FILE) { continue }
         let from = c.lo + if next { NEXT_LINE.len() } else { WHOLE_FILE.len() }
-        for rule in names(source, from, c.hi) { out.push(Suppression { rule: rule.clone(), line: c.line, target: if next { c.line + 1 } else { 0 } }) }
+        for (lo, hi) in names(source, from, c.hi) {
+            out.push(Suppression { rule: source[lo..hi].clone(), line: c.line, target: if next { c.line + 1 } else { 0 }, lo, hi, from: c.lo, to: c.hi })
+        }
     }
     out
 }
 
-/// The words in `from..to`, up to a `--`. Spaces and commas separate them.
-priv fn names(source: str, from: u64, to: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    let word = ""
+/// The byte ranges of the words in `from..to`, up to a `--`. Spaces and commas separate them.
+priv fn names(source: str, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start = from
     for i in from..to {
         let c = source.byte(i)
-        if c == '-' && word.is_empty() { break }
+        if c == '-' && start == i { return out }
         if c == ' ' || c == ',' || c == '\r' {
-            if !word.is_empty() { out.push(word.clone()) }
-            word = ""
-        } else {
-            word.push(source[i..i + 1])
+            if start < i { out.push((start, i)) }
+            start = i + 1
         }
     }
-    if !word.is_empty() { out.push(move word) }
+    if start < to { out.push((start, to)) }
     out
 }

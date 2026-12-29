@@ -1,0 +1,388 @@
+/// Plans the edits that remove findings. The report and the `fix` command use the same plan.
+namespace fallow.fix
+
+/// The rules that `fix` can edit.
+pub const RULES: [str; 5] = ["dead-public", "dead-private", "unused-dependency", "test-only-dependency", "stale-suppression"]
+
+/// What `fix` does with one finding.
+@derive(std.Json)
+pub struct Fix {
+    @std.Json(rename: "type")
+    pub action: str
+    pub finding_id: str
+    pub rule: str
+    pub path: str
+    pub line: u64
+    pub message: str
+    /// Why the finding gets no edit, or `""`.
+    @std.Json(omit_empty)
+    pub skip_reason: str = ""
+}
+
+/// The edits of one file. The offsets are bytes of the original text.
+@derive(std.Json)
+pub struct FileEdits { pub path: str, pub content_hash: str, pub edits: Vec<fallow.edit.Edit> }
+
+pub struct Plan {
+    pub fixes: Vec<Fix>
+    pub files: Vec<FileEdits>
+    /// The original text of each entry of `files`.
+    pub texts: Vec<str>
+    /// The options and the configuration that selected the findings, as JSON.
+    pub policy: str
+}
+
+@derive(std.Json)
+struct Policy { root: str, only_rules: Option<Vec<str>>, skip_rules: Vec<str>, config_hash: str }
+
+/// An approval covers the options too, so a preview with other options is not the same preview.
+pub fn policy(root: str, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>, c: fallow.config.Config) -> str needs { std.sys.Fs } {
+    let only = only_rules.clone()
+    only.sort()
+    let skip = skip_rules.clone()
+    skip.sort()
+    let full = (try std.sys.Fs.resolve(root)).ok() ?? root.clone()
+    let settings = c.clone()
+    if !settings.health.coverage.is_empty() { settings.health.coverage = (try std.sys.Fs.resolve(c.health.coverage)).ok() ?? settings.health.coverage }
+    std.json.encode(Policy { root: full, only_rules: if only_rules_set { .Some(only) } else { .None }, skip_rules: skip, config_hash: fallow.edit.content_hash(std.json.encode(settings)) })
+}
+
+pub fn Plan.empty() -> Plan { Plan { fixes: [], files: [], texts: [], policy: "{}" } }
+
+pub fn is_fixable(rule: str) -> bool {
+    for r in RULES { if r == rule { return true } }
+    false
+}
+
+pub fn Plan.count(p: Plan) -> u64 {
+    let n: u64 = 0
+    for f in p.fixes { if f.skip_reason.is_empty() { n += 1 } }
+    n
+}
+
+pub fn help(reason: str) -> str {
+    match reason {
+        "incomplete_analysis" => "A file has a parse error, so the analysis can miss a use. Correct the error first."
+        "still_referenced" => "Code that stays names this definition. Remove that code first."
+        "used_by_grant" => "A grant names this dependency. Run `blood pkg remove <name>`, which also changes the grants."
+        "gives_capabilities" => "The entry has more than a name and a source, and another dependency can need its capabilities. Edit it by hand."
+        "explicit_batches" => "The manifest has `batches`, so a file name does not show which code is a test. Move the entry by hand."
+        "generated_source" => "A generator writes this file again. Change the input of the generator."
+        "invalid_utf8" => "The file is not valid UTF-8 text. Edit it by hand."
+        _ => "There is no safe edit for this layout. Edit it by hand."
+    }
+}
+
+priv fn action_of(rule: str) -> str {
+    match rule {
+        "unused-dependency" => "remove-dependency"
+        "test-only-dependency" => "move-to-test-deps"
+        "stale-suppression" => "remove-suppression"
+        _ => "remove-definition"
+    }
+}
+
+/// The full lines of an item, with its comments. `.None` when other code can be in the same place.
+priv fn item_lines(source: fallow.facts.Source, l: fallow.lex.Lexed, item: fallow.syntax.Item) -> Option<fallow.edit.Span> {
+    let first = l.tokens[item.start]
+    if !first.nl || (item.end < l.tokens.len() && !l.tokens[item.end].nl) { return .None }
+    let column = first.lo - fallow.edit.line_start(source.text, first.lo)
+    let depth: i64 = 0
+    for i in item.start..item.end {
+        let t = l.tokens[i]
+        if depth == 0 && !t.inner && t.line >= item.line && i > item.start {
+            // The item list has no entry for a declaration of an unknown kind.
+            let outside = t.nl && t.line > item.line && t.kind is .Word && t.lo - fallow.edit.line_start(source.text, t.lo) <= column
+            let before = fallow.syntax.word_at(source.text, l.tokens, i - 1)
+            if outside || ((before == "}" || before == ";") && fallow.syntax.starts_item(source.text, l.tokens, i)) { return .None }
+        }
+        depth += fallow.syntax.bracket(source.text, t)
+    }
+    let whole = fallow.edit.Span { lo: first.lo, hi: l.tokens[item.end - 1].hi }
+    let .Some(lines) = fallow.edit.full_lines(source.text, l.comments, whole) else { return .None }
+    .Some(fallow.edit.Span { lo: fallow.edit.with_comments(source.text, l.comments, lines.lo), hi: lines.hi })
+}
+
+/// The edits for the stale names of the comments in one file.
+priv fn comment_edits(source: fallow.facts.Source, l: fallow.lex.Lexed, facts: fallow.facts.Facts, stale: Set<str>, mut lines: Vec<fallow.edit.Span>, mut edits: Vec<fallow.edit.Edit>) {
+    let text = source.text
+    let all = facts.suppressions
+    let i: u64 = 0
+    while i < all.len() {
+        let (from, first) = (all[i].from, i)
+        let kept: Vec<str> = []
+        while i < all.len() && all[i].from == from {
+            if !stale.contains("${all[i].rule}:${all[i].line}") { kept.push(all[i].rule.clone()) }
+            i += 1
+        }
+        if kept.len() == i - first { continue }
+        let names = fallow.edit.Span { lo: all[first].lo, hi: all[i - 1].hi }
+        if !kept.is_empty() {
+            let gap = if text[names.lo..names.hi].contains(",") { ", " } else { " " }
+            edits.push(fallow.edit.Edit { start: names.lo, end: names.hi, replacement: std.text.join(kept, gap) })
+            continue
+        }
+        let start = fallow.edit.line_start(text, from)
+        if fallow.edit.is_blank(text, fallow.edit.Span { lo: start, hi: from }) {
+            lines.push(fallow.edit.Span { lo: start, hi: fallow.edit.line_end(text, from) })
+            continue
+        }
+        let lo = from
+        while lo > start && (text.byte(lo - 1) == ' ' || text.byte(lo - 1) == '\t') { lo -= 1 }
+        let hi = if text.byte(all[first].to - 1) == '\r' { all[first].to - 1 } else { all[first].to }
+        edits.push(fallow.edit.Edit { start: lo, end: hi, replacement: "" })
+    }
+}
+
+/// Whether the edited file has all tokens of the original file, in order, without the removed items.
+priv fn is_correct(source: fallow.facts.Source, l: fallow.lex.Lexed, facts: fallow.facts.Facts, removed: Vec<bool>, edits: [fallow.edit.Edit]) -> bool {
+    let next = fallow.lex.lex(fallow.edit.apply(source.text, edits))
+    if next.failure.is_some() { return false }
+    let gone = Vec.filled<bool>(l.tokens.len(), false)
+    for n in 0..removed.len() { if removed[n] { for i in facts.items[n].start..facts.items[n].end { gone[i] = true } } }
+    // Documentation that stays must have its own target.
+    let t: u64 = 0
+    for c in l.comments {
+        while t < l.tokens.len() && l.tokens[t].lo < c.lo { t += 1 }
+        if t == l.tokens.len() || !gone[t] || !source.text[c.lo..c.hi].starts_with("///") { continue }
+        if !edits.any({ e => e.start <= c.lo && e.end >= c.hi }) { return false }
+    }
+    let at: u64 = 0
+    for i in 0..l.tokens.len() {
+        if gone[i] { continue }
+        if at >= next.tokens.len() || next.tokens[at].hash != l.tokens[i].hash || next.tokens[at].nl != l.tokens[i].nl { return false }
+        at += 1
+    }
+    at == next.tokens.len()
+}
+
+/// Plans the source file `f`. `.None` when the result is not safe.
+priv fn source_edits(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, f: u64, removed: Vec<bool>, stale: Set<str>) -> Option<Vec<fallow.edit.Edit>> {
+    let source = sources[f]
+    let l = fallow.lex.lex(source.text)
+    let lines: Vec<fallow.edit.Span> = []
+    let edits: Vec<fallow.edit.Edit> = []
+    for n in 0..removed.len() {
+        if !removed[n] { continue }
+        let .Some(s) = item_lines(source, l, facts[f].items[n]) else { return .None }
+        lines.push(s)
+    }
+    comment_edits(source, l, facts[f], stale, mut lines, mut edits)
+    for s in fallow.edit.join_lines(source.text, move lines) { edits.push(fallow.edit.Edit { start: s.lo, end: s.hi, replacement: "" }) }
+    let .Some(settled) = fallow.edit.settle(move edits) else { return .None }
+    if is_correct(source, l, facts[f], removed, settled) { .Some(settled) } else { .None }
+}
+
+/// Definitions to remove, one flag for each definition of the graph.
+struct Doomed { flags: Vec<bool>, reasons: Vec<str> }
+
+/// A function such as `Line.total` needs its type, also when it does not name the type.
+priv fn keep_owners(g: fallow.graph.Graph, mut kept: Vec<bool>) {
+    let more = true
+    while more {
+        more = false
+        for id in 0..g.defs.len() {
+            if !kept[id] { continue }
+            if g.owners[id] is .Some(o) {
+                if kept[o] { continue }
+                fallow.graph.reach(g, [o], mut kept)
+                more = true
+            }
+        }
+    }
+}
+
+/// Keeps each definition that code outside the set names. An `impl` goes with its type.
+priv fn close(g: fallow.graph.Graph, wanted: Vec<bool>, mut d: Doomed) {
+    let going = Vec.filled<bool>(g.defs.len(), false)
+    for id in 0..g.defs.len() {
+        if !wanted[id] || !d.reasons[id].is_empty() { continue }
+        going[id] = true
+        for e in g.edges[id] { if g.defs[e].kind is .Impl && d.reasons[e].is_empty() { going[e] = true } }
+    }
+    let kept = Vec.filled<bool>(g.defs.len(), false)
+    fallow.graph.reach(g, [id for id in 0..g.defs.len() if !going[id]], mut kept)
+    keep_owners(g, mut kept)
+    for id in 0..g.defs.len() {
+        d.flags[id] = !kept[id]
+        if kept[id] && wanted[id] && d.reasons[id].is_empty() { d.reasons[id] = "still_referenced" }
+    }
+}
+
+priv fn stale_names(findings: Vec<fallow.finding.Finding>, facts: fallow.facts.Facts, path: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let ids: Set<str> = Set.new()
+    for f in findings { if f.rule == "stale-suppression" && f.place.path == path { ids.insert(f.id.clone()) } }
+    if ids.is_empty() { return out }
+    for s in facts.suppressions {
+        let name = "${s.rule}:${s.line}"
+        if ids.contains(fallow.finding.id_of("stale-suppression", "$name@$path")) { out.insert(name) }
+    }
+    out
+}
+
+/// The files of the plan, and why a file gets no edit.
+struct Drafts { files: Vec<FileEdits>, texts: Vec<str>, failed: Map<str, str> }
+
+priv fn put(mut d: Drafts, path: str, text: str, move edits: Vec<fallow.edit.Edit>) {
+    if edits.is_empty() { return }
+    d.files.push(FileEdits { path: path.clone(), content_hash: fallow.edit.content_hash(text), edits })
+    d.texts.push(text.clone())
+}
+
+/// Whether a generator writes the file, by its path or by the comment at its top.
+priv fn is_generated(source: fallow.facts.Source) -> bool {
+    let path = "/${source.path}"
+    if path.contains("/generated/") || path.contains("/__generated__/") || path.contains(".generated.") || path.contains(".gen.") { return true }
+    let top = ""
+    let at = fallow.lex.text_start(source.text)
+    while at < source.text.len() {
+        let end = fallow.edit.line_end(source.text, at)
+        let line = source.text[at..end].trim()
+        if !line.is_empty() && !line.starts_with("//") { break }
+        top.push(line)
+        at = end
+    }
+    let lower = std.text.ascii_lower_str(top)
+    lower.contains("@generated") || (lower.contains("generated") && lower.contains("do not edit"))
+}
+
+/// Plans all source files. A file without a safe edit keeps its definitions, and then the code that
+/// they name must stay too, so the plan starts again.
+priv fn plan_sources(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, findings: Vec<fallow.finding.Finding>, wanted: Vec<bool>, mut doomed: Doomed) -> Drafts {
+    let failed: Map<str, str> = Map.new()
+    let stale = [stale_names(findings, facts[f], sources[f].path) for f in 0..sources.len()]
+    let next: u64 = 0
+    for f in 0..sources.len() {
+        let from = next
+        next += facts[f].items.len()
+        if !is_generated(sources[f]) { continue }
+        failed.insert(sources[f].path.clone(), "generated_source")
+        for id in from..next { if id < doomed.reasons.len() { doomed.reasons[id] = "generated_source" } }
+    }
+    loop {
+        let out = Drafts { files: [], texts: [], failed: Map.new() }
+        close(g, wanted, mut doomed)
+        let again = false
+        let base: u64 = 0
+        for f in 0..sources.len() {
+            let source = sources[f]
+            let count = facts[f].items.len()
+            let removed = if doomed.flags.is_empty() { Vec.filled<bool>(count, false) } else { doomed.flags.slice(base, base + count) }
+            base += count
+            if failed.contains(source.path) || (!removed.contains(true) && stale[f].is_empty()) { continue }
+            if source.intact {
+                if source_edits(sources, facts, f, removed, stale[f]) is .Some(edits) {
+                    put(mut out, source.path, source.text, edits.clone())
+                    continue
+                }
+            }
+            let why = if source.intact { "no_safe_edit" } else { "invalid_utf8" }
+            failed.insert(source.path.clone(), why.clone())
+            for id in base - count..base { if id < doomed.reasons.len() && doomed.reasons[id].is_empty() { doomed.reasons[id] = why.clone() } }
+            again = true
+        }
+        if again { continue }
+        out.failed = failed.clone()
+        return out
+    }
+}
+
+/// Marks the definitions of the findings, and those without a clear layout.
+priv fn select(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, at: Map<str, u64>, mut wanted: Vec<bool>, mut doomed: Doomed) {
+    for id in 0..g.defs.len() {
+        wanted[id] = false
+        let d = g.defs[id]
+        let path = sources[d.file].path
+        if at.is_empty() || !fallow.graph.is_named(d.kind) { continue }
+        for rule in ["dead-public", "dead-private"] {
+            if at.contains("${fallow.finding.id_of(rule, "${d.path}@$path")}:${d.line}") { wanted[id] = true }
+        }
+    }
+    let base: u64 = 0
+    for f in 0..sources.len() {
+        let items = facts[f].items
+        let from = base
+        base += items.len()
+        let near = false
+        for n in 0..items.len() {
+            if wanted[from + n] { near = true }
+            // An `impl` can go with a type from another file.
+            if items[n].kind is .Impl && !g.defs[from + n].external { near = true }
+        }
+        if !near { continue }
+        let l = fallow.lex.lex(sources[f].text)
+        for n in 0..items.len() {
+            let candidate = wanted[from + n] || items[n].kind is .Impl
+            if candidate && item_lines(sources[f], l, items[n]).is_none() { doomed.reasons[from + n] = "no_safe_edit" }
+        }
+    }
+}
+
+/// Plans the dependency edits. Returns the reason for each finding, by id.
+priv fn plan_manifests(p: fallow.project.Project, findings: Vec<fallow.finding.Finding>, mut out: Drafts) -> Map<str, str> {
+    let reasons: Map<str, str> = Map.new()
+    for k in p.packages {
+        let path = fallow.project.join(k.dir, "package.blood")
+        let ids: Vec<str> = []
+        let changes: Vec<fallow.manifest.Change> = []
+        for f in findings {
+            if f.place.path != path || !f.rule.ends_with("-dependency") || !is_fixable(f.rule) { continue }
+            for d in k.deps {
+                if d.line != f.place.line || f.id != fallow.finding.id_of(f.rule, "${k.name}:${d.name}") { continue }
+                changes.push(fallow.manifest.Change { name: d.name.clone(), line: d.line, to_tests: f.rule == "test-only-dependency" })
+                ids.push(f.id.clone())
+                break
+            }
+        }
+        if changes.is_empty() { continue }
+        let planned = fallow.manifest.plan(k, p.granted, changes)
+        for i in 0..ids.len() { reasons.insert("${ids[i]}:${changes[i].line}", planned.skips[i].clone()) }
+        put(mut out, path, k.source, planned.edits.clone())
+    }
+    reasons
+}
+
+/// Adds the reason of each selected definition, or `""`, by finding.
+priv fn definition_reasons(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, wanted: Vec<bool>, doomed: Doomed, mut out: Map<str, str>) {
+    for id in 0..g.defs.len() {
+        if !wanted[id] { continue }
+        let d = g.defs[id]
+        let rule = if d.visibility is .Priv { "dead-private" } else { "dead-public" }
+        out.insert("${fallow.finding.id_of(rule, "${d.path}@${sources[d.file].path}")}:${d.line}", doomed.reasons[id].clone())
+    }
+}
+
+/// Plans the edits for `findings`. The other findings of the project stay as they are.
+pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, findings: Vec<fallow.finding.Finding>) -> Plan {
+    let out = Plan.empty()
+    let mine = [f.clone() for f in findings if is_fixable(f.rule)]
+    if mine.is_empty() { return out }
+    let reasons: Map<str, str> = Map.new()
+    let complete = !facts.any({ f => f.failure.is_some() })
+    if complete {
+        let at: Map<str, u64> = Map.new()
+        for f in mine { if f.rule.starts_with("dead-") { at.insert("${f.id}:${f.place.line}", 0) } }
+        // Without a graph there are only comments and dependencies to edit.
+        let size = g.defs.len()
+        let wanted = Vec.filled<bool>(size, false)
+        let doomed = Doomed { flags: Vec.filled<bool>(size, false), reasons: ["" for _ in 0..size] }
+        if size > 0 { select(sources, facts, g, at, mut wanted, mut doomed) }
+        let drafts = plan_sources(sources, facts, g, mine, wanted, mut doomed)
+        reasons = plan_manifests(project, mine, mut drafts)
+        definition_reasons(sources, facts, g, wanted, doomed, mut reasons)
+        for f in mine {
+            if f.rule == "stale-suppression" { reasons.insert("${f.id}:${f.place.line}", drafts.failed.get_cloned(f.place.path) ?? "") }
+        }
+        out.files = drafts.files.clone()
+        out.texts = drafts.texts.clone()
+    }
+    for f in mine {
+        let why = if complete { reasons.get_cloned("${f.id}:${f.place.line}") ?? "no_safe_edit" } else { "incomplete_analysis" }
+        out.fixes.push(Fix {
+            action: action_of(f.rule), finding_id: f.id.clone(), rule: f.rule.clone(), path: f.place.path.clone(), line: f.place.line
+            message: f.message.clone(), skip_reason: why
+        })
+    }
+    out
+}

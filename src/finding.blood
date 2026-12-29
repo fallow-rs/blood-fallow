@@ -16,6 +16,8 @@ pub struct Finding {
     pub related: Vec<Place>
     /// Two definitions can share a line.
     pub symbol: str = ""
+    /// The edit that `fix` makes, or `""` when a person must make the change.
+    pub action: str
 }
 
 pub struct Rule {
@@ -124,9 +126,12 @@ priv fn hex(h: u64) -> str {
     out
 }
 
+/// The id of the finding of `rule` about `identity`.
+pub fn id_of(rule: str, identity: str) -> str { fingerprint([rule.clone(), identity.clone()]) }
+
 pub fn make(move rule: str, identity: str, move message: str, move place: Place) -> Finding {
-    let id = fingerprint([rule.clone(), identity.clone()])
-    Finding { id, rule, severity: .Warn, message, place, related: [] }
+    let id = id_of(rule, identity)
+    Finding { id, rule, severity: .Warn, message, place, related: [], action: "" }
 }
 
 pub fn Finding.for_symbol(move f: Finding, name: str) -> Finding {

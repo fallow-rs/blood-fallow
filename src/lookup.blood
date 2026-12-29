@@ -143,7 +143,7 @@ priv fn shortest(edges: Vec<Vec<u64>>, starts: Vec<u64>, goal: u64) -> Vec<u64> 
 priv fn reachability(input: fallow.analysis.Input, c: fallow.config.Config, id: u64) -> (str, str) {
     let g: view fallow.graph.Graph = input.graph
     let api = fallow.dead.api(g, input.project.packages, c.internalPackages)
-    let (roots, tests) = fallow.dead.roots(g, api)
+    let (roots, tests) = fallow.dead.roots(g, api, input.project.packages)
     let path = shortest(g.edges, roots, id)
     let status = "live"
     if path.is_empty() {
@@ -152,7 +152,7 @@ priv fn reachability(input: fallow.analysis.Input, c: fallow.config.Config, id: 
     }
     if path.is_empty() { return ("dead", "No entry point, public API, external caller, or test reaches this definition.") }
     let root = g.defs[path[0]]
-    let reason = if status == "test-only" { "Test" } else if root.external { "External caller" } else if api[root.package] && !root.bencher { "Public API" } else { "Entry point" }
+    let reason = if status == "test-only" { "Test" } else if root.external { "External caller" } else if api[root.package] && !root.bencher && !fallow.dead.is_entry(input.project.packages, root) { "Public API" } else { "Entry point" }
     let chain = [g.defs[i].path.clone() for i in path]
     (status, "$reason ${std.text.join(chain, " -> ")}")
 }

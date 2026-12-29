@@ -92,7 +92,8 @@ priv fn place_json(p: fallow.finding.Place) -> str { "{\"path\":${quote(p.path)}
 priv fn finding_json(f: fallow.finding.Finding, rule: fallow.finding.Rule, extra: str) -> str {
     let related = [place_json(p) for p in f.related]
     let more = if related.is_empty() { "" } else { ",\"related_locations\":[${std.text.join(related, ",")}]" }
-    let action = "{\"type\":\"manual\",\"auto_fixable\":false,\"description\":${quote(rule.fix)}}"
+    let kind = if f.action.is_empty() { "manual" } else { f.action.clone() }
+    let action = "{\"type\":\"$kind\",\"auto_fixable\":${!f.action.is_empty()},\"description\":${quote(rule.fix)}}"
     "{\"id\":\"${f.id}\",\"check\":\"${rule.check}\",\"rule\":\"${f.rule}\",\"severity\":\"${level(f.severity)}\",\"message\":${quote(f.message)},\"location\":${place_json(f.place)}$more$extra,\"actions\":[$action]}"
 }
 
@@ -191,4 +192,48 @@ pub fn render(r: fallow.analysis.Report, format: Format, kind: str, enforced: bo
         .Github => github(r)
         .Sarif => sarif(r)
     }
+}
+
+/// The result of `fix` as JSON. A preview has the byte edits, and `fix --plan` reads them again.
+priv fn fix_json(p: fallow.fix.Plan, dry_run: bool) -> str {
+    let fixes: Vec<str> = []
+    for f in p.fixes {
+        let entry = std.json.encode(f)
+        let state = if !f.skip_reason.is_empty() { ",\"applied\":false,\"skipped\":true,\"help\":${quote(fallow.fix.help(f.skip_reason))}" } else if dry_run { "" } else { ",\"applied\":true" }
+        fixes.push("${entry[0..entry.len() - 1]}$state}")
+    }
+    let count = p.count()
+    let fixed = if dry_run { 0 } else { count }
+    "{$HEADER,\"kind\":\"fix\",\"dry_run\":$dry_run,\"exit_code\":0,\"fixes\":[${std.text.join(fixes, ",")}],\"total_fixed\":$fixed,\"skipped\":${p.fixes.len() - count},\"policy\":${p.policy},\"plan\":{\"files\":${std.json.encode(p.files)}}}\n"
+}
+
+priv fn push_lines(mut out: str, mark: str, text: str) {
+    for line in text.lines() { out.push("$mark $line\n") }
+}
+
+priv fn fix_human(p: fallow.fix.Plan, dry_run: bool) -> str {
+    let out = if dry_run { "blood-fallow fix: preview, no files changed\n" } else { "blood-fallow fix\n" }
+    for f in p.fixes { if f.skip_reason.is_empty() { out.push("  ${f.path}:${f.line}  ${f.action}: ${f.message}\n") } }
+    if dry_run {
+        for i in 0..p.files.len() {
+            out.push("\n${p.files[i].path}\n")
+            for h in fallow.edit.hunks(p.texts[i], p.files[i].edits) {
+                out.push("@@ line ${h.line}\n")
+                push_lines(mut out, "-", h.before)
+                push_lines(mut out, "+", h.after)
+            }
+        }
+    }
+    let count = p.count()
+    if count < p.fixes.len() { out.push("\nleft for a person:\n") }
+    for f in p.fixes { if !f.skip_reason.is_empty() { out.push("  ${f.path}:${f.line}  ${f.message}\n    ${fallow.fix.help(f.skip_reason)}\n") } }
+    if p.fixes.is_empty() { out.push("\nNothing to fix.\n") } else {
+        out.push("\n${plural(count, "finding")} ${if dry_run { "to fix" } else { "fixed" }} in ${plural(p.files.len(), "file")}\n")
+        if !dry_run && count > 0 { out.push("Run `blood check` and `blood test`, then run `fix` again: an edit can show more dead code.\n") }
+    }
+    out
+}
+
+pub fn render_fix(p: fallow.fix.Plan, format: Format, dry_run: bool) -> str {
+    if format is .Json { fix_json(p, dry_run) } else { fix_human(p, dry_run) }
 }
