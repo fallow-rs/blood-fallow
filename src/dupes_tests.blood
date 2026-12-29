@@ -271,12 +271,13 @@ priv fn direct(hashes: Vec<u64>, distance: Vec<u64>, start: u64, size: u64) -> u
 test "each rolling hash equals a fresh hash with a new name map" {
     let hashes: Vec<u64> = [LOCAL, 9, LOCAL, LOCAL, 11, LOCAL, LOCAL, LOCAL, 0, LOCAL, 8, LOCAL]
     let distance: Vec<u64> = [0, 0, 0, 3, 0, 3, 3, 1, 0, 0, 0, 2]
+    let row = Row { hashes: hashes.clone(), distance: distance.clone() }
     for size in 1..=hashes.len() {
-        let w = windows(hashes, size, distance)
+        let w = windows(row, size)
         assert w.len() == hashes.len() - size + 1
         for i in 0..w.len() { assert w[i] == direct(hashes, distance, i, size) }
     }
-    assert windows(hashes, std.u64.MAX, distance).is_empty()
+    assert windows(row, std.u64.MAX).is_empty()
 }
 
 test "structural mode keeps longer copies after a short prefix or a name conflict" {
@@ -405,10 +406,39 @@ test "each operation with a body is a separate near candidate" {
         path: "item.blood", package: 0, in_test: false, intact: true
         text: "impl Show for Item {\n fn first() { log(1) }\n fn second() { log(2) }\n}\ntrait Other { fn third() }"
     }
-    let facts = fallow.facts.read(source, false, false)
+    let lexed = fallow.lex.lex(source.text)
+    let facts = fallow.facts.read(source, lexed)
     let config = fallow.config.Config { duplication: fallow.config.Duplication { minTokens: 5, minLines: 1 } }
-    let items = candidates([facts], [source], config)
+    let items = candidates(source, lexed.tokens, facts, config)
     assert items.len() == 2
     assert items[0].instance.start_line == 2 && items[0].instance.end_line == 2
     assert items[1].instance.start_line == 3 && items[1].instance.end_line == 3
+}
+
+test "file dictionaries preserve hashes even when local codes differ" {
+    let a = Row { hashes: [11, 12, 12, 11, 12, 0] }
+    let b = Row { hashes: [12, 11, 12, 12, 11, 12, 0] }
+    pack(mut a)
+    pack(mut b)
+    assert !a.codes.is_empty() && !b.codes.is_empty()
+    assert a.codes[0] != b.codes[1]
+    assert windows(a, 5)[0] == windows(b, 5)[1]
+    assert length([a, b], (0, 0), (1, 1)) == 5
+}
+
+test "a collision in the repeat filter cannot create a copy" {
+    let r = Row { hashes: [13, 125, 0], lines: [(0, 1)] }
+    let options = fallow.config.Duplication { minTokens: 1, minLines: 1 }
+    assert bucket(13, 1) == bucket(125, 1)
+    let filter = repeats([r.clone()], 1)
+    assert possible(filter, 13) && possible(filter, 125)
+    assert copies([r], options).is_empty()
+}
+
+test "a dictionary that exceeds the u16 range keeps the original hashes" {
+    let r = Row { hashes: [i for i in 0..65537] }
+    for _ in 0..30000 { r.hashes.push(1) }
+    pack(mut r)
+    assert r.codes.is_empty()
+    assert r.hashes[65536] == 65536 && r.hashes[65537] == 1
 }

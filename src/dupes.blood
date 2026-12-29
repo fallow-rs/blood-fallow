@@ -4,13 +4,13 @@ namespace fallow.dupes
 pub struct Clones { pub findings: Vec<fallow.finding.Finding>, pub duplicated_lines: u64 }
 
 @derive(Copy)
-struct Copy2 { first: u64, second: u64, len: u64 }
+struct Copy2 { first: (u64, u64), second: (u64, u64), len: u64 }
 
 /// A zero hash separates items. In structural mode, each local has a link to its previous use.
-struct Row {
+pub struct Row {
     hashes: Vec<u64> = []
-    lines: Vec<u64> = []
-    files: Vec<u64> = []
+    codes: Vec<u16> = []
+    lines: Vec<(u64, u64)> = []
     distance: Vec<u64> = []
     /// Prefix counts exclude interpolation tokens from the size of a copy.
     outer: Vec<u64> = []
@@ -205,63 +205,98 @@ priv fn literal(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
 
 priv const LOCAL: u64 = 1
 
-priv fn structural(mut r: Row, file: u64, source: str, items: Vec<fallow.syntax.Item>) {
-    let tokens = fallow.lex.lex(source).tokens
-    let links = Vec.filled<u64>(tokens.len(), std.u64.MAX)
-    if r.outer.is_empty() { r.outer.push(0) }
-    let count = r.outer[r.outer.len() - 1]
-    for item in items {
-        if item.kind is .Test | .Const { continue }
-        for f in spans(source, tokens, item) {
-            locals(source, tokens[f.start..f.end], mut links.items.slice_mut(f.start, f.end))
+/// Store the first token of each line. Many tokens share a line.
+priv fn record(mut r: Row, hash: u64, line: u64) {
+    if r.lines.is_empty() || r.lines[r.lines.len() - 1].1 != line { r.lines.push((r.hashes.len(), line)) }
+    r.hashes.push(hash)
+}
+
+priv fn line_at(r: Row, at: u64) -> u64 {
+    let i = r.lines.view_of().partition_point({ p => p.0 <= at })
+    r.lines[i - 1].1
+}
+
+pub fn row(s: fallow.facts.Source, tokens: [fallow.lex.Token], facts: fallow.facts.Facts, options: fallow.config.Duplication) -> Row {
+    let r = Row {}
+    if s.in_test { return r }
+    let structural = options.mode == "structural"
+    let loose = options.mode == "loose"
+    let links: Vec<u64> = []
+    if structural {
+        links = Vec.filled<u64>(tokens.len(), std.u64.MAX)
+        r.outer.push(0)
+    }
+    let capacity: u64 = 0
+    for item in facts.items {
+        if !(item.kind is .Test | .Const) && item.end - item.start >= options.minTokens { capacity += item.end - item.start + 1 }
+    }
+    if capacity == 0 { return r }
+    r.lines.reserve(std.num.min(facts.lines, capacity))
+    r.hashes.reserve(capacity)
+    let count: u64 = 0
+    for item in facts.items {
+        if item.kind is .Test | .Const || item.end - item.start < options.minTokens { continue }
+        if structural {
+            for f in spans(s.text, tokens, item) {
+                locals(s.text, tokens[f.start..f.end], mut links.items.slice_mut(f.start, f.end))
+            }
         }
         for i in item.start..item.end {
             let t = tokens[i]
-            let local = links[i] != std.u64.MAX
-            r.hashes.push(if local { LOCAL } else { literal(source, tokens, i) })
-            r.distance.push(if local { links[i] } else { 0 })
-            if !t.inner { count += 1 }
-            r.outer.push(count)
-            r.lines.push(t.line)
-            r.files.push(file)
+            if structural {
+                let local = links[i] != std.u64.MAX
+                record(mut r, if local { LOCAL } else { literal(s.text, tokens, i) }, t.line)
+                r.distance.push(if local { links[i] } else { 0 })
+                if !t.inner { count += 1 }
+                r.outer.push(count)
+            } else if !t.inner {
+                record(mut r, fallow.facts.mark_hash(s.text, t, loose), t.line)
+            }
         }
         r.hashes.push(0)
-        r.distance.push(0)
-        r.outer.push(count)
-        r.lines.push(item.end_line)
-        r.files.push(file)
+        if structural {
+            r.distance.push(0)
+            r.outer.push(count)
+        }
     }
+    pack(mut r)
+    r
 }
 
-priv fn row(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, mode: str) -> Row {
-    let r = Row {}
-    for f in 0..facts.len() {
-        if mode == "structural" {
-            if !sources[f].in_test { structural(mut r, f, sources[f].text, facts[f].items) }
-            continue
-        }
-        for m in facts[f].marks {
-            r.hashes.push(m.hash)
-            r.lines.push(m.line)
-            r.files.push(f)
-        }
+/// Intern token hashes within a file. Keep the original vector if a code would overflow.
+priv fn pack(mut r: Row) {
+    let ids: Map<u64, ()> = Map.new()
+    let codes = Vec.with_capacity<u16>(r.hashes.len())
+    for h in r.hashes {
+        let id = ids.put(h, ())
+        if id > std.u16.MAX.to_u64() { return }
+        codes.push(id.to_u16())
     }
-    r
+    if ids.len() * 4 > r.hashes.len() * 3 { return }
+    r.hashes = ids.keys()
+    r.codes = codes
+}
+
+priv fn Row.len(r: Row) -> u64 { if r.codes.is_empty() { r.hashes.len() } else { r.codes.len() } }
+
+priv fn Row.hash_at(r: Row, i: u64) -> u64 {
+    if r.codes.is_empty() { r.hashes[i] } else { r.hashes[r.codes[i].to_u64()] }
 }
 
 /// A local has the same value at its first use in any window, even if its declaration precedes it.
 priv fn token(r: Row, at: u64, offset: u64) -> u64 {
-    if !r.distance.is_empty() && r.distance[at] <= offset { return r.hashes[at] + r.distance[at] }
-    r.hashes[at]
+    if !r.distance.is_empty() && r.distance[at] <= offset { return r.hash_at(at) + r.distance[at] }
+    r.hash_at(at)
 }
 
 priv const BASE: u64 = 0x100000001b3
 
 /// The hash of each window of `size` tokens. A window over an item boundary has the hash `0`.
 @overflow(wrap)
-priv fn windows(hashes: Vec<u64>, size: u64, distance: Vec<u64>) -> Vec<u64> {
-    if size > hashes.len() { return [] }
-    let out = Vec.filled<u64>(hashes.len() - size + 1, 0)
+priv fn windows(r: Row, size: u64) -> Vec<u64> {
+    let distance: view Vec<u64> = r.distance
+    if size > r.len() { return [] }
+    let out = Vec.filled<u64>(r.len() - size + 1, 0)
     let top: u64 = 1
     let powers: Vec<u64> = []
     let remove = Vec.filled<u64>(distance.len(), 0)
@@ -270,17 +305,17 @@ priv fn windows(hashes: Vec<u64>, size: u64, distance: Vec<u64>) -> Vec<u64> {
         top = top * BASE
     }
     let (h, run) = (0u64, 0u64)
-    for i in 0..hashes.len() {
-        if hashes[i] == 0 {
+    for i in 0..r.len() {
+        if r.hash_at(i) == 0 {
             h = 0
             run = 0
             continue
         }
         if run >= size {
-            h = h - hashes[i - size] * top
+            h = h - r.hash_at(i - size) * top
             if !distance.is_empty() { h -= remove[i - size] }
         }
-        h = h * BASE + hashes[i]
+        h = h * BASE + r.hash_at(i)
         let d = if distance.is_empty() { 0 } else { distance[i] }
         if d > 0 && d < size {
             // When the previous use leaves the window, this use becomes the first.
@@ -297,91 +332,135 @@ priv fn tokens_in(r: Row, at: u64, len: u64) -> u64 {
     if r.outer.is_empty() { len } else { r.outer[at + len] - r.outer[at] }
 }
 
-priv fn length(r: Row, at: u64, i: u64) -> u64 {
+priv fn length(rows: Vec<Row>, a: (u64, u64), b: (u64, u64)) -> u64 {
+    let left: view Row = rows[a.0]
+    let right: view Row = rows[b.0]
     let len: u64 = 0
-    while i + len < r.hashes.len() && at + len < i && r.hashes[i + len] != 0 && token(r, i + len, len) == token(r, at + len, len) { len += 1 }
+    while (a.0 != b.0 || a.1 + len < b.1) && right.hash_at(b.1 + len) != 0 && token(right, b.1 + len, len) == token(left, a.1 + len, len) { len += 1 }
     len
 }
 
 /// On a name conflict, resume just after the last use that imposed the old mapping.
-priv fn advance(r: Row, c: Copy2) -> u64 {
-    let end = c.second + c.len
-    if r.distance.is_empty() || end >= r.hashes.len() || r.hashes[end] != LOCAL || r.hashes[c.first + c.len] != LOCAL { return c.len }
+priv fn advance(rows: Vec<Row>, c: Copy2) -> u64 {
+    let left: view Row = rows[c.first.0]
+    let right: view Row = rows[c.second.0]
+    let a = c.first.1 + c.len
+    let b = c.second.1 + c.len
+    if right.distance.is_empty() || right.hash_at(b) != LOCAL || left.hash_at(a) != LOCAL { return c.len }
     let distance = std.u64.MAX
-    for d in [r.distance[end], r.distance[c.first + c.len]] {
+    for d in [right.distance[b], left.distance[a]] {
         if d > 0 && d <= c.len { distance = std.num.min(distance, d) }
     }
     if distance == std.u64.MAX { c.len } else { c.len - distance + 1 }
 }
 
-/// A longer pair must not hide a shorter block that occurs more often.
-priv fn frequent(mut w: Vec<u64>, minimum: u64) {
-    let counts: Map<u64, u64> = Map.new()
-    for h in w { counts.insert(h, (counts.get_cloned(h) ?? 0) + 1) }
-    for h in mut w { if (counts.get_cloned(h) ?? 0) < minimum { h = 0 } }
+/// A blocked Bloom filter records possible repeats. A collision can only add work.
+/// The index still compares full window hashes and verifies each token.
+priv fn bucket(h: u64, size: u64) -> (u64, u64) {
+    let x = std.hash.mix64(h)
+    let mask = (1u64 << (x & 63)) | (1u64 << ((x >> 6) & 63)) | (1u64 << ((x >> 12) & 63))
+    ((x >> 18) % size, mask)
 }
 
-priv fn longest(r: Row, first: Copy2, more: Map<u64, Vec<u64>>, hash: u64) -> Copy2 {
+priv fn repeats(rows: Vec<Row>, size: u64) -> Vec<u64> {
+    let slots: u64 = 1
+    for r in rows { slots += r.len() / 8 }
+    let seen = Vec.filled<u64>(slots, 0)
+    let twice = Vec.filled<u64>(slots, 0)
+    for r in rows {
+        for h in windows(r, size) {
+            if h == 0 { continue }
+            let (i, mask) = bucket(h, slots)
+            if (seen[i] & mask) == mask { twice[i] |= mask }
+            seen[i] |= mask
+        }
+    }
+    twice
+}
+
+priv fn possible(twice: Vec<u64>, h: u64) -> bool {
+    if h == 0 { return false }
+    let (i, mask) = bucket(h, twice.len())
+    (twice[i] & mask) == mask
+}
+
+/// A longer pair must not hide a shorter block that occurs more often.
+priv fn frequencies(rows: Vec<Row>, size: u64, twice: Vec<u64>) -> Map<u64, u64> {
+    let counts: Map<u64, u64> = Map.new()
+    for r in rows {
+        for h in windows(r, size) {
+            if possible(twice, h) { counts.insert(h, (counts.get_cloned(h) ?? 0) + 1) }
+        }
+    }
+    counts
+}
+
+priv fn longest(rows: Vec<Row>, first: Copy2, more: Map<u64, Vec<(u64, u64)>>, hash: u64) -> Copy2 {
     let .Some(starts) = more.get_view(hash) else { return first }
     let best = first
     for at in starts {
-        let n = length(r, at, first.second)
+        let n = length(rows, at, first.second)
         if n > best.len { best = Copy2 { first: at, second: first.second, len: n } }
-        if first.second + n == r.hashes.len() || r.hashes[first.second + n] == 0 { break }
+        if rows[first.second.0].hash_at(first.second.1 + n) == 0 { break }
     }
     best
 }
 
-priv fn eligible(r: Row, c: Copy2, options: fallow.config.Duplication) -> bool {
-    tokens_in(r, c.second, c.len) >= options.minTokens && r.lines[c.second + c.len - 1] - r.lines[c.second] + 1 >= options.minLines
+priv fn enough_lines(rows: Vec<Row>, at: (u64, u64), len: u64, minimum: u64) -> bool {
+    line_at(rows[at.0], at.1 + len - 1) - line_at(rows[at.0], at.1) + 1 >= minimum
 }
 
-priv fn copies(r: Row, options: fallow.config.Duplication) -> Vec<Copy2> {
+priv fn eligible(rows: Vec<Row>, c: Copy2, options: fallow.config.Duplication) -> bool {
+    tokens_in(rows[c.second.0], c.second.1, c.len) >= options.minTokens && enough_lines(rows, c.second, c.len, options.minLines)
+}
+
+priv fn copies(rows: Vec<Row>, options: fallow.config.Duplication) -> Vec<Copy2> {
     let out: Vec<Copy2> = []
-    let w = windows(r.hashes, options.minTokens, r.distance)
-    if options.minOccurrences > 2 { frequent(mut w, options.minOccurrences) }
-    let starts: Map<u64, u64> = Map.new()
-    let more: Map<u64, Vec<u64>> = Map.new()
-    let keep_prefixes = !r.distance.is_empty() || options.minOccurrences > 2
-    let i: u64 = 0
-    while i < w.len() {
-        let h = w[i]
-        if h == 0 {
-            i += 1
-            continue
+    let twice = repeats(rows, options.minTokens)
+    let counts = if options.minOccurrences > 2 { frequencies(rows, options.minTokens, twice) } else { Map.new<u64, u64>() }
+    let starts: Map<u64, (u64, u64)> = Map.new()
+    let more: Map<u64, Vec<(u64, u64)>> = Map.new()
+    let keep_prefixes = options.mode == "structural" || options.minOccurrences > 2
+    for f in 0..rows.len() {
+        let r: view Row = rows[f]
+        let w = windows(r, options.minTokens)
+        let i: u64 = 0
+        while i < w.len() {
+            let h = w[i]
+            if !possible(twice, h) || (options.minOccurrences > 2 && (counts.get_cloned(h) ?? 0) < options.minOccurrences) {
+                i += 1
+                continue
+            }
+            let .Some(at) = starts.get_cloned(h) else {
+                starts.insert(h, (f, i))
+                i += 1
+                continue
+            }
+            let first = Copy2 { first: at, second: (f, i), len: length(rows, at, (f, i)) }
+            let c = if keep_prefixes { longest(rows, first, more, h) } else { first }
+            if keep_prefixes && r.hash_at(i + c.len) != 0 { more.push_entry(h, (f, i)) }
+            if tokens_in(r, i, c.len) < options.minTokens {
+                i += 1
+                continue
+            }
+            if c.first != at && options.minOccurrences > 2 && eligible(rows, first, options) { out.push(first) }
+            if eligible(rows, c, options) { out.push(c) }
+            i += advance(rows, c)
         }
-        let .Some(at) = starts.get_cloned(h) else {
-            starts.insert(h, i)
-            i += 1
-            continue
-        }
-        let first = Copy2 { first: at, second: i, len: length(r, at, i) }
-        let c = if keep_prefixes { longest(r, first, more, h) } else { first }
-        // Keep another representative when the common prefix ends inside this item.
-        if keep_prefixes && i + c.len < r.hashes.len() && r.hashes[i + c.len] != 0 {
-            more.push_entry(h, i)
-        }
-        if tokens_in(r, i, c.len) < options.minTokens {
-            i += 1
-            continue
-        }
-        if c.first != at && options.minOccurrences > 2 && eligible(r, first, options) { out.push(first) }
-        if eligible(r, c, options) { out.push(c) }
-        i += advance(r, c)
     }
     out
 }
 
-priv fn place(r: Row, sources: Vec<fallow.facts.Source>, at: u64, len: u64) -> fallow.finding.Place {
-    fallow.finding.Place { path: sources[r.files[at]].path.clone(), line: r.lines[at], end_line: r.lines[at + len - 1] }
+priv fn place(rows: Vec<Row>, sources: Vec<fallow.facts.Source>, at: (u64, u64), len: u64) -> fallow.finding.Place {
+    fallow.finding.Place { path: sources[at.0].path.clone(), line: line_at(rows[at.0], at.1), end_line: line_at(rows[at.0], at.1 + len - 1) }
 }
 
-struct Group { len: u64, starts: Vec<u64> }
+struct Group { len: u64, starts: Vec<(u64, u64)> }
 
-priv fn groups(r: Row, options: fallow.config.Duplication) -> Vec<Group> {
-    let index: Map<(u64, u64), u64> = Map.new()
+priv fn groups(r: Vec<Row>, options: fallow.config.Duplication) -> Vec<Group> {
+    let index: Map<((u64, u64), u64), u64> = Map.new()
     let out: Vec<Group> = []
-    let by_start: Map<u64, Vec<Copy2>> = Map.new()
+    let by_start: Map<(u64, u64), Vec<Copy2>> = Map.new()
     for c in copies(r, options) {
         let key = (c.first, c.len)
         if options.minOccurrences > 2 { by_start.push_entry(c.first, c) }
@@ -398,7 +477,7 @@ priv fn groups(r: Row, options: fallow.config.Duplication) -> Vec<Group> {
             let .Some(runs) = by_start.get_view(g.starts[0]) else { continue }
             for c in runs {
                 if c.len <= g.len { continue }
-                if r.lines[c.second + g.len - 1] - r.lines[c.second] + 1 >= options.minLines { g.starts.push(c.second) }
+                if enough_lines(r, c.second, g.len, options.minLines) { g.starts.push(c.second) }
             }
             g.starts.sort()
         }
@@ -408,8 +487,7 @@ priv fn groups(r: Row, options: fallow.config.Duplication) -> Vec<Group> {
 
 priv fn directory(path: str) -> str { std.path.parent(path) ?? "" }
 
-pub fn check(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, options: fallow.config.Duplication) -> Clones {
-    let r = row(facts, sources, options.mode)
+pub fn check(move r: Vec<Row>, sources: Vec<fallow.facts.Source>, options: fallow.config.Duplication) -> Clones {
     let out = Clones { findings: [], duplicated_lines: 0 }
     let dirty: Set<(u64, u64)> = Set.new()
     for g in groups(r, options) {
@@ -418,17 +496,22 @@ pub fn check(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, 
         let origin = place(r, sources, first, g.len)
         if options.skipLocal {
             let dir = directory(origin.path)
-            if !g.starts.any({ at => directory(sources[r.files[at]].path) != dir }) { continue }
+            if !g.starts.any({ at => directory(sources[at.0].path) != dir }) { continue }
         }
         let second = place(r, sources, g.starts[1], g.len)
         let count = second.end_line - second.line + 1
         let content: u64 = 7
-        for k in 0..g.len { content = std.hash.mix64(content ^ token(r, first + k, k)) }
-        let size = tokens_in(r, first, g.len)
+        for k in 0..g.len { content = std.hash.mix64(content ^ token(r[first.0], first.1 + k, k)) }
+        let size = tokens_in(r[first.0], first.1, g.len)
         let f = fallow.finding.make("code-duplication", "$content", "$count lines ($size tokens) are also in ${second.path}:${second.line}", origin)
         for at in g.starts {
             if at != first { f.related.push(place(r, sources, at, g.len)) }
-            for k in at..at + g.len { let _ = dirty.insert((r.files[k], r.lines[k])) }
+            let lines: view Vec<(u64, u64)> = r[at.0].lines
+            let i = lines.view_of().partition_point({ p => p.0 <= at.1 }) - 1
+            while i < lines.len() && lines[i].0 < at.1 + g.len {
+                let _ = dirty.insert((at.0, lines[i].1))
+                i += 1
+            }
         }
         out.findings.push(f)
     }
@@ -448,7 +531,7 @@ pub struct NearGroup {
     pub fingerprint: str
 }
 
-struct Candidate { instance: Instance, tokens: u64, shingles: Vec<u64>, content: u64 }
+pub struct Candidate { instance: Instance, tokens: u64, shingles: Vec<u64>, content: u64 }
 
 /// Compare sets of seven consecutive tokens. Near matches always use loose mode.
 priv fn candidate(s: fallow.facts.Source, tokens: [fallow.lex.Token], f: fallow.syntax.Span, options: fallow.config.Duplication) -> Option<Candidate> {
@@ -457,27 +540,24 @@ priv fn candidate(s: fallow.facts.Source, tokens: [fallow.lex.Token], f: fallow.
     if end_line - start_line + 1 < options.minLines || f.end - f.start < options.minTokens { return .None }
     let hashes = [fallow.facts.mark_hash(s.text, tokens[k], true) for k in f.start..f.end if !tokens[k].inner]
     if hashes.len() < options.minTokens { return .None }
-    let shingles = windows(hashes, std.num.min(hashes.len(), 7), [])
+    let count = hashes.len()
+    let shingles = windows(Row { hashes }, std.num.min(count, 7))
     shingles.sort()
     shingles.dedup()
     let instance = Instance { file: s.path.clone(), start_line, end_line }
     let content = std.hash.fnv1a(s.path)
     for k in f.start..f.end { content = std.hash.mix64(content ^ tokens[k].hash) }
-    .Some(Candidate { instance, tokens: hashes.len(), shingles, content })
+    .Some(Candidate { instance, tokens: count, shingles, content })
 }
 
-priv fn candidates(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, config: fallow.config.Config) -> Vec<Candidate> {
+pub fn candidates(s: fallow.facts.Source, tokens: [fallow.lex.Token], facts: fallow.facts.Facts, config: fallow.config.Config) -> Vec<Candidate> {
     let out: Vec<Candidate> = []
-    for i in 0..sources.len() {
-        let s: view fallow.facts.Source = sources[i]
-        if s.in_test || facts[i].functions.is_empty() || config.ignore.any({ g => fallow.project.glob(g, s.path) }) { continue }
-        let tokens = fallow.lex.lex(s.text).tokens
-        for item in facts[i].items {
-            for f in spans(s.text, tokens, item) {
-                let line = tokens[f.start].line
-                if facts[i].suppressions.any({ rule => rule.rule == "code-duplication" && (rule.target == 0 || rule.target == line) }) { continue }
-                if candidate(s, tokens, f, config.duplication) is .Some(c) { out.push(c) }
-            }
+    if s.in_test || facts.functions.is_empty() || config.ignore.any({ g => fallow.project.glob(g, s.path) }) { return out }
+    for item in facts.items {
+        for f in spans(s.text, tokens, item) {
+            let line = tokens[f.start].line
+            if facts.suppressions.any({ rule => rule.rule == "code-duplication" && (rule.target == 0 || rule.target == line) }) { continue }
+            if candidate(s, tokens, f, config.duplication) is .Some(c) { out.push(c) }
         }
     }
     out
@@ -569,9 +649,7 @@ priv fn covered(findings: Vec<fallow.finding.Finding>, instances: Vec<Instance>)
     false
 }
 
-pub fn near(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, config: fallow.config.Config, findings: Vec<fallow.finding.Finding>) -> Vec<NearGroup> {
-    let options = config.duplication
-    let items = candidates(facts, sources, config)
+pub fn near(items: Vec<Candidate>, options: fallow.config.Duplication, findings: Vec<fallow.finding.Finding>) -> Vec<NearGroup> {
     let out: Vec<NearGroup> = []
     for group in clusters(items) {
         if group.members.len() < options.minOccurrences { continue }

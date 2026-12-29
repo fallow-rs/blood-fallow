@@ -403,3 +403,16 @@ test "a comment that the coverage report needs is not stale" {
         assert !cli(["--dry-run"])?.1.contains("high-crap-score")
     }
 }
+
+test "a fix restores the file with the implementation of a dead type" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        put([
+            ("package.blood", APP),
+            ("a.blood", "namespace app\npub fn main() { keep() }\npub struct Old { n: u64 }\n"),
+            ("b.blood", "namespace app\nimpl Show for Old {\n    fn show(o: Old) -> str { \"old\" }\n}\nfn keep() {}\n")
+        ])?
+        assert preview_and_apply([])? == 0
+        assert text("a.blood")? == "namespace app\npub fn main() { keep() }\n"
+        assert text("b.blood")? == "namespace app\nfn keep() {}\n"
+    }
+}

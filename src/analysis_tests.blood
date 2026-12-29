@@ -179,3 +179,39 @@ test "v4 rule filtering, legacy config rejection, and duplication mode validatio
         fallow.config.check_mode("loose", "test")?
     }
 }
+
+test "a report releases source text and resolves names across batches" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.blood", APP)?
+        std.sys.write_text("/p/a.blood", "namespace app\npub fn main() { last() }\n")?
+        for i in 0..70 { std.sys.write_text("/p/file$i.blood", "// blank\n")? }
+        std.sys.write_text("/p/z.blood", "namespace app\npriv fn last() {}\n")?
+        let c = fallow.config.Config {}
+        let input = fallow.analysis.prepare("/p", c, ["dead-code"], .Report)?
+        assert input.sources.all({ s => s.text.is_empty() })
+        assert input.refs.is_empty()
+        assert input.graph.edges[0] == [1]
+        assert fallow.analysis.evaluate(input, c, ["dead-code"], false, [], []).findings.is_empty()
+    }
+}
+
+test "a file that changes after the scan cannot receive an edit from that scan" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.blood", APP)?
+        std.sys.write_text("/p/a.blood", "namespace app\npub fn main() {}\npriv fn spare() {}\n")?
+        let c = fallow.config.Config {}
+        let input = fallow.analysis.prepare("/p", c, ["dead-code"], .Report)?
+        let before = fallow.analysis.evaluate(input, c, ["dead-code"], false, [], [])
+        assert before.plan is .Ok(plan) && plan.count() == 1
+        std.sys.write_text("/p/a.blood", "namespace app\npub fn main() {}\npriv fn other() {}\n")?
+        let changed = fallow.analysis.evaluate(input, c, ["dead-code"], false, [], [])
+        assert changed.plan is .Err(e) && e.message.contains("a.blood changed")
+        assert changed.findings[0].id == before.findings[0].id && changed.findings[0].action.is_empty()
+        std.sys.Fs.remove("/p/a.blood")?
+        let missing = fallow.analysis.evaluate(input, c, ["dead-code"], false, [], [])
+        assert missing.plan is .Err(_)
+        assert missing.findings[0].id == before.findings[0].id && missing.findings[0].action.is_empty()
+    }
+}

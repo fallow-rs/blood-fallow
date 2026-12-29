@@ -9,6 +9,8 @@ import {
   extractSymbol,
   ledgerErrors,
   ledgerTransitionErrors,
+  memorySample,
+  performanceErrors,
   rateSummary,
   renderSummary,
   retireProject,
@@ -256,6 +258,14 @@ describe("ledger validation, retirement, and transitions", () => {
     assert.ok(md.includes("| `held_out` | 1 | `dead-public` / `dead-private` | 1 | 1 | 1 | 0 | 0 | 100.0%"));
   });
 
+  it("rejects incomplete or inconsistent performance samples", () => {
+    for (const change of [{ runs: 0 }, { wall_ms_median: 16 }, { wall_ms_min: -1 }, { peak_rss_bytes: null }]) {
+      const ledger = makeLedger();
+      Object.assign(ledger.performance[0], change);
+      assert.ok(ledgerErrors(ledger).some((error) => error.includes("performance alpha")));
+    }
+  });
+
   it("retires a held_out project one-way and rejects reversing it", () => {
     const before = makeLedger();
     const res = retireProject(before, "alpha", {
@@ -326,5 +336,33 @@ describe("ledger validation, retirement, and transitions", () => {
     assert.equal(retired.ledger.rules_inventory[0].role, "tuning");
     assert.equal(retired.ledger.performance[0].role, "tuning");
     assert.deepEqual(ledgerErrors(retired.ledger), []);
+  });
+});
+
+describe("large workspace performance", () => {
+  const sample = {
+    runs: 5, wall_ms_min: 3100, wall_ms_median: 4100, wall_ms_max: 5300,
+    peak_rss_bytes: 420 * 1024 ** 2,
+  };
+
+  it("checks the median and the highest memory use, including the macOS footprint", () => {
+    assert.deepEqual(performanceErrors(sample), []);
+    const errors = performanceErrors({
+      ...sample, wall_ms_median: 5000, peak_rss_bytes: 512 * 1024 ** 2, peak_footprint_bytes: 600 * 1024 ** 2,
+    });
+    assert.ok(errors.some((e) => e.includes("median")));
+    assert.ok(errors.some((e) => e.includes("RSS")));
+    assert.ok(errors.some((e) => e.includes("footprint")));
+    assert.ok(performanceErrors({ ...sample, peak_rss_bytes: null }).length > 0);
+  });
+
+  it("reads KiB on Linux and bytes on macOS and rejects absent measurements", () => {
+    assert.deepEqual(memorySample("Maximum resident set size (kbytes): 12345", "linux"), { rss: 12345 * 1024 });
+    assert.deepEqual(memorySample("  12345 maximum resident set size\n  54321 peak memory footprint", "darwin"), {
+      rss: 12345, footprint: 54321,
+    });
+    assert.equal(memorySample("12345 maximum resident set size", "darwin"), null);
+    assert.equal(memorySample("bad sample", "linux"), null);
+    assert.equal(memorySample("Maximum resident set size (kbytes): 0", "linux"), null);
   });
 });

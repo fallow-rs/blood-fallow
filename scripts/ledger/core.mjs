@@ -515,6 +515,40 @@ const corpusErrors = (corpus) => {
   return errors;
 };
 
+const positive = (n) => Number.isSafeInteger(n) && n > 0;
+
+export const memorySample = (stderr, platform) => {
+  if (platform === "darwin") {
+    const rss = Number(stderr.match(/(\d+)\s+maximum resident set size/)?.[1]);
+    const footprint = Number(stderr.match(/(\d+)\s+peak memory footprint/)?.[1]);
+    return positive(rss) && positive(footprint) ? { rss, footprint } : null;
+  }
+  const rss = Number(stderr.match(/Maximum resident set size \(kbytes\):\s*(\d+)/)?.[1]) * 1024;
+  return positive(rss) ? { rss } : null;
+};
+
+const sampleErrors = (row) => {
+  const errors = [];
+  if (!positive(row.runs)) errors.push("invalid run count");
+  const times = [row.wall_ms_min, row.wall_ms_median, row.wall_ms_max];
+  if (!times.every(isNonNegInt) || times[0] > times[1] || times[1] > times[2]) {
+    errors.push("invalid wall time range or median");
+  }
+  if (!positive(row.peak_rss_bytes)) errors.push("invalid peak RSS");
+  if (row.peak_footprint_bytes !== undefined && !positive(row.peak_footprint_bytes)) errors.push("invalid footprint");
+  return errors;
+};
+
+// Apply the limits to a fresh release build. The ledger also contains historical measurements.
+export const performanceErrors = (row) => {
+  const errors = sampleErrors(row);
+  const limit = 512 * 1024 ** 2;
+  if (row.wall_ms_median >= 5000) errors.push(`median wall time ${row.wall_ms_median} ms must be below 5000 ms`);
+  if (row.peak_rss_bytes >= limit) errors.push(`peak RSS ${row.peak_rss_bytes} bytes must be below 512 MiB`);
+  if (row.peak_footprint_bytes >= limit) errors.push(`peak footprint ${row.peak_footprint_bytes} bytes must be below 512 MiB`);
+  return errors;
+};
+
 const isNonNegInt = (v) => Number.isInteger(v) && v >= 0;
 
 const deadCodeRowErrors = (row, corpus) => {
@@ -653,6 +687,7 @@ export const ledgerErrors = (ledger) => {
       const where = `performance ${row?.project ?? "(unknown)"}`;
       if (seenPerf.has(row?.project)) errors.push(`${where}: duplicate project row`);
       seenPerf.add(row?.project);
+      for (const error of sampleErrors(row ?? {})) errors.push(`${where}: ${error}`);
       if (!pinned) errors.push(`${where}: project is not in corpus`);
       else {
         if (row.role !== pinned.role) errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);

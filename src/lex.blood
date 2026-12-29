@@ -211,7 +211,7 @@ priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
 pub fn text_start(s: [u8]) -> u64 { if byte_at(s, 0) == 0xEF && byte_at(s, 1) == 0xBB && byte_at(s, 2) == 0xBF { 3 } else { 0 } }
 
 pub fn lex(s: [u8]) -> Lexed {
-    let out = Lexed { tokens: [], comments: [], lines: 0, failure: .None }
+    let out = Lexed { tokens: Vec.with_capacity<Token>(s.len() / 4), comments: [], lines: 0, failure: .None }
     // A byte order mark is not a part of the first word.
     let c = Cursor { at: text_start(s), line: 1, nl: true }
     scan(s, mut out, mut c, false)
