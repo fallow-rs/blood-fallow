@@ -236,9 +236,9 @@ priv fn takes_bencher(source: str, tokens: [fallow.lex.Token], from: u64, limit:
 }
 
 pub fn items(source: str, tokens: [fallow.lex.Token], mut namespaces: Vec<str>) -> Vec<Item> {
-    let out: Vec<Item> = []
     let ns = ""
     let all = starts(source, tokens)
+    let out = Vec.with_capacity<Item>(all.len())
     for n in 0..all.len() {
         let start = all[n]
         let end = if n + 1 < all.len() { all[n + 1] } else { tokens.len() }

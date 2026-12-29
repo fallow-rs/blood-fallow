@@ -74,8 +74,9 @@ pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
     for n in 0..out.items.len() {
         let item = out.items[n]
         if item.kind is .Test { continue }
-        for f in fallow.syntax.functions(source.text, l.tokens, item) {
-            out.functions.push(f.clone())
+        let functions = fallow.syntax.functions(source.text, l.tokens, item)
+        for f in move functions {
+            out.functions.push(f)
             out.owners.push(n)
         }
     }

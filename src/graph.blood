@@ -116,11 +116,25 @@ priv fn names_alone(source: str, tokens: [fallow.lex.Token], item: fallow.syntax
     out
 }
 
+/// Only queries need each use. For the graph, discard a repeat within the same item.
+/// Compare the full name and its call flag. A hash collision only replaces the slot.
+priv fn remember(mut data: Vec<u8>, mut recent: Vec<u64>, base: u64, start: u64, slot: u64) {
+    let prior = recent[slot]
+    let length = data.len() - start
+    if prior >= base && prior + length <= start && data[prior..prior + length] == data[start..data.len()] {
+        data.truncate(start)
+    } else {
+        recent[slot] = start
+    }
+}
+
 /// Save dotted names before the lexer releases its tokens. Later files can define any of them.
 pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>, sites: bool) -> Names {
-    let out = Names { data: Vec.with_capacity<u8>(tokens.len() * 2) }
+    let out = Names { data: Vec.with_capacity<u8>(tokens.len()) }
+    let recent = Vec.filled<u64>(if sites { 0 } else { 256 }, 0)
     for item in items {
-        out.offsets.push(out.data.len())
+        let base = out.data.len()
+        out.offsets.push(base)
         if sites { out.first.push(out.sites.len()) }
         let alone = names_alone(source, tokens, item)
         let i = item.start
@@ -137,12 +151,14 @@ pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax
             if !label && (!member || call) {
                 if sites { out.sites.push(Site { at: i, line: tokens[i].line }) }
                 let kind = if member { MEMBER } else if !call { PLAIN } else if alone.contains(tokens[i].hash) { LOCAL } else { CALL }
+                let start = out.data.len()
                 let k = if member { end - 1 } else { i }
                 while k < end {
                     out.data.push_str(fallow.syntax.text_of(source, tokens[k]))
                     k += 1
                 }
                 out.data.push(kind)
+                if !sites { remember(mut out.data, mut recent, base, start, tokens[end - 1].hash % recent.len()) }
             }
             i = end
         }
