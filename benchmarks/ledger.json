@@ -2256,7 +2256,7 @@
   ],
   "dead_code_type_aware": {
     "tool": {
-      "commit": "6ccbbecd7900cad065b7c71e318ae4163be56492",
+      "commit": "cefbb6c013e379f04b3c3e4683e0fbce86c64069",
       "blood_version": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
       "platform": "linux-x64",
       "measured_on": "2026-12-29"
@@ -2315,21 +2315,21 @@
         "projects": 6,
         "parse_errors": 0,
         "dead": {
-          "compiler": 86,
+          "compiler": 2,
           "reported_definitions": 2,
           "true_positives_direct": 2,
           "covered_by_unused_file": 0,
           "false_positives": 0,
-          "false_negatives": 84,
+          "false_negatives": 0,
           "precision": {
             "estimate": 100,
             "low": 15.8,
             "high": 100
           },
           "recall": {
-            "estimate": 2.3,
-            "low": 0.3,
-            "high": 8.1
+            "estimate": 100,
+            "low": 15.8,
+            "high": 100
           }
         },
         "unused_file": {
@@ -2339,19 +2339,19 @@
           "precision": null
         },
         "test_only": {
-          "compiler": 33,
+          "compiler": 34,
           "reported": 34,
-          "true_positives": 33,
-          "false_positives": 1,
+          "true_positives": 34,
+          "false_positives": 0,
           "false_negatives": 0,
           "precision": {
-            "estimate": 97.1,
-            "low": 84.7,
-            "high": 99.9
+            "estimate": 100,
+            "low": 89.7,
+            "high": 100
           },
           "recall": {
             "estimate": 100,
-            "low": 89.4,
+            "low": 89.7,
             "high": 100
           }
         }
@@ -2363,6 +2363,10 @@
         "commit": "95bb3ad728ccc5aeb2da0637367935da30db513e",
         "role": "held_out",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 9,
@@ -2395,6 +2399,10 @@
         "commit": "83213fe1528067d67293b2194263c8956757eaba",
         "role": "held_out",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 154,
@@ -2469,6 +2477,10 @@
         "commit": "c93cfcf70958a81523ae0fb8c3ce2e07f9abe26f",
         "role": "held_out",
         "mode": "internal",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 331,
@@ -2523,6 +2535,10 @@
         "commit": "bfa8c049df8c5da0cd5e455999f8b54d19e6d007",
         "role": "held_out",
         "mode": "internal",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 2,
@@ -2557,6 +2573,10 @@
         "commit": "7c46f7f9592b0ea3572c173b74ec0787e1a9bcb6",
         "role": "held_out",
         "mode": "internal",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 16,
@@ -2591,6 +2611,10 @@
         "commit": "6f27f610b1ca9d5420d0cc759a09fe753e201a48",
         "role": "held_out",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 2,
@@ -2623,6 +2647,10 @@
         "commit": "bc3ab762856ac7b8a223ce92ddcc0a50f92fb3d3",
         "role": "held_out",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 12,
@@ -2655,6 +2683,10 @@
         "commit": "a59987af3b2acb91f8a9b78cb3d382761d02de80",
         "role": "held_out",
         "mode": "internal",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -2687,6 +2719,10 @@
         "commit": "1c0a93a3fcde2ca0390cefcc88264ee4c7c3151a",
         "role": "held_out",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 1,
@@ -2721,6 +2757,10 @@
         "commit": "4047c5838a7f32e91960b852d9f0c366e0990090",
         "role": "held_out",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -2753,6 +2793,10 @@
         "commit": "48a51c37fce36ab75a721a974a68cf8db90cbdcb",
         "role": "tuning",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -2785,6 +2829,10 @@
         "commit": "b65da5cb50234f5cc5551c38f85827b1f4e602e3",
         "role": "tuning",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -2817,6 +2865,10 @@
         "commit": "275a62c366ccbb9babfc64cc4d0aa7093f8f4e14",
         "role": "tuning",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,
@@ -2849,6 +2901,10 @@
         "commit": "5378b3a839387834bc5eeb35375010ea7890e6ea",
         "role": "tuning",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 2,
@@ -2881,21 +2937,34 @@
         "commit": "d027ab29c38d89e4c182f6f950386560e374f81b",
         "role": "tuning",
         "mode": "internal",
+        "extra_entries": {
+          "production": [],
+          "test": [
+            "lava.capi_dump.main",
+            "lava.capi_patterns.main",
+            "lava.modules.main",
+            "lava.patterns.main",
+            "lava.recovery.main",
+            "lava.scopes.main",
+            "lava.scopes_of_types.main",
+            "lava.strip.main",
+            "lava.tokens.main",
+            "lava.trees.main",
+            "lava.typescript.main",
+            "lava.values.main",
+            "lava.verdicts.main"
+          ]
+        },
         "parse_errors": 0,
         "dead": {
-          "compiler": 84,
+          "compiler": 0,
           "reported_definitions": 0,
           "true_positives_direct": 0,
           "covered_by_unused_file": 0,
           "false_positives": 0,
-          "false_negatives": 84,
+          "false_negatives": 0,
           "false_positive_items": [],
-          "missed_by_kind": {
-            "const": 4,
-            "enum": 1,
-            "fn": 74,
-            "struct": 5
-          }
+          "missed_by_kind": {}
         },
         "unused_file": {
           "reported": 0,
@@ -2904,20 +2973,12 @@
           "items": []
         },
         "test_only": {
-          "compiler": 7,
+          "compiler": 8,
           "reported": 8,
-          "true_positives": 7,
-          "false_positives": 1,
+          "true_positives": 8,
+          "false_positives": 0,
           "false_negatives": 0,
-          "false_positive_items": [
-            {
-              "rule": "test-only",
-              "name": "lava.Pattern.list",
-              "file": "src/regexp/piece.blood",
-              "line": 111,
-              "reason": "actually_dead"
-            }
-          ],
+          "false_positive_items": [],
           "missed_by_kind": {}
         }
       },
@@ -2926,6 +2987,10 @@
         "commit": "c4a4e43c69c40b053f23e984f414535eb355bb00",
         "role": "tuning",
         "mode": "default",
+        "extra_entries": {
+          "production": [],
+          "test": []
+        },
         "parse_errors": 0,
         "dead": {
           "compiler": 0,

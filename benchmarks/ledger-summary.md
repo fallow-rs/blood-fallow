@@ -46,7 +46,7 @@ Held-out missed dead items by kind: fn (97), struct (19), enum (5), const (4), s
 
 ## Dead code with `--type-aware`
 
-Measured on 2026-12-29 with `blood-fallow` commit `6ccbbecd7900` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
+Measured on 2026-12-29 with `blood-fallow` commit `cefbb6c013e3` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
 The Blood compiler resolves the method calls here, so the oracle is not independent for those calls.
 The entry points and the reachability rules are those of blood-fallow.
 
@@ -55,9 +55,9 @@ The entry points and the reachability rules are those of blood-fallow.
 | `held_out` | 10 | `dead-public` / `dead-private` | 527 | 457 | 457 (+50 via unused-file) | 0 | 20 | 100.0% (99.2 to 100.0) | 96.2% (94.2 to 97.7) | 0 |
 | `held_out` | 10 | `unused-file` | - | 3 | 3 | 0 | - | 100.0% (29.2 to 100.0) | - | 0 |
 | `held_out` | 10 | `test-only` | 764 | 683 | 679 | 4 | 85 | 99.4% (98.5 to 99.8) | 88.9% (86.4 to 91.0) | 0 |
-| `tuning` | 6 | `dead-public` / `dead-private` | 86 | 2 | 2 | 0 | 84 | 100.0% (15.8 to 100.0) | 2.3% (0.3 to 8.1) | 0 |
+| `tuning` | 6 | `dead-public` / `dead-private` | 2 | 2 | 2 | 0 | 0 | 100.0% (15.8 to 100.0) | 100.0% (15.8 to 100.0) | 0 |
 | `tuning` | 6 | `unused-file` | - | 0 | 0 | 0 | - | n/a | - | 0 |
-| `tuning` | 6 | `test-only` | 33 | 34 | 33 | 1 | 0 | 97.1% (84.7 to 99.9) | 100.0% (89.4 to 100.0) | 0 |
+| `tuning` | 6 | `test-only` | 34 | 34 | 34 | 0 | 0 | 100.0% (89.7 to 100.0) | 100.0% (89.7 to 100.0) | 0 |
 
 | Project | Role | Mode | Compiler dead | Dead TP | Dead FP | Dead FN | Unused files (ok/fp) | Test-only TP/FP/FN |
 |---|---|---|---|---|---|---|---|---|
@@ -75,7 +75,7 @@ The entry points and the reachability rules are those of blood-fallow.
 | blood-cloc | `tuning` | `default` | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 |
 | bloodwork | `tuning` | `default` | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 |
 | lancet | `tuning` | `default` | 2 | 2 | 0 | 0 | 0/0 | 1/0/0 |
-| lava | `tuning` | `internal` | 84 | 0 | 0 | 84 | 0/0 | 7/1/0 |
+| lava | `tuning` | `internal` | 0 | 0 | 0 | 0 | 0/0 | 8/0/0 |
 | urubu | `tuning` | `default` | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 |
 
 ## Full check inventory (default mode)
