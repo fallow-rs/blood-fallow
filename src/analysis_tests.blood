@@ -111,3 +111,36 @@ test "a project without source is an error, not a perfect score" {
         assert r.is_none()
     }
 }
+
+test "semicolon-separated declarations and qualified impl targets work cleanly" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", "Package { name: \"app\", entry: \"application.handlers.main\" }")
+            ("a.blood", "namespace application.handlers; pub fn main() { helper() }\npriv const A: u64 = 1; priv const B: u64 = 2\nfn helper() -> u64 { A }\ntrait Local {}\nimpl Local for std.Bytes {}\n")
+        ])?
+        assert f.len() == 1 && has(f, "dead-private", "`application.handlers.B`")
+    }
+}
+
+test "private main, companion main, and non-bencher bench functions are not entry points" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", "Package { name: \"lib\" }")
+            ("a.blood", "namespace lib\npub struct Page { n: u64 }\npub fn Page.main(p: Page) -> u64 { p.n }\npriv fn main() {}\npub fn api() {}\n")
+        ])?
+        // Library stays a library (api and Page stay alive); priv main is dead.
+        assert f.len() == 1 && has(f, "dead-private", "`lib.main`")
+    }
+}
+
+test "bench_* requires a Bencher parameter, and inline tests mark deps test-only" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", "Package {\n    name: \"app\"\n    entry: \"app.main\"\n    deps: [Dep { name: \"toml\", source: .Blood }]\n}")
+            ("a.blood", "namespace app\npub fn main() {}\npub fn bench_real(mut b: std.perf.Bencher) -> u64 { 0 }\npub fn bench_fake() {}\ntest \"inline\" { toml.parse(\"\") }\n")
+        ])?
+        assert f.len() == 2
+        assert has(f, "dead-public", "`app.bench_fake`")
+        assert has(f, "test-only-dependency", "`toml`")
+    }
+}

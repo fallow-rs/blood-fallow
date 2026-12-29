@@ -11,6 +11,7 @@ pub struct Def {
     pub kind: fallow.syntax.ItemKind
     pub visibility: fallow.syntax.Visibility
     pub external: bool
+    pub bencher: bool
     pub file: u64
     pub package: u64
     pub in_test: bool
@@ -38,7 +39,7 @@ pub struct Graph {
 }
 
 /// What the names of one file point to.
-struct Links { edges: Vec<Vec<u64>>, targets: Vec<Option<u64>>, unknown: Vec<u64> }
+struct Links { edges: Vec<Vec<u64>>, targets: Vec<Option<u64>>, unknown: Vec<u64>, unknown_test: Vec<u64> }
 
 priv const NONE: u64 = std.u64.MAX
 priv const BASIS: u64 = 0xcbf29ce484222325
@@ -70,7 +71,7 @@ priv fn last_dot(path: str) -> u64 {
 pub fn last_name(path: str) -> str { path[last_dot(path)..path.len()] }
 
 /// `Line.total` is a companion of `Line`, so `x.total()` can call it.
-priv fn is_companion(path: str) -> bool {
+pub fn is_companion(path: str) -> bool {
     let at = last_dot(path)
     if at < 2 { return false }
     let owner = path[0..at - 1]
@@ -150,15 +151,21 @@ priv fn link_item(g: Graph, package: u64, source: str, tokens: [fallow.lex.Token
 
 priv fn link(g: Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, base: u64) -> Links {
     let l = fallow.lex.lex(source.text)
-    let out = Links { edges: [], targets: [], unknown: [] }
+    let out = Links { edges: [], targets: [], unknown: [], unknown_test: [] }
     for n in 0..facts.items.len() {
         let item = facts.items[n]
-        let edges = link_item(g, source.package, source.text, l.tokens, item, mut out.unknown)
+        let edges = if source.in_test || item.kind is .Test {
+            link_item(g, source.package, source.text, l.tokens, item, mut out.unknown_test)
+        } else {
+            link_item(g, source.package, source.text, l.tokens, item, mut out.unknown)
+        }
         let target: Option<u64> = .None
         if item.kind is .Impl {
             let found: Vec<u64> = []
             g.paths.collect(hash_name(item.path), mut found)
-            if found.is_empty() && !item.ns.is_empty() { g.paths.collect(hash_name(item.path[item.ns.len() + 1..item.path.len()]), mut found) }
+            if found.is_empty() && !item.ns.is_empty() && item.path.starts_with("${item.ns}.") {
+                g.paths.collect(hash_name(item.path[item.ns.len() + 1..item.path.len()]), mut found)
+            }
             if !found.is_empty() { target = .Some(found[0]) }
         }
         out.targets.push(target)
@@ -166,6 +173,8 @@ priv fn link(g: Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, b
     }
     out.unknown.sort()
     out.unknown.dedup()
+    out.unknown_test.sort()
+    out.unknown_test.dedup()
     out
 }
 
@@ -204,7 +213,7 @@ pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], packag
                 if is_companion(item.path) { g.methods.add(hash_name(last_name(item.path)), id) }
             }
             g.defs.push(Def {
-                path: item.path.clone(), ns: item.ns.clone(), kind: item.kind, visibility: item.visibility, external: item.external
+                path: item.path.clone(), ns: item.ns.clone(), kind: item.kind, visibility: item.visibility, external: item.external, bencher: item.bencher
                 file: f, package: sources[f].package, in_test: sources[f].in_test, line: item.line, end_line: item.end_line
             })
         }
@@ -221,9 +230,8 @@ pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], packag
             let id = g.offsets[f] + n
             if links[f].targets[n] is .Some(t) { reverse.push((t, id)) } else if g.defs[id].kind is .Impl { g.defs[id].external = true }
         }
-        for h in links[f].unknown {
-            if sources[f].in_test { g.unknown_test[sources[f].package].insert(h) } else { g.unknown[sources[f].package].insert(h) }
-        }
+        for h in links[f].unknown { g.unknown[sources[f].package].insert(h) }
+        for h in links[f].unknown_test { g.unknown_test[sources[f].package].insert(h) }
     }
     for l in move links { for e in move l.edges { g.edges.push(e) } }
     // A type that is in use brings its implementations with it.

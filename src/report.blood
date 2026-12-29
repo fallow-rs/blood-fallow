@@ -141,7 +141,7 @@ priv fn sarif(r: fallow.analysis.Report) -> str {
     for f in r.findings {
         let kind = if f.severity is .Error { "error" } else { "warning" }
         let span = "{\"startLine\":${f.place.line},\"endLine\":${f.place.end_line}}"
-        let place = "{\"physicalLocation\":{\"artifactLocation\":{\"uri\":${quote(f.place.path.replace("%", "%25").replace(" ", "%20"))}},\"region\":$span}}"
+        let place = "{\"physicalLocation\":{\"artifactLocation\":{\"uri\":${quote(f.place.path.replace("%", "%25").replace(" ", "%20").replace("#", "%23").replace("?", "%3F"))}},\"region\":$span}}"
         results.push("{\"ruleId\":\"${f.rule}\",\"level\":\"$kind\",\"message\":{\"text\":${quote(f.message)}},\"locations\":[$place],\"partialFingerprints\":{\"fallow/v1\":\"${f.id}\"}}")
     }
     let tool = "{\"driver\":{\"name\":\"blood-fallow\",\"version\":\"$VERSION\",\"rules\":[${std.text.join(rules, ",")}]}}"

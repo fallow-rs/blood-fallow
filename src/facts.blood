@@ -40,7 +40,7 @@ priv fn is_keyword(w: str) -> bool {
     }
 }
 
-pub fn read(source: Source, semantic: bool) -> Facts {
+pub fn read(source: Source, semantic: bool, want_marks: bool) -> Facts {
     let l = fallow.lex.lex(source.text)
     let out = Facts {
         items: fallow.syntax.items(source.text, l.tokens), functions: [], marks: []
@@ -51,7 +51,7 @@ pub fn read(source: Source, semantic: bool) -> Facts {
     for item in out.items {
         if item.kind is .Test { continue }
         for f in fallow.syntax.functions(source.text, l.tokens, item) { out.functions.push(f.clone()) }
-        if source.in_test || item.kind is .Const { continue }
+        if !want_marks || source.in_test || item.kind is .Const { continue }
         for i in item.start..item.end {
             let t = l.tokens[i]
             if !t.inner { out.marks.push(Mark { hash: mark_hash(source.text, t, semantic), line: t.line }) }

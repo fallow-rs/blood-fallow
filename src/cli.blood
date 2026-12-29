@@ -162,8 +162,10 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     let audit = o.command == "audit"
     if o.command != "check" && !audit && !is_check(o.command) { fail problem("there is no command `${o.command}`; see --help") }
     if !o.operand.is_empty() { fail problem("unexpected argument `${o.operand}`") }
+    let selected = run_checks(o)
+    if selected.is_empty() { fail problem("no checks selected; combine `check` with `--only` or `--skip`") }
     let c = fallow.config.load(o.root)?
-    let r = fallow.analysis.run(o.root, c, run_checks(o))?
+    let r = fallow.analysis.run(o.root, c, selected)?
     if audit { subtract(mut r, fallow.audit.base_ids(o.root, o.base, c, r.checks)?) }
     if !o.save_baseline.is_empty() { save_baseline(o.save_baseline, r.findings)? }
     let baseline = if o.baseline.is_empty() && !c.baseline.is_empty() { fallow.project.join(o.root, c.baseline) } else { o.baseline.clone() }

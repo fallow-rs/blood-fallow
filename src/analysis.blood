@@ -116,7 +116,8 @@ pub fn run(root: str, c: fallow.config.Config, move checks: Vec<str>) -> Report 
     let p = fallow.project.Project.open(root)?
     let sources = read_sources(p)?
     let semantic = c.duplicates.mode == "semantic"
-    let facts = std.tasks.par_map_dynamic(sources, 8) { s => fallow.facts.read(s, semantic) }
+    let want_dupes = checks.contains("dupes")
+    let facts = std.tasks.par_map_dynamic(sources, 8) { s => fallow.facts.read(s, semantic, want_dupes) }
     let all: Vec<fallow.finding.Finding> = []
     let lines: u64 = 0
     for i in 0..facts.len() {
@@ -128,23 +129,36 @@ pub fn run(root: str, c: fallow.config.Config, move checks: Vec<str>) -> Report 
         }
     }
     let definitions: u64 = 0
-    if checks.contains("dead-code") || checks.contains("deps") || checks.contains("boundaries") {
+    let want_dead = checks.contains("dead-code")
+    let want_deps = checks.contains("deps")
+    let want_boundaries = checks.contains("boundaries")
+    if want_dead || want_deps || want_boundaries {
         let g = fallow.graph.build(sources, facts, p.packages)
         for d in g.defs { if !d.in_test && fallow.graph.is_named(d.kind) { definitions += 1 } }
-        let api = fallow.dead.libraries(g, p.packages.len())
-        for i in 0..p.packages.len() {
-            if c.internalPackages.any({ n => fallow.project.glob(n, p.packages[i].name) }) { api[i] = false }
+        if want_dead {
+            let api = fallow.dead.libraries(g, p.packages.len())
+            for i in 0..p.packages.len() {
+                if c.internalPackages.any({ n => fallow.project.glob(n, p.packages[i].name) }) { api[i] = false }
+            }
+            for f in fallow.dead.check(g, fallow.dead.trace(g, api), sources) { all.push(f.clone()) }
         }
-        let rules = [fallow.boundaries.Boundary { from: b.from.clone(), deny: b.deny.clone(), reason: b.reason.clone() } for b in c.boundaries]
-        for f in fallow.dead.check(g, fallow.dead.trace(g, api), sources) { all.push(f.clone()) }
-        for f in fallow.deps.check(g, p) { all.push(f.clone()) }
-        for f in fallow.boundaries.violations(g, rules, sources) { all.push(f.clone()) }
-        for f in fallow.boundaries.cycles(g, sources) { all.push(f.clone()) }
+        if want_deps {
+            for f in fallow.deps.check(g, p) { all.push(f.clone()) }
+        }
+        if want_boundaries {
+            let rules = [fallow.boundaries.Boundary { from: b.from.clone(), deny: b.deny.clone(), reason: b.reason.clone() } for b in c.boundaries]
+            for f in fallow.boundaries.violations(g, rules, sources) { all.push(f.clone()) }
+            for f in fallow.boundaries.cycles(g, sources) { all.push(f.clone()) }
+        }
     }
-    let m = measure(facts, sources, c.limits)
+    let m = if checks.contains("size") || checks.contains("complexity") || checks.len() == CHECKS.len() {
+        measure(facts, sources, c.limits)
+    } else {
+        Measured { findings: [], critical: 0, large: 0, functions: 0 }
+    }
     for f in m.findings { all.push(f.clone()) }
     let duplicated: u64 = 0
-    if checks.contains("dupes") {
+    if want_dupes {
         let d = fallow.dupes.check(facts, sources, fallow.dupes.Options { min_tokens: c.duplicates.minTokens, min_lines: c.duplicates.minLines })
         duplicated = d.duplicated_lines
         for f in d.findings { all.push(f.clone()) }

@@ -23,6 +23,8 @@ pub struct Item {
     pub end_line: u64
     /// Something outside the source can call the item, for example C code or a derive.
     pub external: bool
+    /// Function parameter list takes a `Bencher` parameter (matches `blood bench` discovery).
+    pub bencher: bool
 }
 
 pub struct Function {
@@ -186,7 +188,8 @@ priv fn starts(source: str, tokens: [fallow.lex.Token]) -> Vec<u64> {
     let attrs_to: u64 = 0
     for i in 0..tokens.len() {
         let t = tokens[i]
-        if depth == 0 && t.nl && !t.inner && i >= attrs_to && starts_item(source, tokens, i) {
+        let after_semi = i > 0 && word_at(source, tokens, i - 1) == ";"
+        if depth == 0 && (t.nl || after_semi) && !t.inner && i >= attrs_to && starts_item(source, tokens, i) {
             out.push(i)
             // Attributes on their own lines belong to the item after them.
             let k = i
@@ -196,6 +199,22 @@ priv fn starts(source: str, tokens: [fallow.lex.Token]) -> Vec<u64> {
         depth += bracket(source, t)
     }
     out
+}
+
+/// Whether the function signature starting at `from` has a `Bencher` parameter.
+priv fn takes_bencher(source: str, tokens: [fallow.lex.Token], from: u64, limit: u64) -> bool {
+    let i = from
+    while i < limit {
+        let w = word_at(source, tokens, i)
+        if w == "(" {
+            let stop = std.num.min(skip_brackets(source, tokens, i), limit)
+            for k in i + 1..stop { if word_at(source, tokens, k) == "Bencher" { return true } }
+            return false
+        }
+        if w == "{" { return false }
+        i += 1
+    }
+    false
 }
 
 pub fn items(source: str, tokens: [fallow.lex.Token]) -> Vec<Item> {
@@ -216,9 +235,10 @@ pub fn items(source: str, tokens: [fallow.lex.Token]) -> Vec<Item> {
         if at >= end { continue }
         let name = if kind is .Test { text_of(source, tokens[at]).to_owned() } else { chain_text(source, tokens, at, chain_end(source, tokens, at)) }
         let path = if ns.is_empty() || is_absolute(name) { name } else { "$ns.$name" }
+        let bencher = kind is .Fn && takes_bencher(source, tokens, at, end)
         out.push(Item {
             kind, visibility: h.visibility, path, ns: ns.clone(), start, end
-            line: tokens[h.name_at].line, end_line: tokens[end - 1].line, external: h.external
+            line: tokens[h.name_at].line, end_line: tokens[end - 1].line, external: h.external, bencher
         })
     }
     out

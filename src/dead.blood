@@ -8,17 +8,20 @@ pub struct Reach {
     pub tested: Vec<bool>
 }
 
+priv fn is_main(d: fallow.graph.Def) -> bool {
+    d.kind is .Fn && !(d.visibility is .Priv) && !fallow.graph.is_companion(d.path) && fallow.graph.last_name(d.path) == "main"
+}
+
 priv fn is_program(d: fallow.graph.Def) -> bool {
-    if !(d.kind is .Fn) || d.visibility is .Priv { return false }
-    let name = fallow.graph.last_name(d.path)
-    name == "main" || name.starts_with("bench_")
+    if is_main(d) { return true }
+    d.kind is .Fn && d.visibility is .Pub && d.bencher && !fallow.graph.is_companion(d.path) && fallow.graph.last_name(d.path).starts_with("bench_")
 }
 
 /// Packages without a `main`. Other projects can use their public definitions.
 pub fn libraries(g: fallow.graph.Graph, packages: u64) -> Vec<bool> {
     let out = Vec.filled<bool>(packages, true)
     for d in g.defs {
-        if d.kind is .Fn && !d.in_test && fallow.graph.last_name(d.path) == "main" { out[d.package] = false }
+        if !d.in_test && is_main(d) { out[d.package] = false }
     }
     out
 }
