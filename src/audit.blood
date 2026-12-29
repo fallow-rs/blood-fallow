@@ -2,7 +2,10 @@
 /// Git index stay as they are.
 namespace fallow.audit
 
-priv fn git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { fallow.project.Problem } {
+priv fn git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { fallow.project.Problem } { git_output(root, args)?.trim().clone() }
+
+/// The output of Git with its spaces, because a file name can start with one.
+pub fn git_output(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { fallow.project.Problem } {
     let cmd = std.sys.command("git")
     cmd.cwd = root.clone()
     cmd.args = args.clone()
@@ -10,7 +13,7 @@ priv fn git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { 
         std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot run git: ${kind.message()}" }
     }
     if !(out.status is .Code(0)) { fail fallow.project.Problem { message: "git ${std.text.join(args, " ")} failed: ${out.stderr.trim()}" } }
-    out.stdout.trim().clone()
+    out.stdout.clone()
 }
 
 priv fn extract(archive: str, to: str) needs { std.sys.Process } fails { fallow.project.Problem } {

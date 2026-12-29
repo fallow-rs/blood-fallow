@@ -1,0 +1,578 @@
+/// Plans mutants: small changes in the body of a function that a test should detect. The rules read
+/// tokens only, so a plan does not run the compiler or a test.
+namespace fallow.mutation
+
+pub struct Mutant {
+    /// Stays the same when code outside the function changes.
+    pub id: str
+    pub operator: str
+    pub path: str
+    pub function: str
+    /// The names to give to `blood test`, the most exact one first.
+    pub targets: Vec<str>
+    pub line: u64
+    pub column: u64
+    /// The bytes to replace.
+    pub lo: u64
+    pub hi: u64
+    pub original: str
+    pub replacement: str
+    /// Why no test can detect the mutant, or `""`.
+    pub skip_reason: str
+    /// The byte after the opening brace of an operation in a block, or `0`. Blood selects more tests for an
+    /// operation than the tests that call it.
+    pub enter: u64
+}
+
+pub const OPERATORS: [str; 6] = ["relational-operator", "negate-condition", "boolean-literal", "numeric-literal", "removed-call", "removed-assignment"]
+pub const REASONS: [str; 4] = ["duplicate", "equal-branches", "capacity-hint", "debug-output"]
+
+/// Why the plan leaves out the mutants with this reason.
+pub fn reason_text(reason: str) -> str {
+    match reason {
+        "duplicate" => "another mutant gives the same program"
+        "equal-branches" => "both branches give the same value when the operands are equal"
+        "capacity-hint" => "the code only reserves memory"
+        _ => "the call only prints debug output"
+    }
+}
+
+/// One function with a body. `open` and `close` are the token indexes of its braces.
+struct Body { name: str, targets: Vec<str>, line: u64, end_line: u64, head: u64, open: u64, close: u64, returns: bool, exact: bool }
+
+/// The function that gets mutants, and the mutants up to now.
+struct Site { path: str, source: str, tokens: Vec<fallow.lex.Token>, body: Body, out: Vec<Mutant> }
+
+priv fn word(s: Site, i: u64) -> view str from { s } { fallow.syntax.word_at(s.source, s.tokens, i) }
+
+/// The last top-level brace group in `from..to`. Effect rows and contracts come before the body.
+priv fn body_braces(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> Option<(u64, u64)> {
+    let last: Option<(u64, u64)> = .None
+    let i = from
+    while i < to {
+        let w = fallow.syntax.word_at(source, tokens, i)
+        if w != "{" && w != "(" && w != "[" {
+            i += 1
+            continue
+        }
+        let end = fallow.syntax.skip_brackets(source, tokens, i)
+        if w == "{" {
+            let row = fallow.syntax.word_at(source, tokens, i - 1)
+            last = if row == "needs" || row == "fails" || row == "from" || row == "ensures" { .None } else { .Some((i, end - 1)) }
+        }
+        i = end
+    }
+    last
+}
+
+priv fn has_result(source: str, tokens: [fallow.lex.Token], from: u64, open: u64) -> bool {
+    let i = from
+    while i < open {
+        let w = fallow.syntax.word_at(source, tokens, i)
+        if w == "->" { return true }
+        i = if w == "(" || w == "[" || w == "{" { fallow.syntax.skip_brackets(source, tokens, i) } else { i + 1 }
+    }
+    false
+}
+
+/// `start` is the first token of the function, with its attributes.
+priv fn push_body(source: str, tokens: [fallow.lex.Token], name: str, targets: Vec<str>, start: u64, from: u64, to: u64, mut out: Vec<Body>) {
+    let .Some((open, close)) = body_braces(source, tokens, from, to) else { return }
+    if close <= open || fallow.syntax.word_at(source, tokens, close) != "}" { return }
+    out.push(Body { name: name.clone(), targets: targets.clone(), line: tokens[start].line, end_line: tokens[close].line, head: from, open, close, returns: has_result(source, tokens, from, open), exact: targets.len() == 1 })
+}
+
+/// The names that select the tests of an item. Blood has no target for an operation of a block, so the
+/// type, the trait or the file stands for it.
+priv fn targets_of(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, path: str) -> Vec<str> {
+    if item.kind is .Fn { return [item.path.clone()] }
+    let out: Vec<str> = [item.path.clone()]
+    if item.kind is .Impl {
+        for k in item.start..item.name_at {
+            if fallow.syntax.word_at(source, tokens, k) != "impl" { continue }
+            let end = fallow.syntax.chain_end(source, tokens, k + 1)
+            let name = fallow.syntax.chain_text(source, tokens, k + 1, end)
+            if end < item.name_at { out.push(if item.ns.is_empty() || name.contains(".") { name } else { "${item.ns}.$name" }) }
+        }
+    }
+    out.push("./$path")
+    out
+}
+
+priv fn bodies(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, path: str) -> Vec<Body> {
+    let out: Vec<Body> = []
+    let targets = targets_of(source, tokens, item, path)
+    if item.kind is .Fn {
+        if !item.bencher { push_body(source, tokens, item.path, targets, item.start, item.name_at, item.end, mut out) }
+        return out
+    }
+    let from = item.start
+    for op in fallow.syntax.operations(source, tokens, item) {
+        push_body(source, tokens, "${item.path}.${fallow.syntax.word_at(source, tokens, op.start + 1)}", targets, attributes_at(source, tokens, from, op.start), op.start, op.end, mut out)
+        from = op.end
+    }
+    out
+}
+
+/// The first attribute of the operation at `to`, or `to`. Operations without a body can be in `from..to`.
+priv fn attributes_at(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> u64 {
+    let start = to
+    for i in from..to {
+        let w = fallow.syntax.word_at(source, tokens, i)
+        if w == "fn" || w == "{" { start = to } else if w == "@" && start == to { start = i }
+    }
+    start
+}
+
+priv fn add(mut s: Site, operator: str, lo: u64, hi: u64, line: u64, replacement: str, skip_reason: str) {
+    let original = s.source[lo..hi].clone()
+    let nth: u64 = 0
+    for m in s.out {
+        if m.function == s.body.name && m.operator == operator && m.original == original && m.replacement == replacement { nth += 1 }
+    }
+    let id = fallow.finding.fingerprint([s.path.clone(), s.body.name.clone(), operator.clone(), original.clone(), replacement.clone(), "$nth"])
+    let column = lo - fallow.edit.line_start(s.source, lo) + 1
+    s.out.push(Mutant {
+        id, operator: operator.clone(), path: s.path.clone(), function: s.body.name.clone(), targets: s.body.targets.clone()
+        line, column, lo, hi, original, replacement: replacement.clone(), skip_reason: skip_reason.clone(), enter: if s.body.exact { 0 } else { s.tokens[s.body.open].hi }
+    })
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// Whether there is space on both sides. `Vec<str>` has none, and a comparison has it.
+priv fn is_spaced(s: Site, i: u64) -> bool {
+    let t = s.tokens[i]
+    t.lo > 0 && t.hi < s.source.len() && is_space(s.source.byte(t.lo - 1)) && is_space(s.source.byte(t.hi))
+}
+
+/// The index after the `>` of the type arguments that open at `i`, or `i` for a comparison.
+priv fn angle_end(s: Site, i: u64) -> u64 {
+    let depth: u64 = 0
+    let k = i
+    while k < s.body.close {
+        let w = word(s, k)
+        if w == "<" { depth += 1 } else if w == ">" || w == ">=" {
+            depth -= 1
+            if depth == 0 { return if ends_type(s, i, k) { k + 1 } else { i } }
+        } else if w == "[" || w == "(" {
+            k = fallow.syntax.skip_brackets(s.source, s.tokens, k)
+            continue
+        } else if !(s.tokens[k].kind is .Word | .Number) && w != "." && w != "," && w != "?" && w != "->" { break }
+        k += 1
+    }
+    i
+}
+
+/// Whether the `>` at `k` ends type arguments, and not the comparison in `f(a<b, c>d)`.
+priv fn ends_type(s: Site, i: u64, k: u64) -> bool {
+    // `let x: Vec<u64>= y` has the `=` in the token.
+    if word(s, k) == ">=" {
+        let name = i
+        while name > s.body.open && (s.tokens[name - 1].kind is .Word || word(s, name - 1) == ".") { name -= 1 }
+        return word(s, name - 1) == ":"
+    }
+    s.tokens[k + 1].nl || s.tokens[k + 1].kind is .Punct
+}
+
+priv fn is_angle(s: Site, i: u64) -> bool { word(s, i).starts_with("<") || word(s, i).starts_with(">") }
+
+/// Whether the token compares two values. Shifts and type arguments have the same characters.
+priv fn is_comparison(s: Site, i: u64) -> bool {
+    let w = word(s, i)
+    if w == "==" || w == "!=" { return true }
+    let t = s.tokens[i]
+    if is_angle(s, i - 1) && s.tokens[i - 1].hi == t.lo { return false }
+    if is_angle(s, i + 1) && s.tokens[i + 1].lo == t.hi { return false }
+    if w == "<=" { return true }
+    if w == "<" { return is_spaced(s, i) || angle_end(s, i) == i }
+    let k = i
+    while k > s.body.open + 1 {
+        k -= 1
+        let b = word(s, k)
+        if b == "{" || b == "}" { break }
+        if b == "<" && !is_spaced(s, k) && angle_end(s, k) > i { return false }
+    }
+    true
+}
+
+/// The end of the text of the tokens `from..to`. Code in a string comes after the token of the string.
+priv fn text_end(s: Site, from: u64, to: u64) -> u64 {
+    let hi: u64 = 0
+    for i in from..to { hi = std.num.max(hi, s.tokens[i].hi) }
+    hi
+}
+
+/// The index after the token at `i`, or after the brackets that it opens.
+priv fn after(s: Site, i: u64) -> u64 {
+    let w = word(s, i)
+    if w == "{" || w == "(" || w == "[" { fallow.syntax.skip_brackets(s.source, s.tokens, i) } else { i + 1 }
+}
+
+/// The word at `i`, or `""` for code in a string, which has no effect on the statement.
+priv fn outer_word(s: Site, i: u64) -> view str from { s } { if s.tokens[i].inner { s.source[0..0] } else { word(s, i) } }
+
+/// The end of the condition that starts at `from`: the block, the arrow or the bracket after it.
+priv fn condition_end(s: Site, from: u64) -> u64 {
+    let i = from
+    while i < s.body.close {
+        let w = outer_word(s, i)
+        if w == "{" || w == "=>" || w == "}" || w == ")" || w == "]" { break }
+        i = after(s, i)
+    }
+    i
+}
+
+/// Whether the condition gives a name to a part of a value. The negation has no such value.
+priv fn binds(s: Site, from: u64, to: u64) -> bool {
+    let pattern = false
+    for i in from..to {
+        if s.tokens[i].inner { continue }
+        let w = word(s, i)
+        if w == "&&" || w == "||" { pattern = false }
+        if pattern && s.tokens[i].kind is .Word && w != "_" && w != "is" && w != "true" && w != "false" {
+            let c = w.byte(0)
+            let small = (c >= 'a' && c <= 'z') || c == '_'
+            if small && word(s, i - 1) != "." && word(s, i + 1) != "." { return true }
+        }
+        if w == "is" { pattern = true }
+    }
+    // `x is .Timeout { ms } {` has the braces of the pattern first.
+    if !pattern || word(s, to) != "{" { return false }
+    let after = fallow.syntax.skip_brackets(s.source, s.tokens, to)
+    after < s.body.close && !s.tokens[after].nl && (word(s, after) == "{" || word(s, after) == "&&" || word(s, after) == "||")
+}
+
+/// Whether the condition is one equality or one constant, which has its own mutant.
+priv fn has_own_flip(s: Site, from: u64, to: u64) -> bool {
+    if to == from + 1 { return word(s, from) == "true" || word(s, from) == "false" }
+    let equalities: u64 = 0
+    let i = from
+    while i < to {
+        let w = outer_word(s, i)
+        if w == "&&" || w == "||" || w == "??" || w == "is" { return false }
+        if w == "==" || w == "!=" { equalities += 1 }
+        i = after(s, i)
+    }
+    equalities == 1
+}
+
+priv fn negate(mut s: Site, at: u64) {
+    let from = at + 1
+    let to = condition_end(s, from)
+    if to <= from || binds(s, from, to) { return }
+    let (lo, hi) = (s.tokens[from].lo, text_end(s, from, to))
+    let reason = if has_own_flip(s, from, to) { "duplicate" } else { "" }
+    let line = s.tokens[from].line
+    let text = s.source[lo..hi].clone()
+    add(mut s, "negate-condition", lo, hi, line, "!($text)", reason)
+}
+
+priv fn is_plain(s: Site, from: u64, to: u64) -> bool {
+    for i in from..to { if !(s.tokens[i].kind is .Word | .Number) && word(s, i) != "." { return false } }
+    to > from
+}
+
+/// `if a < b { a } else { b }` and `if a < b { b = a }` give the same value with `<=`.
+priv fn is_tie(s: Site, at: u64) -> bool {
+    let from = at
+    while from > s.body.open && (s.tokens[from - 1].kind is .Word | .Number || word(s, from - 1) == ".") && word(s, from - 1) != "if" { from -= 1 }
+    let to = condition_end(s, at + 1)
+    if word(s, from - 1) != "if" || word(s, to) != "{" || !is_plain(s, from, at) || !is_plain(s, at + 1, to) { return false }
+    let left = fallow.syntax.chain_text(s.source, s.tokens, from, at)
+    let right = fallow.syntax.chain_text(s.source, s.tokens, at + 1, to)
+    let end = fallow.syntax.skip_brackets(s.source, s.tokens, to)
+    let first = fallow.syntax.chain_text(s.source, s.tokens, to + 1, end - 1)
+    if word(s, end) != "else" { return first == "$left=$right" || first == "$right=$left" }
+    if word(s, end + 1) != "{" { return false }
+    let last = fallow.syntax.skip_brackets(s.source, s.tokens, end + 1)
+    let second = fallow.syntax.chain_text(s.source, s.tokens, end + 2, last - 1)
+    (first == left && second == right) || (first == right && second == left)
+}
+
+priv fn compare(mut s: Site, at: u64) {
+    let flipped = match word(s, at) {
+        "<" => "<="
+        "<=" => "<"
+        ">" => ">="
+        ">=" => ">"
+        "==" => "!="
+        "!=" => "=="
+        _ => return
+    }
+    if !is_comparison(s, at) { return }
+    let equality = flipped == "==" || flipped == "!="
+    let reason = if !equality && is_tie(s, at) { "equal-branches" } else { "" }
+    let t = s.tokens[at]
+    add(mut s, "relational-operator", t.lo, t.hi, t.line, flipped, reason)
+}
+
+/// Another number of the same type, or `.None` for a form that has no simple change.
+pub fn other_number(text: str) -> Option<str> {
+    let at: u64 = 0
+    while at < text.len() && ((text.byte(at) >= '0' && text.byte(at) <= '9') || text.byte(at) == '_') { at += 1 }
+    let digits = text[0..at].clone().replace("_", "")
+    let rest = text[at..text.len()].clone()
+    if rest.starts_with(".") {
+        // The type stays, as in `1.5e3f32`. Only the digits before the exponent make the value zero.
+        let kind = text.find("f") ?? text.len()
+        let digits = std.num.min(kind, std.num.min(text.find("e") ?? kind, text.find("E") ?? kind))
+        return .Some("${if has_value(text[0..digits]) { "0.0" } else { "1.0" }}${text[kind..text.len()]}")
+    }
+    if rest.starts_with("x") || rest.starts_with("b") || rest.starts_with("o") || rest.starts_with("e") || rest.starts_with("E") { return .None }
+    let .Some(n) = (try std.num.parse_u64(digits)).ok() else { return .None }
+    if n == std.u64.MAX { return .None }
+    .Some(if n == 1 { "0$rest" } else { "${n + 1}$rest" })
+}
+
+priv fn has_value(number: str) -> bool {
+    for i in 0..number.len() { if number.byte(i) >= '1' && number.byte(i) <= '9' { return true } }
+    false
+}
+
+priv fn is_collection(w: str) -> bool { w == "Vec" || w == "Map" || w == "Set" || w == "str" || w == "Bytes" }
+
+/// Whether the function shows that the variable at `i` is a collection of `std`.
+priv fn holds_collection(s: Site, i: u64) -> bool {
+    if word(s, i - 1) == "." { return false }
+    for k in s.body.head..i {
+        if word(s, k) != word(s, i) || word(s, k - 1) == "." { continue }
+        let next = word(s, k + 1)
+        let value = word(s, k + 2)
+        if next == ":" && is_collection(value) { return true }
+        if next == "=" && word(s, k - 1) == "let" && (value == "[" || s.tokens[k + 2].kind is .Text || (is_collection(value) && word(s, k + 3) == ".")) { return true }
+    }
+    false
+}
+
+/// Whether the name at `i` is the method of a collection of `std` that only reserves memory.
+priv fn reserves(s: Site, i: u64) -> bool {
+    if word(s, i - 1) != "." { return false }
+    if word(s, i) == "reserve" { return holds_collection(s, i - 2) }
+    word(s, i) == "with_capacity" && is_collection(word(s, i - 2))
+}
+
+/// `call` is the index of the bracket around the token.
+priv fn literal(mut s: Site, at: u64, call: u64) {
+    let t = s.tokens[at]
+    let w = word(s, at).to_owned()
+    let before = word(s, at - 1)
+    if before == "." { return }
+    if w == "true" || w == "false" {
+        if word(s, at + 1) != ":" { add(mut s, "boolean-literal", t.lo, t.hi, t.line, if w == "true" { "false" } else { "true" }, "") }
+        return
+    }
+    if !(t.kind is .Number) { return }
+    let .Some(n) = other_number(w) else { return }
+    let name = call - 1
+    if word(s, name) == ">" {
+        while name > s.body.open && word(s, name) != "<" { name -= 1 }
+        name -= 1
+    }
+    let hint = word(s, call) == "(" && reserves(s, name)
+    add(mut s, "numeric-literal", t.lo, t.hi, t.line, n, if hint { "capacity-hint" } else { "" })
+}
+
+/// Words that start another kind of statement, also before a parenthesis.
+priv fn is_keyword(w: str) -> bool {
+    match w {
+        "if" | "else" | "for" | "in" | "while" | "loop" | "match" | "catch" | "try" | "return" | "break" | "continue" => true
+        "let" | "fail" | "is" | "assert" | "provide" | "defer" | "errdefer" | "move" | "mut" | "view" => true
+        _ => false
+    }
+}
+
+/// Whether the token before `i` can end a statement.
+priv fn is_closed(s: Site, i: u64) -> bool {
+    if s.tokens[i - 1].inner { return true }
+    if !(s.tokens[i - 1].kind is .Punct) { return !is_keyword(word(s, i - 1)) }
+    let w = word(s, i - 1)
+    w == "}" || w == ")" || w == "]" || w == "?" || w == ";"
+}
+
+/// Whether the token at `i`, the first one of its line, goes on with the statement before it.
+priv fn goes_on(s: Site, i: u64) -> bool {
+    let w = word(s, i)
+    if w == "." { return !is_upper(word(s, i + 1)) }
+    if !(s.tokens[i].kind is .Punct) { return w == "else" || w == "catch" || w == "is" }
+    !(w == "{" || w == "(" || w == "[" || w == "@" || w == "!" || w == "}")
+}
+
+priv fn is_upper(w: str) -> bool { !w.is_empty() && w.byte(0) >= 'A' && w.byte(0) <= 'Z' }
+
+/// The end of the statement with a part at `from`, up to the end of its block.
+priv fn statement_end(s: Site, from: u64) -> u64 {
+    let i = from
+    while i < s.body.close {
+        let w = outer_word(s, i)
+        if w == "}" || w == ")" || w == "]" || w == ";" { break }
+        if i > from && s.tokens[i].nl && is_closed(s, i) && !goes_on(s, i) { break }
+        i = after(s, i)
+    }
+    i
+}
+
+@derive(Copy)
+struct Chain {
+    end: u64
+    called: bool
+    /// The index of the last name with a dot before it, or `0`.
+    name: u64
+}
+
+/// Reads a name with its fields, indexes and calls, such as `a.b[0].f(x)?`.
+priv fn chain(s: Site, from: u64) -> Chain {
+    let c = Chain { end: from + 1, called: false, name: 0 }
+    while c.end < s.body.close {
+        let i = c.end
+        let w = word(s, i)
+        let starts = s.tokens[i].nl
+        if w == "." && !(starts && is_upper(word(s, i + 1))) {
+            c = Chain { end: i + 2, called: false, name: i + 1 }
+        } else if w == "?" && c.called {
+            c.end = i + 1
+        } else if starts {
+            break
+        } else if w == "(" {
+            c = Chain { end: fallow.syntax.skip_brackets(s.source, s.tokens, i), called: true, name: c.name }
+        } else if w == "[" {
+            c = Chain { end: fallow.syntax.skip_brackets(s.source, s.tokens, i), called: false, name: c.name }
+        } else if w == "{" && c.called {
+            c.end = fallow.syntax.skip_brackets(s.source, s.tokens, i)
+        } else if w == "<" && !is_spaced(s, i) && angle_end(s, i) > i {
+            c.end = angle_end(s, i)
+        } else {
+            break
+        }
+    }
+    c
+}
+
+priv fn is_assignment(w: str) -> bool {
+    w == "=" || w == "+=" || w == "-=" || w == "*=" || w == "/=" || w == "%=" || w == "&=" || w == "|=" || w == "^="
+}
+
+/// Whether the last expression of the block `blocks[k]` is a value that the code uses.
+priv fn has_result_block(s: Site, blocks: Vec<u64>, k: u64) -> bool {
+    if k == 0 { return s.body.returns }
+    let (block, parent) = (blocks[k], blocks[k - 1])
+    if word(s, parent) != "{" { return true }
+    // The statement in the parent that has the block.
+    let start = parent + 1
+    let end = statement_end(s, start)
+    while end <= block {
+        start = if word(s, end) == ";" { end + 1 } else { end }
+        end = statement_end(s, start)
+    }
+    // The keyword of the block, such as `else` or `for`.
+    let kind = ""
+    let arm = false
+    let i = start
+    while i < block {
+        let w = word(s, i)
+        if !s.tokens[i].inner && opens_block(w) && word(s, i - 1) != "." { kind = w.to_owned() }
+        if w == "=>" {
+            kind = ""
+            arm = true
+        }
+        i = after(s, i)
+    }
+    if kind == "for" || kind == "while" || kind == "loop" { return false }
+    if kind == "try" { return true }
+    if arm { return has_result_block(s, blocks, k - 1) }
+    // The tokens do not show whether the caller uses the result of a closure.
+    if kind.is_empty() { return word(s, block - 1) != "defer" && word(s, block - 1) != "errdefer" }
+    if !opens_block(word(s, start)) { return true }
+    word(s, end) == "}" && has_result_block(s, blocks, k - 1)
+}
+
+priv fn opens_block(w: str) -> bool {
+    match w {
+        "if" | "else" | "match" | "for" | "while" | "loop" | "try" | "catch" | "provide" => true
+        _ => false
+    }
+}
+
+/// Removes the call or the assignment that starts at `at`. The last item of `blocks` is the index of the
+/// bracket around it.
+priv fn remove(mut s: Site, at: u64, blocks: Vec<u64>) {
+    let block = blocks[blocks.len() - 1]
+    if word(s, block) != "{" || is_keyword(word(s, at)) { return }
+    let first = at == block + 1 || word(s, at - 1) == ";" || (s.tokens[at].nl && is_closed(s, at))
+    if !first { return }
+    let c = chain(s, at)
+    let next = word(s, c.end)
+    let (lo, line) = (s.tokens[at].lo, s.tokens[at].line)
+    if is_assignment(next) {
+        let end = statement_end(s, c.end + 1)
+        let hi = text_end(s, at, end)
+        add(mut s, "removed-assignment", lo, hi, line, "", "")
+        return
+    }
+    if !c.called { return }
+    let last = next == "}"
+    if !last && next != ";" && !(s.tokens[c.end].nl && !goes_on(s, c.end)) { return }
+    if last && has_result_block(s, blocks, blocks.len() - 1) { return }
+    let reason = if word(s, at) == "dbg" { "debug-output" } else if c.name > 0 && reserves(s, c.name) { "capacity-hint" } else { "" }
+    let hi = text_end(s, at, c.end)
+    add(mut s, "removed-call", lo, hi, line, "", reason)
+}
+
+/// Adds the mutants of one function.
+priv fn visit(mut s: Site) {
+    let blocks: Vec<u64> = [s.body.open]
+    for i in s.body.open + 1..s.body.close {
+        let t = s.tokens[i]
+        // Code inside a string only makes text.
+        if t.inner { continue }
+        let block = blocks[blocks.len() - 1]
+        if t.kind is .Punct { compare(mut s, i) }
+        if t.kind is .Number { literal(mut s, i, block) }
+        if t.kind is .Word {
+            let w = word(s, i).to_owned()
+            if (w == "if" || w == "while") && word(s, i - 1) != "." { negate(mut s, i) }
+            if w == "true" || w == "false" { literal(mut s, i, block) }
+            remove(mut s, i, blocks)
+        }
+        let step = fallow.syntax.bracket(s.source, t)
+        if step > 0 { blocks.push(i) }
+        if step < 0 && blocks.len() > 1 { let _ = blocks.pop() ?? 0 }
+    }
+}
+
+/// The mutants of the functions in `source` that `wanted` selects by their first and last line. The
+/// result has the number of these functions.
+pub fn plan(path: str, source: str, wanted: (u64, u64) -> bool) -> (Vec<Mutant>, u64) {
+    let lexed = fallow.lex.lex(source)
+    let namespaces: Vec<str> = []
+    let items = fallow.syntax.items(source, lexed.tokens, mut namespaces)
+    let none = Body { name: "", targets: [], line: 0, end_line: 0, head: 0, open: 0, close: 0, returns: false, exact: true }
+    let s = Site { path: path.clone(), source: source.clone(), tokens: lexed.tokens.clone(), body: none, out: [] }
+    let functions: u64 = 0
+    for item in items {
+        for b in bodies(source, lexed.tokens, item, path) {
+            if !wanted(b.line, b.end_line) { continue }
+            functions += 1
+            s.body = b.clone()
+            visit(mut s)
+        }
+    }
+    let out = s.out.clone()
+    out.sort_by { a, b => if a.lo != b.lo { a.lo.cmp(b.lo) } else if a.hi != b.hi { a.hi.cmp(b.hi) } else { a.operator.cmp(b.operator) } }
+    (out, functions)
+}
+
+/// The source with the mutant.
+pub fn Mutant.apply(m: Mutant, source: str) -> str { "${source[0..m.lo]}${m.replacement}${source[m.hi..source.len()]}" }
+
+/// The change as a unified diff without file names.
+pub fn Mutant.diff(m: Mutant, source: str) -> str {
+    let out = ""
+    for h in fallow.edit.hunks(source, [fallow.edit.Edit { start: m.lo, end: m.hi, replacement: m.replacement.clone() }]) {
+        let (before, after) = (h.before.lines(), h.after.lines())
+        out.push("@@ -${h.line},${before.len()} +${h.line},${after.len()} @@\n")
+        for line in before { out.push("-$line\n") }
+        for line in after { out.push("+$line\n") }
+    }
+    out
+}

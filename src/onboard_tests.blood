@@ -175,7 +175,7 @@ test "schema covers the CLI help, rule registry and protocol documents without a
             let _ = doc.field("$$defs")?.field(key)?
         }
         let commands = doc.field("commands")?.decode<Vec<str>>()?
-        for name in ["combined", "help", "version", "audit", "trace", "inspect", "guard", "explain", "init", "doctor", "setup", "schema"] {
+        for name in ["combined", "help", "version", "audit", "trace", "inspect", "guard", "mutation", "explain", "init", "doctor", "setup", "schema"] {
             assert commands.contains(name)
         }
         for name in fallow.analysis.ANALYSES { assert commands.contains(name) }

@@ -141,6 +141,21 @@ priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str>
     out
 }
 
+/// Whether the first batch of the manifest that has `path` is for tests. The path starts at the root of the
+/// workspace, or of the package when there is no workspace.
+pub fn Package.is_test_batch(p: Package, path: str) -> bool {
+    if !p.batches { return false }
+    let tokens = fallow.lex.lex(p.source).tokens
+    for i in 0..tokens.len() {
+        if fallow.syntax.word_at(p.source, tokens, i) != "Batch" || fallow.syntax.word_at(p.source, tokens, i + 1) != "{" { continue }
+        let part = tokens[i + 1..fallow.syntax.skip_brackets(p.source, tokens, i + 1)]
+        if !strings(p.source, part, "include").any({ g => glob(g, path) }) || strings(p.source, part, "exclude").any({ g => glob(g, path) }) { continue }
+        for k in 0..part.len() { if fallow.syntax.word_at(p.source, part, k) == "." && fallow.syntax.word_at(p.source, part, k + 1) == "Test" { return true } }
+        return false
+    }
+    false
+}
+
 priv fn has_field(source: str, tokens: [fallow.lex.Token], field: str) -> bool {
     let depth: i64 = 0
     for i in 0..tokens.len() {

@@ -1,0 +1,317 @@
+/// Runs `blood-fallow mutation` on projects in memory, and on real projects with Git and Blood.
+namespace fallow.cli
+
+priv const MUTATION_APP: str = "Package { name: \"app\", entry: \"app.main\" }\n"
+priv const MUTATION_CODE: str = "namespace app\npub fn main() {}\npub fn adult(age: u64) -> bool { age >= 18 }\npub fn low(a: u64, b: u64) -> u64 { if a < b { a } else { b } }\n"
+
+priv fn mutation_run(dir: str, args: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    let all: Vec<str> = ["mutation", "--quiet", "--root", dir.clone()]
+    for a in args { all.push(a.clone()) }
+    run(parse(all)?)?
+}
+
+/// The message of a refused command, or `""`.
+priv fn mutation_problem(dir: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    try {
+        let _ = mutation_run(dir, args)?
+        ""
+    } catch {
+        fallow.project.Problem { message } => message.clone()
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}
+
+/// The names of all files below `dir`, with their contents.
+priv fn mutation_snapshot(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    let open: Vec<str> = [dir.clone()]
+    while (try open.pop()).ok() is .Some(at) {
+        for e in std.sys.Fs.list(at)? {
+            let path = "$at/${e.name}"
+            if e.kind is .Dir { open.push(path) } else { out.push("$path ${fallow.edit.content_hash(std.sys.Fs.read(path)?)}\n") }
+        }
+    }
+    out
+}
+
+priv fn mutation_has(json: str, line: u64, operator: str, status: str) -> bool {
+    json.split("{\"mutant_id\"").any({ m => m.contains("\"line\":$line,") && m.contains("\"operator\":\"$operator\"") && m.contains("\"status\":\"$status\"") })
+}
+
+test "a mutation plan shows planned and skipped mutants" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [("package.blood", MUTATION_APP), ("a.blood", MUTATION_CODE), ("a_tests.blood", "namespace app\ntest \"t\" { assert 1 < 2 }\n")])?
+        let (text, code) = mutation_run("/p", ["--plan", "--all"])?
+        assert code == 0 && text.contains("no tests ran") && text.contains("all code: 3 mutants in 3 functions")
+        assert text.contains("  a.blood:3:38  relational-operator in app.adult\n    -pub fn adult(age: u64) -> bool { age >= 18 }\n    +pub fn adult(age: u64) -> bool { age > 18 }\n")
+        assert text.contains("skipped (1)\n  equal-branches (1)") && !text.contains("a.blood:4:42")
+        let (more, _) = mutation_run("/p", ["--plan", "--skipped", "--all"])?
+        assert more.contains("a.blood:4:42  relational-operator in app.low")
+        let (json, _) = mutation_run("/p", ["--plan", "--all", "-f", "json", "--max-mutants", "2"])?
+        assert json.contains("\"kind\":\"mutation-plan\",\"exit_code\":0,\"scope\":{\"mode\":\"all\"")
+        assert json.contains("\"counts\":{\"total\":3,\"planned\":2,\"pending\":1,\"skipped\":1,\"skipped_by_reason\":{\"duplicate\":0,\"equal-branches\":1,")
+        assert json.contains("\"disposition\":\"pending\"") && !json.contains("\"skipped\":[")
+        let (full, _) = mutation_run("/p", ["--plan", "--skipped", "--all", "-f", "json"])?
+        assert full.contains("\"skipped\":[{\"mutant_id\"") && full.contains("\"reason\":\"equal-branches\"")
+        assert (try std.json.format_pretty(full)).ok().is_some()
+    }
+}
+
+test "the batches of the manifest show which files are tests" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let batches = "batches: [Batch { name: \"checks\", marks: [.Test, .Leaf], include: [\"checks\", \"c*.blood\"], exclude: [\"code.blood\"] }, Batch { name: \"prod\", include: [\"*.blood\"] }]"
+        health_write("/p/checks", [("x.blood", "namespace app\npub fn x() -> u64 { 4 }\n")])?
+        health_write("/p", [("package.blood", "Package { name: \"app\", $batches }"), ("cx.blood", "namespace app\npub fn y() -> u64 { 4 }\n"), ("code.blood", "namespace app\npub fn z() -> u64 { 4 }\n")])?
+        let (text, _) = mutation_run("/p", ["--plan", "--all"])?
+        assert text.contains("1 mutant in 1 function") && text.contains("in app.z")
+        // The paths of a member start at the workspace.
+        health_write("/w", [("workspace.blood", "Workspace { members: [\"app\"] }")])?
+        health_write("/w/app", [("package.blood", "Package { name: \"app\", batches: [Batch { name: \"checks\", marks: [.Test], include: [\"app/specs\"] }] }"), ("z.blood", "namespace app\npub fn z() -> u64 { 4 }\n")])?
+        health_write("/w/app/specs", [("x.blood", "namespace app\npub fn x() -> u64 { 4 }\n")])?
+        for root in ["/w", "/w/app"] { assert mutation_run(root, ["--plan", "--all"])?.0.contains("1 mutant in 1 function") }
+    }
+}
+
+test "mutation paths select files and folders" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [("package.blood", MUTATION_APP), ("a.blood", MUTATION_CODE), ("a_tests.blood", "namespace app\n"), ("c.blood", "namespace app.c\npub fn c(x: u64) -> bool { x > y }\n"), ("blood-fallow.json", "{\"ignore\":[\"c.blood\"]}")])?
+        health_write("/p/sub", [("b.blood", "namespace app.b\npub fn b(x: u64) -> bool { x > y }\n")])?
+        for path in ["sub", "sub/b.blood", "/p/sub/b.blood", "./sub/"] {
+            let (json, _) = mutation_run("/p", ["--plan", path.clone(), "-f", "json"])?
+            assert json.contains("\"file\":\"sub/b.blood\"") && !json.contains("\"file\":\"a.blood\"")
+        }
+        for path in ["a_tests.blood", "c.blood", "package.blood"] { assert mutation_problem("/p", ["--plan", path.clone()])?.contains("no source file") }
+        assert mutation_problem("/p", ["--plan", "none.blood"])? != ""
+    }
+}
+
+test "mutation refuses options that it cannot use" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [("package.blood", MUTATION_APP), ("a.blood", MUTATION_CODE)])?
+        let cases: Vec<Vec<str>> = [
+            ["--skipped"], ["--plan", "--all", "--base", "main"], ["--plan", "--all", "a.blood"], ["--plan", "a.blood", "--base", "x"]
+            ["--plan", "--all", "-f", "sarif"], ["--all", "--ci"], ["--all", "--fail-on-findings"], ["--all", "--only-rules", "dead-public"]
+            ["--all", "--no-baseline"], ["--all", "--max-mutants", "0"], ["--all", "--mutant-time-cap", "5"], ["--plan=x", "--all"]
+            ["--plan", "--all", "--mode", "x"], ["--plan", "--all", "--coverage", "x.json"], ["--plan", "--base=--output=x"], ["--all", "--dry-run"], ["--plan", "--all", "--lean"], ["--plan", "--all", "-f", "markdown"], ["--all", "--file", "a.blood"]
+        ]
+        for args in cases { assert mutation_problem("/p", args)? != "" }
+        for flag in ["--skipped", "--max-mutants=1", "--mutant-time-cap=1m"] {
+            assert command(["health", "--root", "/p", flag.clone()]) == 2
+        }
+        // `--plan` still has a value for `fix`.
+        assert command(["fix", "--root", "/p", "--plan", "/none.json"]) == 2
+    }
+}
+
+test "mutation takes the functions that changed since the base" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-mutation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // The project is in a folder of the repository.
+        let dir = "${temp.path()}/app"
+        let one = "pub fn one(x: u64) -> bool { x > y }\n"
+        let two = "pub fn two(x: u64) -> bool {\n    // Old.\n    // Older.\n    x > y\n}\n"
+        let far = "namespace app.far\npub fn far(x: u64) -> bool {\n    let z = y\n    x > z\n}\npub fn near(x: u64) -> bool { x > y }\n"
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", "namespace app\n$one$two@overflow(wrap)\npub fn last(x: u64) -> bool { x > y }\n"), ("far.blood", far.clone())])?
+        health_git(temp.path(), 1700000000, ["init", "-q", "-b", "main", "."])?
+        health_git(temp.path(), 1700000000, ["add", "."])?
+        health_git(temp.path(), 1700000000, ["commit", "-q", "-m", "a"])?
+        let (none, code) = mutation_run(dir, ["--base", "main"])?
+        assert code == 0 && none.contains("0 mutants in 0 functions")
+        // A committed rename with an edit, an edit without a commit, and a new file.
+        health_git(dir, 1700000000, ["checkout", "-q", "-b", "work"])?
+        health_git(dir, 1700000000, ["mv", "far.blood", "moved.blood"])?
+        std.sys.write_text("$dir/moved.blood", far.replace("let z = y", "let z = w"))?
+        health_git(dir, 1700000000, ["commit", "-q", "-a", "-m", "b"])?
+        std.sys.write_text("$dir/a.blood", "namespace app\n$one${two.replace("    // Older.\n", "")}pub fn last(x: u64) -> bool { x > y }\n")?
+        std.sys.write_text("$dir/ first.blood", "namespace app.first\npub fn first(x: u64) -> bool { x > y }\n")?
+        std.sys.write_text("$dir/new.blood", "namespace app.new\npub fn new(x: u64) -> bool { x > y }\n")?
+        let (json, _) = mutation_run(dir, ["--plan", "--base", "main", "-f", "json"])?
+        for name in ["app.two", "app.far.far", "app.new.new", "app.first.first", "app.last"] { assert json.contains("\"function\":\"$name\"") }
+        assert json.contains("\"functions\":5}") && json.contains("\"mode\":\"changed\",\"base\":\"main\"")
+        assert mutation_problem(dir, ["--plan", "--changed-since", "no-such-ref"])? != ""
+        assert command(["mutation", "--root", dir.clone(), "--plan"]) == 2
+    }
+}
+
+priv const MUTATION_LIVE: str = """
+    namespace app
+    pub fn main() {}
+    pub fn adult(age: u64) -> bool { age >= limit() }
+    pub fn limit() -> u64 { 18 }
+    pub fn spin(n: u64) -> u64 {
+        let i = n - n
+        while i < n { i += 1 }
+        i
+    }
+    pub fn lonely(n: u64) -> bool { n == limit() }
+    pub fn wide() -> u64 {
+        let xs: [u8; 2] = ['a', 'b']
+        xs.len()
+    }
+
+    """
+
+priv const MUTATION_LIVE_TESTS: str = """
+    namespace app
+    test "t adult" { assert adult(30) && !adult(5) }
+    test "t limit" { assert limit() == 18 }
+    test "t spin" { assert spin(3) == 3 }
+    test "t wide" { assert wide() == 2 }
+
+    """
+
+@timeout(ms: 180000)
+test "mutation tests each mutant in a copy and gives its status" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-mutation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", MUTATION_LIVE), ("a_tests.blood", MUTATION_LIVE_TESTS)])?
+        let before = mutation_snapshot(dir)?
+        let (json, code) = mutation_run(dir, ["--all", "-f", "json"])?
+        assert code == 1 && json.contains("\"kind\":\"mutation\",\"exit_code\":1,") && json.contains("\"completion\":\"complete\"")
+        assert mutation_has(json, 3, "relational-operator", "survived")
+        assert mutation_has(json, 4, "numeric-literal", "killed") && json.contains("\"killed_by\":\"app.t limit\"")
+        assert mutation_has(json, 7, "removed-assignment", "timeout")
+        assert mutation_has(json, 10, "relational-operator", "no_coverage")
+        assert mutation_has(json, 12, "numeric-literal", "compile_error")
+        assert json.contains("\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":1,\"threshold\":0}")
+        assert mutation_snapshot(dir)? == before
+    }
+}
+
+@timeout(ms: 180000)
+test "mutation fails only for survivors that count" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-mutation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", MUTATION_LIVE), ("a_tests.blood", MUTATION_LIVE_TESTS)])?
+        health_write("$dir/ok", [("b.blood", "namespace app.b\npub fn b() -> u64 { 7 }\npub fn c() -> u64 { 8 }\n"), ("b_tests.blood", "namespace app.b\ntest \"t b\" { assert b() == 7 && c() == 8 }\n")])?
+        let (text, code) = mutation_run(dir, ["a.blood", "--max-mutants", "1"])?
+        assert code == 1 && text.contains("survived: the tests pass with the change\n  a.blood:3:38  relational-operator in app.adult\n    -pub fn adult(age: u64) -> bool { age >= limit() }\n    +pub fn adult(age: u64) -> bool { age > limit() }\n")
+        assert text.contains("not tested") && text.contains("mutation score: 0.0%")
+        let (_, soft) = mutation_run(dir, ["a.blood", "--max-mutants", "1", "--report-only"])?
+        assert soft == 0
+        let (killed, good) = mutation_run(dir, ["ok"])?
+        assert good == 0 && killed.contains("2 killed") && killed.contains("mutation score: 100.0%")
+    }
+}
+
+@timeout(ms: 180000)
+test "mutation needs tests that pass" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-mutation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", MUTATION_CODE), ("a_tests.blood", "namespace app\ntest \"t\" { assert adult(1) }\n")])?
+        assert mutation_problem(dir, ["--all"])?.contains("must pass without a mutant; failed: `app.t`")
+        std.sys.write_text("$dir/a_tests.blood", "namespace app\ntest \"t\" { assert adult(\"a\") }\n")?
+        assert mutation_problem(dir, ["--all"])?.contains("compile")
+    }
+}
+
+@timeout(ms: 180000)
+test "mutation of a workspace member uses its siblings and the tests of an implementation" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-mutation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        health_write(dir, [("workspace.blood", "Workspace { members: [\"app\", \"lib\"] }\n")])?
+        health_write("$dir/lib", [("package.blood", "Package { name: \"lib\" }\n"), ("l.blood", "namespace lib\npub fn limit() -> u64 { 18 }\n")])?
+        health_write("$dir/app", [
+            ("package.blood", "Package { name: \"app\", deps: [Dep { name: \"lib\" }] }\n")
+            ("a.blood", "namespace app\npub trait Big { fn big(x: Self) -> bool }\nimpl Big for u64 {\n    fn big(x: u64) -> bool { x > lib.limit() }\n}\n")
+            ("a_tests.blood", "namespace app\ntest \"t\" { let n: u64 = 18\n assert !n.big() }\n")
+        ])?
+        std.sys.Fs.symlink("$dir/app/a.blood", "$dir/linked")?
+        let before = mutation_snapshot(dir)?
+        let (text, code) = mutation_run("$dir/app", ["--all"])?
+        assert code == 0 && text.contains("1 mutant in 1 function") && text.contains("1 killed")
+        assert mutation_snapshot(dir)? == before
+    }
+}
+
+@timeout(ms: 180000)
+test "each mutant starts with the files of the project and without links to other folders" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-mutation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        std.sys.Fs.make_dir_all("${temp.path()}/outside")?
+        let checks = """
+            namespace app
+            test "t" {
+                provide { std.sys.Host } {
+                    assert adult(21)
+                    assert !std.sys.Fs.exists("../marker")?
+                    std.sys.write_text("../marker", "ran")?
+                    let git = std.sys.command("git")
+                    git.args = ["rev-parse", "--git-dir"]
+                    assert !(std.sys.Process.run_status(git)?.status is .Code(0))
+                    assert !std.sys.Fs.exists("first.txt")? && !std.sys.Fs.exists("outside")?
+                    assert std.sys.Env.var("PWD") == .Some(std.sys.Fs.resolve(".")?)
+                    std.sys.write_text("first.txt", "ran")?
+                }
+            }
+            test "broken" { assert limit() == 1 }
+
+            """
+        // The broken test reaches only a mutant after the limit.
+        health_write("$dir/src", [("a.blood", "namespace app\npub fn adult(age: u64) -> bool { age >= 18 }\npub fn limit() -> u64 { 2 }\n"), ("a_tests.blood", checks)])?
+        health_write(dir, [("package.blood", "Package { name: \"app\", src: \"src\" }\n")])?
+        std.sys.Fs.symlink("${temp.path()}/outside", "$dir/outside")?
+        let (json, code) = mutation_run(dir, ["--all", "--max-mutants", "1", "-f", "json"])?
+        assert code == 1 && mutation_has(json, 2, "relational-operator", "survived")
+        assert mutation_has(json, 2, "numeric-literal", "pending") && mutation_has(json, 3, "numeric-literal", "pending")
+        assert !std.sys.Fs.exists("$dir/first.txt")?
+    }
+}
+
+@timeout(ms: 180000)
+test "a test that does not call an operation does not cover it" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-mutation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let code = "namespace app\npub struct P { n: u64 }\npub trait Big { fn big(x: Self) -> bool }\npub trait Low { fn low(x: Self) -> bool }\nimpl Big for P { fn big(x: P) -> bool { x.n >= y() } }\nimpl Low for P { fn low(x: P) -> bool { x.n < y() } }\nfn y() -> u64 { 18 }\n"
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", "$code\npub fn main() {}\n"), ("a_tests.blood", "namespace app\ntest \"t\" { let p = P { n: 30 }\n assert p.big() && y() == 18 }\ntest \"type\" { let p = P { n: 30 }\n assert p.n == 1 }\n")])?
+        let (json, _) = mutation_run(dir, ["--all", "-f", "json"])?
+        // The test that fails only uses the type, so it does not run.
+        assert mutation_has(json, 5, "relational-operator", "survived") && mutation_has(json, 6, "relational-operator", "no_coverage")
+    }
+}
+
+@timeout(ms: 180000)
+test "a mutant over the time cap leaves no process and no folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow mutation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        // The program of the test has its own process group, and the program that it starts has one too.
+        let nap = "61.${std.sys.Process.pid()}"
+        let code = """
+            namespace app
+            pub fn main() {}
+            pub fn f(done: bool) -> u64 needs { std.sys.Process } {
+                if !done {
+                    let c = std.sys.command("sleep")
+                    c.args = ["$nap"]
+                    std.sys.timeout(mut c, 90_000_000_000)
+                    let _ = (try std.sys.Process.run_status(c)).ok()
+                }
+                8
+            }
+
+            """
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", code.clone()), ("a_tests.blood", "namespace app\ntest \"t\" { provide { std.sys.Host } { assert f(true) == 8 } }\n")])?
+        let (json, status) = mutation_run(dir, ["--all", "--max-mutants", "1", "--mutant-time-cap", "6s", "-f", "json"])?
+        assert status == 0 && mutation_has(json, 4, "negate-condition", "pending") && json.contains("mutant-time-cap")
+        let ps = std.sys.command("ps")
+        ps.args = ["-A", "-ww", "-o", "args="]
+        let list = std.sys.Process.run(ps)?.stdout
+        let mine = "/blood-fallow-mutation-${std.sys.Process.pid()}-"
+        assert !list.contains("sleep $nap") && !list.contains("$mine")
+    }
+}
