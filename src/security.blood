@@ -3,7 +3,7 @@
 namespace fallow.security
 
 /// The rules for `--candidates`. A finding of these rules needs more review than the default rules.
-pub const CANDIDATES: [str; 6] = ["cleartext-url", "secret-like-value", "unsafe-block", "shell-interpolation", "unlimited-capabilities", "test-only-capability"]
+pub const CANDIDATES: [str; 7] = ["ffi-overgrant", "cleartext-url", "secret-like-value", "unsafe-block", "shell-interpolation", "unlimited-capabilities", "test-only-capability"]
 
 pub fn is_candidate(rule: str) -> bool {
     for name in CANDIDATES { if name == rule { return true } }

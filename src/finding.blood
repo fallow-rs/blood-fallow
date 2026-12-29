@@ -113,7 +113,7 @@ pub fn rules() -> Vec<Rule> {
         }
         Rule {
             name: "ffi-overgrant", check: "security", severity: .Warn
-            meaning: "`ffi.symbols` in package.blood permits a C symbol that no code of the package names."
+            meaning: "`ffi.symbols` in package.blood permits a C symbol that no code of the package names. Needs `--candidates`."
             fix: "Remove the symbol from `ffi.symbols`, then run `blood check`."
         }
         Rule {

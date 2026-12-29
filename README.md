@@ -31,6 +31,8 @@ blood build --release -o blood-fallow
 | `health` | functions over the complexity, line, or CRAP limits, plus the [sections below](#health-sections) |
 | `audit` | findings introduced since `--changed-since` / `--base` |
 | `fix` | nothing new: it removes the findings with `auto_fixable: true` (see [Fix](#fix)) |
+| `security` | security candidates, only with this command (see [Security](docs/security.md)) |
+| `flags` | environment variables, fixed switches and flag checks (see [Flags](#flags)) |
 | `mutation` | small code changes that your tests do not detect (see [Mutation testing](#mutation-testing)) |
 
 Method calls match by name unless you add [`--type-aware`](#resolve-method-calls-with-the-compiler).
@@ -254,6 +256,31 @@ The lookup shows the enclosing block because the graph tracks references at that
 Use absolute file paths or paths relative to the project root.
 Lookups accept `-f human` and `-f json`. They return 0 for a known target, even with findings.
 Unknown targets, ambiguous names, and invalid paths return 2.
+
+## Security
+
+`blood-fallow security` finds hardcoded secrets, cleartext requests, unused entries in `caps` and unsafe C functions.
+Bare runs and `audit` never include these rules. `--candidates` adds rules with lower confidence.
+It accepts `human`, `json` and `sarif`. Read [docs/security.md](docs/security.md) for the rules and their measured precision.
+
+## Flags
+
+`blood-fallow flags` lists the switches of a project and compares each use with the dead code.
+
+| Kind | Finds |
+| --- | --- |
+| `environment` | reads of an environment variable with a fixed name, for example `std.sys.Env.var("APP_HOME")` |
+| `constant` | a top-level constant with the value `true` or `false` that a condition reads, or with a name such as `ENABLE_SYNC` |
+| `check` | calls such as `is_enabled("new-ui")` |
+
+The status is `active`, `always-on`, `always-off`, `test-only` or `unused`. An `unused` flag has only
+uses in dead code. For a fixed constant, the report gives the lines that never run.
+The command accepts `human` and `json`, skips the files in `ignore`, and has no gate.
+
+## Editors and coding tools
+
+`blood-fallow lsp` shows findings in an editor. `blood-fallow mcp` gives the analyses to a coding tool.
+Both use the code of the command line. Read [docs/editors.md](docs/editors.md) for VS Code, Neovim and Zed.
 
 ## Health sections
 
