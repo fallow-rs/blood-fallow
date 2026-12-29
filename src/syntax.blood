@@ -18,6 +18,7 @@ pub struct Item {
     pub ns: str
     /// Token range, `end` excluded.
     pub start: u64
+    pub name_at: u64
     pub end: u64
     pub line: u64
     pub end_line: u64
@@ -27,6 +28,7 @@ pub struct Item {
     pub bencher: bool
 }
 
+@derive(std.Json)
 pub struct Function {
     pub name: str
     pub line: u64
@@ -217,7 +219,7 @@ priv fn takes_bencher(source: str, tokens: [fallow.lex.Token], from: u64, limit:
     false
 }
 
-pub fn items(source: str, tokens: [fallow.lex.Token]) -> Vec<Item> {
+pub fn items(source: str, tokens: [fallow.lex.Token], mut namespaces: Vec<str>) -> Vec<Item> {
     let out: Vec<Item> = []
     let ns = ""
     let all = starts(source, tokens)
@@ -225,7 +227,10 @@ pub fn items(source: str, tokens: [fallow.lex.Token]) -> Vec<Item> {
         let start = all[n]
         let end = if n + 1 < all.len() { all[n + 1] } else { tokens.len() }
         if word_at(source, tokens, start) == "namespace" {
-            ns = chain_text(source, tokens, start + 1, chain_end(source, tokens, start + 1))
+            if start + 1 < end {
+                ns = chain_text(source, tokens, start + 1, chain_end(source, tokens, start + 1))
+                namespaces.push(ns.clone())
+            }
             continue
         }
         let h = head(source, tokens, start)
@@ -237,7 +242,7 @@ pub fn items(source: str, tokens: [fallow.lex.Token]) -> Vec<Item> {
         let path = if ns.is_empty() || is_absolute(name) { name } else { "$ns.$name" }
         let bencher = kind is .Fn && takes_bencher(source, tokens, at, end)
         out.push(Item {
-            kind, visibility: h.visibility, path, ns: ns.clone(), start, end
+            kind, visibility: h.visibility, path, ns: ns.clone(), start, name_at: at, end
             line: tokens[h.name_at].line, end_line: tokens[end - 1].line, external: h.external, bencher
         })
     }

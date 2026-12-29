@@ -62,7 +62,8 @@ priv fn human(r: fallow.analysis.Report, all: bool, title: str) -> str {
                 break
             }
             let f = r.findings[k]
-            out.push("  ${f.place.path}:${f.place.line}  ${f.message}\n")
+            let key = if f.rule == "code-duplication" { "  dup:${f.id}" } else { "" }
+            out.push("  ${f.place.path}:${f.place.line}  ${f.message}$key\n")
         }
         out.push("  fix: ${rules[rule_of(rules, rule)].fix}\n")
         i = end
@@ -116,13 +117,17 @@ pub fn explain_json(rules: Vec<fallow.finding.Rule>) -> str {
     "{$HEADER,\"kind\":\"explain\",\"rules\":[${std.text.join(items, ",")}]}\n"
 }
 
-priv const HEADER: str = "\"protocol_version\":1,\"schema_version\":1,\"version\":\"0.1.0\",\"language\":\"blood\",\"type_aware\":{\"enabled\":false,\"version\":null}"
+pub const HEADER: str = "\"protocol_version\":1,\"schema_version\":1,\"version\":\"0.1.0\",\"language\":\"blood\",\"type_aware\":{\"enabled\":false,\"version\":null}"
+
+pub fn findings_json(items: Vec<fallow.finding.Finding>) -> str {
+    let rules = fallow.finding.rules()
+    let findings = [finding_json(f, rules[rule_of(rules, f.rule)]) for f in items]
+    "[${std.text.join(findings, ",")}]"
+}
 
 priv fn json(r: fallow.analysis.Report, kind: str, enforced: bool, fail_on_findings: bool, exit_code: u8) -> str {
-    let rules = fallow.finding.rules()
-    let findings = [finding_json(f, rules[rule_of(rules, f.rule)]) for f in r.findings]
     let checks = [quote(c) for c in r.checks]
-    "{$HEADER,\"kind\":${quote(kind)},\"exit_code\":$exit_code,\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${r.findings.len()}${health_json(r)},\"findings\":[${std.text.join(findings, ",")}],\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
+    "{$HEADER,\"kind\":${quote(kind)},\"exit_code\":$exit_code,\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${r.findings.len()}${health_json(r)},\"findings\":${findings_json(r.findings)},\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
 }
 
 pub fn failure(format: Format, message: str) -> str {

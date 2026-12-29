@@ -40,13 +40,13 @@ priv fn measure(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source
             if lines > limits.maxFunctionLines {
                 out.findings.push(fallow.finding.make("large-function", id, "`${f.name}` has $lines lines (limit ${limits.maxFunctionLines})", fallow.finding.Place {
                     path: sources[i].path.clone(), line: f.line, end_line: f.end_line
-                }))
+                }).for_symbol(f.name))
             }
             if f.cyclomatic > limits.maxCyclomatic || f.cognitive > limits.maxCognitive {
                 let message = "`${f.name}` has cyclomatic complexity ${f.cyclomatic} (limit ${limits.maxCyclomatic}) and cognitive complexity ${f.cognitive} (limit ${limits.maxCognitive})"
                 out.findings.push(fallow.finding.make("complexity", id, message, fallow.finding.Place {
                     path: sources[i].path.clone(), line: f.line, end_line: f.end_line
-                }))
+                }).for_symbol(f.name))
             }
         }
     }
@@ -116,13 +116,45 @@ priv fn count(findings: Vec<fallow.finding.Finding>, rule: str) -> u64 {
     n
 }
 
-pub fn run(root: str, c: fallow.config.Config, move analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
-    let p = fallow.project.Project.open(root)?
-    let sources = read_sources(p)?
+/// Keep the same sources and graph for a report and a lookup.
+pub struct Input {
+    pub project: fallow.project.Project
+    pub sources: Vec<fallow.facts.Source>
+    pub facts: Vec<fallow.facts.Facts>
+    pub graph: fallow.graph.Graph
+}
+
+pub fn load(root: str, c: fallow.config.Config, analyses: Vec<str>) -> Input needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let project = fallow.project.Project.open(root)?
+    let sources = read_sources(project)?
     let loose = c.duplication.mode == "loose"
+    let marks = analyses.contains("duplication") || analyses.contains("health")
+    let facts = std.tasks.par_map_dynamic(sources, 8) { s => fallow.facts.read(s, loose, marks) }
+    let graph = if analyses.len() == 1 && analyses[0] == "duplication" {
+        fallow.graph.Graph.empty()
+    } else {
+        fallow.graph.build(sources, facts, project.packages)
+    }
+    Input { project, sources, facts, graph }
+}
+
+pub fn run(root: str, c: fallow.config.Config, move analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let input = load(root, c, analyses)?
+    evaluate(input, c, move analyses, only_rules_set, only_rules, skip_rules)
+}
+
+pub fn clones(input: Input, c: fallow.config.Config) -> fallow.dupes.Clones {
+    fallow.dupes.check(input.facts, input.sources, fallow.dupes.Options {
+        min_tokens: c.duplication.minTokens, min_lines: c.duplication.minLines
+    })
+}
+
+pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>) -> Report {
+    let p: view fallow.project.Project = input.project
+    let sources: view Vec<fallow.facts.Source> = input.sources
+    let facts: view Vec<fallow.facts.Facts> = input.facts
     let want_health = analyses.contains("health")
     let want_dupes = analyses.contains("duplication") || want_health
-    let facts = std.tasks.par_map_dynamic(sources, 8) { s => fallow.facts.read(s, loose, want_dupes) }
     let all: Vec<fallow.finding.Finding> = []
     let lines: u64 = 0
     for i in 0..facts.len() {
@@ -140,13 +172,10 @@ pub fn run(root: str, c: fallow.config.Config, move analyses: Vec<str>, only_rul
     let unused_dep_count: u64 = 0
     let violation_count: u64 = 0
     if want_dead || want_arch {
-        let g = fallow.graph.build(sources, facts, p.packages)
+        let g: view fallow.graph.Graph = input.graph
         for d in g.defs { if !d.in_test && fallow.graph.is_named(d.kind) { definitions += 1 } }
         if want_dead {
-            let api = fallow.dead.libraries(g, p.packages.len())
-            for i in 0..p.packages.len() {
-                if c.internalPackages.any({ n => fallow.project.glob(n, p.packages[i].name) }) { api[i] = false }
-            }
+            let api = fallow.dead.api(g, p.packages, c.internalPackages)
             for f in fallow.dead.check(g, fallow.dead.trace(g, api), sources) {
                 if f.rule == "dead-public" || f.rule == "dead-private" { dead_count += 1 }
                 all.push(f.clone())
@@ -173,7 +202,7 @@ pub fn run(root: str, c: fallow.config.Config, move analyses: Vec<str>, only_rul
     for f in m.findings { all.push(f.clone()) }
     let duplicated: u64 = 0
     if want_dupes {
-        let d = fallow.dupes.check(facts, sources, fallow.dupes.Options { min_tokens: c.duplication.minTokens, min_lines: c.duplication.minLines })
+        let d = clones(input, c)
         duplicated = d.duplicated_lines
         for f in d.findings { all.push(f.clone()) }
     }

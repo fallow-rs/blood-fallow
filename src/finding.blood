@@ -4,6 +4,7 @@ namespace fallow.finding
 @derive(Copy, Eq, Show)
 pub enum Severity { Error, Warn, Off }
 
+@derive(std.Json)
 pub struct Place { pub path: str, pub line: u64, pub end_line: u64 }
 
 pub struct Finding {
@@ -13,6 +14,8 @@ pub struct Finding {
     pub message: str
     pub place: Place
     pub related: Vec<Place>
+    /// Two definitions can share a line.
+    pub symbol: str = ""
 }
 
 pub struct Rule {
@@ -119,4 +122,9 @@ priv fn hex(h: u64) -> str {
 pub fn make(move rule: str, identity: str, move message: str, move place: Place) -> Finding {
     let id = fingerprint([rule.clone(), identity.clone()])
     Finding { id, rule, severity: .Warn, message, place, related: [] }
+}
+
+pub fn Finding.for_symbol(move f: Finding, name: str) -> Finding {
+    f.symbol = name.clone()
+    f
 }

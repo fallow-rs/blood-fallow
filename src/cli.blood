@@ -4,6 +4,7 @@ namespace fallow.cli
 struct Options {
     command: str
     operands: Vec<str>
+    query: Option<fallow.lookup.Query> = .None
     root: str
     root_set: bool
     config: str
@@ -49,6 +50,13 @@ priv const HELP: str = """
       duplication       exact and loose code duplication
       health            cyclomatic and cognitive complexity, large functions, and health score
       audit             findings introduced since --changed-since / --base
+      trace SYMBOL      callers, callees, and reachability
+      trace --path FROM TO       shortest path between namespaces
+      trace --dependency NAME    uses of a package
+      duplication --trace dup:ID locations of a clone group
+      inspect --file PATH        definitions, references, complexity, and findings
+      inspect --symbol SYMBOL    the same details for one definition
+      guard FILE...     boundary rules and violations for each file
       explain RULE...   the meaning of one or more rules and their fixes
 
     When no command is given, blood-fallow runs dead-code, architecture, duplication,
@@ -273,6 +281,17 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
                 o.save_baseline = take_value(a, inline, args, mut i, false)?
                 o.save_baseline_set = true
             }
+            "--file" | "--symbol" | "--path" | "--dependency" | "--trace" => {
+                if o.query.is_some() { fail problem("select only one lookup target") }
+                let value = take_value(a, inline, args, mut i, false)?
+                o.query = .Some(match a {
+                    "--file" => .File(value)
+                    "--symbol" => .Symbol(value)
+                    "--path" => .Path(value, take_value(a, .None, args, mut i, false)?)
+                    "--dependency" => .Dependency(value)
+                    _ => .Clone(value)
+                })
+            }
             "--mode" => {
                 set_once("--mode", o.mode_set)?
                 o.mode = take_value(a, inline, args, mut i, false)?
@@ -407,10 +426,48 @@ priv fn run_analyses(o: Options) -> Vec<str> {
     out
 }
 
+priv fn settings(o: Options) -> fallow.config.Config needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let c = fallow.config.load(o.root, o.config)?
+    if o.mode_set { c.duplication.mode = o.mode.clone() }
+    if o.min_tokens is .Some(n) { c.duplication.minTokens = n }
+    if o.min_lines is .Some(n) { c.duplication.minLines = n }
+    if o.max_cyclomatic is .Some(n) { c.health.maxCyclomatic = n }
+    if o.max_cognitive is .Some(n) { c.health.maxCognitive = n }
+    fallow.config.validate(c, "cli")?
+    c
+}
+
+priv fn apply_baseline(o: Options, c: fallow.config.Config, mut r: fallow.analysis.Report) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    if o.no_baseline { return }
+    let path = if !o.baseline_set && !c.baseline.is_empty() { fallow.project.join(o.root, c.baseline) } else { o.baseline.clone() }
+    if !path.is_empty() { subtract(mut r, read_baseline(path)?, o.command == "combined" || o.command == "inspect") }
+}
+
+priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    if o.only_analyses_set || o.skip_analyses_set || o.only_rules_set || o.skip_rules_set {
+        fail problem("a lookup does not accept analysis or rule filters")
+    }
+    if o.save_baseline_set || o.changed_since_set { fail problem("a lookup cannot save a baseline or compare revisions") }
+    let c = settings(o)?
+    let checks = q.checks()
+    let input = fallow.analysis.load(o.root, c, checks)?
+    let findings: Vec<fallow.finding.Finding> = if checks.is_empty() {
+        []
+    } else if q is .Clone(_) {
+        fallow.analysis.clones(input, c).findings
+    } else {
+        let r = fallow.analysis.evaluate(input, c, checks, false, [], [])
+        apply_baseline(o, c, mut r)?
+        r.findings
+    }
+    fallow.lookup.render(q, input, c, findings, o.format)?
+}
+
 /// Runs the command. Returns the text for stdout and the exit code.
 priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
     if o.command == "help" { return (HELP.clone(), 0) }
     if o.command == "version" { return ("blood-fallow ${fallow.report.VERSION}\n", 0) }
+    if fallow.lookup.request(o.command, o.operands, o.query)? is .Some(q) { return (lookup(o, q)?, 0) }
     if o.command == "explain" { return (explain(o.operands, o.format)?, 0) }
     let audit = o.command == "audit"
     let standalone = is_analysis(o.command)
@@ -437,19 +494,12 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     }
     let selected = run_analyses(o)
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
-    let c = fallow.config.load(o.root, o.config)?
-    if o.mode_set { c.duplication.mode = o.mode.clone() }
-    if o.min_tokens is .Some(n) { c.duplication.minTokens = n }
-    if o.min_lines is .Some(n) { c.duplication.minLines = n }
-    if o.max_cyclomatic is .Some(n) { c.health.maxCyclomatic = n }
-    if o.max_cognitive is .Some(n) { c.health.maxCognitive = n }
-    fallow.config.validate(c, "cli")?
+    let c = settings(o)?
     let r = fallow.analysis.run(o.root, c, selected, o.only_rules_set, o.only_rules, o.skip_rules)?
     if audit { subtract(mut r, fallow.audit.base_ids(o.root, o.changed_since, c, r.checks)?, false) }
     let dead_only_baseline = o.command == "combined"
     if o.save_baseline_set { save_baseline(o.save_baseline, r.findings, dead_only_baseline)? }
-    let baseline = if o.no_baseline || audit { "" } else if !o.baseline_set && !c.baseline.is_empty() { fallow.project.join(o.root, c.baseline) } else { o.baseline.clone() }
-    if !baseline.is_empty() && !o.save_baseline_set { subtract(mut r, read_baseline(baseline)?, dead_only_baseline) }
+    if !audit && !o.save_baseline_set { apply_baseline(o, c, mut r)? }
     let enforced = !o.report_only
     let failed = if o.fail_on_findings { !r.findings.is_empty() } else { fallow.report.errors(r.findings) > 0 }
     let code: u8 = if enforced && failed { 1 } else { 0 }

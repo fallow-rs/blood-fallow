@@ -26,8 +26,16 @@ pub fn libraries(g: fallow.graph.Graph, packages: u64) -> Vec<bool> {
     out
 }
 
-/// `api` says for each package whether its public definitions are an API.
-pub fn trace(g: fallow.graph.Graph, api: Vec<bool>) -> Reach {
+pub fn api(g: fallow.graph.Graph, packages: Vec<fallow.project.Package>, internal: Vec<str>) -> Vec<bool> {
+    let out = libraries(g, packages.len())
+    for i in 0..packages.len() {
+        if internal.any({ n => fallow.project.glob(n, packages[i].name) }) { out[i] = false }
+    }
+    out
+}
+
+/// The entry points for production code and tests.
+pub fn roots(g: fallow.graph.Graph, api: Vec<bool>) -> (Vec<u64>, Vec<u64>) {
     let roots: Vec<u64> = []
     let tests: Vec<u64> = []
     for id in 0..g.defs.len() {
@@ -38,6 +46,11 @@ pub fn trace(g: fallow.graph.Graph, api: Vec<bool>) -> Reach {
             roots.push(id)
         }
     }
+    (roots, tests)
+}
+
+pub fn trace(g: fallow.graph.Graph, api: Vec<bool>) -> Reach {
+    let (roots, tests) = roots(g, api)
     let live = Vec.filled<bool>(g.defs.len(), false)
     fallow.graph.reach(g, roots, mut live)
     let tested = live.clone()
@@ -68,7 +81,7 @@ pub fn check(g: fallow.graph.Graph, r: Reach, sources: Vec<fallow.facts.Source>)
         let message = if test_only { "only tests use ${d.kind.label()} `${d.path}`" } else { "nothing uses ${d.kind.label()} `${d.path}`" }
         out.push(fallow.finding.make(rule, "${d.path}@${sources[d.file].path}", message, fallow.finding.Place {
             path: sources[d.file].path.clone(), line: d.line, end_line: d.end_line
-        }))
+        }).for_symbol(d.path))
     }
     out
 }

@@ -4,7 +4,7 @@ namespace fallow.boundaries
 /// Code in `from` must not use `deny`. Both are globs over namespaces.
 pub struct Boundary { pub from: str, pub deny: Vec<str>, pub reason: str }
 
-priv fn covers(pattern: str, ns: str) -> bool {
+pub fn covers(pattern: str, ns: str) -> bool {
     if pattern.contains("*") { return fallow.project.glob(pattern, ns) }
     ns == pattern || ns.starts_with("$pattern.")
 }
@@ -21,7 +21,7 @@ pub fn violations(g: fallow.graph.Graph, rules: Vec<Boundary>, sources: Vec<fall
                 let why = if rule.reason.is_empty() { "" } else { ": ${rule.reason}" }
                 out.push(fallow.finding.make("boundary-violation", "${d.path}->${t.path}", "`${d.path}` must not use `${t.path}`$why", fallow.finding.Place {
                     path: sources[d.file].path.clone(), line: d.line, end_line: d.end_line
-                }))
+                }).for_symbol(d.path))
             }
         }
     }
@@ -30,19 +30,18 @@ pub fn violations(g: fallow.graph.Graph, rules: Vec<Boundary>, sources: Vec<fall
 
 priv const NONE: u64 = std.u64.MAX
 
-struct Spaces { names: Vec<str>, places: Vec<u64>, out: Vec<Vec<u64>>, back: Vec<Vec<u64>> }
+pub struct Spaces { pub names: Vec<str>, places: Vec<u64>, pub out: Vec<Vec<u64>>, back: Vec<Vec<u64>> }
 
 priv fn is_family(a: str, b: str) -> bool { a.starts_with("$b.") || b.starts_with("$a.") }
 
-/// The namespaces of production code. A namespace and its parent count as one unit of design, so
-/// an edge between them is left out.
-priv fn spaces(g: fallow.graph.Graph) -> Spaces {
+/// Only the cycle check treats a namespace and its parent as one unit.
+pub fn spaces(g: fallow.graph.Graph, for_cycles: bool) -> Spaces {
     let s = Spaces { names: [], places: [], out: [], back: [] }
     let ids: Map<str, u64> = Map.new()
     let of: Vec<u64> = []
     for id in 0..g.defs.len() {
         let ns = g.defs[id].ns
-        if g.defs[id].in_test || ns.is_empty() {
+        if (for_cycles && g.defs[id].in_test) || ns.is_empty() {
             of.push(NONE)
             continue
         }
@@ -60,10 +59,12 @@ priv fn spaces(g: fallow.graph.Graph) -> Spaces {
     }
     for id in 0..g.defs.len() {
         let d = g.defs[id]
-        if d.in_test || d.kind is .Test { continue }
+        if for_cycles && (d.in_test || d.kind is .Test) { continue }
         for e in g.edges[id] {
+            // Only reachability needs the reverse link from a type to its implementations.
+            if !for_cycles && g.defs[e].kind is .Impl { continue }
             let (a, b) = (of[id], of[e])
-            if a == b || a == NONE || b == NONE || is_family(s.names[a], s.names[b]) || s.out[a].contains(b) { continue }
+            if a == b || a == NONE || b == NONE || (for_cycles && is_family(s.names[a], s.names[b])) || s.out[a].contains(b) { continue }
             s.out[a].push(b)
             s.back[b].push(a)
         }
@@ -94,7 +95,7 @@ priv fn visit(edges: Vec<Vec<u64>>, from: u64, mut seen: Vec<bool>, mut order: V
 }
 
 pub fn cycles(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>) -> Vec<fallow.finding.Finding> {
-    let s = spaces(g)
+    let s = spaces(g, true)
     let n = s.names.len()
     let order: Vec<u64> = []
     let seen = Vec.filled<bool>(n, false)
