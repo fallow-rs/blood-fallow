@@ -45,10 +45,11 @@ The Blood compiler (`blood lint --dead --json`) checks definitions from program
 entry points (`main`), `bench_*` functions, tests, trait impls, and runtime hooks.
 It does not treat `pub` definitions of a library package as entry points.
 
-- On executable packages, `blood-fallow` runs in default mode.
+- On executable packages, `blood-fallow dead-code --report-only` runs in default mode.
 - On library packages and workspaces with library members (`internal_for_oracle: true`),
-  `blood-fallow` runs with a temporary `{"internalPackages": ["*"]}` configuration
-  during the oracle step so both tools use the same entry-point rule.
+  `blood-fallow dead-code --report-only --config <tmpfile>` passes a temporary
+  `{"internalPackages": ["*"]}` configuration outside the checkout so both tools use the
+  same entry-point rule without modifying the repository tree.
 
 Matching compares `(file, symbol_name)` pairs after POSIX path normalization:
 

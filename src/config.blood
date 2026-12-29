@@ -4,10 +4,10 @@ namespace fallow.config
 pub const FILE: str = "blood-fallow.json"
 
 @derive(std.Json)
-pub struct Limits { maxCyclomatic: u64 = 20, maxCognitive: u64 = 25, maxFunctionLines: u64 = 60 }
+pub struct Health { maxCyclomatic: u64 = 20, maxCognitive: u64 = 25, maxFunctionLines: u64 = 60 }
 
 @derive(std.Json)
-pub struct Duplicates { minTokens: u64 = 50, minLines: u64 = 5, mode: str = "strict" }
+pub struct Duplication { minTokens: u64 = 50, minLines: u64 = 5, mode: str = "exact" }
 
 @derive(std.Json)
 pub struct Layer { from: str, deny: Vec<str>, reason: str = "" }
@@ -20,8 +20,8 @@ pub struct Config {
     internalPackages: Vec<str> = []
     rules: Map<str, str> = Map.new()
     boundaries: Vec<Layer> = []
-    limits: Limits = Limits {}
-    duplicates: Duplicates = Duplicates {}
+    health: Health = Health {}
+    duplication: Duplication = Duplication {}
     baseline: str = ""
 }
 
@@ -34,25 +34,47 @@ pub fn severity(word: str) -> Option<fallow.finding.Severity> {
     }
 }
 
-priv fn validate(c: Config) fails { fallow.project.Problem } {
-    let known = fallow.finding.rules()
-    for name in c.rules.keys_view() {
-        if !known.any({ r => r.name == name }) { fail fallow.project.Problem { message: "$FILE: there is no rule `$name`" } }
-        let word = c.rules.get_cloned(name) ?? ""
-        if severity(word).is_none() { fail fallow.project.Problem { message: "$FILE: `$word` is not a severity; use error, warn or off" } }
+pub fn check_mode(mode: str, source: str) fails { fallow.project.Problem } {
+    if mode == "exact" || mode == "loose" { return }
+    if mode == "strict" || mode == "mild" || mode == "weak" {
+        fail fallow.project.Problem { message: "$source: duplication mode `$mode` was replaced; use `exact`" }
     }
-    if c.duplicates.mode != "strict" && c.duplicates.mode != "semantic" { fail fallow.project.Problem { message: "$FILE: `mode` must be strict or semantic" } }
-    if c.duplicates.minTokens < 10 { fail fallow.project.Problem { message: "$FILE: `minTokens` must be 10 or more" } }
+    if mode == "semantic" {
+        fail fallow.project.Problem { message: "$source: duplication mode `semantic` was replaced; use `loose`" }
+    }
+    if mode == "structural" {
+        fail fallow.project.Problem { message: "$source: duplication mode `structural` is not yet implemented; use `exact` or `loose`" }
+    }
+    fail fallow.project.Problem { message: "$source: `mode` must be `exact` or `loose`" }
 }
 
-pub fn load(root: str) -> Config needs { std.sys.Fs } fails { fallow.project.Problem } {
-    let path = fallow.project.join(root, FILE)
+pub fn validate(c: Config, source: str) fails { fallow.project.Problem } {
+    let known = fallow.finding.rules()
+    for name in c.rules.keys_view() {
+        if !known.any({ r => r.name == name }) { fail fallow.project.Problem { message: "$source: there is no rule `$name`" } }
+        let word = c.rules.get_cloned(name) ?? ""
+        if severity(word).is_none() { fail fallow.project.Problem { message: "$source: `$word` is not a severity; use error, warn or off" } }
+    }
+    check_mode(c.duplication.mode, source)?
+    if c.duplication.minTokens < 1 { fail fallow.project.Problem { message: "$source: `minTokens` must be 1 or more" } }
+    if c.duplication.minLines < 1 { fail fallow.project.Problem { message: "$source: `minLines` must be 1 or more" } }
+}
+
+pub fn load(root: str, explicit_path: str) -> Config needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let explicit = !explicit_path.is_empty()
+    let path = if explicit { explicit_path.clone() } else { fallow.project.join(root, FILE) }
     let text = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { kind, .. } if kind is .NotFound => return Config {}
+        std.sys.IoError { kind, .. } if !explicit && kind is .NotFound => return Config {}
         std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
         std.Malformed { .. } => fail fallow.project.Problem { message: "$path is not UTF-8 text" }
     }
+    if (try std.json.Cursor.new(text).field("limits")).ok().is_some() {
+        fail fallow.project.Problem { message: "$path: `limits` was renamed; use `health`" }
+    }
+    if (try std.json.Cursor.new(text).field("duplicates")).ok().is_some() {
+        fail fallow.project.Problem { message: "$path: `duplicates` was renamed; use `duplication`" }
+    }
     let c = try { std.json.decode<Config>(text)? } catch { e => fail fallow.project.Problem { message: "$path: $e" } }
-    validate(c)?
+    validate(c, path)?
     c
 }

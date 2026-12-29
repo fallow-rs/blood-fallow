@@ -8,8 +8,8 @@ priv fn found(files: [(str, str)]) -> Vec<str> needs { std.sys.Fs, std.tasks.Tas
         std.sys.Fs.make_dir_all(std.path.parent("/p/$path") ?? "/p")?
         std.sys.write_text("/p/$path", text)?
     }
-    let checks: Vec<str> = [c.clone() for c in fallow.analysis.CHECKS]
-    let r = fallow.analysis.run("/p", fallow.config.load("/p")?, checks)?
+    let analyses: Vec<str> = [c.clone() for c in fallow.analysis.ANALYSES]
+    let r = fallow.analysis.run("/p", fallow.config.load("/p", "")?, analyses, false, [], [])?
     ["${f.rule} ${f.message}" for f in r.findings]
 }
 
@@ -142,5 +142,38 @@ test "bench_* requires a Bencher parameter, and inline tests mark deps test-only
         assert f.len() == 2
         assert has(f, "dead-public", "`app.bench_fake`")
         assert has(f, "test-only-dependency", "`toml`")
+    }
+}
+
+test "v4 rule filtering, legacy config rejection, and duplication mode validation" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.blood", "Package {\n    name: \"app\"\n    entry: \"app.main\"\n    deps: [Dep { name: \"yaml\", source: .Blood }]\n}")?
+        std.sys.write_text("/p/a.blood", "namespace app\npub fn main() {}\npub fn unused() {}\n")?
+        let r = fallow.analysis.run("/p", fallow.config.load("/p", "")?, ["dead-code"], true, ["unused-dependency"], [])?
+        assert r.findings.len() == 1 && r.findings[0].rule == "unused-dependency"
+
+        // Empty --only-rules= selects nothing.
+        let empty = fallow.analysis.run("/p", fallow.config.load("/p", "")?, ["dead-code"], true, [], [])?
+        assert empty.findings.is_empty()
+
+        // Health standalone run still computes the health score.
+        let h = fallow.analysis.run("/p", fallow.config.load("/p", "")?, ["health"], false, [], [])?
+        assert h.health.is_some()
+
+        // Legacy top-level config keys `limits` and `duplicates` are rejected.
+        std.sys.write_text("/p/old_limits.json", "{\"limits\":{\"maxCyclomatic\":1}}")?
+        let bad_limits: Option<fallow.config.Config> = try fallow.config.load("/p", "/p/old_limits.json")
+        assert bad_limits.is_none()
+        std.sys.write_text("/p/old_dupes.json", "{\"duplicates\":{\"mode\":\"semantic\"}}")?
+        let bad_dupes: Option<fallow.config.Config> = try fallow.config.load("/p", "/p/old_dupes.json")
+        assert bad_dupes.is_none()
+
+        let bad_strict: Option<()> = try fallow.config.check_mode("strict", "test")
+        assert bad_strict.is_none()
+        let bad_semantic: Option<()> = try fallow.config.check_mode("semantic", "test")
+        assert bad_semantic.is_none()
+        fallow.config.check_mode("exact", "test")?
+        fallow.config.check_mode("loose", "test")?
     }
 }

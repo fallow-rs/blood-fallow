@@ -89,27 +89,40 @@ priv fn health_json(r: fallow.analysis.Report) -> str {
     ",\"health\":{\"language\":\"blood\",\"formula_version\":1,\"score\":${fallow.health.decimal(h.score)},\"grade\":\"${fallow.health.grade(h.score)}\",\"penalties\":$penalties,\"metrics\":$metrics}"
 }
 
-/// The gate of each check. A gate fails when the check has a finding with the `error` severity.
-priv fn gates_json(r: fallow.analysis.Report, enforced: bool) -> str {
+/// The gate of each analysis. A gate fails on error findings, or on any finding when
+/// `fail_on_findings` is set.
+priv fn gates_json(r: fallow.analysis.Report, enforced: bool, fail_on_findings: bool) -> str {
     let rules = fallow.finding.rules()
     let out: Vec<str> = []
     let names: Vec<str> = ["parse"]
     for c in r.checks { names.push(c.clone()) }
+    names.push("suppressions")
     for name in names {
         let n: u64 = 0
-        for f in r.findings { if f.severity is .Error && rules[rule_of(rules, f.rule)].check == name { n += 1 } }
+        for f in r.findings {
+            let counts = fail_on_findings || (f.severity is .Error)
+            if counts && rules[rule_of(rules, f.rule)].check == name { n += 1 }
+        }
         out.push("\"$name\":{\"status\":\"${if n == 0 { "pass" } else { "fail" }}\",\"enforced\":$enforced,\"observed\":$n,\"threshold\":0}")
     }
     "{${std.text.join(out, ",")}}"
 }
 
+pub fn explain_json(rules: Vec<fallow.finding.Rule>) -> str {
+    let items: Vec<str> = []
+    for r in rules {
+        items.push("{\"rule\":${quote(r.name)},\"analysis\":${quote(r.check)},\"default_severity\":${quote(level(r.severity))},\"meaning\":${quote(r.meaning)},\"fix\":${quote(r.fix)}}")
+    }
+    "{$HEADER,\"kind\":\"explain\",\"rules\":[${std.text.join(items, ",")}]}\n"
+}
+
 priv const HEADER: str = "\"protocol_version\":1,\"schema_version\":1,\"version\":\"0.1.0\",\"language\":\"blood\",\"type_aware\":{\"enabled\":false,\"version\":null}"
 
-priv fn json(r: fallow.analysis.Report, kind: str, enforced: bool) -> str {
+priv fn json(r: fallow.analysis.Report, kind: str, enforced: bool, fail_on_findings: bool, exit_code: u8) -> str {
     let rules = fallow.finding.rules()
     let findings = [finding_json(f, rules[rule_of(rules, f.rule)]) for f in r.findings]
     let checks = [quote(c) for c in r.checks]
-    "{$HEADER,\"kind\":${quote(kind)},\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${r.findings.len()}${health_json(r)},\"findings\":[${std.text.join(findings, ",")}],\"gate_outcomes\":${gates_json(r, enforced)}}\n"
+    "{$HEADER,\"kind\":${quote(kind)},\"exit_code\":$exit_code,\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${r.findings.len()}${health_json(r)},\"findings\":[${std.text.join(findings, ",")}],\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
 }
 
 pub fn failure(format: Format, message: str) -> str {
@@ -148,10 +161,10 @@ priv fn sarif(r: fallow.analysis.Report) -> str {
     "{\"version\":\"2.1.0\",\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"runs\":[{\"tool\":$tool,\"results\":[${std.text.join(results, ",")}]}]}\n"
 }
 
-pub fn render(r: fallow.analysis.Report, format: Format, kind: str, enforced: bool, all: bool) -> str {
+pub fn render(r: fallow.analysis.Report, format: Format, kind: str, enforced: bool, fail_on_findings: bool, exit_code: u8, all: bool) -> str {
     match format {
         .Human => human(r, all, "blood-fallow $kind")
-        .Json => json(r, kind, enforced)
+        .Json => json(r, kind, enforced, fail_on_findings, exit_code)
         .Compact => compact(r)
         .Github => github(r)
         .Sarif => sarif(r)

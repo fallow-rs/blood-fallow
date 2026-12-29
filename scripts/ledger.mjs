@@ -14,13 +14,14 @@ import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -161,16 +162,17 @@ const runCompilerOracle = (dir, project, cacheDir) => {
 };
 
 const runFallow = (bin, dir, args, internalOverride = false) => {
-  const cfgPath = join(dir, "blood-fallow.json");
-  if (internalOverride && existsSync(cfgPath)) {
-    fail(`${dir}: already has blood-fallow.json; cannot apply internal override`);
-  }
+  let tmpDir = null;
+  const extra = [];
   try {
     if (internalOverride) {
+      tmpDir = mkdtempSync(join(tmpdir(), "blood-fallow-cfg-"));
+      const cfgPath = join(tmpDir, "blood-fallow.json");
       writeFileSync(cfgPath, '{"internalPackages":["*"]}\n');
+      extra.push("--config", cfgPath);
     }
-    const res = runCmd(bin, [...args, "--root", dir, "--format", "json"]);
-    if (res.status > 1) {
+    const res = runCmd(bin, [...args, "--root", dir, "--format", "json", "--report-only", ...extra]);
+    if (res.status !== 0) {
       fail(`blood-fallow exited ${res.status} on ${dir}: ${(res.stderr || res.stdout).trim().slice(0, 200)}`);
     }
     let parsed;
@@ -182,7 +184,7 @@ const runFallow = (bin, dir, args, internalOverride = false) => {
     if (parsed.error) fail(`blood-fallow error on ${dir}: ${parsed.message}`);
     return parsed;
   } finally {
-    if (internalOverride && existsSync(cfgPath)) rmSync(cfgPath, { force: true });
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
   }
 };
 
@@ -199,9 +201,9 @@ const measurePerformance = (bin, dir, runs) => {
   const samples = [];
   for (let i = 0; i < runs; i += 1) {
     const start = performance.now();
-    const res = runCmd(bin, ["check", "--root", dir, "--format", "json"]);
+    const res = runCmd(bin, ["--root", dir, "--format", "json", "--report-only"]);
     const elapsed = Math.round(performance.now() - start);
-    if (res.status > 1) fail(`perf run failed on ${dir}: ${res.stderr.trim()}`);
+    if (res.status !== 0) fail(`perf run failed on ${dir}: ${res.stderr.trim()}`);
     samples.push(elapsed);
   }
   samples.sort((a, b) => a - b);
@@ -210,7 +212,8 @@ const measurePerformance = (bin, dir, runs) => {
     samples.length % 2 === 1 ? samples[mid] : Math.round((samples[mid - 1] + samples[mid]) / 2);
 
   const timeFlag = process.platform === "darwin" ? "-l" : "-v";
-  const timed = runCmd("/usr/bin/time", [timeFlag, bin, "check", "--root", dir, "--format", "json"]);
+  const timed = runCmd("/usr/bin/time", [timeFlag, bin, "--root", dir, "--format", "json", "--report-only"]);
+  if (timed.status !== 0) fail(`timed perf run failed on ${dir} with status ${timed.status}: ${timed.stderr.trim().slice(0, 200)}`);
   const peakRss = parsePeakRssBytes(timed.stderr);
 
   return {
@@ -280,8 +283,8 @@ const cmdMeasure = (argv) => {
     console.error(`[ledger] ${name} (${project.role}, ${project.repo}@${project.commit.slice(0, 10)})`);
     ensureCheckout(dir, project);
 
-    // 1. Default full check run (rules inventory + file/line counts)
-    const fullReport = runFallow(bin, dir, ["check"], false);
+    // 1. Default full combined run (rules inventory + file/line counts)
+    const fullReport = runFallow(bin, dir, [], false);
     const metrics = fullReport.health?.metrics ?? {};
     const files = metrics.total_files ?? 0;
     const lines = metrics.lines ?? 0;
@@ -301,7 +304,7 @@ const cmdMeasure = (argv) => {
     if (project.oracle) {
       const compilerDead = runCompilerOracle(dir, project, cacheDir);
       const useInternal = Boolean(project.internal_for_oracle);
-      const fallowDead = runFallow(bin, dir, ["--only", "dead-code"], useInternal);
+      const fallowDead = runFallow(bin, dir, ["dead-code"], useInternal);
       const comparison = compareOracle(compilerDead, fallowDead);
       deadProjects.set(name, {
         project: name,

@@ -1,115 +1,341 @@
-/// The command line.
+/// The command line (aligned with fallow v4).
 namespace fallow.cli
 
 struct Options {
     command: str
-    operand: str
+    operands: Vec<str>
     root: str
+    root_set: bool
+    config: str
+    config_set: bool
     format: fallow.report.Format
-    only: Vec<str>
-    skip: Vec<str>
-    base: str
+    format_set: bool
+    quiet: bool
+    only_analyses: Vec<str>
+    only_analyses_set: bool
+    skip_analyses: Vec<str>
+    skip_analyses_set: bool
+    only_rules: Vec<str>
+    only_rules_set: bool
+    skip_rules: Vec<str>
+    skip_rules_set: bool
+    changed_since: str
+    changed_since_set: bool
     baseline: str
+    baseline_set: bool
     save_baseline: str
-    enforce: bool
+    save_baseline_set: bool
+    no_baseline: bool
+    mode: str
+    mode_set: bool
+    min_tokens: Option<u64>
+    min_lines: Option<u64>
+    max_cyclomatic: Option<u64>
+    max_cognitive: Option<u64>
+    report_only: bool
+    fail_on_findings: bool
+    ci: bool
     all: bool
 }
 
 priv const HELP: str = """
     blood-fallow: codebase analysis for Blood projects
 
-    usage: blood-fallow [COMMAND] [OPTIONS]
+    usage: blood-fallow [OPTIONS] [COMMAND]
 
     commands:
-      check           run all checks (default)
-      dead-code       definitions and files that nothing uses
-      deps            dependencies that no code uses
-      boundaries      namespace cycles and boundary rules
-      size            functions over the line limit
-      complexity      functions over the complexity limits
-      dupes           repeated code
-      audit           findings that the changes since --base add; exits 1 on an error
-      explain RULE    the meaning of a rule and its fix
+      dead-code         unused code, unused files, and dependency hygiene
+      architecture      namespace cycles and boundary rules
+      duplication       exact and loose code duplication
+      health            cyclomatic and cognitive complexity, large functions, and health score
+      audit             findings introduced since --changed-since / --base
+      explain RULE...   the meaning of one or more rules and their fixes
+
+    When no command is given, blood-fallow runs dead-code, architecture, duplication,
+    and health together.
 
     options:
-      --root DIR              project folder (default: the current folder)
-      --format FORMAT         human, json, compact, github-annotations or sarif
-      --only CHECK,...        run only these checks
-      --skip CHECK,...        do not run these checks
-      --base REF              the Git ref that audit compares with (default: origin/main)
-      --baseline FILE         leave out the findings in FILE
-      --save-baseline FILE    write the current findings to FILE
-      --fail-on-issues        exit 1 when a finding has the error severity
-      --all                   show each finding in the human format
-      --version, --help
+      -r, --root DIR              project folder (default: the current folder)
+      -c, --config FILE           path to a blood-fallow.json config file
+      -f, --format FORMAT         human, json, compact, github-annotations, or sarif
+      -q, --quiet                 suppress progress output
+          --only-analyses LIST    run only these analyses (dead-code, architecture, duplication, health)
+          --skip-analyses LIST    skip these analyses
+          --only-rules LIST       report only these rules or groups (standalone analyses only)
+          --skip-rules LIST       exclude these rules or groups (standalone analyses only)
+          --changed-since REF     git base ref for audit (alias: --base, default: origin/main)
+          --baseline FILE         leave out the findings in FILE (dead-code only in bare mode)
+          --save-baseline FILE    write the current findings to FILE (dead-code only in bare mode)
+          --no-baseline           ignore baseline configured in blood-fallow.json
+          --mode MODE             duplication mode: exact or loose
+          --min-tokens N          minimum token count for a clone group
+          --min-lines N           minimum line count for a clone group
+          --max-cyclomatic N      maximum cyclomatic complexity before reporting
+          --max-cognitive N       maximum cognitive complexity before reporting
+          --report-only           print findings and gate verdicts without failing
+          --fail-on-findings      promote warnings and fail on any finding
+          --ci                    equivalent to --format sarif --fail-on-findings --quiet
+          --all                   show every finding in the human format
+      -v, -V, --version           print version
+      -h, --help                  print this help
 
-    exit codes: 0 pass, 1 an enforced check failed, 2 the run did not complete
+    exit codes: 0 pass, 1 an enforced gate failed, 2 invalid input or execution error
 
     """
 
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
 
-priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
-    let o = Options { command: "", operand: "", root: ".", format: .Human, only: [], skip: [], base: "origin/main", baseline: "", save_baseline: "", enforce: false, all: false }
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        i += 1
-        if !a.starts_with("-") {
-            if o.command.is_empty() { o.command = a.clone() } else if o.operand.is_empty() { o.operand = a.clone() } else { fail problem("unexpected argument `$a`") }
-            continue
-        }
-        match a {
-            "--fail-on-issues" => { o.enforce = true }
-            "--all" => { o.all = true }
-            "--help" | "-h" => { o.command = "help" }
-            "--version" | "-V" => { o.command = "version" }
-            "--root" | "--format" | "--only" | "--skip" | "--base" | "--baseline" | "--save-baseline" => {
-                if i == args.len() { fail problem("`$a` needs a value") }
-                let v = args[i].clone()
-                i += 1
-                match a {
-                    "--root" => { o.root = v }
-                    "--only" => { o.only = checks(v)? }
-                    "--skip" => { o.skip = checks(v)? }
-                    "--base" => { o.base = v }
-                    "--baseline" => { o.baseline = v }
-                    "--save-baseline" => { o.save_baseline = v }
-                    _ => {
-                        let .Some(format) = fallow.report.Format.parse(v) else { fail problem("there is no format `$v`") }
-                        o.format = format
-                    }
-                }
-            }
-            _ => fail problem("there is no option `$a`; see --help")
-        }
-    }
-    if o.command.is_empty() { o.command = "check" }
-    o
-}
-
-priv fn is_check(name: str) -> bool {
-    for c in fallow.analysis.CHECKS { if c == name { return true } }
+priv fn is_analysis(name: str) -> bool {
+    for c in fallow.analysis.ANALYSES { if c == name { return true } }
     false
 }
 
-priv fn checks(list: str) -> Vec<str> fails { fallow.project.Problem } {
-    let out: Vec<str> = []
-    for name in list.split(",") {
-        if !is_check(name) { fail problem("there is no check `$name`") }
-        out.push("$name")
+priv fn legacy_hint(word: str) -> Option<str> {
+    match word {
+        "check" => .Some("run bare `blood-fallow` instead of `check`")
+        "deps" => .Some("use `blood-fallow dead-code --only-rules unused-deps,misplaced-deps` instead of `deps`")
+        "dupes" => .Some("use `blood-fallow duplication` instead of `dupes`")
+        "boundaries" => .Some("use `blood-fallow architecture` instead of `boundaries`")
+        "size" | "complexity" => .Some("use `blood-fallow health` instead of `$word`")
+        _ => .None
     }
-    out
 }
 
-priv fn explain(rule: str) -> str fails { fallow.project.Problem } {
-    let name = rule.replace("_", "-")
-    let names: Vec<str> = []
-    for r in fallow.finding.rules() {
-        if r.name == name { return "${r.name} (${r.check}, ${fallow.report.level(r.severity)})\n\n${r.meaning}\n\nfix: ${r.fix}\n" }
-        names.push(r.name.clone())
+priv fn add_analyses(list: str, mut out: Vec<str>) fails { fallow.project.Problem } {
+    for raw in list.split(",") {
+        let name = raw.trim()
+        if name.is_empty() { continue }
+        if !is_analysis(name) { fail problem("there is no analysis `$name`; use dead-code, architecture, duplication, or health") }
+        if !out.contains(name) { out.push("$name") }
     }
-    fail problem("there is no rule `$rule`; the rules are ${std.text.join(names, ", ")}")
+}
+
+priv fn expand_rule_token(raw: str) -> Vec<str> fails { fallow.project.Problem } {
+    let trimmed = raw.trim()
+    let stripped = if trimmed.starts_with("fallow/") { trimmed[7..trimmed.len()].clone() } else { trimmed.clone() }
+    let name = stripped.replace("_", "-")
+    if name == "unused-deps" { return ["unused-dependency"] }
+    if name == "misplaced-deps" { return ["test-only-dependency"] }
+    if name == "suppressions" { return ["stale-suppression"] }
+    let known = fallow.finding.rules()
+    if !known.any({ r => r.name == name }) { fail problem("there is no rule `$trimmed`") }
+    [name]
+}
+
+priv fn add_rules(list: str, mut out: Vec<str>) fails { fallow.project.Problem } {
+    for raw in list.split(",") {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        for name in expand_rule_token(trimmed)? {
+            if !out.contains(name) { out.push(name.clone()) }
+        }
+    }
+}
+
+priv fn parse_u64(flag: str, value: str) -> u64 fails { fallow.project.Problem } {
+    let .Some(n) = (try std.text.parse_u64(value)).ok() else { fail problem("`$flag` needs a non-negative integer, got `$value`") }
+    n
+}
+
+priv fn split_opt(arg: str) -> (str, Option<str>) {
+    if arg.starts_with("--") {
+        if (try arg.find("=")).ok() is .Some(at) {
+            return (arg[0..at].clone(), .Some(arg[at + 1..arg.len()].clone()))
+        }
+        return (arg.clone(), .None)
+    }
+    if arg.len() > 2 && (arg.starts_with("-f") || arg.starts_with("-r") || arg.starts_with("-c")) {
+        return (arg[0..2].clone(), .Some(arg[2..arg.len()].clone()))
+    }
+    (arg.clone(), .None)
+}
+
+priv fn forbid_value(flag: str, inline: Option<str>) fails { fallow.project.Problem } {
+    if inline.is_some() { fail problem("`$flag` does not take a value") }
+}
+
+priv fn take_value(flag: str, inline: Option<str>, args: Vec<str>, mut i: u64, allow_empty: bool) -> str fails { fallow.project.Problem } {
+    let v = if inline is .Some(s) {
+        s.clone()
+    } else {
+        if i >= args.len() { fail problem("`$flag` needs a value") }
+        let next = args[i]
+        if next.starts_with("-") && next != "-" { fail problem("`$flag` needs a value, got option `$next`") }
+        i += 1
+        next.clone()
+    }
+    if !allow_empty && v.is_empty() { fail problem("`$flag` value cannot be empty") }
+    v
+}
+
+priv fn set_once(flag: str, already: bool) fails { fallow.project.Problem } {
+    if already { fail problem("`$flag` cannot be given more than once") }
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
+    let o = Options {
+        command: "", operands: [], root: ".", root_set: false, config: "", config_set: false
+        format: .Human, format_set: false, quiet: false
+        only_analyses: [], only_analyses_set: false, skip_analyses: [], skip_analyses_set: false
+        only_rules: [], only_rules_set: false, skip_rules: [], skip_rules_set: false
+        changed_since: "origin/main", changed_since_set: false
+        baseline: "", baseline_set: false, save_baseline: "", save_baseline_set: false, no_baseline: false
+        mode: "", mode_set: false, min_tokens: .None, min_lines: .None, max_cyclomatic: .None, max_cognitive: .None
+        report_only: false, fail_on_findings: false, ci: false, all: false
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let raw = args[i]
+        i += 1
+        if !raw.starts_with("-") || raw == "-" {
+            if o.command.is_empty() { o.command = raw.clone() } else { o.operands.push(raw.clone()) }
+            continue
+        }
+        let (a, inline) = split_opt(raw)
+        match a {
+            "--report-only" => {
+                forbid_value(a, inline)?
+                o.report_only = true
+            }
+            "--fail-on-findings" => {
+                forbid_value(a, inline)?
+                o.fail_on_findings = true
+            }
+            "--ci" => {
+                forbid_value(a, inline)?
+                o.ci = true
+            }
+            "--no-baseline" => {
+                forbid_value(a, inline)?
+                o.no_baseline = true
+            }
+            "-q" | "--quiet" => {
+                forbid_value(a, inline)?
+                o.quiet = true
+            }
+            "--all" => {
+                forbid_value(a, inline)?
+                o.all = true
+            }
+            "--help" | "-h" => {
+                forbid_value(a, inline)?
+                o.command = "help"
+            }
+            "--version" | "-v" | "-V" => {
+                forbid_value(a, inline)?
+                o.command = "version"
+            }
+            "-r" | "--root" => {
+                set_once("--root", o.root_set)?
+                o.root = take_value(a, inline, args, mut i, false)?
+                o.root_set = true
+            }
+            "-c" | "--config" => {
+                set_once("--config", o.config_set)?
+                o.config = take_value(a, inline, args, mut i, false)?
+                o.config_set = true
+            }
+            "-f" | "--format" => {
+                set_once("--format", o.format_set)?
+                let v = take_value(a, inline, args, mut i, false)?
+                let .Some(format) = fallow.report.Format.parse(v) else { fail problem("there is no format `$v`") }
+                o.format = format
+                o.format_set = true
+            }
+            "--only-analyses" => {
+                o.only_analyses_set = true
+                add_analyses(take_value(a, inline, args, mut i, false)?, mut o.only_analyses)?
+            }
+            "--skip-analyses" => {
+                o.skip_analyses_set = true
+                add_analyses(take_value(a, inline, args, mut i, false)?, mut o.skip_analyses)?
+            }
+            "--only-rules" => {
+                o.only_rules_set = true
+                add_rules(take_value(a, inline, args, mut i, true)?, mut o.only_rules)?
+            }
+            "--skip-rules" => {
+                o.skip_rules_set = true
+                add_rules(take_value(a, inline, args, mut i, true)?, mut o.skip_rules)?
+            }
+            "--changed-since" | "--base" => {
+                set_once("--changed-since", o.changed_since_set)?
+                o.changed_since = take_value(a, inline, args, mut i, false)?
+                o.changed_since_set = true
+            }
+            "--baseline" => {
+                set_once("--baseline", o.baseline_set)?
+                o.baseline = take_value(a, inline, args, mut i, false)?
+                o.baseline_set = true
+            }
+            "--save-baseline" => {
+                set_once("--save-baseline", o.save_baseline_set)?
+                o.save_baseline = take_value(a, inline, args, mut i, false)?
+                o.save_baseline_set = true
+            }
+            "--mode" => {
+                set_once("--mode", o.mode_set)?
+                o.mode = take_value(a, inline, args, mut i, false)?
+                o.mode_set = true
+            }
+            "--min-tokens" => {
+                set_once("--min-tokens", o.min_tokens.is_some())?
+                o.min_tokens = .Some(parse_u64(a, take_value(a, inline, args, mut i, false)?)?)
+            }
+            "--min-lines" => {
+                set_once("--min-lines", o.min_lines.is_some())?
+                o.min_lines = .Some(parse_u64(a, take_value(a, inline, args, mut i, false)?)?)
+            }
+            "--max-cyclomatic" => {
+                set_once("--max-cyclomatic", o.max_cyclomatic.is_some())?
+                o.max_cyclomatic = .Some(parse_u64(a, take_value(a, inline, args, mut i, false)?)?)
+            }
+            "--max-cognitive" => {
+                set_once("--max-cognitive", o.max_cognitive.is_some())?
+                o.max_cognitive = .Some(parse_u64(a, take_value(a, inline, args, mut i, false)?)?)
+            }
+            "--only" => fail problem("`--only` was renamed; use `--only-analyses` or `--only-rules`")
+            "--skip" => fail problem("`--skip` was renamed; use `--skip-analyses` or `--skip-rules`")
+            "--fail-on-issues" => fail problem("`--fail-on-issues` is now the default; use `--report-only` to disable gating or `--fail-on-findings` to fail on warnings too")
+            _ => fail problem("there is no option `$raw`; see --help")
+        }
+    }
+    if o.ci {
+        if !o.format_set { o.format = .Sarif }
+        o.fail_on_findings = true
+        o.quiet = true
+    }
+    if o.only_analyses_set && o.skip_analyses_set {
+        fail problem("`--only-analyses` and `--skip-analyses` cannot be combined")
+    }
+    if o.only_rules_set && o.skip_rules_set {
+        fail problem("`--only-rules` and `--skip-rules` cannot be combined")
+    }
+    if o.no_baseline && o.baseline_set {
+        fail problem("`--no-baseline` cannot be combined with `--baseline`")
+    }
+    if o.command.is_empty() { o.command = "combined" }
+    o
+}
+
+priv fn explain(rules_arg: Vec<str>, format: fallow.report.Format) -> str fails { fallow.project.Problem } {
+    if rules_arg.is_empty() { fail problem("`explain` needs at least one rule name") }
+    let known = fallow.finding.rules()
+    let matched: Vec<fallow.finding.Rule> = []
+    for raw in rules_arg {
+        for name in expand_rule_token(raw)? {
+            for r in known {
+                if r.name == name && !matched.any({ m => m.name == r.name }) { matched.push(r.clone()) }
+            }
+        }
+    }
+    if format is .Json { return fallow.report.explain_json(matched) }
+    let out = ""
+    for r in matched {
+        if !out.is_empty() { out.push("\n") }
+        out.push("${r.name} (${r.check}, ${fallow.report.level(r.severity)})\n\n${r.meaning}\n\nfix: ${r.fix}\n")
+    }
+    out
 }
 
 priv fn read_baseline(path: str) -> Vec<str> needs { std.sys.Fs } fails { fallow.project.Problem } {
@@ -126,30 +352,57 @@ priv fn read_baseline(path: str) -> Vec<str> needs { std.sys.Fs } fails { fallow
 @derive(std.Json)
 struct Baseline { schema_version: u64, ids: Vec<str> }
 
-priv fn save_baseline(path: str, findings: Vec<fallow.finding.Finding>) needs { std.sys.Fs } fails { fallow.project.Problem } {
-    let ids = [f.id.clone() for f in findings]
+priv fn is_dead_code_rule(rule: str) -> bool {
+    for r in fallow.finding.rules() { if r.name == rule { return r.check == "dead-code" } }
+    false
+}
+
+priv fn save_baseline(path: str, findings: Vec<fallow.finding.Finding>, dead_code_only: bool) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let ids = [f.id.clone() for f in findings if !dead_code_only || is_dead_code_rule(f.rule)]
     ids.sort()
     let text = std.json.encode_pretty(Baseline { schema_version: 1, ids })
     try { std.sys.write_text(path, "$text\n")? } catch { std.sys.IoError { kind, .. } => fail problem("cannot write $path: ${kind.message()}") }
 }
 
 /// Removes each finding whose id is in `known`. An id counts one time for each entry.
-priv fn subtract(mut r: fallow.analysis.Report, known: Vec<str>) {
+priv fn subtract(mut r: fallow.analysis.Report, known: Vec<str>, dead_code_only: bool) {
     let left: Map<str, u64> = Map.new()
     for id in known { left.insert(id.clone(), (left.get_cloned(id) ?? 0) + 1) }
     let kept: Vec<fallow.finding.Finding> = []
     for f in r.findings {
+        if dead_code_only && !is_dead_code_rule(f.rule) {
+            kept.push(f.clone())
+            continue
+        }
         let n = left.get_cloned(f.id) ?? 0
         if n > 0 { left.insert(f.id.clone(), n - 1) } else { kept.push(f.clone()) }
     }
     r.findings = kept
 }
 
-priv fn run_checks(o: Options) -> Vec<str> {
+priv fn validate_rules_for_analysis(analysis: str, selected: Vec<str>) fails { fallow.project.Problem } {
+    let known = fallow.finding.rules()
+    for name in selected {
+        for r in known {
+            if r.name == name && r.check != analysis && r.check != "suppressions" {
+                fail problem("rule `$name` belongs to `${r.check}`, not `$analysis`")
+            }
+        }
+    }
+}
+
+priv fn run_analyses(o: Options) -> Vec<str> {
+    let only = o.only_analyses.clone()
+    let skip = o.skip_analyses.clone()
+    // On audit, dead-code couples with architecture (matching fallow v4).
+    if o.command == "audit" {
+        if only.contains("dead-code") && !only.contains("architecture") { only.push("architecture") }
+        if skip.contains("dead-code") && !skip.contains("architecture") { skip.push("architecture") }
+    }
     let out: Vec<str> = []
-    for c in fallow.analysis.CHECKS {
-        let named = !is_check(o.command) || o.command == c
-        if named && (o.only.is_empty() || o.only.contains(c)) && !o.skip.contains(c) { out.push(c.clone()) }
+    for c in fallow.analysis.ANALYSES {
+        let named = !is_analysis(o.command) || o.command == c
+        if named && (only.is_empty() || only.contains(c)) && !skip.contains(c) { out.push(c.clone()) }
     }
     out
 }
@@ -158,26 +411,62 @@ priv fn run_checks(o: Options) -> Vec<str> {
 priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
     if o.command == "help" { return (HELP.clone(), 0) }
     if o.command == "version" { return ("blood-fallow ${fallow.report.VERSION}\n", 0) }
-    if o.command == "explain" { return (explain(o.operand)?, 0) }
+    if o.command == "explain" { return (explain(o.operands, o.format)?, 0) }
     let audit = o.command == "audit"
-    if o.command != "check" && !audit && !is_check(o.command) { fail problem("there is no command `${o.command}`; see --help") }
-    if !o.operand.is_empty() { fail problem("unexpected argument `${o.operand}`") }
-    let selected = run_checks(o)
-    if selected.is_empty() { fail problem("no checks selected; combine `check` with `--only` or `--skip`") }
-    let c = fallow.config.load(o.root)?
-    let r = fallow.analysis.run(o.root, c, selected)?
-    if audit { subtract(mut r, fallow.audit.base_ids(o.root, o.base, c, r.checks)?) }
-    if !o.save_baseline.is_empty() { save_baseline(o.save_baseline, r.findings)? }
-    let baseline = if o.baseline.is_empty() && !c.baseline.is_empty() { fallow.project.join(o.root, c.baseline) } else { o.baseline.clone() }
-    if !baseline.is_empty() && o.save_baseline.is_empty() { subtract(mut r, read_baseline(baseline)?) }
-    let enforced = o.enforce || audit
-    let code: u8 = if enforced && fallow.report.errors(r.findings) > 0 { 1 } else { 0 }
-    (fallow.report.render(r, o.format, o.command, enforced, o.all), code)
+    let standalone = is_analysis(o.command)
+    if o.command != "combined" && !audit && !standalone {
+        if legacy_hint(o.command) is .Some(hint) { fail problem(hint) }
+        fail problem("there is no command `${o.command}`; see --help")
+    }
+    if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
+    if standalone && (o.only_analyses_set || o.skip_analyses_set) {
+        fail problem("`--only-analyses` and `--skip-analyses` apply only to bare runs and `audit`")
+    }
+    if !standalone && (o.only_rules_set || o.skip_rules_set) {
+        fail problem("`--only-rules` and `--skip-rules` apply only to standalone analysis commands")
+    }
+    if standalone {
+        validate_rules_for_analysis(o.command, o.only_rules)?
+        validate_rules_for_analysis(o.command, o.skip_rules)?
+    }
+    if !audit && o.changed_since_set {
+        fail problem("`--changed-since` / `--base` is only supported by `audit`")
+    }
+    if audit && (o.baseline_set || o.save_baseline_set) {
+        fail problem("`--baseline` and `--save-baseline` are not supported by `audit`")
+    }
+    let selected = run_analyses(o)
+    if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
+    let c = fallow.config.load(o.root, o.config)?
+    if o.mode_set { c.duplication.mode = o.mode.clone() }
+    if o.min_tokens is .Some(n) { c.duplication.minTokens = n }
+    if o.min_lines is .Some(n) { c.duplication.minLines = n }
+    if o.max_cyclomatic is .Some(n) { c.health.maxCyclomatic = n }
+    if o.max_cognitive is .Some(n) { c.health.maxCognitive = n }
+    fallow.config.validate(c, "cli")?
+    let r = fallow.analysis.run(o.root, c, selected, o.only_rules_set, o.only_rules, o.skip_rules)?
+    if audit { subtract(mut r, fallow.audit.base_ids(o.root, o.changed_since, c, r.checks)?, false) }
+    let dead_only_baseline = o.command == "combined"
+    if o.save_baseline_set { save_baseline(o.save_baseline, r.findings, dead_only_baseline)? }
+    let baseline = if o.no_baseline || audit { "" } else if !o.baseline_set && !c.baseline.is_empty() { fallow.project.join(o.root, c.baseline) } else { o.baseline.clone() }
+    if !baseline.is_empty() && !o.save_baseline_set { subtract(mut r, read_baseline(baseline)?, dead_only_baseline) }
+    let enforced = !o.report_only
+    let failed = if o.fail_on_findings { !r.findings.is_empty() } else { fallow.report.errors(r.findings) > 0 }
+    let code: u8 = if enforced && failed { 1 } else { 0 }
+    (fallow.report.render(r, o.format, o.command, enforced, o.fail_on_findings, code, o.all), code)
+}
+
+priv fn wants_json(args: Vec<str>) -> bool {
+    for i in 0..args.len() {
+        let a = args[i]
+        if a == "--format=json" || a == "-fjson" { return true }
+        if (a == "--format" || a == "-f") && i + 1 < args.len() && args[i + 1] == "json" { return true }
+    }
+    false
 }
 
 pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
-    // A script that asked for JSON also gets its errors as JSON.
-    let format: fallow.report.Format = if args.contains("json") || args.contains("--format=json") { .Json } else { .Human }
+    let format: fallow.report.Format = if wants_json(args) { .Json } else { .Human }
     try {
         let (text, code) = run(parse(args)?)?
         std.sys.Stdio.write_out(text)?

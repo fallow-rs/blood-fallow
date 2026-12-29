@@ -52,37 +52,37 @@ pub fn rules() -> Vec<Rule> {
             fix: "Move the definition to a test file, or delete it with its tests."
         }
         Rule {
-            name: "unused-dependency", check: "deps", severity: .Error
+            name: "unused-dependency", check: "dead-code", severity: .Error
             meaning: "No code of the package names something from the dependency."
             fix: "Run `blood pkg remove <name>`."
         }
         Rule {
-            name: "test-only-dependency", check: "deps", severity: .Warn
+            name: "test-only-dependency", check: "dead-code", severity: .Warn
             meaning: "Only test files use the dependency, but it is in `deps`."
             fix: "Move the entry from `deps` to `test_deps`."
         }
         Rule {
-            name: "circular-dependency", check: "boundaries", severity: .Warn
+            name: "circular-dependency", check: "architecture", severity: .Warn
             meaning: "Namespaces use each other in a cycle, so no part can change on its own."
             fix: "Move the shared definitions to a namespace that uses neither side."
         }
         Rule {
-            name: "boundary-violation", check: "boundaries", severity: .Error
+            name: "boundary-violation", check: "architecture", severity: .Error
             meaning: "Code uses a namespace that a boundary rule in blood-fallow.json forbids."
             fix: "Use a permitted namespace, or change the rule."
         }
         Rule {
-            name: "large-function", check: "size", severity: .Warn
+            name: "large-function", check: "health", severity: .Warn
             meaning: "The function has more lines than the limit."
             fix: "Move a part with one purpose to its own function."
         }
         Rule {
-            name: "complexity", check: "complexity", severity: .Warn
+            name: "complexity", check: "health", severity: .Warn
             meaning: "The function is over the cyclomatic or the cognitive limit."
             fix: "Return early, or move a branch to its own function."
         }
         Rule {
-            name: "code-duplication", check: "dupes", severity: .Warn
+            name: "code-duplication", check: "duplication", severity: .Warn
             meaning: "The same sequence of tokens is in more than one place."
             fix: "Move the shared code to one function."
         }

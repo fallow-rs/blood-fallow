@@ -23,7 +23,7 @@ priv fn extract(archive: str, to: str) needs { std.sys.Process } fails { fallow.
 }
 
 /// The ids of the findings at the merge base of HEAD and `base`.
-pub fn base_ids(root: str, base: str, c: fallow.config.Config, checks: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
+pub fn base_ids(root: str, base: str, c: fallow.config.Config, analyses: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
     let commit = git(root, ["merge-base", "HEAD", base.clone()])?
     let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let dir = fallow.project.join(temp, "blood-fallow-${std.sys.Process.pid()}")
@@ -37,7 +37,7 @@ pub fn base_ids(root: str, base: str, c: fallow.config.Config, checks: Vec<str>)
         // In a subfolder, `git archive` writes only that folder, with paths relative to it.
         let _ = git(root, ["archive", "--format=tar", "-o", "$dir/base.tar", commit])?
         extract("$dir/base.tar", tree)?
-        let r = fallow.analysis.run(tree, c, checks.clone())?
+        let r = fallow.analysis.run(tree, c, analyses.clone(), false, [], [])?
         std.sys.Fs.remove_tree(dir)?
         [f.id.clone() for f in r.findings]
     } catch {
