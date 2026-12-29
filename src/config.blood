@@ -4,7 +4,7 @@ namespace fallow.config
 pub const FILE: str = "blood-fallow.json"
 
 @derive(std.Json)
-pub struct Health { maxCyclomatic: u64 = 20, maxCognitive: u64 = 25, maxFunctionLines: u64 = 60 }
+pub struct Health { maxCyclomatic: u64 = 20, maxCognitive: u64 = 25, maxFunctionLines: u64 = 60, maxCrap: f64 = 30.0, coverage: str = "" }
 
 @derive(std.Json)
 pub struct Duplication { minTokens: u64 = 50, minLines: u64 = 5, mode: str = "exact" }
@@ -57,6 +57,7 @@ pub fn validate(c: Config, source: str) fails { fallow.project.Problem } {
     }
     check_mode(c.duplication.mode, source)?
     if c.duplication.minTokens < 1 { fail fallow.project.Problem { message: "$source: `minTokens` must be 1 or more" } }
+    if !fallow.health.number.is_limit(c.health.maxCrap) { fail fallow.project.Problem { message: "$source: `maxCrap` must be a number from 0 to 1000000000" } }
     if c.duplication.minLines < 1 { fail fallow.project.Problem { message: "$source: `minLines` must be 1 or more" } }
 }
 

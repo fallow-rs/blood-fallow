@@ -15,7 +15,7 @@ blood build --release -o blood-fallow
 ./blood-fallow dead-code                    # unused code, unused files, and dependency hygiene
 ./blood-fallow architecture                 # namespace cycles and boundary rules
 ./blood-fallow duplication --mode loose     # exact or loose code duplication
-./blood-fallow health                       # complexity, large functions, and health score
+./blood-fallow health                       # score, complexity, hotspots, and refactoring targets
 ./blood-fallow audit --base main            # only findings introduced by your branch
 ./blood-fallow --format json --report-only  # JSON output without failing the exit code
 ./blood-fallow explain dead-public
@@ -26,7 +26,7 @@ blood build --release -o blood-fallow
 | `dead-code` | definitions and files that nothing uses, test-only code, and unused or test-only dependencies |
 | `architecture` | namespaces that use each other in a cycle, and broken boundary rules |
 | `duplication` | repeated code (`--mode exact` or `--mode loose`) |
-| `health` | functions over the cyclomatic, cognitive, or line limits |
+| `health` | functions over the complexity, line, or CRAP limits, plus the [sections below](#health-sections) |
 | `audit` | findings introduced since `--changed-since` / `--base` |
 
 Filter analyses in bare or `audit` mode with `--only-analyses` and `--skip-analyses`. Filter rules
@@ -67,6 +67,46 @@ Use absolute file paths or paths relative to the project root.
 Lookups accept `-f human` and `-f json`. They return 0 for a known target, even with findings.
 Unknown targets, ambiguous names, and invalid paths return 2.
 
+## Health sections
+
+`blood-fallow health` shows each section below, except the coverage gaps. One or more section flags
+show only those sections, in all formats that have them (`human` and `json`).
+
+| Flag | Section |
+| --- | --- |
+| `--score` | the health score of the project |
+| `--complexity` | functions over a complexity, line, or CRAP limit |
+| `--file-scores` | the maintainability of each file (0 to 100), from complexity density, dead code, and fan-out, plus fan-in and the highest CRAP score |
+| `--hotspots` | complex files that change often in Git, with a trend |
+| `--targets` | files to refactor, ranked by the result for the effort |
+| `--coverage-gaps` | files and public functions that no test reaches |
+
+```sh
+./blood-fallow health --file-scores --top 5         # the five most urgent files
+./blood-fallow health --hotspots --since 6m --min-commits 5
+./blood-fallow health --complexity --sort cognitive # or cyclomatic, lines, severity
+./blood-fallow health --coverage coverage.lcov --max-crap 40
+```
+
+- `--since` accepts a duration (`90d`, `2w`, `6m`, `1y`) or a date (`2025-06-01`). The default is
+  `12m`, counted back from the last commit. `--min-commits` is 3 by default. Outside a Git repository,
+  the section says that the hotspots are not measured, and the exit code does not change. A shallow
+  clone gives a note, because its older commits are missing.
+- `--top` cuts the functions, files, hotspots, and targets. `--sort` orders the functions in each rule. Neither
+  flag changes the totals, the gates, or the exit code.
+- The CRAP score of a function combines its cyclomatic complexity and its test coverage. A score at or
+  above `--max-crap` (default 30) gives a `high-crap-score` warning, also in bare, `audit`, and
+  `inspect` runs. 0 turns the rule off.
+- Without a coverage report, the coverage is an estimate: 85% for a function that a test names, 40%
+  for one that a test reaches through other code, and 0% for the rest. `--coverage` (or
+  `health.coverage`) reads an LCOV report instead, for example from
+  [bloodwork](https://github.com/gothammm/bloodwork). A relative path starts at the project root. `audit` always uses the estimate. The coverage
+  gaps do not use the report.
+- The health score does not depend on Git history, so hotspots do not change it.
+- File scores, hotspots, targets, and gaps are about production files only, and skip the files in
+  `ignore`. They are not findings and never fail a gate. A section flag without `--complexity` also
+  leaves the complexity findings out of the gate.
+
 ## Configure
 
 `blood-fallow.json` in the project root is optional (or pass `-c` / `--config <FILE>`).
@@ -77,7 +117,7 @@ Unknown targets, ambiguous names, and invalid paths return 2.
   "ignore": ["src/generated/*"],
   "rules": { "test-only": "off" },
   "boundaries": [{ "from": "app.view", "deny": ["app.store"], "reason": "use app.logic" }],
-  "health": { "maxCyclomatic": 20, "maxCognitive": 25, "maxFunctionLines": 60 },
+  "health": { "maxCyclomatic": 20, "maxCognitive": 25, "maxFunctionLines": 60, "maxCrap": 30, "coverage": "" },
   "duplication": { "minTokens": 50, "minLines": 5, "mode": "exact" }
 }
 ```
@@ -105,5 +145,6 @@ See [`benchmarks/ledger-summary.md`](benchmarks/ledger-summary.md) for the curre
 
 - blood-fallow resolves names, not types. A call `x.close()` keeps each `close` companion alive that
   the package can see. Such definitions can be dead without a finding.
+  Fan-in, fan-out, and test reach use the same names, so they can be too high.
 - `dead-code` does not report unused dependencies from other Git repositories.
 - There is no auto-fix and no mutation testing yet.

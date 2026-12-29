@@ -1,0 +1,52 @@
+namespace fallow.health.churn.tests
+
+/// Whether `--since` refuses `value`.
+priv fn refused(value: str) -> bool {
+    let w: Option<fallow.health.churn.Window> = try fallow.health.churn.Window.parse(value)
+    w.is_none()
+}
+
+test "a window is a duration or a calendar date" {
+    // 2024-03-31T00:00:00Z
+    let now: u64 = 1711843200
+    let month = fallow.health.churn.Window.parse("1m")?
+    assert month.label == "1 month"
+    // February has no day 31, so the window starts on 2024-02-29.
+    assert month.cutoff(now) == 1709164800
+    assert fallow.health.churn.Window.parse("90days")?.label == "90 days"
+    assert fallow.health.churn.Window.parse("2w")?.cutoff(now) == now - 14 * 86400
+    assert fallow.health.churn.Window.parse("1y")?.cutoff(now) == 1680220800
+    assert fallow.health.churn.Window.parse("2024-03-01")?.cutoff(now) == 1709251200
+    assert fallow.health.churn.Window.parse("9000y")?.cutoff(now) == 0
+    assert fallow.health.churn.Window.parse("99999999999d")?.cutoff(now) == 0
+}
+
+test "a window without a number, a unit or a real date is refused" {
+    for value in ["", "m", "6", "0d", "6x", "-1d", "6 m", "2025-02-30", "2025-13-01", "99999999999999999999999d"] {
+        assert refused(value)
+    }
+}
+
+test "a log gives the commits of each file" {
+    let log = "\u{1e}200|\n3\t1\tsrc/a.blood|0\t2\tsrc/b c.blood||\u{1e}100|\n5\t0\tsrc/a.blood|-\t-\tsrc/bin.blood|".replace("|", "\0")
+    let files = fallow.health.churn.parse(log, 0)
+    let a = files.get_cloned("src/a.blood") ?? []
+    assert a.len() == 2 && a[0].time == 200 && a[0].added == 3 && a[0].deleted == 1 && a[1].added == 5
+    let b = files.get_cloned("src/b c.blood") ?? []
+    assert b.len() == 1 && b[0].deleted == 2
+    let bin = files.get_cloned("src/bin.blood") ?? []
+    assert bin.len() == 1 && bin[0].added == 0
+    // A commit before the window does not count, also when Git lists it.
+    assert fallow.health.churn.parse(log, 150).get_cloned("src/bin.blood").is_none()
+}
+
+test "a commit loses half of its weight in 90 days, and the trend compares the halves" {
+    let day: u64 = 86400
+    let now = 1000 * day
+    let c = [fallow.health.churn.Commit { time: now, added: 1, deleted: 2 }, fallow.health.churn.Commit { time: now - 90 * day, added: 3, deleted: 0 }]
+    let s = fallow.health.churn.summarize(c, now)
+    assert s.commits == 2 && s.weighted_commits == 1.5 && s.lines_added == 4 && s.lines_deleted == 2 && s.trend == "stable"
+    assert fallow.health.churn.trend([10, 9, 8, 1]) == "accelerating"
+    assert fallow.health.churn.trend([10, 3, 2, 1]) == "cooling"
+    assert fallow.health.churn.trend([5]) == "stable" && fallow.health.churn.trend([5, 5, 5]) == "stable"
+}

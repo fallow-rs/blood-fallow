@@ -46,43 +46,58 @@ priv const SHOWN: u64 = 15
 
 priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
 
+/// The findings to print. `health --top` prints fewer findings than the gates read.
+priv fn shown(r: fallow.analysis.Report) -> view Vec<fallow.finding.Finding> from { r } {
+    if r.view is .Some(v) { v.findings } else { r.findings }
+}
+
+/// Whether the report has the section. Only the `health` command selects sections.
+priv fn has(r: fallow.analysis.Report, section: str) -> bool { if r.view is .Some(v) { v.shows(section) } else { true } }
+
 priv fn human(r: fallow.analysis.Report, all: bool, title: str) -> str {
     let out = "$title: ${plural(r.counts.files, "file")}, ${plural(r.packages, "package")}, ${plural(r.counts.definitions, "definition")}\n"
-    if r.health is .Some(h) { out.push("Health: ${fallow.health.decimal(h.score)} (${fallow.health.grade(h.score)})\n") }
+    if has(r, "score") && r.health is .Some(h) { out.push("Health: ${fallow.health.decimal(h.score)} (${fallow.health.grade(h.score)})\n") }
     let rules = fallow.finding.rules()
+    let list = shown(r)
+    // An explicit `--top` is the limit.
+    let every = all || (if r.view is .Some(v) { v.top.is_some() } else { false })
     let i: u64 = 0
-    while i < r.findings.len() {
-        let rule = r.findings[i].rule
+    while i < list.len() {
+        let rule = list[i].rule
         let end = i
-        while end < r.findings.len() && r.findings[end].rule == rule { end += 1 }
-        out.push("\n${level(r.findings[i].severity)} $rule (${end - i})\n")
+        while end < list.len() && list[end].rule == rule { end += 1 }
+        out.push("\n${level(list[i].severity)} $rule (${end - i})\n")
         for k in i..end {
-            if !all && k - i == SHOWN {
+            if !every && k - i == SHOWN {
                 out.push("  ... ${end - k} more, use --all\n")
                 break
             }
-            let f = r.findings[k]
+            let f = list[k]
             let key = if f.rule == "code-duplication" { "  dup:${f.id}" } else { "" }
             out.push("  ${f.place.path}:${f.place.line}  ${f.message}$key\n")
         }
         out.push("  fix: ${rules[rule_of(rules, rule)].fix}\n")
         i = end
     }
+    if r.view is .Some(v) { out.push(v.human(all)) }
+    if r.findings.is_empty() && !has(r, "complexity") { return out }
     let bad = errors(r.findings)
-    out.push(if r.findings.is_empty() { "\nNo findings.\n" } else { "\n${plural(bad, "error")}, ${plural(r.findings.len() - bad, "warning")}\n" })
+    out.push(if r.findings.is_empty() { "\nNo findings.\n" } else { "\n${plural(bad, "error")}, ${plural(r.findings.len() - bad, "warning")}${if list.len() < r.findings.len() { ", ${list.len()} shown" } else { "" }}\n" })
     out
 }
 
 priv fn place_json(p: fallow.finding.Place) -> str { "{\"path\":${quote(p.path)},\"line\":${p.line},\"end_line\":${p.end_line}}" }
 
-priv fn finding_json(f: fallow.finding.Finding, rule: fallow.finding.Rule) -> str {
+/// `extra` has other members of the finding, each with a comma before it.
+priv fn finding_json(f: fallow.finding.Finding, rule: fallow.finding.Rule, extra: str) -> str {
     let related = [place_json(p) for p in f.related]
     let more = if related.is_empty() { "" } else { ",\"related_locations\":[${std.text.join(related, ",")}]" }
     let action = "{\"type\":\"manual\",\"auto_fixable\":false,\"description\":${quote(rule.fix)}}"
-    "{\"id\":\"${f.id}\",\"check\":\"${rule.check}\",\"rule\":\"${f.rule}\",\"severity\":\"${level(f.severity)}\",\"message\":${quote(f.message)},\"location\":${place_json(f.place)}$more,\"actions\":[$action]}"
+    "{\"id\":\"${f.id}\",\"check\":\"${rule.check}\",\"rule\":\"${f.rule}\",\"severity\":\"${level(f.severity)}\",\"message\":${quote(f.message)},\"location\":${place_json(f.place)}$more$extra,\"actions\":[$action]}"
 }
 
 priv fn health_json(r: fallow.analysis.Report) -> str {
+    if !has(r, "score") { return "" }
     let .Some(h) = r.health else { return "" }
     let c = r.counts
     let penalties = "{\"dead_code\":${fallow.health.decimal(h.dead_code)},\"complexity\":${fallow.health.decimal(h.complexity)},\"unit_size\":${fallow.health.decimal(h.unit_size)},\"unused_deps\":${fallow.health.decimal(h.unused_deps)},\"boundary_violations\":${fallow.health.decimal(h.boundary_violations)},\"duplication\":${fallow.health.decimal(h.duplication)}}"
@@ -119,15 +134,17 @@ pub fn explain_json(rules: Vec<fallow.finding.Rule>) -> str {
 
 pub const HEADER: str = "\"protocol_version\":1,\"schema_version\":1,\"version\":\"0.1.0\",\"language\":\"blood\",\"type_aware\":{\"enabled\":false,\"version\":null}"
 
-pub fn findings_json(items: Vec<fallow.finding.Finding>) -> str {
+/// `sections` has the metrics of the findings in a `health` run.
+pub fn findings_json(items: Vec<fallow.finding.Finding>, sections: Option<fallow.health.view.View>) -> str {
     let rules = fallow.finding.rules()
-    let findings = [finding_json(f, rules[rule_of(rules, f.rule)]) for f in items]
+    let findings = [finding_json(f, rules[rule_of(rules, f.rule)], if sections is .Some(v) { v.metrics_json(f) } else { "" }) for f in items]
     "[${std.text.join(findings, ",")}]"
 }
 
 priv fn json(r: fallow.analysis.Report, kind: str, enforced: bool, fail_on_findings: bool, exit_code: u8) -> str {
     let checks = [quote(c) for c in r.checks]
-    "{$HEADER,\"kind\":${quote(kind)},\"exit_code\":$exit_code,\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${r.findings.len()}${health_json(r)},\"findings\":${findings_json(r.findings)},\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
+    let sections = if r.view is .Some(v) { v.json() } else { "" }
+    "{$HEADER,\"kind\":${quote(kind)},\"exit_code\":$exit_code,\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${r.findings.len()}${health_json(r)}$sections,\"findings\":${findings_json(shown(r), r.view)},\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
 }
 
 pub fn failure(format: Format, message: str) -> str {
@@ -136,7 +153,7 @@ pub fn failure(format: Format, message: str) -> str {
 
 priv fn compact(r: fallow.analysis.Report) -> str {
     let out = ""
-    for f in r.findings { out.push("${f.place.path}:${f.place.line}: ${f.rule}: ${f.message}\n") }
+    for f in shown(r) { out.push("${f.place.path}:${f.place.line}: ${f.rule}: ${f.message}\n") }
     out
 }
 
@@ -145,7 +162,7 @@ priv fn escape(s: str) -> str { s.replace("%", "%25").replace("\r", "%0D").repla
 
 priv fn github(r: fallow.analysis.Report) -> str {
     let out = ""
-    for f in r.findings {
+    for f in shown(r) {
         let kind = if f.severity is .Error { "error" } else { "warning" }
         let path = escape(f.place.path).replace(",", "%2C").replace(":", "%3A")
         out.push("::$kind file=$path,line=${f.place.line},endLine=${f.place.end_line},title=blood-fallow ${f.rule}::${escape(f.message)}\n")
@@ -156,7 +173,7 @@ priv fn github(r: fallow.analysis.Report) -> str {
 priv fn sarif(r: fallow.analysis.Report) -> str {
     let rules = ["{\"id\":\"${k.name}\",\"shortDescription\":{\"text\":${quote(k.meaning)}},\"help\":{\"text\":${quote(k.fix)}}}" for k in fallow.finding.rules()]
     let results: Vec<str> = []
-    for f in r.findings {
+    for f in shown(r) {
         let kind = if f.severity is .Error { "error" } else { "warning" }
         let span = "{\"startLine\":${f.place.line},\"endLine\":${f.place.end_line}}"
         let place = "{\"physicalLocation\":{\"artifactLocation\":{\"uri\":${quote(f.place.path.replace("%", "%25").replace(" ", "%20").replace("#", "%23").replace("?", "%3F"))}},\"region\":$span}}"

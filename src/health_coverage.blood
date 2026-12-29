@@ -1,0 +1,104 @@
+/// Reads the lines that ran from an LCOV report. `bloodwork --lcov FILE` writes such a report.
+namespace fallow.health.coverage
+
+@derive(Copy)
+struct Line { line: u64, ran: bool }
+
+/// The measured lines of each file. The key is the path from the project root.
+pub struct Lines { files: Map<str, Vec<Line>>, pub total: u64 }
+
+pub fn Lines.none() -> Lines { Lines { files: Map.new(), total: 0 } }
+
+pub fn Lines.has(c: Lines, path: str) -> bool { c.files.contains(path) }
+
+/// The share of the measured lines in `from..=to` that ran, in percent and not rounded. `.None` when the report has
+/// no line there.
+pub fn Lines.percent(c: Lines, path: str, from: u64, to: u64) -> Option<f64> {
+    let .Some(lines) = c.files.get_view(path) else { return .None }
+    // A report can hold one line more than once, for example one time for each test run.
+    let seen: Map<u64, bool> = Map.new()
+    for l in lines {
+        if l.line >= from && l.line <= to { seen.insert(l.line, l.ran || (seen.get_cloned(l.line) ?? false)) }
+    }
+    if seen.len() == 0 { return .None }
+    let ran: u64 = 0
+    seen.for_each { _, hit => if hit { ran += 1 } }
+    .Some(ran.to_f64() / seen.len().to_f64() * 100.0)
+}
+
+priv fn number(text: str) -> Option<u64> { (try std.num.parse_u64(text.trim())).ok() }
+
+/// `line,hits` with an optional checksum. Some tools write a negative number of hits for a counter
+/// that overflowed.
+priv fn data(text: str) -> Option<Line> {
+    let parts = text.split(",")
+    if parts.len() < 2 { return .None }
+    let .Some(line) = number(parts[0]) else { return .None }
+    if line == 0 { return .None }
+    let hits = parts[1].trim()
+    if hits.starts_with("-") { return if number(hits.replace("-", "")).is_some() && !hits[1..hits.len()].contains("-") { .Some(Line { line, ran: false }) } else { .None } }
+    let .Some(n) = number(hits) else { return .None }
+    .Some(Line { line, ran: n > 0 })
+}
+
+/// The path from the project root. `root` is the absolute path of the project.
+priv fn local(path: str, root: str) -> str {
+    let clean = std.path.normalize(path)
+    let below = if root.ends_with("/") { root.clone() } else { "$root/" }
+    if clean.starts_with(below) { clean[below.len()..clean.len()].clone() } else { clean }
+}
+
+/// Reads the text of a report. The failure is the number of the first line that is not LCOV.
+pub fn parse(text: str, root: str) -> Lines fails { Bad } {
+    let out = Lines.none()
+    let path = ""
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let line = raw.trim()
+        if raw.starts_with("SF:") {
+            // A space can be part of the name. Only the end of a Windows line is not.
+            let name = if raw.ends_with("\r") { raw[3..raw.len() - 1].clone() } else { raw[3..raw.len()].clone() }
+            if name.trim().is_empty() { fail Bad { line: n } }
+            path = local(name, root)
+            if !out.files.contains(path) { out.files.insert(path.clone(), []) }
+        } else if line == "end_of_record" {
+            path = ""
+        } else if line.starts_with("DA:") {
+            let .Some(d) = data(line[3..line.len()]) else { fail Bad { line: n } }
+            if path.is_empty() { fail Bad { line: n } }
+            let known = out.files.remove(path) ?? []
+            known.push(d)
+            out.files.insert(path.clone(), known)
+        } else if !line.is_empty() && !line.contains(":") {
+            fail Bad { line: n }
+        }
+    }
+    if out.files.len() == 0 { fail Bad { line: 1 } }
+    out.total = out.files.len()
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bad { pub line: u64 }
+
+pub fn load(path: str, root: str) -> Lines needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let absolute = (try std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() })).ok() ?? root.clone()
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read the coverage report $path: ${kind.message()}" }
+        std.Malformed { .. } => fail fallow.project.Problem { message: "the coverage report $path is not UTF-8 text" }
+    }
+    let lines = try { parse(text, absolute)? } catch {
+        Bad { line } => fail fallow.project.Problem { message: "$path:$line is not an LCOV coverage report" }
+    }
+    // The report can name the project through a symbolic link.
+    let out = Lines { files: Map.new(), total: lines.total }
+    lines.files.for_each { name, found =>
+        let real = if name.starts_with("/") { (try std.sys.Fs.resolve(name)).ok() ?? name.clone() } else { name.clone() }
+        let key = local(real, absolute)
+        let known = out.files.remove(key) ?? []
+        for l in found { known.push(l) }
+        out.files.insert(key, known)
+    }
+    out
+}

@@ -37,6 +37,7 @@ struct Options {
     fail_on_findings: bool
     ci: bool
     all: bool
+    health: fallow.health.view.Options
 }
 
 priv const HELP: str = """
@@ -48,7 +49,7 @@ priv const HELP: str = """
       dead-code         unused code, unused files, and dependency hygiene
       architecture      namespace cycles and boundary rules
       duplication       exact and loose code duplication
-      health            cyclomatic and cognitive complexity, large functions, and health score
+      health            complexity, file scores, Git hotspots, refactoring targets, and coverage gaps
       audit             findings introduced since --changed-since / --base
       trace SYMBOL      callers, callees, and reachability
       trace --path FROM TO       shortest path between namespaces
@@ -80,12 +81,26 @@ priv const HELP: str = """
           --min-lines N           minimum line count for a clone group
           --max-cyclomatic N      maximum cyclomatic complexity before reporting
           --max-cognitive N       maximum cognitive complexity before reporting
+          --max-crap N            maximum CRAP score before reporting (default: 30, 0 turns it off)
+          --coverage FILE         LCOV report for CRAP scores, relative to the project root (not for audit)
           --report-only           print findings and gate verdicts without failing
           --fail-on-findings      promote warnings and fail on any finding
           --ci                    equivalent to --format sarif --fail-on-findings --quiet
           --all                   show every finding in the human format
       -v, -V, --version           print version
       -h, --help                  print this help
+
+    health options:
+          --score                 show only the health score
+          --complexity            show only the findings about functions
+          --file-scores           show only the maintainability score of each file
+          --hotspots              show only the complex files that change often in Git
+          --targets               show only the ranked refactoring targets
+          --coverage-gaps         show only the code that no test reaches (not shown by default)
+          --top N                 show only the first N functions, files, hotspots, and targets
+          --sort KEY              sort functions by cyclomatic (default), cognitive, lines, or severity
+          --since WINDOW          Git history for hotspots, for example 90d, 6m, or 2025-06-01 (default: 12m)
+          --min-commits N         minimum commits for a hotspot (default: 3)
 
     exit codes: 0 pass, 1 an enforced gate failed, 2 invalid input or execution error
 
@@ -189,7 +204,7 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
         changed_since: "origin/main", changed_since_set: false
         baseline: "", baseline_set: false, save_baseline: "", save_baseline_set: false, no_baseline: false
         mode: "", mode_set: false, min_tokens: .None, min_lines: .None, max_cyclomatic: .None, max_cognitive: .None
-        report_only: false, fail_on_findings: false, ci: false, all: false
+        report_only: false, fail_on_findings: false, ci: false, all: false, health: fallow.health.view.Options {}
     }
     let i: u64 = 0
     while i < args.len() {
@@ -313,6 +328,14 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
                 set_once("--max-cognitive", o.max_cognitive.is_some())?
                 o.max_cognitive = .Some(parse_u64(a, take_value(a, inline, args, mut i, false)?)?)
             }
+            "--complexity" | "--file-scores" | "--hotspots" | "--targets" | "--coverage-gaps" | "--score" => {
+                forbid_value(a, inline)?
+                o.health.ask(a)
+            }
+            "--top" | "--sort" | "--since" | "--min-commits" | "--max-crap" | "--coverage" => {
+                set_once(a, o.health.given.contains(a))?
+                o.health.set(a, take_value(a, inline, args, mut i, false)?)?
+            }
             "--only" => fail problem("`--only` was renamed; use `--only-analyses` or `--only-rules`")
             "--skip" => fail problem("`--skip` was renamed; use `--skip-analyses` or `--skip-rules`")
             "--fail-on-issues" => fail problem("`--fail-on-issues` is now the default; use `--report-only` to disable gating or `--fail-on-findings` to fail on warnings too")
@@ -433,6 +456,8 @@ priv fn settings(o: Options) -> fallow.config.Config needs { std.sys.Fs } fails 
     if o.min_lines is .Some(n) { c.duplication.minLines = n }
     if o.max_cyclomatic is .Some(n) { c.health.maxCyclomatic = n }
     if o.max_cognitive is .Some(n) { c.health.maxCognitive = n }
+    if o.health.max_crap is .Some(n) { c.health.maxCrap = n }
+    c.health.coverage = coverage_path(o, c)
     fallow.config.validate(c, "cli")?
     c
 }
@@ -463,10 +488,19 @@ priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, st
     fallow.lookup.render(q, input, c, findings, o.format)?
 }
 
+/// The coverage report of the run. The report describes the current code and not the base version, so
+/// `audit` uses estimates on both sides.
+priv fn coverage_path(o: Options, c: fallow.config.Config) -> str {
+    if o.command == "audit" { return "" }
+    let path = if o.health.coverage.is_empty() { c.health.coverage.clone() } else { o.health.coverage.clone() }
+    if path.is_empty() || path.starts_with("/") { path } else { fallow.project.join(o.root, path) }
+}
+
 /// Runs the command. Returns the text for stdout and the exit code.
 priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
     if o.command == "help" { return (HELP.clone(), 0) }
     if o.command == "version" { return ("blood-fallow ${fallow.report.VERSION}\n", 0) }
+    if o.command != "health" && o.health.exclusive() is .Some(flag) { fail problem("`$flag` applies only to `health`") }
     if fallow.lookup.request(o.command, o.operands, o.query)? is .Some(q) { return (lookup(o, q)?, 0) }
     if o.command == "explain" { return (explain(o.operands, o.format)?, 0) }
     let audit = o.command == "audit"
@@ -492,6 +526,7 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     if audit && (o.baseline_set || o.save_baseline_set) {
         fail problem("`--baseline` and `--save-baseline` are not supported by `audit`")
     }
+    if audit && !o.health.coverage.is_empty() { fail problem("`--coverage` is not supported by `audit`") }
     let selected = run_analyses(o)
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
     let c = settings(o)?
@@ -500,6 +535,10 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     let dead_only_baseline = o.command == "combined"
     if o.save_baseline_set { save_baseline(o.save_baseline, r.findings, dead_only_baseline)? }
     if !audit && !o.save_baseline_set { apply_baseline(o, c, mut r)? }
+    if o.command == "health" {
+        fallow.health.view.narrow(o.health, mut r.findings)
+        r.view = .Some(fallow.health.view.build(o.root, o.health, r.code, r.findings, c.health)?)
+    }
     let enforced = !o.report_only
     let failed = if o.fail_on_findings { !r.findings.is_empty() } else { fallow.report.errors(r.findings) > 0 }
     let code: u8 = if enforced && failed { 1 } else { 0 }

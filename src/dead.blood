@@ -6,9 +6,11 @@ pub struct Reach {
     pub live: Vec<bool>
     /// Production code or a test reaches the definition.
     pub tested: Vec<bool>
+    /// A test reaches the definition.
+    pub by_tests: Vec<bool>
 }
 
-priv fn is_main(d: fallow.graph.Def) -> bool {
+pub fn is_main(d: fallow.graph.Def) -> bool {
     d.kind is .Fn && !(d.visibility is .Priv) && !fallow.graph.is_companion(d.path) && fallow.graph.last_name(d.path) == "main"
 }
 
@@ -55,7 +57,9 @@ pub fn trace(g: fallow.graph.Graph, api: Vec<bool>) -> Reach {
     fallow.graph.reach(g, roots, mut live)
     let tested = live.clone()
     fallow.graph.reach(g, tests, mut tested)
-    Reach { live, tested }
+    let by_tests = Vec.filled<bool>(g.defs.len(), false)
+    fallow.graph.reach(g, tests, mut by_tests)
+    Reach { live, tested, by_tests }
 }
 
 pub fn check(g: fallow.graph.Graph, r: Reach, sources: Vec<fallow.facts.Source>) -> Vec<fallow.finding.Finding> {

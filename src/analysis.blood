@@ -8,6 +8,10 @@ pub struct Report {
     pub packages: u64
     /// `.None` when not all analyses ran.
     pub health: Option<fallow.health.Health>
+    /// The functions and files behind the health sections, empty without the health analysis.
+    pub code: fallow.health.files.Code
+    /// The sections of the `health` command.
+    pub view: Option<fallow.health.view.View>
 }
 
 pub const ANALYSES: [str; 4] = ["dead-code", "architecture", "duplication", "health"]
@@ -122,6 +126,8 @@ pub struct Input {
     pub sources: Vec<fallow.facts.Source>
     pub facts: Vec<fallow.facts.Facts>
     pub graph: fallow.graph.Graph
+    /// The coverage report, empty without the health analysis.
+    pub coverage: fallow.health.files.Measured
 }
 
 pub fn load(root: str, c: fallow.config.Config, analyses: Vec<str>) -> Input needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
@@ -135,7 +141,9 @@ pub fn load(root: str, c: fallow.config.Config, analyses: Vec<str>) -> Input nee
     } else {
         fallow.graph.build(sources, facts, project.packages)
     }
-    Input { project, sources, facts, graph }
+    let path = if analyses.contains("health") { c.health.coverage.clone() } else { "" }
+    let coverage = fallow.health.files.report(root, sources, path)?
+    Input { project, sources, facts, graph, coverage }
 }
 
 pub fn run(root: str, c: fallow.config.Config, move analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
@@ -171,12 +179,17 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
     let dead_count: u64 = 0
     let unused_dep_count: u64 = 0
     let violation_count: u64 = 0
+    let code = fallow.health.files.Code {}
     if want_dead || want_arch {
         let g: view fallow.graph.Graph = input.graph
         for d in g.defs { if !d.in_test && fallow.graph.is_named(d.kind) { definitions += 1 } }
         if want_dead {
-            let api = fallow.dead.api(g, p.packages, c.internalPackages)
-            for f in fallow.dead.check(g, fallow.dead.trace(g, api), sources) {
+            let reach = fallow.dead.trace(g, fallow.dead.api(g, p.packages, c.internalPackages))
+            if want_health {
+                code = fallow.health.files.collect(g, reach, facts, sources, input.coverage, c)
+                for f in fallow.health.files.findings(code.functions, c.health.maxCrap) { all.push(f.clone()) }
+            }
+            for f in fallow.dead.check(g, reach, sources) {
                 if f.rule == "dead-public" || f.rule == "dead-private" { dead_count += 1 }
                 all.push(f.clone())
             }
@@ -215,5 +228,5 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
         files: sources.len(), violations: if use_filtered { count(findings, "boundary-violation") } else { violation_count }, lines, duplicated_lines: duplicated
     }
     let health: Option<fallow.health.Health> = if want_health { .Some(fallow.health.score(counts)) } else { .None }
-    Report { findings, checks: analyses, counts, packages: p.packages.len(), health }
+    Report { findings, checks: analyses, counts, packages: p.packages.len(), health, code, view: .None }
 }

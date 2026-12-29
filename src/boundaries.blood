@@ -94,18 +94,38 @@ priv fn visit(edges: Vec<Vec<u64>>, from: u64, mut seen: Vec<bool>, mut order: V
     }
 }
 
-pub fn cycles(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>) -> Vec<fallow.finding.Finding> {
-    let s = spaces(g, true)
+/// The groups of namespaces that use each other.
+priv fn groups(s: Spaces) -> Vec<Vec<u64>> {
     let n = s.names.len()
     let order: Vec<u64> = []
     let seen = Vec.filled<bool>(n, false)
     for i in 0..n { visit(s.out, i, mut seen, mut order) }
-    let out: Vec<fallow.finding.Finding> = []
+    let out: Vec<Vec<u64>> = []
     let done = Vec.filled<bool>(n, false)
     for k in 0..n {
         let group: Vec<u64> = []
         visit(s.back, order[n - 1 - k], mut done, mut group)
-        if group.len() < 2 { continue }
+        if group.len() > 1 { out.push(group) }
+    }
+    out
+}
+
+/// The files with production code in a namespace that is part of a cycle.
+pub fn cyclic_files(g: fallow.graph.Graph) -> Vec<u64> {
+    let s = spaces(g, true)
+    let names: Set<str> = Set.new()
+    for group in groups(s) { for i in group { let _ = names.insert(s.names[i].clone()) } }
+    let out: Vec<u64> = []
+    for d in g.defs { if !d.in_test && !(d.kind is .Test) && names.contains(d.ns) { out.push(d.file) } }
+    out.sort()
+    out.dedup()
+    out
+}
+
+pub fn cycles(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>) -> Vec<fallow.finding.Finding> {
+    let s = spaces(g, true)
+    let out: Vec<fallow.finding.Finding> = []
+    for group in groups(s) {
         let names = [s.names[i].clone() for i in group]
         names.sort()
         let d = g.defs[s.places[group[0]]]

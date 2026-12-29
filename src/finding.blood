@@ -85,6 +85,11 @@ pub fn rules() -> Vec<Rule> {
             fix: "Return early, or move a branch to its own function."
         }
         Rule {
+            name: "high-crap-score", check: "health", severity: .Warn
+            meaning: "The function is complex and has low test coverage, so a change to it is a risk."
+            fix: "Add tests for the function, or move a branch to its own function."
+        }
+        Rule {
             name: "code-duplication", check: "duplication", severity: .Warn
             meaning: "The same sequence of tokens is in more than one place."
             fix: "Move the shared code to one function."

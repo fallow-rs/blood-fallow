@@ -1,0 +1,308 @@
+/// The sections of `blood-fallow health`: which ones a run has, their order and their text.
+namespace fallow.health.view
+
+/// The sections in the order of the report.
+priv const SECTIONS: [str; 6] = ["score", "complexity", "file_scores", "hotspots", "targets", "coverage_gaps"]
+/// The rules that report a function.
+priv const FUNCTION_RULES: [str; 3] = ["large-function", "complexity", "high-crap-score"]
+/// The rows of a list in the human format, without `--all` or `--top`.
+priv const SHOWN: u64 = 10
+
+/// The flags of the command. `given` has the name of each flag on the command line.
+pub struct Options {
+    pub given: Vec<str> = []
+    asked: Vec<str> = []
+    top: Option<u64> = .None
+    sort: str = "cyclomatic"
+    since: str = fallow.health.churn.DEFAULT_SINCE
+    min_commits: u64 = fallow.health.churn.DEFAULT_MIN_COMMITS
+    pub max_crap: Option<f64> = .None
+    pub coverage: str = ""
+}
+
+pub struct View {
+    pub sections: Vec<str>
+    /// The findings to print. The gates and the totals read all findings.
+    pub findings: Vec<fallow.finding.Finding>
+    pub top: Option<u64>
+    /// Functions by finding id and line.
+    metrics: Map<str, fallow.health.files.FunctionScore>
+    files: Vec<fallow.health.files.FileScore>
+    hot: fallow.health.churn.Ranking
+    plan: fallow.health.targets.Ranking
+    gaps: fallow.health.files.Gaps
+    coverage: fallow.health.files.CoverageInput
+}
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+priv fn whole(flag: str, value: str) -> u64 fails { fallow.project.Problem } {
+    (try std.num.parse_u64(value)).ok() ?? { fail problem("`$flag` needs a non-negative integer, got `$value`") }
+}
+
+/// Adds a section flag, for example `--file-scores`.
+pub fn Options.ask(mut o: Options, flag: str) {
+    o.given.push(flag.clone())
+    o.asked.push(flag.replace("--", "").replace("-", "_"))
+}
+
+/// Sets a flag that has a value.
+pub fn Options.set(mut o: Options, flag: str, value: str) fails { fallow.project.Problem } {
+    o.given.push(flag.clone())
+    match flag {
+        "--top" => {
+            o.top = .Some(whole(flag, value)?)
+        }
+        "--min-commits" => {
+            o.min_commits = whole(flag, value)?
+        }
+        "--since" => {
+            let _ = fallow.health.churn.Window.parse(value)?
+            o.since = value.clone()
+        }
+        "--sort" => {
+            if value != "cyclomatic" && value != "cognitive" && value != "lines" && value != "severity" {
+                fail problem("`--sort` must be cyclomatic, cognitive, lines, or severity, got `$value`")
+            }
+            o.sort = value.clone()
+        }
+        "--max-crap" => {
+            let .Some(n) = (try std.num.parse_f64(value)).ok() else { fail problem("`--max-crap` needs a number, got `$value`") }
+            if !fallow.health.number.is_limit(n) { fail problem("`--max-crap` needs a number from 0 to 1000000000, got `$value`") }
+            o.max_crap = .Some(n)
+        }
+        _ => {
+            o.coverage = value.clone()
+        }
+    }
+}
+
+/// The first given flag that only `health` has.
+pub fn Options.exclusive(o: Options) -> Option<str> {
+    for flag in o.given { if flag != "--max-crap" && flag != "--coverage" { return .Some(flag.clone()) } }
+    .None
+}
+
+/// The sections of the run. Without a section flag, that is each section except the coverage gaps.
+priv fn sections(o: Options) -> Vec<str> {
+    [s.clone() for s in SECTIONS if if o.asked.is_empty() { s != "coverage_gaps" } else { o.asked.contains(s) }]
+}
+
+/// Removes the findings of a section that the run does not have. A parse error stays, because each
+/// section can miss data then.
+pub fn narrow(o: Options, mut findings: Vec<fallow.finding.Finding>) {
+    if !sections(o).contains("complexity") { findings.retain({ f => f.rule == "parse-error" }) }
+}
+
+priv fn key(id: str, line: u64) -> str { "$id:$line" }
+
+/// The functions of the findings, by finding.
+priv fn metrics(functions: Vec<fallow.health.files.FunctionScore>, findings: Vec<fallow.finding.Finding>) -> Map<str, fallow.health.files.FunctionScore> {
+    let wanted: Set<str> = Set.new()
+    for f in findings { let _ = wanted.insert(key(f.id, f.place.line)) }
+    let out: Map<str, fallow.health.files.FunctionScore> = Map.new()
+    for f in functions {
+        for rule in FUNCTION_RULES {
+            let k = key(fallow.finding.fingerprint([rule.clone(), "${f.name}@${f.path}"]), f.line)
+            if wanted.contains(k) { out.insert(k, f.clone()) }
+        }
+    }
+    out
+}
+
+/// 3 for a function that is far over the limits of fallow, and 0 for one that is below them.
+priv fn tier(f: fallow.health.files.FunctionScore) -> u64 {
+    if f.cyclomatic >= 50 || f.cognitive >= 40 || f.crap >= 100.0 { return 3 }
+    if f.cyclomatic >= 30 || f.cognitive >= 25 || f.crap >= 50.0 { return 2 }
+    if f.cyclomatic >= 20 || f.cognitive >= 15 || f.crap >= 30.0 { 1 } else { 0 }
+}
+
+/// The limits that the function is over, as in fallow: the CRAP limit counts more than the two
+/// complexity limits together, and the line limit does not count.
+priv fn exceeded(f: fallow.health.files.FunctionScore, limits: fallow.config.Health) -> u64 {
+    let n: u64 = 0
+    if f.cyclomatic > limits.maxCyclomatic { n += 1 }
+    if f.cognitive > limits.maxCognitive { n += 1 }
+    if limits.maxCrap > 0.0 && f.crap >= limits.maxCrap { n += 3 }
+    n
+}
+
+priv fn weight(f: fallow.health.files.FunctionScore, sort: str, limits: fallow.config.Health) -> (u64, u64) {
+    match sort {
+        "cognitive" => (f.cognitive, f.cyclomatic)
+        "lines" => (f.end_line - f.line + 1, f.cyclomatic)
+        // The limits first, and then the tier.
+        "severity" => (exceeded(f, limits) * 4 + tier(f), f.cyclomatic)
+        _ => (f.cyclomatic, f.cognitive)
+    }
+}
+
+/// Sorts the functions of each rule, and keeps the findings of the first `top` functions. Findings
+/// that are not about a function keep their place.
+priv fn arrange(findings: Vec<fallow.finding.Finding>, known: Map<str, fallow.health.files.FunctionScore>, o: Options, limits: fallow.config.Health) -> Vec<fallow.finding.Finding> {
+    let ranked: Vec<(u64, u64, u64)> = []
+    for i in 0..findings.len() {
+        let f = findings[i]
+        if known.get_view(key(f.id, f.place.line)) is .Some(m) {
+            let (a, b) = weight(m, o.sort, limits)
+            ranked.push((a, b, i))
+        }
+    }
+    // The sort is stable, so equal functions stay in the order of path and line.
+    ranked.sort_by { x, y => if x.0 != y.0 { y.0.cmp(x.0) } else { y.1.cmp(x.1) } }
+    let limit = o.top ?? std.u64.MAX
+    let chosen: Set<str> = Set.new()
+    let order: Vec<u64> = []
+    for (_, _, i) in ranked {
+        let f = findings[i]
+        let .Some(m) = known.get_view(key(f.id, f.place.line)) else { continue }
+        let function = "${m.path}:${m.line}:${m.name}"
+        if !chosen.contains(function) {
+            if chosen.len() >= limit { continue }
+            let _ = chosen.insert(function)
+        }
+        order.push(i)
+    }
+    let out: Vec<fallow.finding.Finding> = []
+    let done: Set<str> = Set.new()
+    for i in 0..findings.len() {
+        let rule = findings[i].rule
+        if !FUNCTION_RULES.any({ r => r == rule }) {
+            out.push(findings[i].clone())
+        } else if done.insert(rule.clone()) {
+            for k in order { if findings[k].rule == rule { out.push(findings[k].clone()) } }
+        }
+    }
+    out
+}
+
+/// Computes the sections. Only hotspots and targets read the Git history.
+pub fn build(root: str, o: Options, code: fallow.health.files.Code, findings: Vec<fallow.finding.Finding>, limits: fallow.config.Health) -> View needs { std.sys.Process } fails { fallow.project.Problem } {
+    let run = sections(o)
+    let window = fallow.health.churn.Window.parse(o.since)?
+    let history = if run.contains("hotspots") || run.contains("targets") {
+        fallow.health.churn.read(root, window)
+    } else {
+        fallow.health.churn.History { reason: "not-requested", shallow: false, now: 0, files: Map.new() }
+    }
+    let hot = fallow.health.churn.rank(code.files, history, window.label, o.min_commits)
+    let plan = fallow.health.targets.rank(code.files, hot.hotspots)
+    let known = metrics(code.functions, findings)
+    let shown = arrange(findings, known, o, limits)
+    let files = [f.score.clone() for f in code.files]
+    if o.top is .Some(n) {
+        files.truncate(n)
+        hot.hotspots.truncate(n)
+        plan.targets.truncate(n)
+    }
+    View { sections: run, findings: shown, top: o.top, metrics: known, files, hot, plan, gaps: code.gaps.clone(), coverage: code.coverage.clone() }
+}
+
+pub fn View.shows(v: View, section: str) -> bool { v.sections.contains(section) }
+
+@derive(std.Json)
+struct Metrics { cyclomatic: u64, cognitive: u64, lines: u64, crap: f64, coverage_pct: f64, coverage_source: str }
+
+/// The `metrics` member of a finding about a function, or `""`.
+pub fn View.metrics_json(v: View, f: fallow.finding.Finding) -> str {
+    let .Some(m) = v.metrics.get_view(key(f.id, f.place.line)) else { return "" }
+    let row = Metrics { cyclomatic: m.cyclomatic, cognitive: m.cognitive, lines: m.end_line - m.line + 1, crap: m.crap, coverage_pct: m.coverage_pct, coverage_source: m.coverage_source.clone() }
+    ",\"metrics\":${std.json.encode(row)}"
+}
+
+/// The members of the JSON report for the sections, each with a comma before it.
+pub fn View.json(v: View) -> str {
+    let out = ",\"sections\":${std.json.encode(v.sections)},\"coverage\":${std.json.encode(v.coverage)}"
+    if v.shows("file_scores") { out.push(",\"file_scores\":${std.json.encode(v.files)}") }
+    if v.shows("hotspots") { out.push(",\"hotspots\":${std.json.encode(v.hot.hotspots)},\"hotspot_summary\":${std.json.encode(v.hot.summary)}") }
+    if v.shows("targets") { out.push(",\"targets\":${std.json.encode(v.plan.targets)},\"target_thresholds\":${std.json.encode(v.plan.thresholds)}") }
+    if v.shows("coverage_gaps") { out.push(",\"coverage_gaps\":${std.json.encode(v.gaps)}") }
+    out
+}
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+priv fn one(x: f64) -> str {
+    let text = fallow.health.number.fixed(x, 1)
+    "${std.text.repeat(" ", 5 - std.num.min(text.len(), 5))}$text"
+}
+
+/// The number of rows to print. The top `--top` rows are all rows here.
+priv fn rows(v: View, all: bool, len: u64) -> u64 { if all || v.top.is_some() { len } else { std.num.min(len, SHOWN) } }
+
+priv fn more(shown: u64, len: u64) -> str { if shown < len { "  ... ${len - shown} more, use --all\n" } else { "" } }
+
+priv fn files_text(v: View, all: bool) -> str {
+    let out = "\nFile scores (${plural(v.files.len(), "file")}), the most urgent first\n"
+    let n = rows(v, all, v.files.len())
+    for i in 0..n {
+        let f = v.files[i]
+        out.push("  ${one(f.maintainability_index)}  ${f.path}  ${f.lines} lines, fan-in ${f.fan_in}, fan-out ${f.fan_out}, ${fallow.health.number.fixed(f.dead_code_ratio * 100.0, 0)}% dead, density ${fallow.health.number.fixed(f.complexity_density, 2)}, CRAP ${fallow.health.number.fixed(f.crap_max, 1)}\n")
+    }
+    out.push(more(n, v.files.len()))
+    out
+}
+
+priv fn why(reason: str) -> str {
+    match reason {
+        "not-a-repository" => "this folder is not in a Git repository"
+        "no-commits" => "the Git repository has no commits"
+        "git-not-available" => "Git did not start"
+        _ => "Git could not read the history"
+    }
+}
+
+priv fn hotspots_text(v: View, all: bool) -> str {
+    let s = v.hot.summary
+    if s.status != "measured" { return "\nHotspots: not measured, ${why(s.reason)}\n" }
+    let out = "\nHotspots (${plural(v.hot.hotspots.len(), "file")}, since ${s.since})\n"
+    if s.files_analyzed == 0 { out.push("  No file has ${s.min_commits} or more commits\n") }
+    let n = rows(v, all, v.hot.hotspots.len())
+    for i in 0..n {
+        let h = v.hot.hotspots[i]
+        out.push("  ${one(h.score)}  ${h.path}  ${plural(h.commits, "commit")}, +${h.lines_added} -${h.lines_deleted}, density ${fallow.health.number.fixed(h.complexity_density, 2)}, ${h.trend}\n")
+    }
+    out.push(more(n, v.hot.hotspots.len()))
+    if s.files_excluded > 0 { out.push("  ${plural(s.files_excluded, "file")} with fewer than ${plural(s.min_commits, "commit")} left out\n") }
+    if s.shallow_clone { out.push("  This is a shallow clone, so older commits are missing. Run `git fetch --unshallow`.\n") }
+    out
+}
+
+priv fn targets_text(v: View, all: bool) -> str {
+    let out = "\nRefactoring targets (${plural(v.plan.targets.len(), "file")}), the best result for the effort first\n"
+    let n = rows(v, all, v.plan.targets.len())
+    for i in 0..n {
+        let t = v.plan.targets[i]
+        out.push("  ${one(t.efficiency)}  ${t.path}  ${t.recommendation} (priority ${fallow.health.number.fixed(t.priority, 1)}, ${t.effort} effort, ${t.confidence} confidence)\n")
+    }
+    out.push(more(n, v.plan.targets.len()))
+    out
+}
+
+priv fn gaps_text(v: View, all: bool) -> str {
+    let s = v.gaps.summary
+    let out = "\nCoverage gaps: tests reach ${s.covered_files} of ${plural(s.runtime_files, "file")} (${fallow.health.number.fixed(s.file_coverage_pct, 1)}%)\n"
+    if v.gaps.files.len() > 0 { out.push("  ${plural(v.gaps.files.len(), "file")} that no test reaches\n") }
+    let n = rows(v, all, v.gaps.files.len())
+    for i in 0..n { out.push("    ${v.gaps.files[i].path}\n") }
+    out.push(more(n, v.gaps.files.len()))
+    if v.gaps.exports.len() > 0 { out.push("  ${plural(v.gaps.exports.len(), "public function")} that no test reaches\n") }
+    let m = rows(v, all, v.gaps.exports.len())
+    for i in 0..m {
+        let e = v.gaps.exports[i]
+        out.push("    ${e.path}:${e.line}  `${e.export_name}`\n")
+    }
+    out.push(more(m, v.gaps.exports.len()))
+    out
+}
+
+/// The text of the sections after the findings.
+pub fn View.human(v: View, all: bool) -> str {
+    let out = ""
+    if v.coverage.source != "estimated" { out.push("\nCoverage: the report has ${plural(v.coverage.files_matched, "file")} of this project\n") }
+    if v.shows("file_scores") { out.push(files_text(v, all)) }
+    if v.shows("hotspots") { out.push(hotspots_text(v, all)) }
+    if v.shows("targets") { out.push(targets_text(v, all)) }
+    if v.shows("coverage_gaps") { out.push(gaps_text(v, all)) }
+    out
+}

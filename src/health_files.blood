@@ -1,0 +1,320 @@
+/// Measures each function and each file of production code: CRAP scores, maintainability, coupling
+/// and test coverage gaps. The formulas are the same as in fallow.
+namespace fallow.health.files
+
+/// A static estimate, in percent, for a function that a test names.
+priv const NAMED_BY_TEST: f64 = 85.0
+/// A static estimate, in percent, for a function that a test reaches through other code.
+priv const REACHED_BY_TEST: f64 = 40.0
+
+pub struct FunctionScore {
+    pub name: str = ""
+    pub path: str = ""
+    pub line: u64 = 0
+    pub end_line: u64 = 0
+    pub cyclomatic: u64 = 0
+    pub cognitive: u64 = 0
+    pub crap: f64 = 0.0
+    pub coverage_pct: f64 = 0.0
+    /// `lcov` for a measured value, `estimated` for the static reach of tests.
+    pub coverage_source: str = "estimated"
+}
+
+@derive(std.Json)
+pub struct FileScore {
+    pub path: str = ""
+    /// The production files that use this file.
+    pub fan_in: u64 = 0
+    /// The files that this file uses.
+    pub fan_out: u64 = 0
+    pub dead_code_ratio: f64 = 0.0
+    pub complexity_density: f64 = 0.0
+    pub maintainability_index: f64 = 100.0
+    pub total_cyclomatic: u64 = 0
+    pub total_cognitive: u64 = 0
+    pub function_count: u64 = 0
+    pub lines: u64 = 0
+    pub crap_max: f64 = 0.0
+    pub crap_above_threshold: u64 = 0
+}
+
+@derive(std.Json)
+pub struct ComplexFunction { pub name: str, pub line: u64, pub cognitive: u64 }
+
+/// A file score with the facts that the refactoring targets need.
+pub struct Scored {
+    pub score: FileScore
+    pub definitions: u64 = 0
+    pub dead: u64 = 0
+    /// Nothing uses the file.
+    pub unused: bool = false
+    /// The file has a namespace that is part of a cycle.
+    pub circular: bool = false
+    pub entry: bool = false
+    /// The functions with the highest cognitive complexity.
+    pub complex: Vec<ComplexFunction> = []
+}
+
+@derive(std.Json)
+pub struct GapSummary {
+    pub runtime_files: u64 = 0
+    pub covered_files: u64 = 0
+    pub file_coverage_pct: f64 = 100.0
+    pub untested_files: u64 = 0
+    pub untested_exports: u64 = 0
+}
+
+@derive(std.Json)
+pub struct UntestedFile { pub path: str, pub value_export_count: u64 }
+
+@derive(std.Json)
+pub struct UntestedExport { pub path: str, pub export_name: str, pub line: u64 }
+
+/// Production code that no test reaches.
+@derive(std.Json)
+pub struct Gaps { pub summary: GapSummary = GapSummary {}, pub files: Vec<UntestedFile> = [], pub exports: Vec<UntestedExport> = [] }
+
+@derive(std.Json)
+pub struct CoverageInput { pub source: str = "estimated", pub files_matched: u64 = 0, pub files_total: u64 = 0 }
+
+pub struct Code {
+    pub functions: Vec<FunctionScore> = []
+    /// The files with the most urgent file first.
+    pub files: Vec<Scored> = []
+    pub gaps: Gaps = Gaps {}
+    pub coverage: CoverageInput = CoverageInput {}
+}
+
+
+/// CRAP: a complex function without tests is a risk. `covered` is in percent.
+pub fn crap(cyclomatic: u64, covered: f64) -> f64 {
+    let c = cyclomatic.to_f64()
+    let missed = 1.0 - covered / 100.0
+    fallow.health.number.round(c * c * missed * missed * missed + c, 1)
+}
+
+/// 100 is the best value. The density counts less in a file with fewer than 50 lines.
+pub fn maintainability(density: f64, dead_ratio: f64, fan_out: u64, lines: u64) -> f64 {
+    let damping = std.f64.min(lines.to_f64() / 50.0, 1.0)
+    let coupling = std.f64.min(std.f64.log1p(fan_out.to_f64()) * 4.0, 15.0)
+    fallow.health.number.round(std.f64.clamp(100.0 - density * 30.0 * damping - dead_ratio * 20.0 - coupling, 0.0, 100.0), 1)
+}
+
+/// How urgent a file is, from 0 to 100: the worst of its structure and its untested complexity.
+priv fn concern(s: FileScore, max_crap: f64) -> f64 {
+    let structure = 100.0 - s.maintainability_index
+    if max_crap <= 0.0 { return structure }
+    let half = max_crap / 2.0
+    let full = max_crap * 10.0 / 3.0
+    let c = s.crap_max
+    let risk = if c < half {
+        c / half * 45.0
+    } else if c < max_crap {
+        45.0 + (c - half) / half * 30.0
+    } else if c < full {
+        75.0 + (c - max_crap) / (full - max_crap) * 25.0
+    } else {
+        100.0
+    }
+    std.f64.max(structure, risk)
+}
+
+priv fn is_test(d: fallow.graph.Def) -> bool { d.in_test || d.kind is .Test }
+
+/// The definitions that test code names itself.
+priv fn named_by_tests(g: fallow.graph.Graph, by_tests: Vec<bool>) -> Vec<bool> {
+    let out = Vec.filled<bool>(g.defs.len(), false)
+    for id in 0..g.defs.len() {
+        if !is_test(g.defs[id]) || !by_tests[id] { continue }
+        for e in g.edges[id] { out[e] = true }
+    }
+    out
+}
+
+/// Whether a comment or the configuration turns the rule off for the line.
+priv fn is_off(rule: str, line: u64, facts: fallow.facts.Facts, c: fallow.config.Config) -> bool {
+    if (c.rules.get_cloned(rule) ?? "") == "off" { return true }
+    facts.suppressions.any({ s => s.rule == rule && (s.target == 0 || s.target == line) })
+}
+
+/// Counts the files on both sides of each use. An edge to an `impl` comes from its type, not from a
+/// name in the code, so it is left out.
+priv fn coupling(g: fallow.graph.Graph, mut files: Vec<Scored>) {
+    let seen: Set<(u64, u64)> = Set.new()
+    for id in 0..g.defs.len() {
+        let from = g.defs[id]
+        if is_test(from) { continue }
+        for e in g.edges[id] {
+            let to = g.defs[e]
+            if is_test(to) || to.kind is .Impl || to.file == from.file || !seen.insert((from.file, to.file)) { continue }
+            files[from.file].score.fan_out += 1
+            files[to.file].score.fan_in += 1
+        }
+    }
+}
+
+priv fn add_function(mut s: Scored, f: FunctionScore, facts: fallow.facts.Facts, c: fallow.config.Config) {
+    let max_crap = c.health.maxCrap
+    s.score.function_count += 1
+    s.score.total_cyclomatic += f.cyclomatic
+    s.score.total_cognitive += f.cognitive
+    s.score.crap_max = std.f64.max(s.score.crap_max, f.crap)
+    if max_crap > 0.0 && f.crap >= max_crap && !is_off("high-crap-score", f.line, facts, c) { s.score.crap_above_threshold += 1 }
+    if !is_off("complexity", f.line, facts, c) { s.complex.push(ComplexFunction { name: f.name.clone(), line: f.line, cognitive: f.cognitive }) }
+}
+
+/// Counts the definitions of each file, and marks the files that nothing uses.
+priv fn definitions(g: fallow.graph.Graph, reach: fallow.dead.Reach, facts: Vec<fallow.facts.Facts>, c: fallow.config.Config, mut files: Vec<Scored>) {
+    let total = Vec.filled<u64>(files.len(), 0)
+    let unreached = Vec.filled<u64>(files.len(), 0)
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        total[d.file] += 1
+        let kept = reach.tested[id] || is_off(if d.visibility is .Priv { "dead-private" } else { "dead-public" }, d.line, facts[d.file], c)
+        if !kept { unreached[d.file] += 1 }
+        if is_test(d) { continue }
+        if fallow.dead.is_main(d) { files[d.file].entry = true }
+        if !fallow.graph.is_named(d.kind) { continue }
+        files[d.file].definitions += 1
+        if !kept { files[d.file].dead += 1 }
+    }
+    for i in 0..files.len() { files[i].unused = total[i] > 0 && unreached[i] == total[i] && !is_off("unused-file", 1, facts[i], c) }
+}
+
+priv fn finish(mut s: Scored, lines: u64) {
+    s.score.lines = lines
+    let dead = if s.unused { 1.0 } else if s.definitions == 0 { 0.0 } else { s.dead.to_f64() / s.definitions.to_f64() }
+    s.score.dead_code_ratio = fallow.health.number.round(dead, 2)
+    s.score.complexity_density = if lines == 0 { 0.0 } else { fallow.health.number.round(s.score.total_cyclomatic.to_f64() / lines.to_f64(), 2) }
+    s.score.maintainability_index = maintainability(s.score.complexity_density, s.score.dead_code_ratio, s.score.fan_out, lines)
+    s.complex.sort_by { a, b => if a.cognitive != b.cognitive { b.cognitive.cmp(a.cognitive) } else { a.line.cmp(b.line) } }
+    s.complex.truncate(3)
+}
+
+/// The gaps in files that have production code to run. Dead code is not a gap: the answer to dead
+/// code is not a test.
+priv fn gaps(g: fallow.graph.Graph, reach: fallow.dead.Reach, files: Vec<Scored>, hidden: Vec<bool>) -> Gaps {
+    let out = Gaps {}
+    let live = Vec.filled<bool>(files.len(), false)
+    let covered = Vec.filled<bool>(files.len(), false)
+    let exports = Vec.filled<u64>(files.len(), 0)
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if is_test(d) || hidden[d.file] { continue }
+        if reach.by_tests[id] { covered[d.file] = true }
+        if !reach.live[id] { continue }
+        live[d.file] = true
+        if !(d.kind is .Fn) || d.visibility is .Priv { continue }
+        exports[d.file] += 1
+        if !reach.by_tests[id] {
+            out.exports.push(UntestedExport { path: files[d.file].score.path.clone(), export_name: d.path.clone(), line: d.line })
+        }
+    }
+    for i in 0..files.len() {
+        if !live[i] || files[i].score.function_count == 0 { continue }
+        out.summary.runtime_files += 1
+        if covered[i] { out.summary.covered_files += 1 } else { out.files.push(UntestedFile { path: files[i].score.path.clone(), value_export_count: exports[i] }) }
+    }
+    out.summary.untested_files = out.files.len()
+    out.summary.untested_exports = out.exports.len()
+    out.summary.file_coverage_pct = fallow.health.number.percent(out.summary.covered_files, out.summary.runtime_files)
+    out
+}
+
+/// The coverage of each function that the report measures, and an estimate for the others.
+priv fn cover(g: fallow.graph.Graph, reach: fallow.dead.Reach, facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, lines: fallow.health.coverage.Lines) -> Vec<FunctionScore> {
+    let named = named_by_tests(g, reach.by_tests)
+    let touched = Vec.filled<bool>(sources.len(), false)
+    for id in 0..g.defs.len() { if reach.by_tests[id] && !is_test(g.defs[id]) { touched[g.defs[id].file] = true } }
+    let out: Vec<FunctionScore> = []
+    let base: u64 = 0
+    for i in 0..facts.len() {
+        for n in 0..facts[i].functions.len() {
+            if sources[i].in_test { break }
+            let f = facts[i].functions[n]
+            let id = base + facts[i].owners[n]
+            // No name leads to the `impl` of a type from another package, so its file decides.
+            let foreign = g.defs[id].kind is .Impl && g.defs[id].external
+            let guess = if named[id] && !(g.defs[id].kind is .Impl) {
+                NAMED_BY_TEST
+            } else if reach.by_tests[id] || (foreign && touched[i]) {
+                REACHED_BY_TEST
+            } else {
+                0.0
+            }
+            let measured = lines.percent(sources[i].path, f.line, f.end_line)
+            let covered = measured ?? guess
+            out.push(FunctionScore {
+                name: f.name.clone(), path: sources[i].path.clone(), line: f.line, end_line: f.end_line
+                cyclomatic: f.cyclomatic, cognitive: f.cognitive, crap: crap(f.cyclomatic, covered), coverage_pct: fallow.health.number.round(covered, 1)
+                coverage_source: if measured.is_some() { "lcov" } else { "estimated" }
+            })
+        }
+        base += facts[i].items.len()
+    }
+    out
+}
+
+/// A coverage report and how it fits the project.
+pub struct Measured { lines: fallow.health.coverage.Lines, input: CoverageInput }
+
+/// Reads the coverage report at `path`. An empty path is no report.
+pub fn report(root: str, sources: Vec<fallow.facts.Source>, path: str) -> Measured needs { std.sys.Fs } fails { fallow.project.Problem } {
+    if path.is_empty() { return Measured { lines: fallow.health.coverage.Lines.none(), input: CoverageInput {} } }
+    let lines = fallow.health.coverage.load(path, root)?
+    let matched: u64 = 0
+    for s in sources { if lines.has(s.path) { matched += 1 } }
+    if matched == 0 { fail fallow.project.Problem { message: "the coverage report $path has no file of this project" } }
+    let input = CoverageInput { source: "lcov", files_matched: matched, files_total: lines.total }
+    Measured { lines, input }
+}
+
+pub fn collect(g: fallow.graph.Graph, reach: fallow.dead.Reach, facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, measured: Measured, c: fallow.config.Config) -> Code {
+    let max_crap = c.health.maxCrap
+    let files = [Scored { score: FileScore { path: s.path.clone() } } for s in sources]
+    let functions = cover(g, reach, facts, sources, measured.lines)
+    let ids: Map<str, u64> = Map.new()
+    for i in 0..sources.len() { ids.insert(sources[i].path.clone(), i) }
+    for f in functions {
+        let i = ids.get_cloned(f.path) ?? 0
+        add_function(mut files[i], f, facts[i], c)
+    }
+    definitions(g, reach, facts, c, mut files)
+    coupling(g, mut files)
+    for i in fallow.boundaries.cyclic_files(g) { files[i].circular = !is_off("circular-dependency", 0, facts[i], c) }
+    for i in 0..files.len() { finish(mut files[i], facts[i].lines) }
+    let hidden = [s.in_test || c.ignore.any({ p => fallow.project.glob(p, s.path) }) for s in sources]
+    let found = gaps(g, reach, files, hidden)
+    let kept: Vec<Scored> = []
+    let at: u64 = 0
+    for f in move files {
+        if !hidden[at] && f.score.function_count > 0 { kept.push(f) }
+        at += 1
+    }
+    kept.sort_by { a, b =>
+        let (x, y) = (concern(a.score, max_crap), concern(b.score, max_crap))
+        if x != y {
+            fallow.health.number.descending(x, y)
+        } else if a.score.crap_max != b.score.crap_max {
+            fallow.health.number.descending(a.score.crap_max, b.score.crap_max)
+        } else if a.score.maintainability_index != b.score.maintainability_index {
+            fallow.health.number.descending(b.score.maintainability_index, a.score.maintainability_index)
+        } else {
+            a.score.path.cmp(b.score.path)
+        }
+    }
+    Code { functions, files: kept, gaps: found, coverage: measured.input.clone() }
+}
+
+/// One `high-crap-score` finding for each function at or above the limit. 0 turns the rule off.
+pub fn findings(functions: Vec<FunctionScore>, max_crap: f64) -> Vec<fallow.finding.Finding> {
+    let out: Vec<fallow.finding.Finding> = []
+    if max_crap <= 0.0 { return out }
+    for f in functions {
+        if f.crap < max_crap { continue }
+        let how = if f.coverage_source == "lcov" { "measured" } else { "estimated" }
+        let message = "`${f.name}` has CRAP score ${fallow.health.number.fixed(f.crap, 1)} (limit ${fallow.health.number.fixed(max_crap, 1)}) with cyclomatic complexity ${f.cyclomatic} and $how coverage ${fallow.health.number.fixed(f.coverage_pct, 0)}%"
+        out.push(fallow.finding.make("high-crap-score", "${f.name}@${f.path}", message, fallow.finding.Place { path: f.path.clone(), line: f.line, end_line: f.end_line }).for_symbol(f.name))
+    }
+    out
+}

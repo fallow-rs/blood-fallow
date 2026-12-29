@@ -1,0 +1,52 @@
+namespace fallow.health.targets.tests
+
+priv fn scored(path: str, density: f64, fan_in: u64) -> fallow.health.files.Scored {
+    fallow.health.files.Scored {
+        score: fallow.health.files.FileScore { path: path.clone(), complexity_density: density, fan_in, function_count: 6, lines: 200, maintainability_index: 80.0 }
+        definitions: 6
+    }
+}
+
+priv fn hot(path: str, score: f64, trend: str) -> fallow.health.churn.Hotspot {
+    fallow.health.churn.Hotspot { path: path.clone(), score, commits: 9, trend: trend.clone() }
+}
+
+test "each rule gives its category, and the first match wins" {
+    let gone = scored("gone.blood", 0.1, 0)
+    gone.unused = true
+    gone.dead = 6
+    gone.score.dead_code_ratio = 1.0
+    let churned = scored("churned.blood", 0.6, 0)
+    let ring = scored("ring.blood", 0.1, 0)
+    ring.circular = true
+    let shared = scored("shared.blood", 0.4, 9)
+    let mind = scored("mind.blood", 0.1, 0)
+    mind.complex = [fallow.health.files.ComplexFunction { name: "app.f", line: 3, cognitive: 40 }]
+    let untested = scored("untested.blood", 0.35, 0)
+    untested.score.crap_above_threshold = 2
+    let calm = scored("calm.blood", 0.1, 0)
+    let r = fallow.health.targets.rank([gone, churned, ring, shared, mind, untested, calm], [hot("churned.blood", 90.0, "accelerating")])
+    let found: Map<str, str> = Map.new()
+    for t in r.targets { found.insert(t.path.clone(), t.category.clone()) }
+    assert r.targets.len() == 6 && !found.contains("calm.blood")
+    assert (found.get_cloned("gone.blood") ?? "") == "remove_dead_code"
+    assert (found.get_cloned("churned.blood") ?? "") == "urgent_churn_complexity"
+    assert (found.get_cloned("ring.blood") ?? "") == "break_circular_dependency"
+    assert (found.get_cloned("shared.blood") ?? "") == "split_high_impact"
+    assert (found.get_cloned("mind.blood") ?? "") == "extract_complex_functions"
+    assert (found.get_cloned("untested.blood") ?? "") == "add_test_coverage"
+}
+
+test "targets are ranked by priority for each unit of effort" {
+    let small = scored("small.blood", 0.4, 0)
+    small.score.lines = 80
+    small.score.function_count = 2
+    small.circular = true
+    let large = scored("large.blood", 0.4, 0)
+    large.score.lines = 900
+    large.circular = true
+    let r = fallow.health.targets.rank([large, small], [])
+    assert r.targets.len() == 2
+    assert r.targets[0].path == "small.blood" && r.targets[0].effort == "low" && r.targets[0].efficiency == 12.0
+    assert r.targets[1].effort == "high" && r.targets[1].priority == 12.0 && r.targets[1].efficiency == 4.0
+}
