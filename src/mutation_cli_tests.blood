@@ -315,3 +315,29 @@ test "a mutant over the time cap leaves no process and no folder" {
         assert !list.contains("sleep $nap") && !list.contains("$mine")
     }
 }
+
+@timeout(ms: 180000)
+test "a test that leaves a read-only folder does not stop the run" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-mutation")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let checks = """
+            namespace app
+            test "t" {
+                provide { std.sys.Host } {
+                    std.sys.Fs.make_dir_all("cache")?
+                    std.sys.write_text("cache/x", "x")?
+                    let c = std.sys.command("chmod")
+                    c.args = ["555", "cache"]
+                    let _ = std.sys.Process.run_status(c)?
+                    assert f(4) && !f(3)
+                }
+            }
+
+            """
+        health_write(dir, [("package.blood", "Package { name: \"app\" }\n"), ("a.blood", "namespace app\npub fn f(a: u64) -> bool { a > 3 }\n"), ("a_tests.blood", checks)])?
+        let (text, code) = mutation_run(dir, ["--all"])?
+        assert code == 0 && text.contains("2 killed")
+    }
+}

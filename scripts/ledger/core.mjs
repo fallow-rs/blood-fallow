@@ -125,6 +125,48 @@ export const rateSummary = (x, n, alpha = ALPHA) => {
 const sortObjectKeys = (obj) =>
   Object.fromEntries(Object.entries(obj).toSorted(([a], [b]) => a.localeCompare(b)));
 
+const TEST_FILE = /(_tests|_test|_spec)\.blood$|(^|\/)tests\.blood$|(^|\/)tests\//;
+
+/** Whether both blood-fallow and the compiler oracle treat the file as test code. */
+export const isTestFile = (file) => TEST_FILE.test(normalizePath(file));
+
+/**
+ * Programs that the default `blood lint --dead` run does not start from. It uses one program root,
+ * but `blood run app.tool.main` can start each public `main`.
+ */
+export const extraEntries = (compilerDeadJson) => {
+  const production = new Set();
+  const test = new Set();
+  for (const item of compilerDeadJson?.dead ?? []) {
+    if (item.kind !== "fn" || item.binding?.startsWith("~priv:")) continue;
+    if (item.name !== "main" && !item.name.endsWith(".main")) continue;
+    (isTestFile(item.file) ? test : production).add(item.name);
+  }
+  return { production: [...production].sort(), test: [...test].sort() };
+};
+
+const oracleKey = (item) => itemKey(item.file, item.binding ?? item.name);
+
+/**
+ * Adds the roots of separate `--entry` runs to the default run. `--entry` replaces the default
+ * roots, so a definition is live when one or more runs reach it. Programs in test files count as
+ * tests: what only they reach is test-only. Pass null for a run that was not necessary.
+ */
+export const mergeOracleRoots = (base, production, test) => {
+  const unreached = (run) => run && new Set([...(run.dead ?? []), ...(run.test_only ?? [])].map(oracleKey));
+  const byProduction = unreached(production);
+  const byTest = unreached(test);
+  const live = (item) => byProduction !== null && !byProduction.has(oracleKey(item));
+  const testOnly = (base.test_only ?? []).filter((item) => !live(item));
+  const dead = [];
+  for (const item of base.dead ?? []) {
+    if (live(item)) continue;
+    if (byTest === null || byTest.has(oracleKey(item))) dead.push(item);
+    else if (!isTestFile(item.file)) testOnly.push(item);
+  }
+  return { ...base, dead, test_only: testOnly };
+};
+
 /**
  * Compares blood-fallow's dead-code findings against the Blood compiler's
  * `blood lint --dead --json` output for a single project.
@@ -568,6 +610,11 @@ const deadCodeRowErrors = (row, corpus) => {
   if (row.role !== pinned.role) {
     errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);
   }
+  for (const group of Object.values(row.extra_entries ?? {})) {
+    if (!Array.isArray(group) || !group.every((name) => typeof name === "string")) {
+      errors.push(`${where}: extra_entries must have lists of names`);
+    }
+  }
   if (!isNonNegInt(row.parse_errors)) errors.push(`${where}: parse_errors must be a non-negative integer`);
   const d = row.dead;
   if (!d || typeof d !== "object") {
@@ -793,7 +840,7 @@ const formatKiB = (bytes) =>
   Number.isFinite(bytes) && bytes > 0 ? `${(bytes / 1024).toFixed(1)} KiB` : "n/a";
 
 /** Renders the deterministic Markdown summary from a ledger object. */
-export const renderSummary = (ledger) => {
+export const renderSummary = (ledger, extraLines = []) => {
   const { tool, binary_size: bin, corpus, dead_code: dc, rules_inventory: inv, performance: perf } =
     ledger;
   const ho = dc.summary.held_out;
@@ -812,6 +859,7 @@ export const renderSummary = (ledger) => {
     "The Blood compiler (`blood lint --dead --json`) serves as the independent oracle.",
     "Ranges are exact 95% Clopper-Pearson intervals.",
     "Held-out projects were never used to tune blood-fallow.",
+    "Each public `main` is an entry point. A `main` in a test file counts as a test.",
     "",
     "| Split | Projects | Rule group | Compiler | Reported | TP | FP | FN | Precision | Recall | Parse errors |",
     "|---|---|---|---|---|---|---|---|---|---|---|",
@@ -879,6 +927,8 @@ export const renderSummary = (ledger) => {
     }
   }
 
+  lines.push(...extraLines);
+
   // Performance & binary size
   lines.push(
     "",
@@ -889,6 +939,15 @@ export const renderSummary = (ledger) => {
     "| Project | Role | Files | Lines | Runs | Median wall | Range | Peak RSS |",
     "|---|---|---|---|---|---|---|---|",
   );
+  const perfTool = ledger.performance_tool;
+  if (perfTool) {
+    lines.splice(
+      -2,
+      0,
+      `The performance numbers are from ${perfTool.measured_on}, \`${perfTool.commit.slice(0, 12)}\` on \`${perfTool.platform}\`.`,
+      "",
+    );
+  }
   for (const row of perf) {
     lines.push(
       `| ${row.project} | \`${row.role}\` | ${row.files} | ${row.lines} | ${row.runs} | ${row.wall_ms_median} ms | ${row.wall_ms_min} to ${row.wall_ms_max} ms | ${formatMiB(row.peak_rss_bytes)} |`,

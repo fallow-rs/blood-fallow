@@ -43,3 +43,24 @@ test "the watch command runs a single check with the same gate as a bare run" {
         assert output(["watch", "-r/p", "--once", "-fjson"], 0)? == output(["-r/p", "-fjson"], 0)?
     }
 }
+
+test "names in a report cannot mention a user or break a link" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        health_write("/p", [("package.blood", "Package { name: \"app\", entry: \"app.main\" }"), ("a.blood", "namespace app\npub fn main() {}\n"), ("@me www.x #1 a:b\u{e9}.blood", "namespace app.x\npriv fn u() {}\n")])?
+        let table = output(["dead-code", "-r/p", "-fpr-comment-github", "--report-only"], 0)?
+        assert table.contains("@&#8203;me www&#8203;.x #&#8203;1") && !table.contains("&#64;")
+        assert output(["dead-code", "-r/p", "-fsarif", "--report-only"], 0)?.contains("\"uri\":\"%40me%20www.x%20%231%20a%3Ab%C3%A9.blood\"")
+    }
+}
+
+test "a new path prefix stays in the converted JSON report" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        health_write("/p", health_app())?
+        std.sys.write_text("/plain", output(["dead-code", "-r/p", "-fjson"], 0)?)?
+        for prefix in ["pkg/a", "sub"] {
+            std.sys.write_text("/prefixed", output(["report", "--from", "/plain", "-fjson", "--report-path-prefix", prefix.clone()], 0)?)?
+            assert std.sys.Fs.read_text("/prefixed")? == output(["dead-code", "-r/p", "-fjson", "--report-path-prefix", prefix.clone()], 0)?
+            std.sys.write_text("/plain", std.sys.Fs.read_text("/prefixed")?)?
+        }
+    }
+}

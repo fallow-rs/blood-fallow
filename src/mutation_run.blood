@@ -51,11 +51,16 @@ struct Baseline { evaluated: str, test_seconds: u64 }
 
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
 
-/// The nearest folder with a `workspace.blood`, because a member can use its siblings.
+/// The nearest folder with a `workspace.blood` that lists the project, because a member can use its siblings.
 pub fn workspace(root: str) -> str needs { std.sys.Fs } {
     let dir = root.clone()
     loop {
-        if std.sys.Fs.exists(fallow.project.join(dir, "workspace.blood")) ?? false { return dir }
+        let file = fallow.project.join(dir, "workspace.blood")
+        if std.sys.Fs.exists(file) ?? false {
+            // Blood reads a project outside the list on its own.
+            let member = dir == root || fallow.project.lists_member(std.sys.Fs.read_text(file) ?? "", std.path.relative(dir, root))
+            return if member { dir } else { root.clone() }
+        }
         let up = std.path.parent(dir) ?? { return root.clone() }
         if up == dir || up.is_empty() { return root.clone() }
         dir = up
@@ -101,12 +106,29 @@ priv fn copy_project(base: str, clean: str, tree: str, quiet: bool) needs { std.
     }
 }
 
+/// Removes a folder of the run. A test can leave a folder without write permission. Returns whether it is gone.
+priv fn discard(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.remove_tree(path)).is_ok() { return true }
+    // With `-R`, `chmod` does not follow the links that it finds.
+    let _ = tool("chmod", ["-R", "u+rwX", path.clone()])
+    (try std.sys.Fs.remove_tree(path)).is_ok()
+}
+
 /// Gives the next run a project and a temporary folder without the files of the run before it.
-priv fn renew(lab: Lab) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn renew(lab: Lab) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     // A test can also write next to its project.
     for e in std.sys.Fs.list(lab.dir)? {
         let path = fallow.project.join(lab.dir, e.name)
-        if path != lab.clean && path != lab.store { std.sys.Fs.remove_tree(path)? }
+        if path == lab.clean || path == lab.store { continue }
+        if e.name.starts_with("old-") {
+            let _ = discard(path)
+            continue
+        }
+        // A program that a test started can still write in the folder, so it first gets another name.
+        let n: u64 = 0
+        while std.sys.Fs.exists("${lab.dir}/old-$n")? { n += 1 }
+        std.sys.Fs.rename(path, "${lab.dir}/old-$n")?
+        let _ = discard("${lab.dir}/old-$n")
     }
     std.sys.Fs.make_dir_all(lab.tmp)?
     let open: Vec<str> = [""]
@@ -408,16 +430,16 @@ pub fn run(root: str, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, st
         say(quiet, "copying $base to $dir")
         copy_project(base, lab.clean, lab.tree, quiet)?
         let out = run_in(lab, mutants, sources, limit, cap, quiet, signals)?
-        std.sys.Fs.remove_tree(dir)?
+        if !discard(dir) { std.sys.Stdio.eprintln("blood-fallow: cannot remove the temporary folder $dir") }
         out
     } catch {
         std.sys.IoError { kind, path } => {
-            let _ = (try std.sys.Fs.remove_tree(dir)).ok()
-            fail problem("cannot use the temporary copy in $path: ${kind.message()}")
+            let left = if discard(dir) { "" } else { "; remove $dir yourself" }
+            fail problem("cannot use the temporary copy in $path: ${kind.message()}$left")
         }
         fallow.project.Problem { message } => {
-            let _ = (try std.sys.Fs.remove_tree(dir)).ok()
-            fail problem(message)
+            let left = if discard(dir) { "" } else { "; remove $dir yourself" }
+            fail problem("$message$left")
         }
     }
 }

@@ -31,13 +31,28 @@ import {
   aggregateDeadCode,
   compareOracle,
   countByRule,
-  ledgerErrors,
+  extraEntries,
+  ledgerErrors as coreErrors,
   ledgerTransitionErrors,
   memorySample,
+  mergeOracleRoots,
   performanceErrors,
-  renderSummary,
+  renderSummary as renderCore,
   retireProject,
 } from "./ledger/core.mjs";
+import {
+  SAMPLED_RULES,
+  buildRow,
+  precisionErrors,
+  precisionLines,
+  seededSample,
+} from "./ledger/precision.mjs";
+
+const ledgerErrors = (ledger) => [
+  ...coreErrors(ledger),
+  ...precisionErrors(ledger.rule_precision ?? [], ledger.corpus ?? {}),
+];
+const renderSummary = (ledger) => renderCore(ledger, precisionLines(ledger.rule_precision));
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const LEDGER_PATH = join(REPO_ROOT, "benchmarks/ledger.json");
@@ -144,19 +159,27 @@ const runCompilerOracle = (dir, project, cacheDir) => {
       }
     }
     runCmd("blood", ["pkg", "fetch"], { cwd: dir, env, timeout: 60000 });
-    const res = runCmd("blood", ["lint", "--dead", "--json"], { cwd: dir, env, timeout: 120000 });
-    let parsed;
-    try {
-      parsed = JSON.parse(res.stdout);
-    } catch {
-      fail(
-        `${project.repo}: blood lint --dead --json returned invalid JSON: ${(res.stdout + res.stderr).trim().slice(0, 200)}`,
-      );
-    }
-    if (!parsed || typeof parsed.dead !== "object" || parsed.dead === null) {
-      fail(`${project.repo}: blood lint --dead --json missing dead field`);
-    }
-    return parsed.dead;
+    const lintDead = (entries) => {
+      const args = ["lint", "--dead", ...entries.map((name) => `--entry=${name}`), "--json"];
+      const res = runCmd("blood", args, { cwd: dir, env, timeout: 120000 });
+      let parsed;
+      try {
+        parsed = JSON.parse(res.stdout);
+      } catch {
+        fail(
+          `${project.repo}: blood lint --dead --json returned invalid JSON: ${(res.stdout + res.stderr).trim().slice(0, 200)}`,
+        );
+      }
+      if (!parsed || !Array.isArray(parsed.dead?.dead) || !Array.isArray(parsed.dead?.test_only)) {
+        fail(`${project.repo}: blood lint --dead --json has no lists of dead definitions`);
+      }
+      return parsed.dead;
+    };
+    const base = lintDead([]);
+    const entries = extraEntries(base);
+    const production = entries.production.length > 0 ? lintDead(entries.production) : null;
+    const test = entries.test.length > 0 ? lintDead(entries.test) : null;
+    return { dead: mergeOracleRoots(base, production, test), entries };
   } finally {
     gitOrFail(dir, ["reset", "--hard", "-q", project.commit]);
     gitOrFail(dir, ["clean", "-fdq"]);
@@ -251,6 +274,7 @@ const cmdMeasure = (argv) => {
       bin: { type: "string", default: DEFAULT_BIN },
       "corpus-dir": { type: "string", default: DEFAULT_CORPUS_DIR },
       runs: { type: "string", default: "5" },
+      "keep-performance": { type: "boolean", default: false },
       projects: { type: "string" },
       out: { type: "string" },
       ledger: { type: "string", default: LEDGER_PATH },
@@ -321,7 +345,7 @@ const cmdMeasure = (argv) => {
 
     // 2. Compiler oracle dead-code comparison
     if (project.oracle) {
-      const compilerDead = runCompilerOracle(dir, project, cacheDir);
+      const { dead: compilerDead, entries } = runCompilerOracle(dir, project, cacheDir);
       const useInternal = Boolean(project.internal_for_oracle);
       const fallowDead = runFallow(bin, dir, ["dead-code"], useInternal);
       const comparison = compareOracle(compilerDead, fallowDead);
@@ -332,11 +356,13 @@ const cmdMeasure = (argv) => {
         mode: useInternal ? "internal" : "default",
         files,
         lines,
+        extra_entries: entries,
         ...comparison,
       });
     }
 
     // 3. Performance measurement
+    if (values["keep-performance"]) continue;
     const perf = measurePerformance(bin, dir, runs, { files, lines });
     perfMap.set(name, {
       project: name,
@@ -351,7 +377,10 @@ const cmdMeasure = (argv) => {
   const orderedNames = Object.keys(measuredCorpus);
   const deadList = orderedNames.filter((n) => deadProjects.has(n)).map((n) => deadProjects.get(n));
   const invList = orderedNames.filter((n) => inventoryMap.has(n)).map((n) => inventoryMap.get(n));
-  const perfList = orderedNames.filter((n) => perfMap.has(n)).map((n) => perfMap.get(n));
+  const keep = values["keep-performance"];
+  const perfList = keep
+    ? existing.performance.filter((row) => row.project in measuredCorpus)
+    : orderedNames.filter((n) => perfMap.has(n)).map((n) => perfMap.get(n));
 
   const nextLedger = {
     schema_version: SCHEMA_VERSION,
@@ -363,10 +392,8 @@ const cmdMeasure = (argv) => {
       platform,
       measured_on: measuredOn,
     },
-    binary_size: {
-      platform,
-      release_bytes: releaseBytes,
-    },
+    ...(keep ? { performance_tool: existing.performance_tool ?? existing.tool } : {}),
+    binary_size: keep ? existing.binary_size : { platform, release_bytes: releaseBytes },
     corpus: measuredCorpus,
     dead_code: {
       summary: {
@@ -376,6 +403,13 @@ const cmdMeasure = (argv) => {
       projects: deadList,
     },
     rules_inventory: invList,
+    ...(existing.rule_precision
+      ? {
+          rule_precision: existing.rule_precision.filter((row) =>
+            row.samples.every((item) => item.project in measuredCorpus),
+          ),
+        }
+      : {}),
     performance: perfList,
   };
 
@@ -392,6 +426,77 @@ const cmdMeasure = (argv) => {
     writeFileSync(values.summary, renderSummary(nextLedger));
     console.error(`[ledger] wrote ${values.ledger} and ${values.summary}`);
   }
+};
+
+/** Writes one seeded sample of held-out findings for each rule, with the code of each finding. */
+const cmdSample = (argv) => {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      bin: { type: "string", default: DEFAULT_BIN },
+      "corpus-dir": { type: "string", default: DEFAULT_CORPUS_DIR },
+      size: { type: "string", default: "30" },
+      seed: { type: "string", default: "blood-fallow" },
+      commit: { type: "string" },
+      out: { type: "string" },
+      ledger: { type: "string", default: LEDGER_PATH },
+    },
+  });
+  const size = Number.parseInt(values.size, 10);
+  if (!values.out || !Number.isInteger(size) || size < 1) fail("sample needs --out <folder> and a positive --size");
+  const { corpus } = readJson(values.ledger);
+  const byRule = new Map(SAMPLED_RULES.map((rule) => [rule, []]));
+  for (const [project, pin] of Object.entries(corpus)) {
+    if (pin.role !== "held_out") continue;
+    const dir = join(resolve(values["corpus-dir"]), project);
+    ensureCheckout(dir, pin);
+    for (const finding of runFallow(resolve(values.bin), dir, []).findings) {
+      byRule.get(finding.rule)?.push({ project, ...finding });
+    }
+  }
+  mkdirSync(values.out, { recursive: true });
+  for (const [rule, findings] of byRule) {
+    console.log(`${rule}: ${findings.length} held-out findings`);
+    if (findings.length === 0) continue;
+    writeJson(join(values.out, `${rule}.json`), {
+      rule,
+      tool_commit: values.commit ?? gitOrFail(REPO_ROOT, ["rev-parse", "HEAD"]),
+      seed: values.seed,
+      sampled_on: new Date().toISOString().slice(0, 10),
+      population: findings.length,
+      findings: seededSample(findings, size, `${values.seed}:${rule}`).map(
+        ({ project, id, message, location, related_locations }) => ({ project, id, message, location, related_locations }),
+      ),
+    });
+  }
+};
+
+/** Adds the verdicts of two or three reviews to the ledger. It replaces the earlier row of the rule. */
+const cmdRecord = (argv) => {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      sample: { type: "string" },
+      verdicts: { type: "string", multiple: true, default: [] },
+      ledger: { type: "string", default: LEDGER_PATH },
+      summary: { type: "string", default: SUMMARY_PATH },
+    },
+  });
+  if (!values.sample) fail("usage: node scripts/ledger.mjs record --sample <file> --verdicts <file> --verdicts <file>");
+  const ledger = readJson(values.ledger);
+  const sample = readJson(values.sample);
+  const tuned = sample.findings.find((f) => ledger.corpus[f.project]?.role !== "held_out");
+  if (tuned) fail(`${tuned.project} is not a held-out project`);
+  const result = buildRow(sample, values.verdicts.map(readJson));
+  if (!result.ok) fail(`cannot record ${sample.rule}:\n- ${result.errors.join("\n- ")}`);
+  ledger.rule_precision = [...(ledger.rule_precision ?? []).filter((row) => row.rule !== sample.rule), result.row].toSorted(
+    (a, b) => SAMPLED_RULES.indexOf(a.rule) - SAMPLED_RULES.indexOf(b.rule),
+  );
+  const errors = ledgerErrors(ledger);
+  if (errors.length > 0) fail(`ledger is invalid:\n- ${errors.join("\n- ")}`);
+  writeJson(values.ledger, ledger);
+  writeFileSync(values.summary, renderSummary(ledger));
+  console.log(`recorded ${result.row.samples.length} verdicts for ${sample.rule}`);
 };
 
 const cmdSummary = (argv) => {
@@ -492,6 +597,12 @@ try {
     case "measure":
       cmdMeasure(rest);
       break;
+    case "sample":
+      cmdSample(rest);
+      break;
+    case "record":
+      cmdRecord(rest);
+      break;
     case "summary":
       cmdSummary(rest);
       break;
@@ -502,7 +613,7 @@ try {
       cmdRetire(rest);
       break;
     default:
-      fail("usage: node scripts/ledger.mjs <measure|summary|check|retire> [options]");
+      fail("usage: node scripts/ledger.mjs <measure|sample|record|summary|check|retire> [options]");
   }
 } catch (err) {
   if (err instanceof LedgerError) {

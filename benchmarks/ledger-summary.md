@@ -10,6 +10,7 @@ See `docs/ledger.md` for the method, corpus split, and oracle matching rules.
 The Blood compiler (`blood lint --dead --json`) serves as the independent oracle.
 Ranges are exact 95% Clopper-Pearson intervals.
 Held-out projects were never used to tune blood-fallow.
+Each public `main` is an entry point. A `main` in a test file counts as a test.
 
 | Split | Projects | Rule group | Compiler | Reported | TP | FP | FN | Precision | Recall | Parse errors |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -64,6 +65,24 @@ Held-out missed dead items by kind: fn (97), struct (19), enum (5), const (4), s
 | lava | `tuning` | 135 | 13416 | 97.5 (A) | 0 | 1 | 0 | 5 | 23 | 6 | 0 |
 | urubu | `tuning` | 83 | 12866 | 100 (A) | 0 | 0 | 0 | 0 | 0 | 12 | 0 |
 | blood | `tuning` | 6061 | 2134643 | 86.8 (A) | 939 | 2 | 4 | 4573 | 8103 | 5108 | 0 |
+
+## Reviewed precision of the other rules
+
+Two independent AI reviewers judged each finding in a seeded random sample of the held-out projects.
+A third judged the disagreements. Ranges are exact 95% Clopper-Pearson intervals and leave out `unsure`.
+
+| Rule | Findings | Sampled | Real | Noise | Unsure | Precision | First two agree |
+|---|---|---|---|---|---|---|---|
+| `circular-dependency` | 5 | 5 | 0 | 5 | 0 | 0.0% (0.0 to 52.2) | 5/5 |
+| `code-duplication` | 146 | 30 | 27 | 3 | 0 | 90.0% (73.5 to 97.9) | 30/30 |
+| `large-function` | 172 | 30 | 27 | 3 | 0 | 90.0% (73.5 to 97.9) | 30/30 |
+| `complexity` | 488 | 30 | 30 | 0 | 0 | 100.0% (88.4 to 100.0) | 30/30 |
+
+- Noise in `circular-dependency`: edge-from-embedded-text-or-comment (1)
+- Noise in `circular-dependency`: no-reference-behind-edge (4)
+- Noise in `code-duplication`: signature-boilerplate (2)
+- Noise in `code-duplication`: same-shape-enum-mapping (1)
+- Noise in `large-function`: data-table-body (3)
 
 ## Performance and binary size
 
