@@ -35,10 +35,94 @@ Filter analyses in bare or `audit` mode with `--only-analyses` and `--skip-analy
 with `--only-rules` and `--skip-rules` (including the v4 groups `unused-deps`, `misplaced-deps`,
 and `suppressions`).
 
-The output formats (`-f` / `--format`) are `human`, `json`, `compact`, `github-annotations`, and
-`sarif`. Exit code 0 is a pass, 1 is a failed enforced gate, and 2 is invalid input or an execution
-error. Error-severity findings fail by default in every format; pass `--report-only` to keep exit 0
-or `--fail-on-findings` (or `--ci`) to fail on warnings too.
+## Reports and watch mode
+
+Use `-f` or `--format` to select an analysis report.
+
+| Format | Output |
+| --- | --- |
+| `human` | Terminal report with fixes. Use `--all` to show all rows. |
+| `compact` | One line per finding |
+| `json` | Protocol v1 report with findings, totals and gate results |
+| `sarif` | SARIF 2.1.0 for code scanners |
+| `codeclimate` | GitLab Code Quality JSON array |
+| `github-annotations` | File annotations for GitHub Actions |
+| `markdown`, `github-summary` | Markdown table for a document or a GitHub job summary |
+| `pr-comment-github`, `pr-comment-gitlab` | Markdown with a stable marker for a pull request or merge request |
+| `badge` | SVG with the health score, or the finding count when the report has no score |
+
+```sh
+./blood-fallow --report-only --json-file report.json --sarif-file scan.sarif
+./blood-fallow report --from report.json -f markdown -o findings.md
+./blood-fallow report --from report.json -f sarif
+./blood-fallow health -f badge --output-file health.svg
+./blood-fallow watch --only-analyses dead-code -f compact
+```
+
+- `-o` or `--output-file` sends the primary output to a file. Use separate paths for each file.
+  The CLI refuses to write a report to a `.blood` file.
+- `--report-path-prefix DIR` adds the project folder to paths in CI formats, including SARIF.
+  Both CI integrations set it for projects inside a repository. The JSON report preserves the prefix for replay.
+- `--json-file` and `--sarif-file` save additional reports from the same run.
+- `--pretty` indents JSON. With `-f json --lean`, each rule shares its actions in `_meta.actions`.
+  A finding with different actions keeps its own list. `--json-file` always saves the full report.
+- `report --from FILE` reads a full or lean JSON analysis report. It needs no project or Git history.
+  A successful conversion returns 0. The report retains the original gate result.
+  The optional `summary` field preserves project counts and the health limit for the human report.
+  Older reports without it omit the project counts on replay.
+- `watch` runs the selected analyses immediately. It checks Blood files, configuration, baseline and coverage files every half second.
+  Each change starts a new run. Use `--once` for one run with the normal exit code.
+  Press Ctrl+C to stop continuous checks.
+
+Exit code 0 means success. Exit code 1 means that an enforced gate failed.
+Exit code 2 means invalid input or an execution error.
+Errors fail a gate by default. Use `--report-only` to keep exit code 0 for findings.
+Use `--fail-on-findings` to fail on warnings too. `--ci` also selects SARIF and quiet mode.
+
+## CI and release binaries
+
+After the first release, use a release tag in place of `v0.1.0` in these examples.
+The GitHub Action verifies the binary, prints file annotations and writes a job summary.
+Its `json` and `sarif` outputs give the report paths. It does not post comments.
+
+```yaml
+steps:
+  - uses: actions/checkout@v4
+  - uses: fallow-rs/blood-fallow/action@v0.1.0
+    id: checks
+    with:
+      version: v0.1.0
+      root: .
+      fail-on-findings: 'true'
+```
+
+Use `report-only: 'true'` for an advisory run. The default binary version is `latest`.
+
+GitLab CI can include the template and publish the findings as a Code Quality report.
+
+```yaml
+include:
+  - remote: https://raw.githubusercontent.com/fallow-rs/blood-fallow/v0.1.0/ci/gitlab-ci.yml
+
+blood-checks:
+  extends: .blood-fallow
+  variables:
+    BLOOD_FALLOW_VERSION: v0.1.0
+    BLOOD_FALLOW_ROOT: .
+```
+
+A `vX.Y.Z` tag that matches the CLI version starts a release.
+GitHub Actions tests the native binaries for Linux x86_64, Linux arm64 and macOS arm64.
+It verifies the checksums before it publishes the binaries and `SHA256SUMS.txt`.
+For a manual install, download the binary and the checksum file from the same release.
+Verify the checksum before you give the binary execute permission.
+
+```sh
+file=blood-fallow-linux-x86_64
+grep "  ${file}$" SHA256SUMS.txt | shasum -a 256 -c -
+chmod +x "$file"
+./"$file" --version
+```
 
 ## Set up a project
 

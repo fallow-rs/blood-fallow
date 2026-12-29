@@ -1,0 +1,50 @@
+.blood-fallow:
+  image: ubuntu:24.04
+  variables:
+    BLOOD_FALLOW_VERSION: latest
+    BLOOD_FALLOW_ROOT: .
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends curl ca-certificates
+  script:
+    - |
+      set -eu
+      case "$(uname -m)" in
+        x86_64) asset=blood-fallow-linux-x86_64 ;;
+        aarch64) asset=blood-fallow-linux-arm64 ;;
+        *) echo "Unsupported runner for blood-fallow" >&2; exit 2 ;;
+      esac
+      base=https://github.com/fallow-rs/blood-fallow/releases
+      if [ "$BLOOD_FALLOW_VERSION" = latest ]; then
+        base=$base/latest/download
+      elif printf '%s\n' "$BLOOD_FALLOW_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+        base=$base/download/$BLOOD_FALLOW_VERSION
+      else
+        echo "Use a tag such as v0.1.0 or latest" >&2
+        exit 2
+      fi
+      dir=$(mktemp -d)
+      trap 'rm -rf "$dir"' EXIT
+      (
+        cd "$dir"
+        curl -fsSL --retry 3 "$base/$asset" -o "$asset"
+        curl -fsSL --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+        awk -v file="$asset" '$2 == file { print $1 "  " file }' SHA256SUMS.txt > checksum
+        sha256sum -c checksum
+        chmod +x "$asset"
+      )
+      workspace=$(pwd -P)
+      project=$(CDPATH='' cd -- "$BLOOD_FALLOW_ROOT" && pwd -P)
+      case "$project" in
+        "$workspace") prefix=. ;;
+        "$workspace"/*) prefix=${project#"$workspace"/} ;;
+        *) echo "Use a project inside the checkout" >&2; exit 2 ;;
+      esac
+      "$dir/$asset" --root "$project" "--report-path-prefix=$prefix" --format codeclimate \
+        -o gl-code-quality-report.json --json-file blood-fallow-report.json
+  artifacts:
+    when: always
+    paths:
+      - blood-fallow-report.json
+    reports:
+      codequality: gl-code-quality-report.json

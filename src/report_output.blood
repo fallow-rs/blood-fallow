@@ -1,0 +1,93 @@
+namespace fallow.report
+
+pub struct Output {
+    pub primary: str = ""
+    pub sarif: str = ""
+    pub json: str = ""
+    pub prefix: Option<str> = .None
+    pub pretty: bool = false
+    pub lean: bool = false
+}
+
+priv fn destination(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)).ok() is .Some(full) { return full }
+    let dir = std.path.parent(path) ?? "."
+    let parent = std.sys.Fs.resolve(if dir.is_empty() { "." } else { dir.clone() }) ?? dir.clone()
+    std.path.normalize(std.path.join(parent, std.path.file_name(path) ?? path.clone()))
+}
+
+pub fn Output.validate(o: Output, inputs: Vec<str>) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let used: Set<str> = Set.new()
+    if o.primary.is_empty() && o.json.is_empty() && o.sarif.is_empty() { return }
+    for input in inputs {
+        if !input.is_empty() { let _ = used.insert(destination(input)) }
+    }
+    for path in [o.primary.clone(), o.json.clone(), o.sarif.clone()] {
+        if path.is_empty() { continue }
+        if !used.insert(destination(path)) {
+            fail fallow.project.Problem { message: "use separate paths for the report input and each output ($path)" }
+        }
+        if (try std.sys.Fs.lstat(path)).ok() is .Some(stat) && !(stat.kind is .File) {
+            fail fallow.project.Problem { message: "expected a regular output file ($path)" }
+        }
+        if std.text.ascii_lower_str(path).ends_with(".blood") {
+            fail fallow.project.Problem { message: "cannot write a report to a Blood source file ($path)" }
+        }
+    }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    try { std.sys.Fs.write_atomic(path, text)? } catch {
+        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot write $path: ${kind.message()}" }
+    }
+}
+
+priv fn indent(text: str) -> str fails { fallow.project.Problem } {
+    let pretty = std.json.format_pretty(text) ?? { fail invalid() }
+    "${pretty.trim()}\n"
+}
+
+pub fn Output.send(o: Output, move text: str, json: bool) needs { std.sys.Fs, std.sys.Stdio } fails { fallow.project.Problem, std.sys.IoError } {
+    let primary = if o.lean { actions(text, false)? } else { text }
+    let result = if o.pretty && json { indent(primary)? } else { primary }
+    if o.primary.is_empty() { std.sys.Stdio.write_out(result)? } else { write(o.primary, result)? }
+}
+
+pub fn prefix(path: str) -> str fails { fallow.project.Problem } {
+    let dir = std.path.normalize(path)
+    if dir.starts_with("/") || dir == ".." || dir.starts_with("../") {
+        fail fallow.project.Problem { message: "use a project path relative to the repository" }
+    }
+    if dir == "." { "" } else { dir }
+}
+
+priv fn ci_paths(list: Vec<fallow.finding.Finding>, dir: str) -> Vec<fallow.finding.Finding> {
+    let rows = list.clone()
+    for f in mut rows {
+        f.place.path = fallow.project.join(dir, f.place.path)
+        for p in mut f.related { p.path = fallow.project.join(dir, p.path) }
+    }
+    rows
+}
+
+priv fn emit(c: Context, list: Vec<fallow.finding.Finding>, sections: Option<fallow.health.view.View>, format: Format, files: Output, all: bool, full: str) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let ci = format is .Github | .Sarif | .Summary | .PrGithub | .PrGitlab | .Codeclimate
+    let paths = if !c.prefix.is_empty() && (ci || !files.sarif.is_empty()) { ci_paths(list, c.prefix) } else { [] }
+    let locations = if c.prefix.is_empty() { list } else { paths }
+    let text = render(c, if ci { locations } else { list }, sections, format, all, full)
+    if !files.sarif.is_empty() { write(files.sarif, if format is .Sarif { text.clone() } else { sarif(locations) })? }
+    if !files.json.is_empty() { write(files.json, if files.pretty { indent(full)? } else { full.clone() })? }
+    text
+}
+
+@derive(Copy)
+pub struct Policy { pub enforced: bool, pub fail_on_findings: bool }
+
+pub fn live(r: fallow.analysis.Report, format: Format, files: Output, kind: str, policy: Policy, all: bool) -> (str, u8) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let failed = if policy.fail_on_findings { !r.findings.is_empty() } else { errors(r.findings) > 0 }
+    let code: u8 = if policy.enforced && failed { 1 } else { 0 }
+    let c = context(r, kind, code)
+    c.prefix = files.prefix.clone() ?? ""
+    let full = if format is .Json || !files.json.is_empty() { json(r, c, policy.enforced, policy.fail_on_findings) } else { "" }
+    (emit(c, shown(r), r.view, format, files, all, full)?, code)
+}

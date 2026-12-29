@@ -1,0 +1,45 @@
+namespace fallow.cli
+
+priv fn output(args: Vec<str>, expected: u8) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        assert command(args) == expected
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+test "all formats read a saved health report with a limit and all sections" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        health_write("/p", health_app())?
+        let args: Vec<str> = ["health", "-r/p", "--top", "1", "--complexity", "--score", "--coverage-gaps", "--hotspots", "--targets", "--file-scores", "--fail-on-findings"]
+        let save = args.clone()
+        save.push("-fjson")
+        std.sys.write_text("/saved", output(save, 1)?)?
+        for format in ["human", "json", "github-annotations", "compact", "sarif", "codeclimate", "markdown", "github-summary", "pr-comment-github", "pr-comment-gitlab", "badge"] {
+            let direct = args.clone()
+            direct.push("-f$format")
+            let text = output(direct, 1)?
+            assert !text.is_empty()
+            assert output(["report", "--from", "/saved", "-f$format"], 0)? == text
+        }
+    }
+}
+
+test "a saved standalone report retains the header and supports both file outputs" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        health_write("/p", health_app())?
+        let text = output(["dead-code", "-r/p", "--json-file=/saved", "--sarif-file", "/run"], 0)?
+        assert output(["report", "--from", "/saved"], 0)? == text
+        assert output(["report", "--from", "/saved", "-fsarif", "-o/second"], 0)? == ""
+        assert std.sys.Fs.read_text("/run")? == std.sys.Fs.read_text("/second")?
+        let lean = output(["report", "--from", "/saved", "-fjson", "--pretty", "--lean"], 0)?
+        assert lean.contains("\n  \"kind\"")
+        let _ = std.json.Cursor.new(lean).field("_meta")?.field("actions")?
+    }
+}
+
+test "the watch command runs a single check with the same gate as a bare run" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        health_write("/p", health_app())?
+        assert output(["watch", "-r/p", "--once", "-fjson"], 0)? == output(["-r/p", "-fjson"], 0)?
+    }
+}

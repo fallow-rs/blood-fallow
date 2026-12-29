@@ -2,7 +2,7 @@
 namespace fallow.report
 
 @derive(Copy, Eq, Show)
-pub enum Format { Human, Json, Compact, Github, Sarif }
+pub enum Format { Human, Json, Compact, Github, Sarif, Markdown, Codeclimate, Summary, PrGithub, PrGitlab, Badge }
 
 pub const VERSION: str = "0.1.0"
 
@@ -13,6 +13,12 @@ pub fn Format.parse(word: str) -> Option<Format> {
         "compact" => .Some(.Compact)
         "github-annotations" => .Some(.Github)
         "sarif" => .Some(.Sarif)
+        "markdown" => .Some(.Markdown)
+        "codeclimate" => .Some(.Codeclimate)
+        "github-summary" => .Some(.Summary)
+        "pr-comment-github" => .Some(.PrGithub)
+        "pr-comment-gitlab" => .Some(.PrGitlab)
+        "badge" => .Some(.Badge)
         _ => .None
     }
 }
@@ -54,13 +60,18 @@ priv fn shown(r: fallow.analysis.Report) -> view Vec<fallow.finding.Finding> fro
 /// Whether the report has the section. Only the `health` command selects sections.
 priv fn has(r: fallow.analysis.Report, section: str) -> bool { if r.view is .Some(v) { v.shows(section) } else { true } }
 
-priv fn human(r: fallow.analysis.Report, all: bool, title: str) -> str {
-    let out = "$title: ${plural(r.counts.files, "file")}, ${plural(r.packages, "package")}, ${plural(r.counts.definitions, "definition")}\n"
-    if has(r, "score") && r.health is .Some(h) { out.push("Health: ${fallow.health.decimal(h.score)} (${fallow.health.grade(h.score)})\n") }
+priv fn human(c: Context, list: Vec<fallow.finding.Finding>, sections: Option<fallow.health.view.View>, all: bool) -> str {
+    let out = "blood-fallow ${c.kind}"
+    let every = all
+    let bad = errors(list)
+    if c.summary is .Some(s) {
+        out.push(": ${plural(s.files, "file")}, ${plural(s.packages, "package")}, ${plural(s.definitions, "definition")}")
+        every = every || s.top.is_some()
+        bad = s.errors
+    }
+    out.push("\n")
+    if c.score is .Some(score) { out.push("Health: ${fallow.health.decimal(score)} (${fallow.health.grade(score)})\n") }
     let rules = fallow.finding.rules()
-    let list = shown(r)
-    // An explicit `--top` is the limit.
-    let every = all || (if r.view is .Some(v) { v.top.is_some() } else { false })
     let i: u64 = 0
     while i < list.len() {
         let rule = list[i].rule
@@ -79,17 +90,20 @@ priv fn human(r: fallow.analysis.Report, all: bool, title: str) -> str {
         out.push("  fix: ${rules[rule_of(rules, rule)].fix}\n")
         i = end
     }
-    if r.near_clone_groups is .Some(groups) && !groups.is_empty() {
+    if c.near is .Some(groups) && !groups.is_empty() {
         out.push("\nNear matches (advisory)\n")
         for group in groups {
             let places = ["${p.file}:${p.start_line}-${p.end_line}" for p in group.instances]
             out.push("  ${std.text.join(places, ", ")}\n")
         }
     }
-    if r.view is .Some(v) { out.push(v.human(all)) }
-    if r.findings.is_empty() && !has(r, "complexity") { return out }
-    let bad = errors(r.findings)
-    out.push(if r.findings.is_empty() { "\nNo findings.\n" } else { "\n${plural(bad, "error")}, ${plural(r.findings.len() - bad, "warning")}${if list.len() < r.findings.len() { ", ${list.len()} shown" } else { "" }}\n" })
+    if sections is .Some(v) {
+        out.push(v.human(all))
+        if c.total == 0 && !v.shows("complexity") { return out }
+    }
+    if c.total == 0 { return "${out}\nNo findings.\n" }
+    let more = if list.len() < c.total { ", ${list.len()} shown" } else { "" }
+    out.push("\n${plural(bad, "error")}, ${plural(c.total - bad, "warning")}$more\n")
     out
 }
 
@@ -149,29 +163,30 @@ pub fn findings_json(items: Vec<fallow.finding.Finding>, sections: Option<fallow
     "[${std.text.join(findings, ",")}]"
 }
 
-priv fn json(r: fallow.analysis.Report, kind: str, enforced: bool, fail_on_findings: bool, exit_code: u8) -> str {
-    let checks = [quote(c) for c in r.checks]
+priv fn json(r: fallow.analysis.Report, c: Context, enforced: bool, fail_on_findings: bool) -> str {
+    let checks = [quote(name) for name in r.checks]
+    let prefix = if c.prefix.is_empty() { "" } else { ",\"report_path_prefix\":${quote(c.prefix)}" }
     let near = if r.near_clone_groups is .Some(groups) { ",\"near_clone_groups\":${std.json.encode(groups)}" } else { "" }
     let sections = if r.view is .Some(v) { v.json() } else { "" }
-    "{$HEADER,\"kind\":${quote(kind)},\"exit_code\":$exit_code,\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${r.findings.len()}${health_json(r)}$sections,\"findings\":${findings_json(shown(r), r.view)}$near,\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
+    "{$HEADER,\"kind\":${quote(c.kind)},\"exit_code\":${c.exit_code},\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${c.total},\"summary\":${std.json.encode(c.summary)}$prefix${health_json(r)}$sections,\"findings\":${findings_json(shown(r), r.view)}$near,\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
 }
 
 pub fn failure(format: Format, message: str) -> str {
     if format is .Json { "{$HEADER,\"error\":true,\"message\":${quote(message)},\"exit_code\":2}\n" } else { "" }
 }
 
-priv fn compact(r: fallow.analysis.Report) -> str {
+priv fn compact(list: Vec<fallow.finding.Finding>) -> str {
     let out = ""
-    for f in shown(r) { out.push("${f.place.path}:${f.place.line}: ${f.rule}: ${f.message}\n") }
+    for f in list { out.push("${f.place.path}:${f.place.line}: ${f.rule}: ${f.message}\n") }
     out
 }
 
 /// Escapes text for a GitHub workflow command.
 priv fn escape(s: str) -> str { s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A") }
 
-priv fn github(r: fallow.analysis.Report) -> str {
+priv fn github(list: Vec<fallow.finding.Finding>) -> str {
     let out = ""
-    for f in shown(r) {
+    for f in list {
         let kind = if f.severity is .Error { "error" } else { "warning" }
         let path = escape(f.place.path).replace(",", "%2C").replace(":", "%3A")
         out.push("::$kind file=$path,line=${f.place.line},endLine=${f.place.end_line},title=blood-fallow ${f.rule}::${escape(f.message)}\n")
@@ -179,26 +194,29 @@ priv fn github(r: fallow.analysis.Report) -> str {
     out
 }
 
-priv fn sarif(r: fallow.analysis.Report) -> str {
+priv fn sarif(list: Vec<fallow.finding.Finding>) -> str {
     let rules = ["{\"id\":\"${k.name}\",\"shortDescription\":{\"text\":${quote(k.meaning)}},\"help\":{\"text\":${quote(k.fix)}}}" for k in fallow.finding.rules()]
     let results: Vec<str> = []
-    for f in shown(r) {
+    for f in list {
         let kind = if f.severity is .Error { "error" } else { "warning" }
         let span = "{\"startLine\":${f.place.line},\"endLine\":${f.place.end_line}}"
         let place = "{\"physicalLocation\":{\"artifactLocation\":{\"uri\":${quote(f.place.path.replace("%", "%25").replace(" ", "%20").replace("#", "%23").replace("?", "%3F"))}},\"region\":$span}}"
-        results.push("{\"ruleId\":\"${f.rule}\",\"level\":\"$kind\",\"message\":{\"text\":${quote(f.message)}},\"locations\":[$place],\"partialFingerprints\":{\"fallow/v1\":\"${f.id}\"}}")
+        results.push("{\"ruleId\":\"${f.rule}\",\"level\":\"$kind\",\"message\":{\"text\":${quote(f.message)}},\"locations\":[$place],\"partialFingerprints\":{\"fallow/v1\":${quote(f.id)}}}")
     }
     let tool = "{\"driver\":{\"name\":\"blood-fallow\",\"version\":\"$VERSION\",\"rules\":[${std.text.join(rules, ",")}]}}"
     "{\"version\":\"2.1.0\",\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"runs\":[{\"tool\":$tool,\"results\":[${std.text.join(results, ",")}]}]}\n"
 }
 
-pub fn render(r: fallow.analysis.Report, format: Format, kind: str, enforced: bool, fail_on_findings: bool, exit_code: u8, all: bool) -> str {
+priv fn render(c: Context, list: Vec<fallow.finding.Finding>, sections: Option<fallow.health.view.View>, format: Format, all: bool, full: str) -> str {
     match format {
-        .Human => human(r, all, "blood-fallow $kind")
-        .Json => json(r, kind, enforced, fail_on_findings, exit_code)
-        .Compact => compact(r)
-        .Github => github(r)
-        .Sarif => sarif(r)
+        .Human => human(c, list, sections, all)
+        .Json => full.clone()
+        .Compact => compact(list)
+        .Github => github(list)
+        .Sarif => sarif(list)
+        .Codeclimate => codeclimate(list)
+        .Badge => badge(c)
+        .Markdown | .Summary | .PrGithub | .PrGitlab => markdown(c, list, format)
     }
 }
 

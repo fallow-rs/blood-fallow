@@ -1,0 +1,129 @@
+/// Render the same findings for the terminal, CI and code review.
+namespace fallow.report
+
+@derive(Copy, std.Json)
+struct Summary {
+    files: u64
+    packages: u64
+    definitions: u64
+    errors: u64
+    top: Option<u64> = .None
+}
+
+struct Context {
+    kind: str
+    prefix: str = ""
+    total: u64
+    summary: Option<Summary>
+    near: Option<Vec<fallow.dupes.NearGroup>>
+    score: Option<u64>
+    exit_code: u8
+}
+
+priv fn context(r: fallow.analysis.Report, kind: str, exit_code: u8) -> Context {
+    let summary = Summary {
+        files: r.counts.files, packages: r.packages, definitions: r.counts.definitions
+        errors: errors(r.findings), top: if r.view is .Some(v) { v.top } else { .None }
+    }
+    let score: Option<u64> = if has(r, "score") && r.health is .Some(h) { .Some(h.score) } else { .None }
+    Context { kind: kind.clone(), near: r.near_clone_groups.clone(), total: r.findings.len(), summary: .Some(summary), score, exit_code }
+}
+
+priv fn climate_location(p: fallow.finding.Place) -> str {
+    "{\"path\":${quote(p.path)},\"lines\":{\"begin\":${p.line},\"end\":${p.end_line}}}"
+}
+
+priv fn category(rule: str) -> str {
+    match rule {
+        "code-duplication" => "Duplication"
+        "large-function" | "complexity" | "high-crap-score" => "Complexity"
+        "parse-error" => "Bug Risk"
+        "boundary-violation" | "circular-dependency" => "Style"
+        _ => "Clarity"
+    }
+}
+
+priv fn codeclimate(list: Vec<fallow.finding.Finding>) -> str {
+    let rows: Vec<str> = []
+    let occurrences: Map<str, u64> = Map.new()
+    for f in list {
+        // The baseline can contain the same ID more than once. GitLab needs a distinct key for each row.
+        let n = (occurrences.get_cloned(f.id) ?? 0) + 1
+        occurrences.insert(f.id.clone(), n)
+        let fingerprint = if n == 1 { f.id.clone() } else { "${f.id}-$n" }
+        let severity = if f.severity is .Error { "major" } else { "minor" }
+        let other = [climate_location(p) for p in f.related]
+        let extra = if other.is_empty() { "" } else { ",\"other_locations\":[${std.text.join(other, ",")}]" }
+        rows.push("{\"type\":\"issue\",\"check_name\":\"fallow/${f.rule}\",\"description\":${quote(f.message)},\"categories\":[\"${category(f.rule)}\"],\"severity\":\"$severity\",\"fingerprint\":${quote(fingerprint)},\"location\":${climate_location(f.place)}$extra}")
+    }
+    "[${std.text.join(rows, ",")}]\n"
+}
+
+/// Keep source text inside one table cell. Escape markup, links and mentions.
+priv fn cell(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "&#124;")
+        .replace("`", "&#96;").replace("\\", "&#92;").replace("[", "&#91;").replace("]", "&#93;")
+        .replace("@", "&#64;").replace("*", "&#42;").replace("_", "&#95;").replace("\r", " ").replace("\n", " ")
+}
+
+priv fn markdown(c: Context, list: Vec<fallow.finding.Finding>, format: Format) -> str {
+    let out = match format {
+        .PrGithub => "<!-- fallow-id: blood-fallow-${c.kind} -->\n## Blood checks for this pull request"
+        .PrGitlab => "<!-- fallow-id: blood-fallow-${c.kind} -->\n## Blood checks for this merge request"
+        .Summary => "## blood-fallow job summary"
+        _ => "# blood-fallow"
+    }
+    let status = if c.exit_code == 1 { "Gate failed" } else { "Exit code 0" }
+    out.push(" (${c.kind})\n\n**$status** · ${plural(c.total, "finding")}")
+    if c.score is .Some(score) { out.push(" · Health ${fallow.health.decimal(score)} (${fallow.health.grade(score)})") }
+    out.push("\n")
+    if !list.is_empty() {
+        out.push("\n| Severity | Rule | Location | Message |\n| --- | --- | --- | --- |\n")
+    }
+    let limit: u64 = match format {
+        .PrGithub | .PrGitlab => 60_000
+        .Summary => 1_000_000
+        _ => std.u64.MAX
+    }
+    let n: u64 = 0
+    for f in list {
+        let row = "| ${level(f.severity)} | `${f.rule}` | ${cell(f.place.path)}:${f.place.line} | ${cell(f.message)} |\n"
+        if out.len() + row.len() > limit { break }
+        out.push(row)
+        n += 1
+    }
+    if n < c.total { out.push("\nThis report shows $n of ${c.total} findings.\n") }
+    out
+}
+
+/// Show the issue count for analyses without a health score.
+priv fn badge(c: Context) -> str {
+    let (label, value, color) = if c.score is .Some(score) {
+        let grade = fallow.health.grade(score)
+        let fill = match grade {
+            "A" => "#4c1"
+            "B" => "#97ca00"
+            "C" => "#dfb317"
+            "D" => "#fe7d37"
+            _ => "#e05d44"
+        }
+        ("health", "${fallow.health.decimal(score)} $grade", fill)
+    } else {
+        ("findings", "${c.total}", if c.total == 0 { "#4c1" } else if c.exit_code == 1 { "#e05d44" } else { "#dfb317" })
+    }
+    let right = 16 + 7 * value.len()
+    let width = 126 + right
+    let title = "blood-fallow $label: $value"
+    """
+    <svg xmlns="http://www.w3.org/2000/svg" width="$width" height="20" role="img" aria-label="$title">
+      <title>$title</title>
+      <rect width="$width" height="20" fill="#555"/>
+      <rect x="126" width="$right" height="20" fill="$color"/>
+      <g fill="#fff" text-anchor="middle" font-family="Verdana,sans-serif" font-size="11">
+        <text x="63" y="14">blood-fallow $label</text>
+        <text x="${126 + right / 2}" y="14">$value</text>
+      </g>
+    </svg>
+
+    """
+}

@@ -1,0 +1,43 @@
+namespace fallow.cli
+
+priv fn config_path(o: Options) -> str {
+    if o.config_set { o.config.clone() } else { fallow.project.join(o.root, fallow.config.FILE) }
+}
+
+/// Include paths as well as file metadata so that a rename also starts a new check.
+priv fn snapshot(o: Options) -> Vec<(str, Option<std.sys.Stat>)> needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let paths = [fallow.project.join(o.root, path) for path in fallow.project.walk(o.root)?]
+    paths.push(config_path(o))
+    let c = fallow.config.load(o.root, o.config) ?? fallow.config.Config {}
+    let coverage = coverage_path(o, c)
+    if !coverage.is_empty() { paths.push(coverage) }
+    if !o.no_baseline {
+        if o.baseline_set { paths.push(o.baseline.clone()) }
+        else if !c.baseline.is_empty() { paths.push(fallow.project.join(o.root, c.baseline)) }
+    }
+    let out: Vec<(str, Option<std.sys.Stat>)> = []
+    for path in paths { out.push((path.clone(), (try std.sys.Fs.stat(path)).ok())) }
+    out
+}
+
+priv fn refresh(o: Options) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    let (text, _) = run(o)?
+    o.files.send(move text, o.format is .Json)?
+}
+
+priv fn watch(o: Options) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    let last = snapshot(o)?
+    refresh(o)?
+    while true {
+        std.tasks.sleep(std.time.Duration { ns: 500_000_000 }) ?? { return 0 }
+        let current = snapshot(o) ?? { continue }
+        if current == last { continue }
+        last = current
+        // A save can leave the project incomplete until the next edit.
+        try { refresh(o)? } catch {
+            fallow.project.Problem { message } => std.sys.Stdio.eprintln("blood-fallow: $message")
+            _ => ?
+        }
+    }
+    0
+}

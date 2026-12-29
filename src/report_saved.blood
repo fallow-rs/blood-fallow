@@ -1,0 +1,167 @@
+/// Read protocol v1 analysis reports without access to the project.
+namespace fallow.report
+
+@derive(std.Json)
+struct Action { type: str, auto_fixable: bool, description: str }
+
+@derive(std.Json)
+struct Row {
+    id: str
+    check: str
+    rule: str
+    severity: str
+    message: str
+    location: fallow.finding.Place
+    related_locations: Vec<fallow.finding.Place> = []
+    actions: Vec<Action>
+}
+
+@derive(std.Json)
+struct Gate { status: str, enforced: bool, observed: u64, threshold: u64 }
+
+@derive(std.Json)
+struct Saved {
+    protocol_version: u64
+    schema_version: u64
+    language: str
+    version: str
+    kind: str
+    exit_code: u8
+    checks: Vec<str>
+    total_issues: u64
+    report_path_prefix: str = ""
+    summary: Option<Summary> = .None
+    near_clone_groups: Option<Vec<fallow.dupes.NearGroup>> = .None
+    findings: Vec<Row>
+    gate_outcomes: Map<str, Gate>
+}
+
+priv fn invalid() -> fallow.project.Problem {
+    fallow.project.Problem { message: "expected a blood-fallow protocol v1 analysis report" }
+}
+
+priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow.project.Problem } {
+    if saved.protocol_version != 1 || saved.schema_version != 1 || saved.language != "blood" || saved.exit_code > 1 { fail invalid() }
+    let names = [name.clone() for name in fallow.analysis.ANALYSES]
+    if !names.contains(saved.kind) && saved.kind != "combined" && saved.kind != "audit" { fail invalid() }
+    if saved.checks.is_empty() || saved.total_issues < saved.findings.len() { fail invalid() }
+    if saved.total_issues > saved.findings.len() {
+        if saved.kind != "health" { fail invalid() }
+        if saved.summary is .Some(s) && s.top.is_none() { fail invalid() }
+    }
+    for key in saved.gate_outcomes.keys_view() {
+        let .Some(gate) = saved.gate_outcomes.get_view(key) else { fail invalid() }
+        let status = if gate.observed == 0 { "pass" } else { "fail" }
+        if gate.status != status || gate.threshold != 0 { fail invalid() }
+    }
+    for check in saved.checks {
+        if !names.contains(check) || !saved.gate_outcomes.contains(check) { fail invalid() }
+    }
+    let rules = fallow.finding.rules()
+    let list: Vec<fallow.finding.Finding> = []
+    for row in saved.findings {
+        if !rules.any({ r => r.name == row.rule && r.check == row.check }) { fail invalid() }
+        let severity: fallow.finding.Severity = match row.severity {
+            "warn" => .Warn
+            "error" => .Error
+            _ => fail invalid()
+        }
+        if row.location.line == 0 || row.location.end_line < row.location.line { fail invalid() }
+        list.push(fallow.finding.Finding {
+            id: row.id.clone(), rule: row.rule.clone(), severity, message: row.message.clone()
+            place: row.location.clone(), related: row.related_locations.clone(), action: ""
+        })
+    }
+    if saved.summary is .Some(s) {
+        let visible = errors(list)
+        if s.errors < visible || s.errors - visible > saved.total_issues - list.len() { fail invalid() }
+    }
+    list
+}
+
+/// Move common actions to the rule table. Keep exceptions on the finding itself.
+priv fn actions(text: str, expand: bool) -> str fails { fallow.project.Problem } {
+    let doc = std.json.Value.parse(text) ?? { fail invalid() }
+    let .Object { keys, values } = doc else { fail invalid() }
+    let out = std.json.object()
+    let table = std.json.object()
+    let common: Map<str, std.json.Value> = Map.new()
+    if expand {
+        let meta = doc.get("_meta") ?? { fail invalid() }
+        let .Object { keys: names, values: defaults } = (meta.get("actions") ?? { fail invalid() }) else { fail invalid() }
+        for i in 0..names.len() { common.insert(names[i].clone(), defaults[i].clone()) }
+    }
+    for i in 0..keys.len() {
+        if keys[i] == "_meta" { continue }
+        if keys[i] != "findings" {
+            out.push(keys[i], values[i])
+            continue
+        }
+        let .List { items } = values[i] else { fail invalid() }
+        let rows: Vec<std.json.Value> = []
+        for j in 0..items.len() {
+            let item = items[j]
+            let rule = (item.get("rule") ?? { fail invalid() }).as_str() ?? { fail invalid() }
+            let row = std.json.object()
+            let .Object { keys: fields, values: data } = item else { fail invalid() }
+            let local = false
+            for k in 0..fields.len() {
+                if fields[k] == "actions" {
+                    local = true
+                    if !expand {
+                        if !common.contains(rule) {
+                            common.insert(rule.clone(), data[k].clone())
+                            table.push(rule, data[k])
+                        }
+                        if common.get_view(rule) is .Some(a) && a == data[k] { continue }
+                    }
+                }
+                row.push(fields[k], data[k])
+            }
+            if expand && !local {
+                let .Some(a) = common.get_view(rule) else { fail invalid() }
+                row.push("actions", a)
+            }
+            rows.push(row.finish())
+        }
+        out.push("findings", .List { items: rows.items })
+    }
+    if !expand {
+        let meta = std.json.object()
+        meta.push("actions", table.finish())
+        out.push("_meta", meta.finish())
+    }
+    "${out.finish().encode()}\n"
+}
+
+pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
+        std.Malformed { .. } => fail fallow.project.Problem { message: "$path is not UTF-8 text" }
+    }
+    try {
+        let full = if std.json.Cursor.new(text).get_field("_meta")?.is_some() { actions(text, true)? } else { text }
+        let saved = std.json.decode<Saved>(full)?
+        let list = restore_rows(saved)?
+        let doc = std.json.Cursor.new(full)
+        let types = doc.field("type_aware")?
+        if types.field("enabled")?.as_bool()? { fail invalid() }
+        types.field("version")?.as_null()?
+        let score: Option<u64> = .None
+        if doc.get_field("health")? is .Some(h) {
+            let n = h.field("score")?.as_f64()?
+            if !std.f64.is_finite(n) || n < 0.0 || n > 100.0 { fail invalid() }
+            score = .Some(std.f64.round(n * 10.0).to_u64())
+        }
+        let c = Context { kind: saved.kind.clone(), near: saved.near_clone_groups.clone(), total: saved.total_issues, summary: saved.summary, score, exit_code: saved.exit_code }
+        c.prefix = files.prefix.clone() ?? prefix(saved.report_path_prefix)?
+        let top: Option<u64> = if c.summary is .Some(s) { s.top } else { .None }
+        let sections = fallow.health.view.restore(doc, top)?
+        // The output flags select the layout even when the saved report has indentation.
+        let json = if format is .Json || !files.json.is_empty() { "${std.json.Value.parse(full)?.encode()}\n" } else { "" }
+        emit(c, list, sections, format, files, all, json)?
+    } catch {
+        std.json.Bad { .. } => fail invalid()
+        _ => ?
+    }
+}

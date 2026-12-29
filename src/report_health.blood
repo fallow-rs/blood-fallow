@@ -1,0 +1,32 @@
+namespace fallow.health.view
+
+/// Restore only the tables that the saved run selected. No Git or project reads.
+pub fn restore(doc: std.json.Cursor, top: Option<u64>) -> Option<View> fails { std.json.Bad } {
+    let .Some(keys) = doc.get_field("sections")? else { return .None }
+    let sections = keys.decode<Vec<str>>()?
+    let files: Vec<fallow.health.files.FileScore> = []
+    let gaps = fallow.health.files.Gaps {}
+    let hot = fallow.health.churn.Ranking {
+        hotspots: []
+        summary: fallow.health.churn.Summary {
+            status: "unavailable", reason: "", since: "", min_commits: 0
+            files_analyzed: 0, files_excluded: 0, shallow_clone: false
+        }
+    }
+    let plan = fallow.health.targets.Ranking {
+        targets: []
+        thresholds: fallow.health.targets.Thresholds { fan_in_p95: 0, fan_in_p75: 0, fan_in_p25: 0, fan_out_p95: 0, fan_out_p90: 0 }
+    }
+    if sections.contains("file_scores") { files = doc.field("file_scores")?.decode<Vec<fallow.health.files.FileScore>>()? }
+    if sections.contains("hotspots") {
+        hot.hotspots = doc.field("hotspots")?.decode<Vec<fallow.health.churn.Hotspot>>()?
+        hot.summary = doc.field("hotspot_summary")?.decode<fallow.health.churn.Summary>()?
+    }
+    if sections.contains("targets") {
+        plan.targets = doc.field("targets")?.decode<Vec<fallow.health.targets.Target>>()?
+        plan.thresholds = doc.field("target_thresholds")?.decode<fallow.health.targets.Thresholds>()?
+    }
+    if sections.contains("coverage_gaps") { gaps = doc.field("coverage_gaps")?.decode<fallow.health.files.Gaps>()? }
+    let coverage = doc.field("coverage")?.decode<fallow.health.files.CoverageInput>()?
+    .Some(View { sections, top, findings: [], metrics: Map.new(), files, hot, plan, gaps, coverage })
+}
