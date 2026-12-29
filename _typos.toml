@@ -1,0 +1,12 @@
+[files]
+extend-exclude = [
+    # Commit hashes, finding ids and paths of other projects.
+    "benchmarks/ledger.json",
+    "package-lock.json",
+]
+
+[default]
+extend-ignore-re = ["commit:[0-9a-f]+", "-fpr-comment", "Caf\\\\u"]
+
+[default.extend-words]
+unparseable = "unparseable"

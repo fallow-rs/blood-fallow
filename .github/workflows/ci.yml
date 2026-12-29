@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  # Also a pull request on another branch, so each layer of a stack gets its checks.
+  pull_request:
+  workflow_dispatch:
+
+# Deny all permissions by default, grant per job as needed.
+permissions: {}
+
+# A newer run of a pull request cancels the older one. Every other run gets a
+# group of its own, so each main commit has a finished run.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The same script builds the release binaries. The Linux runners stay on
+  # Ubuntu 24.04, because the binaries link the glibc of the runner.
+  build:
+    name: Test and build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+          - runner: macos-15
+            platform: macos-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - name: Install Blood
+        run: bash ci/install-blood.sh "$RUNNER_TEMP/blood"
+      - name: Test and build the native binary
+        run: bash ci/build-release.sh "${{ matrix.platform }}"
+      - name: Check performance on the pinned Blood workspace
+        if: matrix.platform == 'macos-arm64'
+        run: node scripts/ledger.mjs check --bin dist/blood-fallow-macos-arm64 --corpus-dir "$RUNNER_TEMP/corpus"
+      - name: Check for uncommitted changes
+        run: git diff --exit-code
+
+  typos:
+    name: Typos
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1
+      - name: Hidden unicode
+        run: python3 scripts/scan-hidden-unicode.py --mode committed
+      - name: Hidden-unicode scanner self-test
+        run: bash scripts/test-scan-hidden-unicode.sh
+      - name: Merge-conflict markers
+        run: sh scripts/check-conflict-markers.sh
+      - name: Merge-conflict marker check self-test
+        run: bash scripts/test-check-conflict-markers.sh
+
+  scripts:
+    name: Scripts and ledger
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # The base checks read the history of the base branch.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - name: oxlint
+        run: npm run lint:js
+      - name: oxfmt --check
+        run: npm run fmt:js:check
+      - name: Comment quality guard
+        run: node scripts/check-comment-quality.mjs --all
+      - name: Script tests
+        run: npm run test:scripts
+      - name: Ledger and summary
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: node scripts/ledger.mjs check ${BASE_REF:+--base "origin/$BASE_REF"}
+      # A pull request adds a fragment to changelog.d/ and does not edit the
+      # [Unreleased] section of CHANGELOG.md. See changelog.d/README.md.
+      - name: Changelog fragments
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: node scripts/changelog-fragments.mjs check --base "origin/$BASE_REF"
+
+  zizmor:
+    name: Actions Security
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # A pinned version, so a new zizmor release cannot fail main without a
+      # change here. Raise it together with fallow and cargo-fallow.
+      - run: uvx zizmor@1.26.1 --min-confidence medium --format plain .github/ action.yml
+
+  ci-ok:
+    name: CI
+    if: always()
+    needs: [build, typos, scripts, zizmor]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: All checks passed
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: echo "$RESULTS" | jq -e 'all(. == "success")'

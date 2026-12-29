@@ -7,6 +7,8 @@
  * - generated Markdown summary
  */
 
+import { isDeepStrictEqual } from "node:util";
+
 export const SCHEMA_VERSION = 1;
 export const CORPUS_ROLES = new Set(["held_out", "tuning"]);
 export const CORPUS_KINDS = new Set(["app", "lib", "workspace"]);
@@ -33,14 +35,8 @@ const itemKey = (file, name) => `${normalizePath(file)}\0${name}`;
 
 // Lanczos approximation of ln(Gamma(z)) for z > 0 (accurate to ~15 digits).
 const LANCZOS = [
-  0.99999999999980993,
-  676.5203681218851,
-  -1259.1392167224028,
-  771.32342877765313,
-  -176.61502916214059,
-  12.507343278686905,
-  -0.13857109526572012,
-  9.9843695780195716e-6,
+  0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313,
+  -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6,
   1.5056327351493116e-7,
 ];
 
@@ -65,7 +61,7 @@ const binomialCdf = (k, n, p) => {
   if (k > n * p) {
     return Math.max(0, Math.min(1, 1 - binomialCdf(n - k - 1, n, 1 - p)));
   }
-  const logTerms = new Array(k + 1);
+  const logTerms = Array.from({ length: k + 1 });
   let maxLog = -Infinity;
   for (let i = 0; i <= k; i += 1) {
     const lt = logFactN - logGamma(i + 1) - logGamma(n - i + 1) + i * logP + (n - i) * logQ;
@@ -142,7 +138,7 @@ export const extraEntries = (compilerDeadJson) => {
     if (item.name !== "main" && !item.name.endsWith(".main")) continue;
     (isTestFile(item.file) ? test : production).add(item.name);
   }
-  return { production: [...production].sort(), test: [...test].sort() };
+  return { production: [...production].toSorted(), test: [...test].toSorted() };
 };
 
 const oracleKey = (item) => itemKey(item.file, item.binding ?? item.name);
@@ -153,7 +149,8 @@ const oracleKey = (item) => itemKey(item.file, item.binding ?? item.name);
  * tests: what only they reach is test-only. Pass null for a run that was not necessary.
  */
 export const mergeOracleRoots = (base, production, test) => {
-  const unreached = (run) => run && new Set([...(run.dead ?? []), ...(run.test_only ?? [])].map(oracleKey));
+  const unreached = (run) =>
+    run && new Set([...(run.dead ?? []), ...(run.test_only ?? [])].map(oracleKey));
   const byProduction = unreached(production);
   const byTest = unreached(test);
   const live = (item) => byProduction !== null && !byProduction.has(oracleKey(item));
@@ -529,7 +526,9 @@ const corpusErrors = (corpus) => {
     } else {
       const norm = project.repo.toLowerCase();
       if (seenRepos.has(norm)) {
-        errors.push(`corpus ${name}: duplicate repository ${project.repo} (already listed as ${seenRepos.get(norm)})`);
+        errors.push(
+          `corpus ${name}: duplicate repository ${project.repo} (already listed as ${seenRepos.get(norm)})`,
+        );
       } else {
         seenRepos.set(norm, name);
       }
@@ -547,10 +546,18 @@ const corpusErrors = (corpus) => {
       errors.push(`corpus ${name}: oracle must be a boolean`);
     }
     errors.push(...tunedByErrors(name, project.tuned_by));
-    if (project.role === "tuning" && Array.isArray(project.tuned_by) && project.tuned_by.length === 0) {
+    if (
+      project.role === "tuning" &&
+      Array.isArray(project.tuned_by) &&
+      project.tuned_by.length === 0
+    ) {
       errors.push(`corpus ${name}: tuning project needs at least one tuned_by entry`);
     }
-    if (project.role === "held_out" && Array.isArray(project.tuned_by) && project.tuned_by.length > 0) {
+    if (
+      project.role === "held_out" &&
+      Array.isArray(project.tuned_by) &&
+      project.tuned_by.length > 0
+    ) {
       errors.push(`corpus ${name}: held_out project cannot have tuned_by entries`);
     }
   }
@@ -577,7 +584,8 @@ const sampleErrors = (row) => {
     errors.push("invalid wall time range or median");
   }
   if (!positive(row.peak_rss_bytes)) errors.push("invalid peak RSS");
-  if (row.peak_footprint_bytes !== undefined && !positive(row.peak_footprint_bytes)) errors.push("invalid footprint");
+  if (row.peak_footprint_bytes !== undefined && !positive(row.peak_footprint_bytes))
+    errors.push("invalid footprint");
   return errors;
 };
 
@@ -585,9 +593,12 @@ const sampleErrors = (row) => {
 export const performanceErrors = (row) => {
   const errors = sampleErrors(row);
   const limit = 512 * 1024 ** 2;
-  if (row.wall_ms_median >= 5000) errors.push(`median wall time ${row.wall_ms_median} ms must be below 5000 ms`);
-  if (row.peak_rss_bytes >= limit) errors.push(`peak RSS ${row.peak_rss_bytes} bytes must be below 512 MiB`);
-  if (row.peak_footprint_bytes >= limit) errors.push(`peak footprint ${row.peak_footprint_bytes} bytes must be below 512 MiB`);
+  if (row.wall_ms_median >= 5000)
+    errors.push(`median wall time ${row.wall_ms_median} ms must be below 5000 ms`);
+  if (row.peak_rss_bytes >= limit)
+    errors.push(`peak RSS ${row.peak_rss_bytes} bytes must be below 512 MiB`);
+  if (row.peak_footprint_bytes >= limit)
+    errors.push(`peak footprint ${row.peak_footprint_bytes} bytes must be below 512 MiB`);
   return errors;
 };
 
@@ -615,7 +626,8 @@ const deadCodeRowErrors = (row, corpus) => {
       errors.push(`${where}: extra_entries must have lists of names`);
     }
   }
-  if (!isNonNegInt(row.parse_errors)) errors.push(`${where}: parse_errors must be a non-negative integer`);
+  if (!isNonNegInt(row.parse_errors))
+    errors.push(`${where}: parse_errors must be a non-negative integer`);
   const d = row.dead;
   if (!d || typeof d !== "object") {
     errors.push(`${where}: missing dead counts`);
@@ -632,7 +644,9 @@ const deadCodeRowErrors = (row, corpus) => {
       errors.push(`${where}: dead counts must be non-negative integers`);
     } else {
       if (d.true_positives_direct + d.false_positives !== d.reported_definitions) {
-        errors.push(`${where}: dead true_positives_direct + false_positives != reported_definitions`);
+        errors.push(
+          `${where}: dead true_positives_direct + false_positives != reported_definitions`,
+        );
       }
       if (d.true_positives_direct + d.covered_by_unused_file + d.false_negatives !== d.compiler) {
         errors.push(`${where}: dead tp + covered_by_unused_file + fn != compiler`);
@@ -704,7 +718,9 @@ export const ledgerErrors = (ledger) => {
     const expected = aggregateDeadCode(ledger.dead_code.projects, ledger.corpus ?? {}, role);
     const actual = ledger.dead_code.summary?.[role];
     if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-      errors.push(`dead_code.summary.${role} does not match dead_code.projects; run summary/measure`);
+      errors.push(
+        `dead_code.summary.${role} does not match dead_code.projects; run summary/measure`,
+      );
     }
   }
   if (!Array.isArray(ledger.rules_inventory)) {
@@ -718,9 +734,12 @@ export const ledgerErrors = (ledger) => {
       seenInv.add(row?.project);
       if (!pinned) errors.push(`${where}: project is not in corpus`);
       else {
-        if (row.role !== pinned.role) errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);
+        if (row.role !== pinned.role)
+          errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);
         if (row.commit !== undefined && row.commit !== pinned.commit) {
-          errors.push(`${where}: commit ${row.commit} disagrees with corpus commit ${pinned.commit}`);
+          errors.push(
+            `${where}: commit ${row.commit} disagrees with corpus commit ${pinned.commit}`,
+          );
         }
       }
     }
@@ -737,9 +756,12 @@ export const ledgerErrors = (ledger) => {
       for (const error of sampleErrors(row ?? {})) errors.push(`${where}: ${error}`);
       if (!pinned) errors.push(`${where}: project is not in corpus`);
       else {
-        if (row.role !== pinned.role) errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);
+        if (row.role !== pinned.role)
+          errors.push(`${where}: role ${row.role} disagrees with corpus role ${pinned.role}`);
         if (row.commit !== undefined && row.commit !== pinned.commit) {
-          errors.push(`${where}: commit ${row.commit} disagrees with corpus commit ${pinned.commit}`);
+          errors.push(
+            `${where}: commit ${row.commit} disagrees with corpus commit ${pinned.commit}`,
+          );
         }
       }
     }
@@ -841,8 +863,14 @@ const formatKiB = (bytes) =>
 
 /** Renders the deterministic Markdown summary from a ledger object. */
 export const renderSummary = (ledger, extraLines = []) => {
-  const { tool, binary_size: bin, corpus, dead_code: dc, rules_inventory: inv, performance: perf } =
-    ledger;
+  const {
+    tool,
+    binary_size: bin,
+    corpus,
+    dead_code: dc,
+    rules_inventory: inv,
+    performance: perf,
+  } = ledger;
   const ho = dc.summary.held_out;
   const tu = dc.summary.tuning;
 
@@ -894,7 +922,9 @@ export const renderSummary = (ledger, extraLines = []) => {
       missedHeldOut[kind] = (missedHeldOut[kind] ?? 0) + count;
     }
   }
-  const missedEntries = Object.entries(missedHeldOut).toSorted((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const missedEntries = Object.entries(missedHeldOut).toSorted(
+    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+  );
   if (missedEntries.length > 0) {
     lines.push(
       "",
@@ -913,7 +943,11 @@ export const renderSummary = (ledger, extraLines = []) => {
     );
     for (const row of inv) {
       const c = row.rules ?? {};
-      const dead = (c["dead-public"] ?? 0) + (c["dead-private"] ?? 0) + (c["unused-file"] ?? 0) + (c["test-only"] ?? 0);
+      const dead =
+        (c["dead-public"] ?? 0) +
+        (c["dead-private"] ?? 0) +
+        (c["unused-file"] ?? 0) +
+        (c["test-only"] ?? 0);
       const deps = (c["unused-dependency"] ?? 0) + (c["test-only-dependency"] ?? 0);
       const cycles = c["circular-dependency"] ?? 0;
       const size = c["large-function"] ?? 0;
@@ -968,4 +1002,26 @@ export const renderSummary = (ledger, extraLines = []) => {
     );
   }
   return `${lines.join("\n")}\n`;
+};
+
+/** Projects whose oracle result or finding counts are not equal in two ledgers. */
+export const findingDifferences = (recorded, measured) => {
+  const lists = [
+    ["dead code", recorded.dead_code.projects, measured.dead_code.projects],
+    ["findings", recorded.rules_inventory, measured.rules_inventory],
+  ];
+  return lists.flatMap(([label, before, after]) => {
+    const old = new Map(before.map((row) => [row.project, row]));
+    const now = new Map(after.map((row) => [row.project, row]));
+    return [...new Set([...old.keys(), ...now.keys()])]
+      .filter((project) => !isDeepStrictEqual(old.get(project), now.get(project)))
+      .map((project) => {
+        const [a, b] = [old.get(project) ?? {}, now.get(project) ?? {}];
+        const fields = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(
+          (field) => !isDeepStrictEqual(a[field], b[field]),
+        );
+        const text = fields.map((f) => `${f} ${JSON.stringify(a[f])} -> ${JSON.stringify(b[f])}`);
+        return `${project}, ${label}: ${text.join("; ").slice(0, 600)}`;
+      });
+  });
 };

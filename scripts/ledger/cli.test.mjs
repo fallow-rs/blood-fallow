@@ -68,7 +68,15 @@ describe("ledger CLI", () => {
       const ok = runCli(["check", "--ledger", ledgerPath, "--summary", summaryPath]);
       assert.equal(ok.status, 0, ok.stderr);
 
-      const noPin = runCli(["check", "--ledger", ledgerPath, "--summary", summaryPath, "--bin", process.execPath]);
+      const noPin = runCli([
+        "check",
+        "--ledger",
+        ledgerPath,
+        "--summary",
+        summaryPath,
+        "--bin",
+        process.execPath,
+      ]);
       assert.equal(noPin.status, 2);
       assert.match(noPin.stderr, /pinned anomalyco\/blood/);
 

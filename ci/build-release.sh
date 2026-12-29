@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
+# Tests the project, then builds and checks the release binary of this machine in dist/.
+# Usage: bash ci/build-release.sh <platform>, with blood on the PATH
 set -euo pipefail
 
-version=0.0.26
 case "$(uname -sm)" in
   'Linux x86_64') platform=linux-x86_64 ;;
   'Linux aarch64') platform=linux-arm64 ;;
@@ -12,29 +13,26 @@ if [[ $platform != "$1" ]]; then echo "Expected $1, got $platform" >&2; exit 2; 
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-archive=blood-$version-$platform.tar.gz
-curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$work/$archive"
-awk -v file="$archive" '$2 == file' ci/blood-sha256.txt > "$work/checksum"
-(
-  cd "$work"
-  shasum -a 256 -c checksum
-  tar xzf "$archive"
-)
-export PATH="$work:$PATH"
-blood --version
 nice blood test
 nice blood check
 nice blood lint
 mkdir -p dist
 asset=blood-fallow-$platform
 nice blood build --release -o "dist/$asset"
-"dist/$asset" --version
-if [[ ${GITHUB_REF_TYPE:-} == tag && $("dist/$asset" --version) != "blood-fallow ${GITHUB_REF_NAME#v}" ]]; then
-  echo "The tag and the CLI version must match" >&2
-  exit 2
+
+# The manifest, the CLI and the reports each hold the version.
+version=$(awk -F '"' '/^    version: / { print $2; exit }' package.blood)
+if [[ $("dist/$asset" --version) != "blood-fallow $version" ]]; then
+  echo "The CLI version is not the package.blood version $version" >&2
+  exit 1
 fi
-BLOOD_FALLOW="dist/$asset" nice node --test scripts/report.test.mjs
-"dist/$asset" --report-only --json-file "$work/report.json" -fsarif -o "$work/direct"
+# This run also gates the repository on its own rules.
+"dist/$asset" --json-file "$work/report.json" -fsarif -o "$work/direct"
+if ! grep -q "\"version\":\"$version\"" "$work/report.json"; then
+  echo "The version in the reports is not the package.blood version $version" >&2
+  exit 1
+fi
 "dist/$asset" report --from "$work/report.json" -fsarif -o "$work/replay"
 cmp "$work/direct" "$work/replay"
+BLOOD_FALLOW="dist/$asset" nice node --test tests/report.test.mjs
 (cd dist && shasum -a 256 "$asset" > "$asset.sha256")

@@ -40,12 +40,14 @@ const reviewErrors = (label, review, expected) => {
     if (!expected.has(key)) errors.push(`${where} was not expected`);
     if (seen.has(key)) errors.push(`${where} has two verdicts`);
     seen.add(key);
-    if (!VERDICTS.has(entry?.verdict)) errors.push(`${where} needs the verdict real, noise or unsure`);
+    if (!VERDICTS.has(entry?.verdict))
+      errors.push(`${where} needs the verdict real, noise or unsure`);
     if (entry?.verdict === "noise" && !(entry.class && entry.reason)) {
       errors.push(`${where} is noise, so it needs a class and a reason`);
     }
   }
-  for (const key of expected) if (!seen.has(key)) errors.push(`${label}: ${key.replace("\0", " ")} has no verdict`);
+  for (const key of expected)
+    if (!seen.has(key)) errors.push(`${label}: ${key.replace("\0", " ")} has no verdict`);
   return errors;
 };
 
@@ -54,14 +56,24 @@ const reviewErrors = (label, review, expected) => {
  * third covers only their disagreements, and the majority wins. Without a majority it is `unsure`.
  */
 export const buildRow = (sample, reviews) => {
-  if (reviews.length < 2 || reviews.length > 3) return { ok: false, errors: ["give two or three reviews"] };
+  if (reviews.length < 2 || reviews.length > 3)
+    return { ok: false, errors: ["give two or three reviews"] };
   const all = new Set(sample.findings.map(keyOf));
-  const errors = reviews.slice(0, 2).flatMap((review, i) => reviewErrors(`review ${i + 1}`, review, all));
+  const errors = reviews
+    .slice(0, 2)
+    .flatMap((review, i) => reviewErrors(`review ${i + 1}`, review, all));
   if (errors.length > 0) return { ok: false, errors };
-  const [first, second, third] = reviews.map((review) => new Map(review.verdicts.map((v) => [keyOf(v), v])));
-  const split = new Set([...all].filter((key) => first.get(key).verdict !== second.get(key).verdict));
+  const [first, second, third] = reviews.map(
+    (review) => new Map(review.verdicts.map((v) => [keyOf(v), v])),
+  );
+  const split = new Set(
+    [...all].filter((key) => first.get(key).verdict !== second.get(key).verdict),
+  );
   if (split.size > 0 && !third) {
-    return { ok: false, errors: [...split].map((key) => `${key.replace("\0", " ")} needs a third review`) };
+    return {
+      ok: false,
+      errors: [...split].map((key) => `${key.replace("\0", " ")} needs a third review`),
+    };
   }
   if (third) {
     const thirdErrors = reviewErrors("review 3", reviews[2], split);
@@ -109,23 +121,32 @@ export const precisionErrors = (rows, corpus) => {
       errors.push(`${where}: samples must be an array`);
       continue;
     }
-    if (new Set(row.samples.map(keyOf)).size !== row.samples.length) errors.push(`${where}: duplicate sample`);
+    if (new Set(row.samples.map(keyOf)).size !== row.samples.length)
+      errors.push(`${where}: duplicate sample`);
     if (!Number.isInteger(row.findings) || row.findings < row.samples.length) {
       errors.push(`${where}: findings must be at least the sample size`);
     }
-    if (!Number.isInteger(row.agreements) || row.agreements < 0 || row.agreements > row.samples.length) {
+    if (
+      !Number.isInteger(row.agreements) ||
+      row.agreements < 0 ||
+      row.agreements > row.samples.length
+    ) {
       errors.push(`${where}: agreements must be between 0 and the sample size`);
     }
     for (const s of row.samples) {
       if (!corpus[s.project]) errors.push(`${where}: ${s.project} is not in corpus`);
-      if (!VERDICTS.has(s.verdict)) errors.push(`${where}: ${s.project} ${s.id} has an invalid verdict`);
-      if (s.verdict === "noise" && !(s.class && s.reason)) errors.push(`${where}: ${s.id} is noise without a cause`);
+      if (!VERDICTS.has(s.verdict))
+        errors.push(`${where}: ${s.project} ${s.id} has an invalid verdict`);
+      if (s.verdict === "noise" && !(s.class && s.reason))
+        errors.push(`${where}: ${s.id} is noise without a cause`);
     }
     if (!ERROR_RULES.has(row.rule)) continue;
     const real = countOf(row, "real");
     const judged = real + countOf(row, "noise");
-    if (judged < Math.min(MIN_JUDGED, row.findings)) errors.push(`${where}: needs ${MIN_JUDGED} judged findings`);
-    if (judged > 0 && (real / judged) * 100 < MIN_PRECISION) errors.push(`${where}: precision is below ${MIN_PRECISION}%`);
+    if (judged < Math.min(MIN_JUDGED, row.findings))
+      errors.push(`${where}: needs ${MIN_JUDGED} judged findings`);
+    if (judged > 0 && (real / judged) * 100 < MIN_PRECISION)
+      errors.push(`${where}: precision is below ${MIN_PRECISION}%`);
   }
   return errors;
 };
@@ -158,7 +179,9 @@ export const precisionLines = (rows, now = new Map()) => {
   for (const row of rows) {
     const [real, noise, unsure] = ["real", "noise", "unsure"].map((v) => countOf(row, v));
     const rate = rateSummary(real, real + noise);
-    const text = rate ? `${rate.estimate.toFixed(1)}% (${rate.low.toFixed(1)} to ${rate.high.toFixed(1)})` : "n/a";
+    const text = rate
+      ? `${rate.estimate.toFixed(1)}% (${rate.low.toFixed(1)} to ${rate.high.toFixed(1)})`
+      : "n/a";
     lines.push(
       `| \`${row.rule}\` | \`${row.tool_commit.slice(0, 12)}\` | ${row.findings} | ${now.get(row.rule) ?? 0} | ${row.samples.length} | ${real} | ${noise} | ${unsure} | ${text} | ${row.agreements}/${row.samples.length} |`,
     );
@@ -168,6 +191,7 @@ export const precisionLines = (rows, now = new Map()) => {
       classes.set(key, (classes.get(key) ?? 0) + 1);
     }
   }
-  if (classes.size > 0) lines.push("", ...[...classes].map(([name, n]) => `- Noise in ${name} (${n})`));
+  if (classes.size > 0)
+    lines.push("", ...[...classes].map(([name, n]) => `- Noise in ${name} (${n})`));
   return lines;
 };

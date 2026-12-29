@@ -8,6 +8,7 @@ import {
   countByRule,
   extraEntries,
   extractSymbol,
+  findingDifferences,
   ledgerErrors,
   ledgerTransitionErrors,
   memorySample,
@@ -27,7 +28,12 @@ describe("extractSymbol", () => {
 });
 
 describe("oracle entry points", () => {
-  const fn = (name, file, priv = false) => ({ name, file, kind: "fn", binding: priv ? `~priv:${file}:${name}` : name });
+  const fn = (name, file, priv = false) => ({
+    name,
+    file,
+    kind: "fn",
+    binding: priv ? `~priv:${file}:${name}` : name,
+  });
   const names = (items) => items.map((item) => item.name);
 
   it("finds each public main and separates the ones in test files", () => {
@@ -38,7 +44,10 @@ describe("oracle entry points", () => {
       fn("app.domain", "src/domain.blood"),
       { ...fn("app.x.main", "src/x.blood"), kind: "const" },
     ];
-    assert.deepEqual(extraEntries({ dead }), { production: ["app.tool.main"], test: ["app.trees.main"] });
+    assert.deepEqual(extraEntries({ dead }), {
+      production: ["app.tool.main"],
+      test: ["app.trees.main"],
+    });
   });
 
   it("keeps a definition dead only when no run reaches it", () => {
@@ -61,7 +70,11 @@ describe("oracle entry points", () => {
   it("does not mix private definitions with the same name", () => {
     const one = fn("app.step", "src/a.blood", true);
     const two = fn("app.step", "src/b.blood", true);
-    const merged = mergeOracleRoots({ dead: [one, two], test_only: [] }, { dead: [two], test_only: [] }, null);
+    const merged = mergeOracleRoots(
+      { dead: [one, two], test_only: [] },
+      { dead: [two], test_only: [] },
+      null,
+    );
     assert.deepEqual(merged.dead, [two]);
   });
 });
@@ -115,32 +128,76 @@ describe("compareOracle", () => {
     const compiler = {
       dead: [
         { name: "app.a", binding: "app.a", kind: "fn", file: "src/a.blood", line: 10 },
-        { name: "app.b", binding: "~priv:src/b.blood:app.b", kind: "fn", file: "src/b.blood", line: 5 },
+        {
+          name: "app.b",
+          binding: "~priv:src/b.blood:app.b",
+          kind: "fn",
+          file: "src/b.blood",
+          line: 5,
+        },
         { name: "app.c", binding: "app.c", kind: "const", file: "src/dead_only.blood", line: 2 },
         { name: "app.missed", binding: "app.missed", kind: "fn", file: "src/a.blood", line: 20 },
       ],
       test_only: [
         { name: "app.helper", binding: "app.helper", kind: "fn", file: "src/h.blood", line: 4 },
-        { name: "app.t_only_file_fn", binding: "app.t_only_file_fn", kind: "fn", file: "src/tfile.blood", line: 3 },
+        {
+          name: "app.t_only_file_fn",
+          binding: "app.t_only_file_fn",
+          kind: "fn",
+          file: "src/tfile.blood",
+          line: 3,
+        },
       ],
     };
     const fallow = {
       findings: [
-        { rule: "dead-public", message: "nothing uses function `app.a`", location: { path: "src/a.blood", line: 10 } },
+        {
+          rule: "dead-public",
+          message: "nothing uses function `app.a`",
+          location: { path: "src/a.blood", line: 10 },
+        },
         // Same name in wrong file is a false positive, not a match for src/b.blood.
-        { rule: "dead-private", message: "nothing uses function `app.b`", location: { path: "src/other.blood", line: 5 } },
+        {
+          rule: "dead-private",
+          message: "nothing uses function `app.b`",
+          location: { path: "src/other.blood", line: 5 },
+        },
         // Live item falsely reported as dead.
-        { rule: "dead-public", message: "nothing uses function `app.live`", location: { path: "src/a.blood", line: 30 } },
+        {
+          rule: "dead-public",
+          message: "nothing uses function `app.live`",
+          location: { path: "src/a.blood", line: 30 },
+        },
         // Actually test-only item falsely reported as dead.
-        { rule: "dead-public", message: "nothing uses function `app.helper`", location: { path: "src/h.blood", line: 4 } },
+        {
+          rule: "dead-public",
+          message: "nothing uses function `app.helper`",
+          location: { path: "src/h.blood", line: 4 },
+        },
         // Verified unused file (has 1 compiler dead, 0 test-only).
-        { rule: "unused-file", message: "nothing uses this file", location: { path: "src/dead_only.blood", line: 1 } },
+        {
+          rule: "unused-file",
+          message: "nothing uses this file",
+          location: { path: "src/dead_only.blood", line: 1 },
+        },
         // False-positive unused file (compiler says test_only, 0 dead).
-        { rule: "unused-file", message: "nothing uses this file", location: { path: "src/tfile.blood", line: 1 } },
+        {
+          rule: "unused-file",
+          message: "nothing uses this file",
+          location: { path: "src/tfile.blood", line: 1 },
+        },
         // True positive test-only.
-        { rule: "test-only", message: "only tests use function `app.helper`", location: { path: "src/h.blood", line: 4 } },
+        {
+          rule: "test-only",
+          message: "only tests use function `app.helper`",
+          location: { path: "src/h.blood", line: 4 },
+        },
         // False positive test-only (actually dead).
-        { rule: "test-only", message: "only tests use function `app.missed`", location: { path: "src/a.blood", line: 20 } },
+        {
+          rule: "test-only",
+          message: "only tests use function `app.missed`",
+          location: { path: "src/a.blood", line: 20 },
+        },
       ],
     };
 
@@ -173,21 +230,51 @@ describe("compareOracle", () => {
   it("denies recall credit to false-positive unused-file, checks visibility, and counts unparseable messages", () => {
     const compiler = {
       dead: [
-        { name: "app.priv_fn", binding: "~priv:src/a.blood:app.priv_fn", kind: "fn", file: "src/a.blood", line: 2 },
-        { name: "app.in_mixed", binding: "app.in_mixed", kind: "fn", file: "src/mixed.blood", line: 1 },
+        {
+          name: "app.priv_fn",
+          binding: "~priv:src/a.blood:app.priv_fn",
+          kind: "fn",
+          file: "src/a.blood",
+          line: 2,
+        },
+        {
+          name: "app.in_mixed",
+          binding: "app.in_mixed",
+          kind: "fn",
+          file: "src/mixed.blood",
+          line: 1,
+        },
       ],
       test_only: [
-        { name: "app.t_in_mixed", binding: "app.t_in_mixed", kind: "fn", file: "src/mixed.blood", line: 5 },
+        {
+          name: "app.t_in_mixed",
+          binding: "app.t_in_mixed",
+          kind: "fn",
+          file: "src/mixed.blood",
+          line: 5,
+        },
       ],
     };
     const fallow = {
       findings: [
         // Wrong visibility: compiler binding is ~priv, reported as dead-public.
-        { rule: "dead-public", message: "nothing uses function `app.priv_fn`", location: { path: "src/a.blood", line: 2 } },
+        {
+          rule: "dead-public",
+          message: "nothing uses function `app.priv_fn`",
+          location: { path: "src/a.blood", line: 2 },
+        },
         // Unparseable message without backticks must still count in reported_definitions & false_positives.
-        { rule: "dead-private", message: "malformed message without symbol", location: { path: "src/a.blood", line: 9 } },
+        {
+          rule: "dead-private",
+          message: "malformed message without symbol",
+          location: { path: "src/a.blood", line: 9 },
+        },
         // False-positive unused-file (contains a compiler test_only item): must NOT get recall credit for app.in_mixed.
-        { rule: "unused-file", message: "nothing uses this file", location: { path: "src/mixed.blood", line: 1 } },
+        {
+          rule: "unused-file",
+          message: "nothing uses this file",
+          location: { path: "src/mixed.blood", line: 1 },
+        },
       ],
     };
     const r = compareOracle(compiler, fallow);
@@ -196,8 +283,14 @@ describe("compareOracle", () => {
     assert.equal(r.dead.covered_by_unused_file, 0);
     assert.equal(r.dead.false_positives, 2);
     assert.equal(r.dead.false_negatives, 2);
-    assert.equal(r.dead.false_positive_items.find((x) => x.name === "app.priv_fn")?.reason, "wrong_visibility");
-    assert.equal(r.dead.false_positive_items.find((x) => x.reason === "unparseable_message")?.line, 9);
+    assert.equal(
+      r.dead.false_positive_items.find((x) => x.name === "app.priv_fn")?.reason,
+      "wrong_visibility",
+    );
+    assert.equal(
+      r.dead.false_positive_items.find((x) => x.reason === "unparseable_message")?.line,
+      9,
+    );
     assert.equal(r.unused_file.verified, 0);
     assert.equal(r.unused_file.false_positives, 1);
   });
@@ -233,7 +326,15 @@ describe("ledger validation, retirement, and transitions", () => {
         lines: 500,
         ...compareOracle(
           { dead: [{ name: "a.x", file: "src/a.blood", kind: "fn", line: 1 }], test_only: [] },
-          { findings: [{ rule: "dead-public", message: "nothing uses function `a.x`", location: { path: "src/a.blood", line: 1 } }] },
+          {
+            findings: [
+              {
+                rule: "dead-public",
+                message: "nothing uses function `a.x`",
+                location: { path: "src/a.blood", line: 1 },
+              },
+            ],
+          },
         ),
       },
       {
@@ -297,11 +398,18 @@ describe("ledger validation, retirement, and transitions", () => {
     assert.deepEqual(ledgerErrors(ledger), []);
     const md = renderSummary(ledger);
     assert.ok(md.includes("# blood-fallow quality ledger"));
-    assert.ok(md.includes("| `held_out` | 1 | `dead-public` / `dead-private` | 1 | 1 | 1 | 0 | 0 | 100.0%"));
+    assert.ok(
+      md.includes("| `held_out` | 1 | `dead-public` / `dead-private` | 1 | 1 | 1 | 0 | 0 | 100.0%"),
+    );
   });
 
   it("rejects incomplete or inconsistent performance samples", () => {
-    for (const change of [{ runs: 0 }, { wall_ms_median: 16 }, { wall_ms_min: -1 }, { peak_rss_bytes: null }]) {
+    for (const change of [
+      { runs: 0 },
+      { wall_ms_median: 16 },
+      { wall_ms_min: -1 },
+      { peak_rss_bytes: null },
+    ]) {
       const ledger = makeLedger();
       Object.assign(ledger.performance[0], change);
       assert.ok(ledgerErrors(ledger).some((error) => error.includes("performance alpha")));
@@ -362,7 +470,9 @@ describe("ledger validation, retirement, and transitions", () => {
     swapped.corpus.alpha.repo = base.corpus.beta.repo;
     swapped.corpus.beta.repo = base.corpus.alpha.repo;
     const swapErrs = ledgerTransitionErrors(base, swapped);
-    assert.ok(swapErrs.some((e) => e.includes("org/beta") && e.includes("cannot return to held_out")));
+    assert.ok(
+      swapErrs.some((e) => e.includes("org/beta") && e.includes("cannot return to held_out")),
+    );
 
     // Disabling oracle while leaving stale dead_code rows must fail validation.
     const staleOracle = structuredClone(base);
@@ -383,14 +493,20 @@ describe("ledger validation, retirement, and transitions", () => {
 
 describe("large workspace performance", () => {
   const sample = {
-    runs: 5, wall_ms_min: 3100, wall_ms_median: 4100, wall_ms_max: 5300,
+    runs: 5,
+    wall_ms_min: 3100,
+    wall_ms_median: 4100,
+    wall_ms_max: 5300,
     peak_rss_bytes: 420 * 1024 ** 2,
   };
 
   it("checks the median and the highest memory use, including the macOS footprint", () => {
     assert.deepEqual(performanceErrors(sample), []);
     const errors = performanceErrors({
-      ...sample, wall_ms_median: 5000, peak_rss_bytes: 512 * 1024 ** 2, peak_footprint_bytes: 600 * 1024 ** 2,
+      ...sample,
+      wall_ms_median: 5000,
+      peak_rss_bytes: 512 * 1024 ** 2,
+      peak_footprint_bytes: 600 * 1024 ** 2,
     });
     assert.ok(errors.some((e) => e.includes("median")));
     assert.ok(errors.some((e) => e.includes("RSS")));
@@ -399,12 +515,34 @@ describe("large workspace performance", () => {
   });
 
   it("reads KiB on Linux and bytes on macOS and rejects absent measurements", () => {
-    assert.deepEqual(memorySample("Maximum resident set size (kbytes): 12345", "linux"), { rss: 12345 * 1024 });
-    assert.deepEqual(memorySample("  12345 maximum resident set size\n  54321 peak memory footprint", "darwin"), {
-      rss: 12345, footprint: 54321,
+    assert.deepEqual(memorySample("Maximum resident set size (kbytes): 12345", "linux"), {
+      rss: 12345 * 1024,
     });
+    assert.deepEqual(
+      memorySample("  12345 maximum resident set size\n  54321 peak memory footprint", "darwin"),
+      {
+        rss: 12345,
+        footprint: 54321,
+      },
+    );
     assert.equal(memorySample("12345 maximum resident set size", "darwin"), null);
     assert.equal(memorySample("bad sample", "linux"), null);
     assert.equal(memorySample("Maximum resident set size (kbytes): 0", "linux"), null);
+  });
+});
+
+describe("findingDifferences", () => {
+  const ledger = (rules, dead) => ({
+    dead_code: { projects: [{ project: "alpha", dead }] },
+    rules_inventory: [{ project: "alpha", rules }],
+  });
+
+  it("names the project and the field that changed", () => {
+    const before = ledger({ complexity: 1 }, 2);
+    assert.deepEqual(findingDifferences(before, ledger({ complexity: 1 }, 2)), []);
+    assert.deepEqual(findingDifferences(before, ledger({ complexity: 3 }, 0)), [
+      "alpha, dead code: dead 2 -> 0",
+      'alpha, findings: rules {"complexity":1} -> {"complexity":3}',
+    ]);
   });
 });

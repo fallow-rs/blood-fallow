@@ -1,0 +1,12 @@
+# Optional pinned set of local development tools. Run `mise install` to get it.
+# Keep each version in lockstep with CI and with the mise.toml of fallow.
+# ci/install-blood.sh pins the Blood toolchain.
+
+[tools]
+node = "26"
+"aqua:crate-ci/typos" = "1.50.2"
+"aqua:zizmorcore/zizmor" = "1.26.1"
+"aqua:rhysd/actionlint" = "1.7.12"
+hk = "2.4.0"
+# hk evaluates `hk.pkl` with the pkl CLI.
+pkl = "0.32.1"
