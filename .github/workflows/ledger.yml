@@ -1,8 +1,9 @@
 name: Ledger
 
-# Measures the pinned corpus against the Blood compiler and compares the
-# findings with benchmarks/ledger.json. The release gate
-# (scripts/verify-release-ci.mjs) needs a run on each release commit.
+# Runs the tests and the compiler dead-code check on blood-fallow. Then measures
+# the pinned corpus against the Blood compiler and compares the findings with
+# benchmarks/ledger.json. The release gate (scripts/verify-release-ci.mjs) needs
+# a run on each release commit.
 on:
   schedule:
     - cron: '41 4 * * 2'
@@ -31,6 +32,11 @@ jobs:
           package-manager-cache: false
       - name: Install Blood
         run: bash ci/install-blood.sh "$RUNNER_TEMP/blood"
+      - name: Run the tests
+        run: blood test
+      # This fails on a dead definition and on a lint warning.
+      - name: Check for dead code with the compiler
+        run: blood lint --dead
       - name: Build blood-fallow
         run: blood build --release -o blood-fallow
       - name: Measure the corpus

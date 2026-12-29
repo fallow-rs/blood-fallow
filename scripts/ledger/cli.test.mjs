@@ -57,7 +57,7 @@ describe("ledger CLI", () => {
           },
           projects: deadProjects,
         },
-        rules_inventory: [],
+        rules_inventory: [{ project: "demo", role: "held_out", rules: {} }],
         performance: [],
       };
       writeFileSync(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
@@ -67,6 +67,65 @@ describe("ledger CLI", () => {
 
       const ok = runCli(["check", "--ledger", ledgerPath, "--summary", summaryPath]);
       assert.equal(ok.status, 0, ok.stderr);
+
+      // A default error rule with held-out findings needs a reviewed sample.
+      ledger.rules_inventory[0].rules = { "unused-dependency": 3 };
+      writeFileSync(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
+      const written = runCli(["summary", "--ledger", ledgerPath, "--summary", summaryPath]);
+      assert.equal(written.status, 0, written.stderr);
+      const floor = runCli(["check", "--ledger", ledgerPath, "--summary", summaryPath]);
+      assert.equal(floor.status, 1);
+      assert.match(floor.stderr, /unused-dependency: 3 held-out findings need 3 judged samples/);
+
+      const samplePath = join(dir, "sample.json");
+      const review = (name, verdict) => {
+        const path = join(dir, name);
+        const cause = verdict === "noise" ? { class: "used by a script", reason: "test" } : {};
+        const verdicts = [1, 2, 3].map((n) => ({
+          project: "demo",
+          id: `f${n}`,
+          verdict,
+          ...cause,
+        }));
+        writeFileSync(path, JSON.stringify({ verdicts }));
+        return path;
+      };
+      writeFileSync(
+        samplePath,
+        JSON.stringify({
+          rule: "unused-dependency",
+          tool_commit: "2".repeat(40),
+          seed: "s",
+          sampled_on: "2026-12-29",
+          population: 3,
+          findings: [1, 2, 3].map((n) => ({
+            project: "demo",
+            id: `f${n}`,
+            location: { path: "package.blood", line: n },
+          })),
+        }),
+      );
+      const paths = ["--ledger", ledgerPath, "--summary", summaryPath];
+      const record = (verdict) =>
+        runCli([
+          "record",
+          "--sample",
+          samplePath,
+          "--verdicts",
+          review("a.json", verdict),
+          "--verdicts",
+          review("b.json", verdict),
+          ...paths,
+        ]);
+      const noise = record("noise");
+      assert.equal(noise.status, 0, noise.stderr);
+      const low = runCli(["check", ...paths]);
+      assert.equal(low.status, 1);
+      assert.match(low.stderr, /precision 0\.0% is below 80%/);
+      const real = record("real");
+      assert.equal(real.status, 0, real.stderr);
+      const passed = runCli(["check", ...paths]);
+      assert.equal(passed.status, 0, passed.stderr);
 
       const noPin = runCli([
         "check",

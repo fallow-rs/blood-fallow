@@ -14,8 +14,8 @@ export const SAMPLED_RULES = [
   "complexity",
 ];
 
-/** Rules with the default severity `error`. `boundary-violation` reports only what a config forbids. */
-const ERROR_RULES = new Set(["unused-dependency"]);
+/** Sampled rules with the default severity `error`. The compiler judges the other error rules. */
+const ERROR_RULES = ["unused-dependency"];
 const VERDICTS = new Set(["real", "noise", "unsure"]);
 const MIN_JUDGED = 30;
 const MIN_PRECISION = 80;
@@ -105,9 +105,9 @@ export const buildRow = (sample, reviews) => {
   };
 };
 
-const countOf = (row, verdict) => row.samples.filter((s) => s.verdict === verdict).length;
+const countOf = (samples, verdict) => samples.filter((s) => s.verdict === verdict).length;
 
-/** Validates the rows and applies the floor to rules that fail a run by default. */
+/** Validates the rows. A low precision is a valid record; `floorErrors` rejects it. */
 export const precisionErrors = (rows, corpus) => {
   if (!Array.isArray(rows)) return ["rule_precision must be an array"];
   const errors = [];
@@ -140,13 +140,6 @@ export const precisionErrors = (rows, corpus) => {
       if (s.verdict === "noise" && !(s.class && s.reason))
         errors.push(`${where}: ${s.id} is noise without a cause`);
     }
-    if (!ERROR_RULES.has(row.rule)) continue;
-    const real = countOf(row, "real");
-    const judged = real + countOf(row, "noise");
-    if (judged < Math.min(MIN_JUDGED, row.findings))
-      errors.push(`${where}: needs ${MIN_JUDGED} judged findings`);
-    if (judged > 0 && (real / judged) * 100 < MIN_PRECISION)
-      errors.push(`${where}: precision is below ${MIN_PRECISION}%`);
   }
   return errors;
 };
@@ -161,9 +154,66 @@ export const heldOutCounts = (inventory, corpus) => {
   return counts;
 };
 
-/** Markdown lines for the summary. A sample describes the rule at its commit, so `now` shows later changes. */
-export const precisionLines = (rows, now = new Map()) => {
-  if (!rows?.length) return [];
+const heldOutSamples = (row, corpus) =>
+  (row?.samples ?? []).filter((s) => corpus[s.project]?.role === "held_out");
+
+const belowFloor = (where, real, judged) =>
+  judged > 0 && real * 100 < MIN_PRECISION * judged
+    ? [
+        `${where}: held-out precision ${((real / judged) * 100).toFixed(1)}% is below ${MIN_PRECISION}%`,
+      ]
+    : [];
+
+/**
+ * Applies the precision floor to each rule that fails a run by default. The number of necessary
+ * samples comes from the inventory, so a missing or old row cannot hide new findings.
+ */
+export const floorErrors = (ledger) => {
+  const corpus = ledger.corpus ?? {};
+  const inventory = ledger.rules_inventory ?? [];
+  const measured = new Set(inventory.map((row) => row.project));
+  const errors = Object.keys(corpus)
+    .filter((name) => corpus[name].role === "held_out" && !measured.has(name))
+    .map((name) => `rules_inventory: held-out project ${name} has no row`);
+  const now = heldOutCounts(inventory, corpus);
+  for (const rule of ERROR_RULES) {
+    const findings = now.get(rule) ?? 0;
+    if (findings === 0) continue;
+    const where = `rule_precision ${rule}`;
+    const samples = heldOutSamples(
+      ledger.rule_precision?.find((row) => row.rule === rule),
+      corpus,
+    );
+    const real = countOf(samples, "real");
+    const judged = real + countOf(samples, "noise");
+    const needed = Math.min(MIN_JUDGED, findings);
+    if (judged < needed) {
+      errors.push(
+        `${where}: ${findings} held-out findings need ${needed} judged samples, not ${judged}`,
+      );
+    }
+    errors.push(...belowFloor(where, real, judged));
+  }
+  const oracle = ledger.dead_code?.summary?.held_out;
+  if (oracle) {
+    const { dead, unused_file: file } = oracle;
+    errors.push(
+      ...belowFloor(
+        "dead_code dead-public / dead-private",
+        dead.true_positives_direct,
+        dead.reported_definitions,
+      ),
+      ...belowFloor("dead_code unused-file", file.verified, file.reported),
+    );
+  }
+  return errors;
+};
+
+/**
+ * Markdown lines for the summary, with one row for each sampled rule. A sample describes the rule
+ * at its commit, so `now` shows later changes.
+ */
+export const precisionLines = (rows, now, corpus) => {
   const lines = [
     "",
     "## Reviewed precision of the other rules",
@@ -171,23 +221,28 @@ export const precisionLines = (rows, now = new Map()) => {
     "Two independent AI reviewers judged each finding in a seeded random sample of the held-out projects.",
     "A third judged the disagreements. Ranges are exact 95% Clopper-Pearson intervals and leave out `unsure`.",
     "Each row describes the rule at the sampled commit. `Now` is the number of findings in this measurement.",
+    "A rule without a sample had no held-out findings to judge, or nobody reviewed them yet. Its precision is unknown.",
     "",
     "| Rule | Commit | Findings | Now | Sampled | Real | Noise | Unsure | Precision | First two agree |",
     "|---|---|---|---|---|---|---|---|---|---|",
   ];
   const classes = new Map();
-  for (const row of rows) {
-    const [real, noise, unsure] = ["real", "noise", "unsure"].map((v) => countOf(row, v));
+  for (const rule of SAMPLED_RULES) {
+    const row = rows?.find((r) => r.rule === rule);
+    const samples = heldOutSamples(row, corpus);
+    const [real, noise, unsure] = ["real", "noise", "unsure"].map((v) => countOf(samples, v));
     const rate = rateSummary(real, real + noise);
     const text = rate
       ? `${rate.estimate.toFixed(1)}% (${rate.low.toFixed(1)} to ${rate.high.toFixed(1)})`
       : "n/a";
+    const commit = row ? `\`${row.tool_commit.slice(0, 12)}\`` : "-";
+    const agree = row ? `${row.agreements}/${row.samples.length}` : "-";
     lines.push(
-      `| \`${row.rule}\` | \`${row.tool_commit.slice(0, 12)}\` | ${row.findings} | ${now.get(row.rule) ?? 0} | ${row.samples.length} | ${real} | ${noise} | ${unsure} | ${text} | ${row.agreements}/${row.samples.length} |`,
+      `| \`${rule}\` | ${commit} | ${row?.findings ?? "-"} | ${now.get(rule) ?? 0} | ${samples.length} | ${real} | ${noise} | ${unsure} | ${text} | ${agree} |`,
     );
-    for (const s of row.samples) {
+    for (const s of samples) {
       if (s.verdict !== "noise") continue;
-      const key = `\`${row.rule}\`: ${s.class}`;
+      const key = `\`${rule}\`: ${s.class}`;
       classes.set(key, (classes.get(key) ?? 0) + 1);
     }
   }

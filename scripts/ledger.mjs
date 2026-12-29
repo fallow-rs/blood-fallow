@@ -7,7 +7,8 @@
  *   record   add the verdicts of the reviewers to the ledger
  *   compare  fail when a measurement has other findings than the ledger
  *   summary  write benchmarks/ledger-summary.md from benchmarks/ledger.json
- *   check    fail when the ledger is invalid, transitions reverse, or summary is stale
+ *   check    fail when the ledger is invalid, precision is below the floor, transitions reverse,
+ *            or summary is stale
  *   retire   move a corpus project one-way from held_out to tuning
  *
  * See docs/ledger.md.
@@ -47,6 +48,7 @@ import {
 import {
   SAMPLED_RULES,
   buildRow,
+  floorErrors,
   heldOutCounts,
   precisionErrors,
   precisionLines,
@@ -60,7 +62,11 @@ const ledgerErrors = (ledger) => [
 const renderSummary = (ledger) =>
   renderCore(
     ledger,
-    precisionLines(ledger.rule_precision, heldOutCounts(ledger.rules_inventory, ledger.corpus)),
+    precisionLines(
+      ledger.rule_precision,
+      heldOutCounts(ledger.rules_inventory, ledger.corpus),
+      ledger.corpus,
+    ),
   );
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -182,7 +188,9 @@ const runCompilerOracle = (dir, project, cacheDir) => {
         );
       }
       if (!parsed || !Array.isArray(parsed.dead?.dead) || !Array.isArray(parsed.dead?.test_only)) {
-        fail(`${project.repo}: blood lint --dead --json has no lists of dead definitions`);
+        fail(
+          `${project.repo}: blood lint --dead --json has no lists of dead definitions: ${parsed?.message ?? "no message"}`,
+        );
       }
       return parsed.dead;
     };
@@ -315,7 +323,8 @@ const cmdMeasure = (argv) => {
     fail(`binary not found: ${bin}. Build with: blood build --release -o blood-fallow`);
   const corpusDir = resolve(values["corpus-dir"]);
   const cacheDir = join(corpusDir, "_blood_cache");
-  mkdirSync(cacheDir, { recursive: true });
+  // Blood refuses a cache folder that the group can write to.
+  mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
   const runs = Number.parseInt(values.runs, 10);
   if (!Number.isInteger(runs) || runs < 1) fail("--runs must be a positive integer");
 
@@ -595,6 +604,7 @@ const cmdCheck = (argv) => {
   });
   const ledger = readJson(values.ledger);
   const errors = ledgerErrors(ledger);
+  if (errors.length === 0) errors.push(...floorErrors(ledger));
 
   if (values.base) {
     const resolved = git(REPO_ROOT, [
