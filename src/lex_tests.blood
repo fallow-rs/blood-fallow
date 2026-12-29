@@ -1,0 +1,34 @@
+namespace fallow.lex.tests
+
+priv fn words(source: str) -> Vec<str> {
+    let l = fallow.lex.lex(source)
+    ["${source[t.lo..t.hi]}" for t in l.tokens]
+}
+
+test "an interpolation gives its code as inner tokens" {
+    let source = "let s = \"a $$name $${f(x)} $$$$skip\""
+    let l = fallow.lex.lex(source)
+    let inner = ["${source[t.lo..t.hi]}" for t in l.tokens if t.inner]
+    assert inner == ["name", "f", "(", "x", ")"]
+    assert l.failure.is_none()
+}
+
+test "a nested string in an interpolation does not end the outer string" {
+    let l = fallow.lex.lex("\"$${g(\"}\")}\" x")
+    assert l.failure.is_none()
+    assert l.tokens[l.tokens.len() - 1].kind is .Word
+}
+
+test "a raw string with a hash can hold quotes" {
+    assert words("r#\"\"\"\"# x").len() == 2
+}
+
+test "ranges and tuple fields are not fractions" {
+    assert words("0..10") == ["0", "..", "10"]
+    assert words("p.0.1") == ["p", ".", "0", ".", "1"]
+    assert words("1.5e-3") == ["1.5e-3"]
+}
+
+test "a string without an end is a failure with its line" {
+    assert fallow.lex.lex("a\n\"b").failure == .Some(fallow.lex.Failure { line: 2 })
+}

@@ -1,0 +1,118 @@
+/// Checks how namespaces depend on each other.
+namespace fallow.boundaries
+
+/// Code in `from` must not use `deny`. Both are globs over namespaces.
+pub struct Boundary { pub from: str, pub deny: Vec<str>, pub reason: str }
+
+priv fn covers(pattern: str, ns: str) -> bool {
+    if pattern.contains("*") { return fallow.project.glob(pattern, ns) }
+    ns == pattern || ns.starts_with("$pattern.")
+}
+
+pub fn violations(g: fallow.graph.Graph, rules: Vec<Boundary>, sources: Vec<fallow.facts.Source>) -> Vec<fallow.finding.Finding> {
+    let out: Vec<fallow.finding.Finding> = []
+    for rule in rules {
+        for id in 0..g.defs.len() {
+            let d = g.defs[id]
+            if d.in_test || d.kind is .Test || !covers(rule.from, d.ns) { continue }
+            for e in g.edges[id] {
+                let t = g.defs[e]
+                if !rule.deny.any({ p => covers(p, t.ns) }) { continue }
+                let why = if rule.reason.is_empty() { "" } else { ": ${rule.reason}" }
+                out.push(fallow.finding.make("boundary-violation", "${d.path}->${t.path}", "`${d.path}` must not use `${t.path}`$why", fallow.finding.Place {
+                    path: sources[d.file].path.clone(), line: d.line, end_line: d.end_line
+                }))
+            }
+        }
+    }
+    out
+}
+
+priv const NONE: u64 = std.u64.MAX
+
+struct Spaces { names: Vec<str>, places: Vec<u64>, out: Vec<Vec<u64>>, back: Vec<Vec<u64>> }
+
+priv fn is_family(a: str, b: str) -> bool { a.starts_with("$b.") || b.starts_with("$a.") }
+
+/// The namespaces of production code. A namespace and its parent count as one unit of design, so
+/// an edge between them is left out.
+priv fn spaces(g: fallow.graph.Graph) -> Spaces {
+    let s = Spaces { names: [], places: [], out: [], back: [] }
+    let ids: Map<str, u64> = Map.new()
+    let of: Vec<u64> = []
+    for id in 0..g.defs.len() {
+        let ns = g.defs[id].ns
+        if g.defs[id].in_test || ns.is_empty() {
+            of.push(NONE)
+            continue
+        }
+        if ids.get_cloned(ns) is .Some(n) {
+            of.push(n)
+            continue
+        }
+        let n = s.names.len()
+        ids.insert(ns.clone(), n)
+        s.names.push(ns.clone())
+        s.places.push(id)
+        s.out.push([])
+        s.back.push([])
+        of.push(n)
+    }
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if d.in_test || d.kind is .Test { continue }
+        for e in g.edges[id] {
+            let (a, b) = (of[id], of[e])
+            if a == b || a == NONE || b == NONE || is_family(s.names[a], s.names[b]) || s.out[a].contains(b) { continue }
+            s.out[a].push(b)
+            s.back[b].push(a)
+        }
+    }
+    s
+}
+
+/// Visits all nodes that `from` reaches and appends each one after its successors.
+priv fn visit(edges: Vec<Vec<u64>>, from: u64, mut seen: Vec<bool>, mut order: Vec<u64>) {
+    if seen[from] { return }
+    seen[from] = true
+    let open: Vec<(u64, u64)> = [(from, 0)]
+    while !open.is_empty() {
+        let top = open.len() - 1
+        let (node, next) = open[top]
+        if next == edges[node].len() {
+            order.push(node)
+            let _ = open.pop() ?? (0, 0)
+            continue
+        }
+        open[top] = (node, next + 1)
+        let to = edges[node][next]
+        if !seen[to] {
+            seen[to] = true
+            open.push((to, 0))
+        }
+    }
+}
+
+pub fn cycles(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>) -> Vec<fallow.finding.Finding> {
+    let s = spaces(g)
+    let n = s.names.len()
+    let order: Vec<u64> = []
+    let seen = Vec.filled<bool>(n, false)
+    for i in 0..n { visit(s.out, i, mut seen, mut order) }
+    let out: Vec<fallow.finding.Finding> = []
+    let done = Vec.filled<bool>(n, false)
+    for k in 0..n {
+        let group: Vec<u64> = []
+        visit(s.back, order[n - 1 - k], mut done, mut group)
+        if group.len() < 2 { continue }
+        let names = [s.names[i].clone() for i in group]
+        names.sort()
+        let d = g.defs[s.places[group[0]]]
+        let shown = names.slice(0, std.num.min(names.len(), 6))
+        let more = if names.len() > 6 { " and ${names.len() - 6} more" } else { "" }
+        out.push(fallow.finding.make("circular-dependency", std.text.join(names, ","), "these namespaces use each other: ${std.text.join(shown, ", ")}$more", fallow.finding.Place {
+            path: sources[d.file].path.clone(), line: d.line, end_line: d.line
+        }))
+    }
+    out
+}

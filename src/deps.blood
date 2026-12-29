@@ -1,0 +1,47 @@
+/// Compares the dependencies of each manifest with the names in the code.
+namespace fallow.deps
+
+priv fn uses(g: fallow.graph.Graph, package: u64, name: str, target: Option<u64>, in_test: bool) -> bool {
+    let unknown = if in_test { g.unknown_test[package] } else { g.unknown[package] }
+    if unknown.contains(fallow.graph.hash_name(name)) || unknown.contains(fallow.graph.hash_name(name.replace("-", "_"))) { return true }
+    let .Some(t) = target else { return false }
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        let test_code = d.in_test || d.kind is .Test
+        if d.package != package || test_code != in_test { continue }
+        for e in g.edges[id] { if g.defs[e].package == t { return true } }
+    }
+    false
+}
+
+pub fn declared(p: fallow.project.Project) -> u64 {
+    let n: u64 = 0
+    for k in p.packages { n += k.deps.len() }
+    n
+}
+
+pub fn check(g: fallow.graph.Graph, p: fallow.project.Project) -> Vec<fallow.finding.Finding> {
+    let out: Vec<fallow.finding.Finding> = []
+    let ids: Map<str, u64> = Map.new()
+    for i in 0..p.packages.len() { ids.insert(p.packages[i].name.clone(), i) }
+    for i in 0..p.packages.len() {
+        let k = p.packages[i]
+        let path = fallow.project.join(k.dir, "package.blood")
+        for d in k.deps {
+            // The namespaces of a Git package can have any name, so its use is not decidable here.
+            if d.git || d.name.is_empty() { continue }
+            let target = ids.get_cloned(d.name)
+            let prod = uses(g, i, d.name, target, false)
+            if prod { continue }
+            let tested = uses(g, i, d.name, target, true)
+            if tested && d.in_test { continue }
+            let place = fallow.finding.Place { path: path.clone(), line: d.line, end_line: d.line }
+            if tested {
+                out.push(fallow.finding.make("test-only-dependency", "${k.name}:${d.name}", "only tests of `${k.name}` use `${d.name}`", place))
+            } else {
+                out.push(fallow.finding.make("unused-dependency", "${k.name}:${d.name}", "`${k.name}` does not use `${d.name}`", place))
+            }
+        }
+    }
+    out
+}

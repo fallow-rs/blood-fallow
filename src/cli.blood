@@ -1,0 +1,191 @@
+/// The command line.
+namespace fallow.cli
+
+struct Options {
+    command: str
+    operand: str
+    root: str
+    format: fallow.report.Format
+    only: Vec<str>
+    skip: Vec<str>
+    base: str
+    baseline: str
+    save_baseline: str
+    enforce: bool
+    all: bool
+}
+
+priv const HELP: str = """
+    blood-fallow: codebase analysis for Blood projects
+
+    usage: blood-fallow [COMMAND] [OPTIONS]
+
+    commands:
+      check           run all checks (default)
+      dead-code       definitions and files that nothing uses
+      deps            dependencies that no code uses
+      boundaries      namespace cycles and boundary rules
+      size            functions over the line limit
+      complexity      functions over the complexity limits
+      dupes           repeated code
+      audit           findings that the changes since --base add; exits 1 on an error
+      explain RULE    the meaning of a rule and its fix
+
+    options:
+      --root DIR              project folder (default: the current folder)
+      --format FORMAT         human, json, compact, github-annotations or sarif
+      --only CHECK,...        run only these checks
+      --skip CHECK,...        do not run these checks
+      --base REF              the Git ref that audit compares with (default: origin/main)
+      --baseline FILE         leave out the findings in FILE
+      --save-baseline FILE    write the current findings to FILE
+      --fail-on-issues        exit 1 when a finding has the error severity
+      --all                   show each finding in the human format
+      --version, --help
+
+    exit codes: 0 pass, 1 an enforced check failed, 2 the run did not complete
+
+    """
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
+    let o = Options { command: "", operand: "", root: ".", format: .Human, only: [], skip: [], base: "origin/main", baseline: "", save_baseline: "", enforce: false, all: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if !a.starts_with("-") {
+            if o.command.is_empty() { o.command = a.clone() } else if o.operand.is_empty() { o.operand = a.clone() } else { fail problem("unexpected argument `$a`") }
+            continue
+        }
+        match a {
+            "--fail-on-issues" => { o.enforce = true }
+            "--all" => { o.all = true }
+            "--help" | "-h" => { o.command = "help" }
+            "--version" | "-V" => { o.command = "version" }
+            "--root" | "--format" | "--only" | "--skip" | "--base" | "--baseline" | "--save-baseline" => {
+                if i == args.len() { fail problem("`$a` needs a value") }
+                let v = args[i].clone()
+                i += 1
+                match a {
+                    "--root" => { o.root = v }
+                    "--only" => { o.only = checks(v)? }
+                    "--skip" => { o.skip = checks(v)? }
+                    "--base" => { o.base = v }
+                    "--baseline" => { o.baseline = v }
+                    "--save-baseline" => { o.save_baseline = v }
+                    _ => {
+                        let .Some(format) = fallow.report.Format.parse(v) else { fail problem("there is no format `$v`") }
+                        o.format = format
+                    }
+                }
+            }
+            _ => fail problem("there is no option `$a`; see --help")
+        }
+    }
+    if o.command.is_empty() { o.command = "check" }
+    o
+}
+
+priv fn is_check(name: str) -> bool {
+    for c in fallow.analysis.CHECKS { if c == name { return true } }
+    false
+}
+
+priv fn checks(list: str) -> Vec<str> fails { fallow.project.Problem } {
+    let out: Vec<str> = []
+    for name in list.split(",") {
+        if !is_check(name) { fail problem("there is no check `$name`") }
+        out.push("$name")
+    }
+    out
+}
+
+priv fn explain(rule: str) -> str fails { fallow.project.Problem } {
+    let name = rule.replace("_", "-")
+    let names: Vec<str> = []
+    for r in fallow.finding.rules() {
+        if r.name == name { return "${r.name} (${r.check}, ${fallow.report.level(r.severity)})\n\n${r.meaning}\n\nfix: ${r.fix}\n" }
+        names.push(r.name.clone())
+    }
+    fail problem("there is no rule `$rule`; the rules are ${std.text.join(names, ", ")}")
+}
+
+priv fn read_baseline(path: str) -> Vec<str> needs { std.sys.Fs } fails { fallow.project.Problem } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        std.json.decode<Baseline>(text)?.ids
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot read $path: ${kind.message()}")
+        std.Malformed { .. } => fail problem("$path is not UTF-8 text")
+        std.json.Bad { .. } => fail problem("$path is not a baseline")
+    }
+}
+
+@derive(std.Json)
+struct Baseline { schema_version: u64, ids: Vec<str> }
+
+priv fn save_baseline(path: str, findings: Vec<fallow.finding.Finding>) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let ids = [f.id.clone() for f in findings]
+    ids.sort()
+    let text = std.json.encode_pretty(Baseline { schema_version: 1, ids })
+    try { std.sys.write_text(path, "$text\n")? } catch { std.sys.IoError { kind, .. } => fail problem("cannot write $path: ${kind.message()}") }
+}
+
+/// Removes each finding whose id is in `known`. An id counts one time for each entry.
+priv fn subtract(mut r: fallow.analysis.Report, known: Vec<str>) {
+    let left: Map<str, u64> = Map.new()
+    for id in known { left.insert(id.clone(), (left.get_cloned(id) ?? 0) + 1) }
+    let kept: Vec<fallow.finding.Finding> = []
+    for f in r.findings {
+        let n = left.get_cloned(f.id) ?? 0
+        if n > 0 { left.insert(f.id.clone(), n - 1) } else { kept.push(f.clone()) }
+    }
+    r.findings = kept
+}
+
+priv fn run_checks(o: Options) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in fallow.analysis.CHECKS {
+        let named = !is_check(o.command) || o.command == c
+        if named && (o.only.is_empty() || o.only.contains(c)) && !o.skip.contains(c) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Runs the command. Returns the text for stdout and the exit code.
+priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
+    if o.command == "help" { return (HELP.clone(), 0) }
+    if o.command == "version" { return ("blood-fallow ${fallow.report.VERSION}\n", 0) }
+    if o.command == "explain" { return (explain(o.operand)?, 0) }
+    let audit = o.command == "audit"
+    if o.command != "check" && !audit && !is_check(o.command) { fail problem("there is no command `${o.command}`; see --help") }
+    if !o.operand.is_empty() { fail problem("unexpected argument `${o.operand}`") }
+    let c = fallow.config.load(o.root)?
+    let r = fallow.analysis.run(o.root, c, run_checks(o))?
+    if audit { subtract(mut r, fallow.audit.base_ids(o.root, o.base, c, r.checks)?) }
+    if !o.save_baseline.is_empty() { save_baseline(o.save_baseline, r.findings)? }
+    let baseline = if o.baseline.is_empty() && !c.baseline.is_empty() { fallow.project.join(o.root, c.baseline) } else { o.baseline.clone() }
+    if !baseline.is_empty() && o.save_baseline.is_empty() { subtract(mut r, read_baseline(baseline)?) }
+    let enforced = o.enforce || audit
+    let code: u8 = if enforced && fallow.report.errors(r.findings) > 0 { 1 } else { 0 }
+    (fallow.report.render(r, o.format, o.command, enforced, o.all), code)
+}
+
+pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    // A script that asked for JSON also gets its errors as JSON.
+    let format: fallow.report.Format = if args.contains("json") || args.contains("--format=json") { .Json } else { .Human }
+    try {
+        let (text, code) = run(parse(args)?)?
+        std.sys.Stdio.write_out(text)?
+        code
+    } catch {
+        fallow.project.Problem { message } => {
+            std.sys.Stdio.eprintln("blood-fallow: $message")
+            let _ = (try std.sys.Stdio.write_out(fallow.report.failure(format, message))).ok()
+            2
+        }
+        std.sys.IoError { kind, .. } => if kind is .BrokenPipe { 0 } else { 2 }
+    }
+}

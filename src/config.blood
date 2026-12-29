@@ -1,0 +1,58 @@
+/// Reads `blood-fallow.json`.
+namespace fallow.config
+
+pub const FILE: str = "blood-fallow.json"
+
+@derive(std.Json)
+pub struct Limits { maxCyclomatic: u64 = 20, maxCognitive: u64 = 25, maxFunctionLines: u64 = 60 }
+
+@derive(std.Json)
+pub struct Duplicates { minTokens: u64 = 50, minLines: u64 = 5, mode: str = "strict" }
+
+@derive(std.Json)
+pub struct Layer { from: str, deny: Vec<str>, reason: str = "" }
+
+@derive(std.Json)
+pub struct Config {
+    /// Globs of files that give no findings. Their code still counts as a user of other code.
+    ignore: Vec<str> = []
+    /// Globs of package names whose public definitions are not an API for other projects.
+    internalPackages: Vec<str> = []
+    rules: Map<str, str> = Map.new()
+    boundaries: Vec<Layer> = []
+    limits: Limits = Limits {}
+    duplicates: Duplicates = Duplicates {}
+    baseline: str = ""
+}
+
+pub fn severity(word: str) -> Option<fallow.finding.Severity> {
+    match word {
+        "error" => .Some(.Error)
+        "warn" => .Some(.Warn)
+        "off" => .Some(.Off)
+        _ => .None
+    }
+}
+
+priv fn validate(c: Config) fails { fallow.project.Problem } {
+    let known = fallow.finding.rules()
+    for name in c.rules.keys_view() {
+        if !known.any({ r => r.name == name }) { fail fallow.project.Problem { message: "$FILE: there is no rule `$name`" } }
+        let word = c.rules.get_cloned(name) ?? ""
+        if severity(word).is_none() { fail fallow.project.Problem { message: "$FILE: `$word` is not a severity; use error, warn or off" } }
+    }
+    if c.duplicates.mode != "strict" && c.duplicates.mode != "semantic" { fail fallow.project.Problem { message: "$FILE: `mode` must be strict or semantic" } }
+    if c.duplicates.minTokens < 10 { fail fallow.project.Problem { message: "$FILE: `minTokens` must be 10 or more" } }
+}
+
+pub fn load(root: str) -> Config needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let path = fallow.project.join(root, FILE)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return Config {}
+        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
+        std.Malformed { .. } => fail fallow.project.Problem { message: "$path is not UTF-8 text" }
+    }
+    let c = try { std.json.decode<Config>(text)? } catch { e => fail fallow.project.Problem { message: "$path: $e" } }
+    validate(c)?
+    c
+}

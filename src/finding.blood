@@ -1,0 +1,122 @@
+/// The one shape that all checks report in.
+namespace fallow.finding
+
+@derive(Copy, Eq, Show)
+pub enum Severity { Error, Warn, Off }
+
+pub struct Place { pub path: str, pub line: u64, pub end_line: u64 }
+
+pub struct Finding {
+    pub id: str
+    pub rule: str
+    pub severity: Severity
+    pub message: str
+    pub place: Place
+    pub related: Vec<Place>
+}
+
+pub struct Rule {
+    pub name: str
+    pub check: str
+    pub severity: Severity
+    pub meaning: str
+    pub fix: str
+}
+
+/// All rules, in the order of the report.
+pub fn rules() -> Vec<Rule> {
+    [
+        Rule {
+            name: "parse-error", check: "parse", severity: .Error
+            meaning: "blood-fallow cannot read the file, so the report can miss its findings."
+            fix: "Run `blood check` and correct the syntax error."
+        }
+        Rule {
+            name: "unused-file", check: "dead-code", severity: .Error
+            meaning: "No entry point, test or public API reaches a definition of the file."
+            fix: "Delete the file."
+        }
+        Rule {
+            name: "dead-public", check: "dead-code", severity: .Error
+            meaning: "No entry point, test or public API reaches the public definition."
+            fix: "Delete the definition."
+        }
+        Rule {
+            name: "dead-private", check: "dead-code", severity: .Error
+            meaning: "No entry point, test or public API reaches the private definition."
+            fix: "Delete the definition."
+        }
+        Rule {
+            name: "test-only", check: "dead-code", severity: .Warn
+            meaning: "Only tests reach the definition, and it is not in a test file."
+            fix: "Move the definition to a test file, or delete it with its tests."
+        }
+        Rule {
+            name: "unused-dependency", check: "deps", severity: .Error
+            meaning: "No code of the package names something from the dependency."
+            fix: "Run `blood pkg remove <name>`."
+        }
+        Rule {
+            name: "test-only-dependency", check: "deps", severity: .Warn
+            meaning: "Only test files use the dependency, but it is in `deps`."
+            fix: "Move the entry from `deps` to `test_deps`."
+        }
+        Rule {
+            name: "circular-dependency", check: "boundaries", severity: .Warn
+            meaning: "Namespaces use each other in a cycle, so no part can change on its own."
+            fix: "Move the shared definitions to a namespace that uses neither side."
+        }
+        Rule {
+            name: "boundary-violation", check: "boundaries", severity: .Error
+            meaning: "Code uses a namespace that a boundary rule in blood-fallow.json forbids."
+            fix: "Use a permitted namespace, or change the rule."
+        }
+        Rule {
+            name: "large-function", check: "size", severity: .Warn
+            meaning: "The function has more lines than the limit."
+            fix: "Move a part with one purpose to its own function."
+        }
+        Rule {
+            name: "complexity", check: "complexity", severity: .Warn
+            meaning: "The function is over the cyclomatic or the cognitive limit."
+            fix: "Return early, or move a branch to its own function."
+        }
+        Rule {
+            name: "code-duplication", check: "dupes", severity: .Warn
+            meaning: "The same sequence of tokens is in more than one place."
+            fix: "Move the shared code to one function."
+        }
+        Rule {
+            name: "stale-suppression", check: "suppressions", severity: .Warn
+            meaning: "A fallow-ignore comment matches no finding."
+            fix: "Delete the comment."
+        }
+    ]
+}
+
+/// FNV-1a over the parts, with a separator byte after each part. fallow and cargo-fallow use the
+/// same hash.
+pub fn fingerprint(parts: [str]) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for p in parts {
+        h = std.hash.fnv1a_from(h, p)
+        h = std.hash.fnv1a_from(h, b"\xff")
+    }
+    hex(h)
+}
+
+priv const DIGITS: str = "0123456789abcdef"
+
+priv fn hex(h: u64) -> str {
+    let out = ""
+    for i in 0..16 {
+        let d = (h >> (60 - i * 4)) & 15
+        out.push(DIGITS[d..d + 1])
+    }
+    out
+}
+
+pub fn make(move rule: str, identity: str, move message: str, move place: Place) -> Finding {
+    let id = fingerprint([rule.clone(), identity.clone()])
+    Finding { id, rule, severity: .Warn, message, place, related: [] }
+}

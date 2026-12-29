@@ -1,0 +1,250 @@
+/// The graph of definitions. An edge says that one item names another.
+///
+/// The graph resolves names, not types. A dotted name finds the longest definition from the
+/// current namespace down, or from the root. A method call finds each companion function with that
+/// name. Thus the graph can have an edge too many, and a finding is then left out.
+namespace fallow.graph
+
+pub struct Def {
+    pub path: str
+    pub ns: str
+    pub kind: fallow.syntax.ItemKind
+    pub visibility: fallow.syntax.Visibility
+    pub external: bool
+    pub file: u64
+    pub package: u64
+    pub in_test: bool
+    pub line: u64
+    pub end_line: u64
+}
+
+/// Definitions by hash. Definitions with an equal hash form a list through `next`.
+struct Index { first: Map<u64, u64>, next: Vec<u64> }
+
+pub struct Graph {
+    pub defs: Vec<Def>
+    /// The definitions that each definition names.
+    pub edges: Vec<Vec<u64>>
+    /// For each package, the hashes of the names that no definition explains, in production code
+    /// and in test code.
+    pub unknown: Vec<Set<u64>>
+    pub unknown_test: Vec<Set<u64>>
+    paths: Index
+    methods: Index
+    /// `visible[a][b]`: package `a` is package `b`, or depends on it, also through others.
+    visible: Vec<Vec<bool>>
+    /// The first definition of each file.
+    offsets: Vec<u64>
+}
+
+/// What the names of one file point to.
+struct Links { edges: Vec<Vec<u64>>, targets: Vec<Option<u64>>, unknown: Vec<u64> }
+
+priv const NONE: u64 = std.u64.MAX
+priv const BASIS: u64 = 0xcbf29ce484222325
+
+priv fn Index.new() -> Index { Index { first: Map.new(), next: [] } }
+
+priv fn Index.add(mut x: Index, hash: u64, id: u64) {
+    while x.next.len() <= id { x.next.push(NONE) }
+    if x.first.get_cloned(hash) is .Some(head) { x.next[id] = head }
+    x.first.insert(hash, id)
+}
+
+priv fn Index.collect(x: Index, hash: u64, mut out: Vec<u64>) {
+    let at = x.first.get_cloned(hash) ?? NONE
+    while at != NONE {
+        out.push(at)
+        at = x.next[at]
+    }
+}
+
+pub fn hash_name(name: str) -> u64 { std.hash.fnv1a(name) }
+
+priv fn last_dot(path: str) -> u64 {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '.' { i -= 1 }
+    i
+}
+
+pub fn last_name(path: str) -> str { path[last_dot(path)..path.len()] }
+
+/// `Line.total` is a companion of `Line`, so `x.total()` can call it.
+priv fn is_companion(path: str) -> bool {
+    let at = last_dot(path)
+    if at < 2 { return false }
+    let owner = path[0..at - 1]
+    let c = owner.byte(last_dot(owner))
+    c >= 'A' && c <= 'Z'
+}
+
+/// Resolves the dotted name in `from..to`. Returns the number of words that a definition explains.
+priv fn resolve(g: Graph, source: str, tokens: [fallow.lex.Token], ns: u64, from: u64, to: u64, mut out: Vec<u64>) -> u64 {
+    let near = ns
+    let far = BASIS
+    let best = (0u64, 0u64, 0u64)
+    let k = from
+    while k < to {
+        let w = fallow.syntax.text_of(source, tokens[k])
+        near = std.hash.fnv1a_from(near, w)
+        far = std.hash.fnv1a_from(far, w)
+        let (a, b) = (g.paths.first.contains(near), g.paths.first.contains(far))
+        if a || b { best = ((k - from) / 2 + 1, if a { near } else { 0 }, if b { far } else { 0 }) }
+        near = std.hash.fnv1a_from(near, ".")
+        far = std.hash.fnv1a_from(far, ".")
+        k += 2
+    }
+    if best.1 != 0 { g.paths.collect(best.1, mut out) }
+    if best.2 != 0 && best.2 != best.1 { g.paths.collect(best.2, mut out) }
+    best.0
+}
+
+priv fn is_call(source: str, tokens: [fallow.lex.Token], at: u64) -> bool {
+    if at >= tokens.len() || tokens[at].nl { return false }
+    let w = fallow.syntax.text_of(source, tokens[at])
+    w == "(" || w == "<" || w == "{"
+}
+
+/// The hashes of the first words of a name: `a`, `a.b` and `a.b.c`.
+priv fn prefixes(source: str, tokens: [fallow.lex.Token], from: u64, to: u64, mut out: Vec<u64>) {
+    let h = BASIS
+    let k = from
+    while k < to && k < from + 6 {
+        h = std.hash.fnv1a_from(h, fallow.syntax.text_of(source, tokens[k]))
+        out.push(h)
+        h = std.hash.fnv1a_from(h, ".")
+        k += 2
+    }
+}
+
+/// The companions that a method call in `package` can reach. A package has no values of a type from
+/// a package that it does not depend on.
+priv fn methods(g: Graph, package: u64, hash: u64, mut out: Vec<u64>) {
+    let found: Vec<u64> = []
+    g.methods.collect(hash, mut found)
+    for id in found { if g.visible[package][g.defs[id].package] { out.push(id) } }
+}
+
+priv fn link_item(g: Graph, package: u64, source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, mut unknown: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let ns = if item.ns.is_empty() { BASIS } else { std.hash.fnv1a("${item.ns}.") }
+    let i = item.start
+    while i < item.end {
+        if !(tokens[i].kind is .Word) {
+            i += 1
+            continue
+        }
+        let end = fallow.syntax.chain_end(source, tokens, i)
+        let member = i > item.start && fallow.syntax.word_at(source, tokens, i - 1) == "."
+        let words = (end - i + 1) / 2
+        let label = words == 1 && fallow.syntax.word_at(source, tokens, end) == ":"
+        let known = if member || label { 0 } else { resolve(g, source, tokens, ns, i, end, mut out) }
+        if known < words && (words > 1 || member) && is_call(source, tokens, end) { methods(g, package, tokens[end - 1].hash, mut out) }
+        if known == 0 && !member && !label { prefixes(source, tokens, i, end, mut unknown) }
+        i = end
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn link(g: Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, base: u64) -> Links {
+    let l = fallow.lex.lex(source.text)
+    let out = Links { edges: [], targets: [], unknown: [] }
+    for n in 0..facts.items.len() {
+        let item = facts.items[n]
+        let edges = link_item(g, source.package, source.text, l.tokens, item, mut out.unknown)
+        let target: Option<u64> = .None
+        if item.kind is .Impl {
+            let found: Vec<u64> = []
+            g.paths.collect(hash_name(item.path), mut found)
+            if found.is_empty() && !item.ns.is_empty() { g.paths.collect(hash_name(item.path[item.ns.len() + 1..item.path.len()]), mut found) }
+            if !found.is_empty() { target = .Some(found[0]) }
+        }
+        out.targets.push(target)
+        out.edges.push([e for e in edges if e != base + n])
+    }
+    out.unknown.sort()
+    out.unknown.dedup()
+    out
+}
+
+/// Whether other items can name an item of this kind.
+pub fn is_named(kind: fallow.syntax.ItemKind) -> bool { !(kind is .Impl | .Test) }
+
+priv fn visibility(packages: Vec<fallow.project.Package>) -> Vec<Vec<bool>> {
+    let ids: Map<str, u64> = Map.new()
+    for i in 0..packages.len() { ids.insert(packages[i].name.clone(), i) }
+    let out: Vec<Vec<bool>> = []
+    for i in 0..packages.len() {
+        let seen = Vec.filled<bool>(packages.len(), false)
+        seen[i] = true
+        let open: Vec<u64> = [i]
+        while (try open.pop()).ok() is .Some(at) {
+            for d in packages[at].deps {
+                let to = ids.get_cloned(d.name) ?? at
+                if seen[to] { continue }
+                seen[to] = true
+                open.push(to)
+            }
+        }
+        out.push(seen)
+    }
+    out
+}
+
+pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], packages: Vec<fallow.project.Package>) -> Graph needs { std.tasks.Tasks } {
+    let g = Graph { defs: [], edges: [], unknown: [], unknown_test: [], paths: Index.new(), methods: Index.new(), visible: visibility(packages), offsets: [] }
+    for f in 0..sources.len() {
+        g.offsets.push(g.defs.len())
+        for item in facts[f].items {
+            let id = g.defs.len()
+            if is_named(item.kind) {
+                g.paths.add(hash_name(item.path), id)
+                if is_companion(item.path) { g.methods.add(hash_name(last_name(item.path)), id) }
+            }
+            g.defs.push(Def {
+                path: item.path.clone(), ns: item.ns.clone(), kind: item.kind, visibility: item.visibility, external: item.external
+                file: f, package: sources[f].package, in_test: sources[f].in_test, line: item.line, end_line: item.end_line
+            })
+        }
+    }
+    for _ in 0..packages.len() {
+        g.unknown.push(Set.new())
+        g.unknown_test.push(Set.new())
+    }
+    let order = [i for i in 0..sources.len()]
+    let links = std.tasks.par_map_dynamic(order, 8) { f => link(g, sources[f], facts[f], g.offsets[f]) }
+    let reverse: Vec<(u64, u64)> = []
+    for f in 0..links.len() {
+        for n in 0..links[f].targets.len() {
+            let id = g.offsets[f] + n
+            if links[f].targets[n] is .Some(t) { reverse.push((t, id)) } else if g.defs[id].kind is .Impl { g.defs[id].external = true }
+        }
+        for h in links[f].unknown {
+            if sources[f].in_test { g.unknown_test[sources[f].package].insert(h) } else { g.unknown[sources[f].package].insert(h) }
+        }
+    }
+    for l in move links { for e in move l.edges { g.edges.push(e) } }
+    // A type that is in use brings its implementations with it.
+    for (t, id) in reverse { g.edges[t].push(id) }
+    g
+}
+
+/// Marks each definition that `roots` reach.
+pub fn reach(g: Graph, roots: Vec<u64>, mut seen: Vec<bool>) {
+    let open: Vec<u64> = []
+    for r in roots {
+        if !seen[r] {
+            seen[r] = true
+            open.push(r)
+        }
+    }
+    while (try open.pop()).ok() is .Some(id) {
+        for e in g.edges[id] {
+            if seen[e] { continue }
+            seen[e] = true
+            open.push(e)
+        }
+    }
+}

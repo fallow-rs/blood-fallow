@@ -1,0 +1,53 @@
+/// Finds what a change adds. The base version goes to a temporary folder, so the checkout and its
+/// Git index stay as they are.
+namespace fallow.audit
+
+priv fn git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { fallow.project.Problem } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot run git: ${kind.message()}" }
+    }
+    if !(out.status is .Code(0)) { fail fallow.project.Problem { message: "git ${std.text.join(args, " ")} failed: ${out.stderr.trim()}" } }
+    out.stdout.trim().clone()
+}
+
+priv fn extract(archive: str, to: str) needs { std.sys.Process } fails { fallow.project.Problem } {
+    let cmd = std.sys.command("tar")
+    cmd.args = ["-xf", archive.clone(), "-C", to.clone()]
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot run tar: ${kind.message()}" }
+    }
+    if !(out.status is .Code(0)) { fail fallow.project.Problem { message: "tar failed: ${out.stderr.trim()}" } }
+}
+
+/// The ids of the findings at the merge base of HEAD and `base`.
+pub fn base_ids(root: str, base: str, c: fallow.config.Config, checks: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let commit = git(root, ["merge-base", "HEAD", base.clone()])?
+    let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = fallow.project.join(temp, "blood-fallow-${std.sys.Process.pid()}")
+    let tree = "$dir/tree"
+    // This fails when the folder exists, so another user cannot prepare it. 448 is mode 0700.
+    try { std.sys.Fs.create_dir_mode(dir, 448)? } catch {
+        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot create $dir: ${kind.message()}" }
+    }
+    try {
+        std.sys.Fs.make_dir_all(tree)?
+        // In a subfolder, `git archive` writes only that folder, with paths relative to it.
+        let _ = git(root, ["archive", "--format=tar", "-o", "$dir/base.tar", commit])?
+        extract("$dir/base.tar", tree)?
+        let r = fallow.analysis.run(tree, c, checks.clone())?
+        std.sys.Fs.remove_tree(dir)?
+        [f.id.clone() for f in r.findings]
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = (try std.sys.Fs.remove_tree(dir)).ok()
+            fail fallow.project.Problem { message: "cannot prepare the base version in $path: ${kind.message()}" }
+        }
+        fallow.project.Problem { message } => {
+            let _ = (try std.sys.Fs.remove_tree(dir)).ok()
+            fail fallow.project.Problem { message: "base $base: $message" }
+        }
+    }
+}

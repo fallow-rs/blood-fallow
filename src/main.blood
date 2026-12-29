@@ -1,0 +1,6 @@
+/// The `blood-fallow` program.
+namespace fallow
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { cli.command(std.os.args()) }
+}

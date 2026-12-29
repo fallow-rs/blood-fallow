@@ -1,0 +1,159 @@
+/// Writes a report in each output format.
+namespace fallow.report
+
+@derive(Copy, Eq, Show)
+pub enum Format { Human, Json, Compact, Github, Sarif }
+
+pub const VERSION: str = "0.1.0"
+
+pub fn Format.parse(word: str) -> Option<Format> {
+    match word {
+        "human" => .Some(.Human)
+        "json" => .Some(.Json)
+        "compact" => .Some(.Compact)
+        "github-annotations" => .Some(.Github)
+        "sarif" => .Some(.Sarif)
+        _ => .None
+    }
+}
+
+priv fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, s)
+    out.to_str() ?? "\"\""
+}
+
+pub fn level(s: fallow.finding.Severity) -> str {
+    match s {
+        .Error => "error"
+        .Warn => "warn"
+        .Off => "off"
+    }
+}
+
+priv fn rule_of(rules: Vec<fallow.finding.Rule>, name: str) -> u64 {
+    for i in 0..rules.len() { if rules[i].name == name { return i } }
+    0
+}
+
+pub fn errors(findings: Vec<fallow.finding.Finding>) -> u64 {
+    let n: u64 = 0
+    for f in findings { if f.severity is .Error { n += 1 } }
+    n
+}
+
+priv const SHOWN: u64 = 15
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+priv fn human(r: fallow.analysis.Report, all: bool, title: str) -> str {
+    let out = "$title: ${plural(r.counts.files, "file")}, ${plural(r.packages, "package")}, ${plural(r.counts.definitions, "definition")}\n"
+    if r.health is .Some(h) { out.push("Health: ${fallow.health.decimal(h.score)} (${fallow.health.grade(h.score)})\n") }
+    let rules = fallow.finding.rules()
+    let i: u64 = 0
+    while i < r.findings.len() {
+        let rule = r.findings[i].rule
+        let end = i
+        while end < r.findings.len() && r.findings[end].rule == rule { end += 1 }
+        out.push("\n${level(r.findings[i].severity)} $rule (${end - i})\n")
+        for k in i..end {
+            if !all && k - i == SHOWN {
+                out.push("  ... ${end - k} more, use --all\n")
+                break
+            }
+            let f = r.findings[k]
+            out.push("  ${f.place.path}:${f.place.line}  ${f.message}\n")
+        }
+        out.push("  fix: ${rules[rule_of(rules, rule)].fix}\n")
+        i = end
+    }
+    let bad = errors(r.findings)
+    out.push(if r.findings.is_empty() { "\nNo findings.\n" } else { "\n${plural(bad, "error")}, ${plural(r.findings.len() - bad, "warning")}\n" })
+    out
+}
+
+priv fn place_json(p: fallow.finding.Place) -> str { "{\"path\":${quote(p.path)},\"line\":${p.line},\"end_line\":${p.end_line}}" }
+
+priv fn finding_json(f: fallow.finding.Finding, rule: fallow.finding.Rule) -> str {
+    let related = [place_json(p) for p in f.related]
+    let more = if related.is_empty() { "" } else { ",\"related_locations\":[${std.text.join(related, ",")}]" }
+    let action = "{\"type\":\"manual\",\"auto_fixable\":false,\"description\":${quote(rule.fix)}}"
+    "{\"id\":\"${f.id}\",\"check\":\"${rule.check}\",\"rule\":\"${f.rule}\",\"severity\":\"${level(f.severity)}\",\"message\":${quote(f.message)},\"location\":${place_json(f.place)}$more,\"actions\":[$action]}"
+}
+
+priv fn health_json(r: fallow.analysis.Report) -> str {
+    let .Some(h) = r.health else { return "" }
+    let c = r.counts
+    let penalties = "{\"dead_code\":${fallow.health.decimal(h.dead_code)},\"complexity\":${fallow.health.decimal(h.complexity)},\"unit_size\":${fallow.health.decimal(h.unit_size)},\"unused_deps\":${fallow.health.decimal(h.unused_deps)},\"boundary_violations\":${fallow.health.decimal(h.boundary_violations)},\"duplication\":${fallow.health.decimal(h.duplication)}}"
+    let metrics = "{\"total_files\":${c.files},\"definitions\":${c.definitions},\"functions\":${c.functions},\"critical_functions\":${c.critical},\"large_functions\":${c.large},\"lines\":${c.lines},\"duplicated_lines\":${c.duplicated_lines}}"
+    ",\"health\":{\"language\":\"blood\",\"formula_version\":1,\"score\":${fallow.health.decimal(h.score)},\"grade\":\"${fallow.health.grade(h.score)}\",\"penalties\":$penalties,\"metrics\":$metrics}"
+}
+
+/// The gate of each check. A gate fails when the check has a finding with the `error` severity.
+priv fn gates_json(r: fallow.analysis.Report, enforced: bool) -> str {
+    let rules = fallow.finding.rules()
+    let out: Vec<str> = []
+    let names: Vec<str> = ["parse"]
+    for c in r.checks { names.push(c.clone()) }
+    for name in names {
+        let n: u64 = 0
+        for f in r.findings { if f.severity is .Error && rules[rule_of(rules, f.rule)].check == name { n += 1 } }
+        out.push("\"$name\":{\"status\":\"${if n == 0 { "pass" } else { "fail" }}\",\"enforced\":$enforced,\"observed\":$n,\"threshold\":0}")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+priv const HEADER: str = "\"protocol_version\":1,\"schema_version\":1,\"version\":\"0.1.0\",\"language\":\"blood\",\"type_aware\":{\"enabled\":false,\"version\":null}"
+
+priv fn json(r: fallow.analysis.Report, kind: str, enforced: bool) -> str {
+    let rules = fallow.finding.rules()
+    let findings = [finding_json(f, rules[rule_of(rules, f.rule)]) for f in r.findings]
+    let checks = [quote(c) for c in r.checks]
+    "{$HEADER,\"kind\":${quote(kind)},\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${r.findings.len()}${health_json(r)},\"findings\":[${std.text.join(findings, ",")}],\"gate_outcomes\":${gates_json(r, enforced)}}\n"
+}
+
+pub fn failure(format: Format, message: str) -> str {
+    if format is .Json { "{$HEADER,\"error\":true,\"message\":${quote(message)},\"exit_code\":2}\n" } else { "" }
+}
+
+priv fn compact(r: fallow.analysis.Report) -> str {
+    let out = ""
+    for f in r.findings { out.push("${f.place.path}:${f.place.line}: ${f.rule}: ${f.message}\n") }
+    out
+}
+
+/// Escapes text for a GitHub workflow command.
+priv fn escape(s: str) -> str { s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A") }
+
+priv fn github(r: fallow.analysis.Report) -> str {
+    let out = ""
+    for f in r.findings {
+        let kind = if f.severity is .Error { "error" } else { "warning" }
+        let path = escape(f.place.path).replace(",", "%2C").replace(":", "%3A")
+        out.push("::$kind file=$path,line=${f.place.line},endLine=${f.place.end_line},title=blood-fallow ${f.rule}::${escape(f.message)}\n")
+    }
+    out
+}
+
+priv fn sarif(r: fallow.analysis.Report) -> str {
+    let rules = ["{\"id\":\"${k.name}\",\"shortDescription\":{\"text\":${quote(k.meaning)}},\"help\":{\"text\":${quote(k.fix)}}}" for k in fallow.finding.rules()]
+    let results: Vec<str> = []
+    for f in r.findings {
+        let kind = if f.severity is .Error { "error" } else { "warning" }
+        let span = "{\"startLine\":${f.place.line},\"endLine\":${f.place.end_line}}"
+        let place = "{\"physicalLocation\":{\"artifactLocation\":{\"uri\":${quote(f.place.path.replace("%", "%25").replace(" ", "%20"))}},\"region\":$span}}"
+        results.push("{\"ruleId\":\"${f.rule}\",\"level\":\"$kind\",\"message\":{\"text\":${quote(f.message)}},\"locations\":[$place],\"partialFingerprints\":{\"fallow/v1\":\"${f.id}\"}}")
+    }
+    let tool = "{\"driver\":{\"name\":\"blood-fallow\",\"version\":\"$VERSION\",\"rules\":[${std.text.join(rules, ",")}]}}"
+    "{\"version\":\"2.1.0\",\"$$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"runs\":[{\"tool\":$tool,\"results\":[${std.text.join(results, ",")}]}]}\n"
+}
+
+pub fn render(r: fallow.analysis.Report, format: Format, kind: str, enforced: bool, all: bool) -> str {
+    match format {
+        .Human => human(r, all, "blood-fallow $kind")
+        .Json => json(r, kind, enforced)
+        .Compact => compact(r)
+        .Github => github(r)
+        .Sarif => sarif(r)
+    }
+}

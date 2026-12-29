@@ -1,0 +1,15 @@
+namespace fallow.health.tests
+
+test "penalties stop at their caps and the grade follows the score" {
+    let clean = fallow.health.Counts { definitions: 10, dead: 0, functions: 10, critical: 0, large: 0, dependencies: 2, unused_dependencies: 0, files: 5, violations: 0, lines: 100, duplicated_lines: 5 }
+    assert fallow.health.score(clean).score == 1000
+    let one = fallow.health.score(fallow.health.Counts { dead: 1, unused_dependencies: 1, ..clean })
+    assert one.dead_code == 20 && one.unused_deps == 250 && one.score == 730 && fallow.health.grade(one.score) == "B"
+    let worst = fallow.health.Counts { dead: 10, critical: 10, large: 10, unused_dependencies: 2, violations: 5, duplicated_lines: 100, ..clean }
+    assert fallow.health.score(worst).score == 0 && fallow.health.grade(0) == "F"
+}
+
+test "the fingerprint is the one of cargo-fallow" {
+    assert fallow.finding.fingerprint([""]) == "af64724c8602eb6e"
+    assert fallow.finding.fingerprint([]) == "cbf29ce484222325"
+}

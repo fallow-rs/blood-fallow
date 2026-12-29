@@ -1,0 +1,113 @@
+namespace fallow.analysis.tests
+
+priv const APP: str = "Package { name: \"app\", entry: \"app.main\" }"
+
+/// Writes a project to memory and returns `rule name` for each finding.
+priv fn found(files: [(str, str)]) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    for (path, text) in files {
+        std.sys.Fs.make_dir_all(std.path.parent("/p/$path") ?? "/p")?
+        std.sys.write_text("/p/$path", text)?
+    }
+    let checks: Vec<str> = [c.clone() for c in fallow.analysis.CHECKS]
+    let r = fallow.analysis.run("/p", fallow.config.load("/p")?, checks)?
+    ["${f.rule} ${f.message}" for f in r.findings]
+}
+
+priv fn has(found: Vec<str>, rule: str, part: str) -> bool { found.any({ f => f.starts_with("$rule ") && f.contains(part) }) }
+
+test "unreached definitions are dead, also when they use each other" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", APP)
+            ("a.blood", "namespace app\npub fn main() { used() }\nfn used() {}\npub fn ping() { pong() }\npriv fn pong() { ping() }\n")
+        ])?
+        assert f.len() == 2
+        assert has(f, "dead-public", "`app.ping`") && has(f, "dead-private", "`app.pong`")
+    }
+}
+
+test "strings, method calls, derives and exports keep code alive" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", APP)
+            ("a.blood", "namespace app\npub fn main() { let l = Line { n: 1 }\n l.total()\n dbg(\"$${shown()}\") }\nstruct Line { n: u64 }\nfn Line.total(l: Line) {}\nfn shown() -> str { \"\" }\n@derive(Route)\npriv fn handler() {}\n@export(\"c_name\")\npub fn exported() {}\n")
+        ])?
+        assert f.is_empty()
+    }
+}
+
+test "code that only a test uses is test-only" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", APP)
+            ("a.blood", "namespace app\npub fn main() {}\nfn helper() {}\n")
+            ("a_tests.blood", "namespace app.tests\ntest \"t\" { app.helper() }\n")
+        ])?
+        assert f.len() == 1 && has(f, "test-only", "`app.helper`")
+    }
+}
+
+test "the public definitions of a library are an API unless the config says internal" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let source = "namespace lib\npub fn api() {}\npriv fn hidden() {}\n"
+        let f = found([("package.blood", "Package { name: \"lib\" }"), ("a.blood", source)])?
+        assert f.len() == 1 && has(f, "dead-private", "`lib.hidden`")
+        let g = found([("blood-fallow.json", "{\"internalPackages\":[\"lib\"]}")])?
+        assert g.len() == 1 && has(g, "unused-file", "")
+    }
+}
+
+test "dependencies are unused, test-only or in use" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", "Package {\n    name: \"app\"\n    deps: [\n        Dep { name: \"csv\", source: .Blood }\n        Dep { name: \"toml\", source: .Blood }\n        Dep { name: \"yaml\", source: .Blood }\n    ]\n}")
+            ("a.blood", "namespace app\npub fn main() { csv.parse(\"\") }\n")
+            ("a_tests.blood", "namespace app.tests\ntest \"t\" { toml.parse(\"\") }\n")
+        ])?
+        assert f.len() == 2
+        assert has(f, "unused-dependency", "`yaml`") && has(f, "test-only-dependency", "`toml`")
+    }
+}
+
+test "a boundary rule and a namespace cycle give findings" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", APP)
+            ("blood-fallow.json", "{\"boundaries\":[{\"from\":\"app.view\",\"deny\":[\"app.store\"]}]}")
+            ("a.blood", "namespace app\npub fn main() { app.view.draw() }\n")
+            ("v.blood", "namespace app.view\npub fn draw() { app.store.load() }\npub fn width() {}\n")
+            ("s.blood", "namespace app.store\npub fn load() { app.view.width() }\n")
+        ])?
+        assert f.len() == 2
+        assert has(f, "boundary-violation", "`app.store.load`") && has(f, "circular-dependency", "app.store, app.view")
+    }
+}
+
+test "a comment hides its finding, and a comment without a finding is stale" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", APP)
+            ("a.blood", "namespace app\npub fn main() {}\n// fallow-ignore-next-line dead-private -- a plugin calls it\npriv fn hook() {}\n// fallow-ignore-next-line complexity\n")
+        ])?
+        assert f.len() == 1 && has(f, "stale-suppression", "complexity")
+    }
+}
+
+test "copied bodies are one clone" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let body = "{\n    let total: u64 = 0\n    for x in xs {\n        if x > 10 { total += x * 2 } else { total += x }\n    }\n    for x in xs {\n        if x > 20 { total += x * 3 } else { total += x }\n    }\n    total\n}\n"
+        let f = found([
+            ("package.blood", APP)
+            ("a.blood", "namespace app\npub fn main() { one([])\n two([]) }\nfn one(xs: Vec<u64>) -> u64 $body")
+            ("b.blood", "namespace app\nfn two(xs: Vec<u64>) -> u64 $body")
+        ])?
+        assert f.len() == 1 && has(f, "code-duplication", "b.blood")
+    }
+}
+
+test "a project without source is an error, not a perfect score" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let r: Option<Vec<str>> = try found([("package.blood", APP)])
+        assert r.is_none()
+    }
+}

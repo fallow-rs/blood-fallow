@@ -1,0 +1,216 @@
+/// Splits Blood source into tokens. The lexer accepts all code that compiles, and it reports
+/// the first place that it cannot read.
+namespace fallow.lex
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Word, Number, Text, Char, Punct }
+
+@derive(Copy)
+pub struct Token {
+    pub kind: Kind
+    /// The token is code inside a string interpolation.
+    pub inner: bool
+    /// A line break comes before the token.
+    pub nl: bool
+    pub line: u64
+    pub lo: u64
+    pub hi: u64
+    /// FNV-1a of the text of the token.
+    pub hash: u64
+}
+
+@derive(Copy)
+pub struct Comment { pub line: u64, pub lo: u64, pub hi: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Failure { pub line: u64 }
+
+pub struct Lexed {
+    pub tokens: Vec<Token>
+    pub comments: Vec<Comment>
+    pub lines: u64
+    pub failure: Option<Failure>
+}
+
+@derive(Copy)
+struct Cursor { at: u64, line: u64, nl: bool }
+
+priv fn is_word_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c > 127
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_word_byte(c: u8) -> bool { is_word_start(c) || is_digit(c) }
+
+priv fn byte_at(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+priv fn word_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_word_byte(s[i]) { i += 1 }
+    i
+}
+
+/// `1..n` is a number and a range. `pair.0.1` is two tuple fields, so `field` turns fractions off.
+priv fn number_end(s: [u8], from: u64, field: bool) -> u64 {
+    let i = word_end(s, from)
+    if !field && byte_at(s, i) == '.' && is_digit(byte_at(s, i + 1)) { i = word_end(s, i + 1) }
+    let last = byte_at(s, i - 1)
+    let hex = s[from] == '0' && byte_at(s, from + 1) == 'x'
+    let sign = byte_at(s, i)
+    if !hex && (last == 'e' || last == 'E') && (sign == '-' || sign == '+') && is_digit(byte_at(s, i + 1)) {
+        i = word_end(s, i + 1)
+    }
+    i
+}
+
+priv fn is_pair(a: u8, b: u8) -> bool {
+    if b == '=' { return a == '=' || a == '!' || a == '<' || a == '>' || a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '&' || a == '|' || a == '^' }
+    if b == '>' { return a == '=' || a == '-' }
+    a == b && (a == '&' || a == '|' || a == '?' || a == '.')
+}
+
+priv fn emit(s: [u8], mut out: Lexed, mut c: Cursor, kind: Kind, hi: u64, inner: bool) {
+    out.tokens.push(Token { kind, inner, nl: c.nl, line: c.line, lo: c.at, hi, hash: std.hash.fnv1a(s[c.at..hi]) })
+    c.at = hi
+    c.nl = false
+}
+
+/// Reads a string whose first quote is at `quote`. A `raw` string has no escapes. Code in
+/// `$name` and `${expr}` becomes `inner` tokens after the token of the string.
+priv fn text(s: [u8], mut out: Lexed, mut c: Cursor, quote: u64, hashes: u64, raw: bool, plain: bool, inner: bool) {
+    let start = c
+    let block = hashes == 0 && byte_at(s, quote + 1) == '"' && byte_at(s, quote + 2) == '"'
+    let width: u64 = if block { 3 } else { 1 }
+    let slot = out.tokens.len()
+    out.tokens.push(Token { kind: .Text, inner, nl: c.nl, line: c.line, lo: c.at, hi: c.at, hash: 0 })
+    let i = quote + width
+    loop {
+        if i >= s.len() || out.failure.is_some() {
+            if out.failure.is_none() { out.failure = .Some(Failure { line: start.line }) }
+            break
+        }
+        let b = s[i]
+        if b == '\n' { c.line += 1 }
+        if b == '"' && closes(s, i, width, hashes) { break }
+        if b == '\\' && !raw {
+            if byte_at(s, i + 1) == '\n' { c.line += 1 }
+            i += 2
+            continue
+        }
+        if b == '$' && !raw && !plain {
+            let next = byte_at(s, i + 1)
+            if next == '$' {
+                i += 2
+                continue
+            }
+            if next == '{' {
+                c.at = i + 2
+                c.nl = false
+                scan(s, mut out, mut c, true)
+                i = c.at + 1
+                continue
+            }
+            if is_word_start(next) {
+                c.at = i + 1
+                c.nl = false
+                let end = word_end(s, i + 1)
+                emit(s, mut out, mut c, .Word, end, true)
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    let hi = std.num.min(i + width + hashes, s.len())
+    out.tokens[slot].hi = hi
+    out.tokens[slot].hash = std.hash.fnv1a(s[start.at..hi])
+    c.at = hi
+    c.nl = false
+}
+
+priv fn closes(s: [u8], at: u64, width: u64, hashes: u64) -> bool {
+    for k in 0..width { if byte_at(s, at + k) != '"' { return false } }
+    for k in 0..hashes { if byte_at(s, at + width + k) != '#' { return false } }
+    true
+}
+
+/// Reads the word at the cursor. `r"..."`, `r#"..."#`, `b"..."` and `c"..."` are strings.
+/// `r#name` is a word.
+priv fn word(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
+    let end = word_end(s, c.at)
+    let next = byte_at(s, end)
+    if end == c.at + 1 && (next == '"' || next == '#') {
+        let first = s[c.at]
+        if next == '"' && (first == 'r' || first == 'b' || first == 'c') {
+            text(s, mut out, mut c, end, 0, first == 'r', true, inner)
+            return
+        }
+        if first == 'r' && next == '#' {
+            let quote = end
+            while byte_at(s, quote) == '#' { quote += 1 }
+            if byte_at(s, quote) == '"' {
+                text(s, mut out, mut c, quote, quote - end, true, true, inner)
+                return
+            }
+            let from = c
+            c.at = end + 1
+            emit(s, mut out, mut c, .Word, word_end(s, end + 1), inner)
+            let last = out.tokens.len() - 1
+            out.tokens[last].nl = from.nl
+            return
+        }
+    }
+    emit(s, mut out, mut c, .Word, end, inner)
+}
+
+priv fn char_end(s: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < s.len() && s[i] != '\'' && s[i] != '\n' { i += if s[i] == '\\' { 2 } else { 1 } }
+    std.num.min(i + 1, s.len())
+}
+
+/// Reads tokens up to the end. With `inner`, it stops at the `}` that ends an interpolation and
+/// leaves the cursor there.
+priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
+    let depth: u64 = 0
+    while c.at < s.len() && out.failure.is_none() {
+        let b = s[c.at]
+        if b == '\n' {
+            c.line += 1
+            c.nl = true
+            c.at += 1
+        } else if b == ' ' || b == '\t' || b == '\r' {
+            c.at += 1
+        } else if b == '/' && byte_at(s, c.at + 1) == '/' {
+            let from = c.at
+            while c.at < s.len() && s[c.at] != '\n' { c.at += 1 }
+            out.comments.push(Comment { line: c.line, lo: from, hi: c.at })
+        } else if is_word_start(b) {
+            word(s, mut out, mut c, inner)
+        } else if is_digit(b) {
+            let field = c.at > 0 && s[c.at - 1] == '.' && !(c.at > 1 && s[c.at - 2] == '.')
+            emit(s, mut out, mut c, .Number, number_end(s, c.at, field), inner)
+        } else if b == '"' {
+            text(s, mut out, mut c, c.at, 0, false, false, inner)
+        } else if b == '\'' {
+            emit(s, mut out, mut c, .Char, char_end(s, c.at), inner)
+        } else {
+            if inner && b == '{' { depth += 1 }
+            if inner && b == '}' {
+                if depth == 0 { return }
+                depth -= 1
+            }
+            let hi = c.at + if is_pair(b, byte_at(s, c.at + 1)) { 2 } else { 1 }
+            emit(s, mut out, mut c, .Punct, hi, inner)
+        }
+    }
+}
+
+pub fn lex(s: [u8]) -> Lexed {
+    let out = Lexed { tokens: [], comments: [], lines: 0, failure: .None }
+    let c = Cursor { at: 0, line: 1, nl: true }
+    scan(s, mut out, mut c, false)
+    out.lines = if s.len() > 0 && s[s.len() - 1] == '\n' { c.line - 1 } else { c.line }
+    out
+}

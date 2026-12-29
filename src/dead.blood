@@ -1,0 +1,71 @@
+/// Finds definitions that nothing reaches.
+namespace fallow.dead
+
+pub struct Reach {
+    /// Production code reaches the definition.
+    pub live: Vec<bool>
+    /// Production code or a test reaches the definition.
+    pub tested: Vec<bool>
+}
+
+priv fn is_program(d: fallow.graph.Def) -> bool {
+    if !(d.kind is .Fn) || d.visibility is .Priv { return false }
+    let name = fallow.graph.last_name(d.path)
+    name == "main" || name.starts_with("bench_")
+}
+
+/// Packages without a `main`. Other projects can use their public definitions.
+pub fn libraries(g: fallow.graph.Graph, packages: u64) -> Vec<bool> {
+    let out = Vec.filled<bool>(packages, true)
+    for d in g.defs {
+        if d.kind is .Fn && !d.in_test && fallow.graph.last_name(d.path) == "main" { out[d.package] = false }
+    }
+    out
+}
+
+/// `api` says for each package whether its public definitions are an API.
+pub fn trace(g: fallow.graph.Graph, api: Vec<bool>) -> Reach {
+    let roots: Vec<u64> = []
+    let tests: Vec<u64> = []
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if d.in_test || d.kind is .Test {
+            if d.kind is .Test || d.external || is_program(d) { tests.push(id) }
+        } else if d.external || is_program(d) || (api[d.package] && !(d.visibility is .Priv) && fallow.graph.is_named(d.kind)) {
+            roots.push(id)
+        }
+    }
+    let live = Vec.filled<bool>(g.defs.len(), false)
+    fallow.graph.reach(g, roots, mut live)
+    let tested = live.clone()
+    fallow.graph.reach(g, tests, mut tested)
+    Reach { live, tested }
+}
+
+pub fn check(g: fallow.graph.Graph, r: Reach, sources: Vec<fallow.facts.Source>) -> Vec<fallow.finding.Finding> {
+    let out: Vec<fallow.finding.Finding> = []
+    let total = Vec.filled<u64>(sources.len(), 0)
+    let dead = Vec.filled<u64>(sources.len(), 0)
+    for id in 0..g.defs.len() {
+        let f = g.defs[id].file
+        total[f] += 1
+        if !r.tested[id] { dead[f] += 1 }
+    }
+    for f in 0..sources.len() {
+        if total[f] == 0 || dead[f] != total[f] { continue }
+        let path = sources[f].path
+        out.push(fallow.finding.make("unused-file", path, "nothing uses this file", fallow.finding.Place { path: path.clone(), line: 1, end_line: 1 }))
+    }
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if !fallow.graph.is_named(d.kind) || dead[d.file] == total[d.file] { continue }
+        let test_only = r.tested[id]
+        if r.live[id] || (test_only && d.in_test) { continue }
+        let rule = if test_only { "test-only" } else if d.visibility is .Priv { "dead-private" } else { "dead-public" }
+        let message = if test_only { "only tests use ${d.kind.label()} `${d.path}`" } else { "nothing uses ${d.kind.label()} `${d.path}`" }
+        out.push(fallow.finding.make(rule, "${d.path}@${sources[d.file].path}", message, fallow.finding.Place {
+            path: sources[d.file].path.clone(), line: d.line, end_line: d.end_line
+        }))
+    }
+    out
+}

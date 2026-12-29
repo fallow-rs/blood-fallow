@@ -1,0 +1,50 @@
+/// The health score. It starts at 100, and each penalty subtracts points up to its cap. The model
+/// and the grades are the same as in fallow and cargo-fallow. All values are in tenths of a point.
+namespace fallow.health
+
+@derive(Copy)
+pub struct Counts {
+    pub definitions: u64, pub dead: u64
+    pub functions: u64, pub critical: u64, pub large: u64
+    pub dependencies: u64, pub unused_dependencies: u64
+    pub files: u64, pub violations: u64
+    pub lines: u64, pub duplicated_lines: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Health {
+    pub score: u64
+    pub dead_code: u64
+    pub complexity: u64
+    pub unit_size: u64
+    pub unused_deps: u64
+    pub boundary_violations: u64
+    pub duplication: u64
+}
+
+/// `part` of `whole` in tenths of a percent, or of a per mille with `scale` 10000.
+priv fn rate(part: u64, whole: u64, scale: u64) -> u64 { if whole == 0 { 0 } else { (part * scale + whole / 2) / whole } }
+
+pub fn score(c: Counts) -> Health {
+    let duplication = rate(c.duplicated_lines, c.lines, 1000)
+    let h = Health {
+        score: 0
+        dead_code: std.num.min((rate(c.dead, c.definitions, 1000) * 2 + 5) / 10, 150)
+        complexity: std.num.min(rate(c.critical, c.functions, 1000) * 4, 200)
+        unit_size: std.num.min((rate(c.large, c.functions, 10000) * 2 + 5) / 10, 100)
+        unused_deps: std.num.min((rate(c.unused_dependencies, c.dependencies, 1000) + 1) / 2, 250)
+        boundary_violations: std.num.min((rate(c.violations, c.files, 1000) + 1) / 2, 250)
+        duplication: if duplication > 50 { std.num.min(duplication - 50, 100) } else { 0 }
+    }
+    // The caps add up to more than 100 points.
+    let lost = h.dead_code + h.complexity + h.unit_size + h.unused_deps + h.boundary_violations + h.duplication
+    h.score = 1000 - std.num.min(lost, 1000)
+    h
+}
+
+pub fn grade(score: u64) -> str {
+    let points = score / 10
+    if points >= 85 { "A" } else if points >= 70 { "B" } else if points >= 55 { "C" } else if points >= 40 { "D" } else { "F" }
+}
+
+pub fn decimal(tenths: u64) -> str { "${tenths / 10}.${tenths % 10}" }

@@ -1,0 +1,62 @@
+/// What one pass over a file gives: its items, its functions and its token stream.
+namespace fallow.facts
+
+/// One token for the clone search. `hash == 0` separates two items.
+@derive(Copy)
+pub struct Mark { pub hash: u64, pub line: u64 }
+
+pub struct Source { pub path: str, pub text: str, pub package: u64, pub in_test: bool }
+
+pub struct Facts {
+    pub items: Vec<fallow.syntax.Item>
+    pub functions: Vec<fallow.syntax.Function>
+    pub suppressions: Vec<fallow.syntax.Suppression>
+    pub marks: Vec<Mark>
+    pub lines: u64
+    pub failure: Option<u64>
+}
+
+priv const WORD: u64 = 11
+priv const LITERAL: u64 = 13
+
+/// The hash of a token. The semantic mode makes all lowercase names equal, and all literals.
+priv fn mark_hash(source: str, t: fallow.lex.Token, semantic: bool) -> u64 {
+    if !semantic { return t.hash }
+    match t.kind {
+        .Number | .Text | .Char => LITERAL
+        .Word => {
+            let c = source.byte(t.lo)
+            if (c >= 'a' && c <= 'z') && !is_keyword(fallow.syntax.text_of(source, t)) { WORD } else { t.hash }
+        }
+        .Punct => t.hash
+    }
+}
+
+priv fn is_keyword(w: str) -> bool {
+    match w {
+        "if" | "else" | "for" | "in" | "while" | "loop" | "match" | "catch" | "try" | "return" | "break" | "continue" => true
+        "let" | "fn" | "fail" | "is" | "mut" | "move" | "view" | "assert" | "provide" | "needs" | "fails" | "defer" => true
+        _ => false
+    }
+}
+
+pub fn read(source: Source, semantic: bool) -> Facts {
+    let l = fallow.lex.lex(source.text)
+    let out = Facts {
+        items: fallow.syntax.items(source.text, l.tokens), functions: [], marks: []
+        suppressions: fallow.syntax.suppressions(source.text, l.comments)
+        lines: l.lines, failure: .None
+    }
+    if l.failure is .Some(f) { out.failure = .Some(f.line) }
+    for item in out.items {
+        if item.kind is .Test { continue }
+        for f in fallow.syntax.functions(source.text, l.tokens, item) { out.functions.push(f.clone()) }
+        if source.in_test || item.kind is .Const { continue }
+        for i in item.start..item.end {
+            let t = l.tokens[i]
+            if !t.inner { out.marks.push(Mark { hash: mark_hash(source.text, t, semantic), line: t.line }) }
+        }
+        out.marks.push(Mark { hash: 0, line: item.end_line })
+    }
+    out
+}

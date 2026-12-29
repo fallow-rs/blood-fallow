@@ -1,0 +1,161 @@
+/// Runs the checks on one project.
+namespace fallow.analysis
+
+pub struct Report {
+    pub findings: Vec<fallow.finding.Finding>
+    pub checks: Vec<str>
+    pub counts: fallow.health.Counts
+    pub packages: u64
+    /// `.None` when a check did not run.
+    pub health: Option<fallow.health.Health>
+}
+
+pub const CHECKS: [str; 6] = ["dead-code", "deps", "boundaries", "size", "complexity", "dupes"]
+
+priv fn read_sources(p: fallow.project.Project) -> Vec<fallow.facts.Source> needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let out: Vec<fallow.facts.Source> = []
+    for f in p.files {
+        let path = fallow.project.join(p.root, f.path)
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
+        }
+        out.push(fallow.facts.Source { path: f.path.clone(), text: std.text.from_utf8_lossy(bytes), package: f.package, in_test: f.in_test })
+    }
+    out
+}
+
+struct Measured { findings: Vec<fallow.finding.Finding>, critical: u64, large: u64, functions: u64 }
+
+/// The size and complexity findings of production code.
+priv fn measure(facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, limits: fallow.config.Limits) -> Measured {
+    let out = Measured { findings: [], critical: 0, large: 0, functions: 0 }
+    for i in 0..facts.len() {
+        if sources[i].in_test { continue }
+        for f in facts[i].functions {
+            out.functions += 1
+            let lines = f.end_line - f.line + 1
+            let id = "${f.name}@${sources[i].path}"
+            if f.cyclomatic >= 50 { out.critical += 1 }
+            if lines > 60 { out.large += 1 }
+            if lines > limits.maxFunctionLines {
+                out.findings.push(fallow.finding.make("large-function", id, "`${f.name}` has $lines lines (limit ${limits.maxFunctionLines})", fallow.finding.Place {
+                    path: sources[i].path.clone(), line: f.line, end_line: f.end_line
+                }))
+            }
+            if f.cyclomatic > limits.maxCyclomatic || f.cognitive > limits.maxCognitive {
+                let message = "`${f.name}` has cyclomatic complexity ${f.cyclomatic} (limit ${limits.maxCyclomatic}) and cognitive complexity ${f.cognitive} (limit ${limits.maxCognitive})"
+                out.findings.push(fallow.finding.make("complexity", id, message, fallow.finding.Place {
+                    path: sources[i].path.clone(), line: f.line, end_line: f.end_line
+                }))
+            }
+        }
+    }
+    out
+}
+
+priv fn check_of(rule: str, rules: Vec<fallow.finding.Rule>) -> str {
+    for r in rules { if r.name == rule { return r.check.clone() } }
+    ""
+}
+
+/// Sets severities and removes findings that the configuration or a comment turns off.
+priv fn settle(move all: Vec<fallow.finding.Finding>, facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, c: fallow.config.Config, checks: Vec<str>) -> Vec<fallow.finding.Finding> {
+    let rules = fallow.finding.rules()
+    let files: Map<str, u64> = Map.new()
+    for i in 0..sources.len() { files.insert(sources[i].path.clone(), i) }
+    let used = [Vec.filled<bool>(f.suppressions.len(), false) for f in facts]
+    let out: Vec<fallow.finding.Finding> = []
+    for f in move all {
+        let check = check_of(f.rule, rules)
+        if check != "parse" && !checks.contains(check) { continue }
+        let hidden = false
+        if files.get_cloned(f.place.path) is .Some(i) {
+            for n in 0..facts[i].suppressions.len() {
+                let s = facts[i].suppressions[n]
+                if s.rule != f.rule || (s.target != 0 && s.target != f.place.line) { continue }
+                used[i][n] = true
+                hidden = true
+            }
+        }
+        if !hidden { out.push(f) }
+    }
+    if checks.len() == CHECKS.len() {
+        for i in 0..facts.len() {
+            for n in 0..facts[i].suppressions.len() {
+                if used[i][n] { continue }
+                let s = facts[i].suppressions[n]
+                out.push(fallow.finding.make("stale-suppression", "${s.rule}:${s.line}@${sources[i].path}", "no `${s.rule}` finding matches this comment", fallow.finding.Place {
+                    path: sources[i].path.clone(), line: s.line, end_line: s.line
+                }))
+            }
+        }
+    }
+    let kept: Vec<fallow.finding.Finding> = []
+    for f in move out {
+        for r in rules { if r.name == f.rule { f.severity = r.severity } }
+        if c.rules.get_cloned(f.rule) is .Some(word) { f.severity = fallow.config.severity(word) ?? f.severity }
+        if f.severity is .Off || c.ignore.any({ g => fallow.project.glob(g, f.place.path) }) { continue }
+        kept.push(f)
+    }
+    let rank: Map<str, u64> = Map.new()
+    for i in 0..rules.len() { rank.insert(rules[i].name.clone(), i) }
+    kept.sort_by { a, b =>
+        let (x, y) = (rank.get_cloned(a.rule) ?? 0, rank.get_cloned(b.rule) ?? 0)
+        if x != y { x.cmp(y) } else if a.place.path != b.place.path { a.place.path.cmp(b.place.path) } else { a.place.line.cmp(b.place.line) }
+    }
+    kept
+}
+
+priv fn count(findings: Vec<fallow.finding.Finding>, rule: str) -> u64 {
+    let n: u64 = 0
+    for f in findings { if f.rule == rule { n += 1 } }
+    n
+}
+
+pub fn run(root: str, c: fallow.config.Config, move checks: Vec<str>) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let p = fallow.project.Project.open(root)?
+    let sources = read_sources(p)?
+    let semantic = c.duplicates.mode == "semantic"
+    let facts = std.tasks.par_map_dynamic(sources, 8) { s => fallow.facts.read(s, semantic) }
+    let all: Vec<fallow.finding.Finding> = []
+    let lines: u64 = 0
+    for i in 0..facts.len() {
+        if !sources[i].in_test { lines += facts[i].lines }
+        if facts[i].failure is .Some(line) {
+            all.push(fallow.finding.make("parse-error", sources[i].path, "a string or an interpolation has no end", fallow.finding.Place {
+                path: sources[i].path.clone(), line, end_line: line
+            }))
+        }
+    }
+    let definitions: u64 = 0
+    if checks.contains("dead-code") || checks.contains("deps") || checks.contains("boundaries") {
+        let g = fallow.graph.build(sources, facts, p.packages)
+        for d in g.defs { if !d.in_test && fallow.graph.is_named(d.kind) { definitions += 1 } }
+        let api = fallow.dead.libraries(g, p.packages.len())
+        for i in 0..p.packages.len() {
+            if c.internalPackages.any({ n => fallow.project.glob(n, p.packages[i].name) }) { api[i] = false }
+        }
+        let rules = [fallow.boundaries.Boundary { from: b.from.clone(), deny: b.deny.clone(), reason: b.reason.clone() } for b in c.boundaries]
+        for f in fallow.dead.check(g, fallow.dead.trace(g, api), sources) { all.push(f.clone()) }
+        for f in fallow.deps.check(g, p) { all.push(f.clone()) }
+        for f in fallow.boundaries.violations(g, rules, sources) { all.push(f.clone()) }
+        for f in fallow.boundaries.cycles(g, sources) { all.push(f.clone()) }
+    }
+    let m = measure(facts, sources, c.limits)
+    for f in m.findings { all.push(f.clone()) }
+    let duplicated: u64 = 0
+    if checks.contains("dupes") {
+        let d = fallow.dupes.check(facts, sources, fallow.dupes.Options { min_tokens: c.duplicates.minTokens, min_lines: c.duplicates.minLines })
+        duplicated = d.duplicated_lines
+        for f in d.findings { all.push(f.clone()) }
+    }
+    let findings = settle(move all, facts, sources, c, checks)
+    let counts = fallow.health.Counts {
+        definitions, dead: count(findings, "dead-public") + count(findings, "dead-private")
+        functions: m.functions, critical: m.critical, large: m.large
+        dependencies: fallow.deps.declared(p), unused_dependencies: count(findings, "unused-dependency")
+        files: sources.len(), violations: count(findings, "boundary-violation"), lines, duplicated_lines: duplicated
+    }
+    let health: Option<fallow.health.Health> = if checks.len() == CHECKS.len() { .Some(fallow.health.score(counts)) } else { .None }
+    Report { findings, checks, counts, packages: p.packages.len(), health }
+}

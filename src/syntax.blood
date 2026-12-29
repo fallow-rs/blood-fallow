@@ -1,0 +1,374 @@
+/// Finds the top-level items of a file and measures its functions.
+///
+/// An item starts on a new line, outside all brackets, with an attribute, a modifier or an item
+/// keyword. It ends where the next item starts.
+namespace fallow.syntax
+
+@derive(Copy, Eq, Show)
+pub enum ItemKind { Fn, Const, Struct, Enum, Type, Trait, Impl, Service, Layer, Bundle, Test }
+
+@derive(Copy, Eq, Show)
+pub enum Visibility { Pub, Priv, Bare }
+
+pub struct Item {
+    pub kind: ItemKind
+    pub visibility: Visibility
+    /// The namespace, then the declared name. A test has its title. An `impl` has its target.
+    pub path: str
+    pub ns: str
+    /// Token range, `end` excluded.
+    pub start: u64
+    pub end: u64
+    pub line: u64
+    pub end_line: u64
+    /// Something outside the source can call the item, for example C code or a derive.
+    pub external: bool
+}
+
+pub struct Function {
+    pub name: str
+    pub line: u64
+    pub end_line: u64
+    pub cyclomatic: u64
+    pub cognitive: u64
+}
+
+/// A `// fallow-ignore-next-line rule` or `// fallow-ignore-file rule` comment.
+pub struct Suppression {
+    pub rule: str
+    pub line: u64
+    /// `0` for the whole file.
+    pub target: u64
+}
+
+pub fn ItemKind.label(k: ItemKind) -> str {
+    match k {
+        .Fn => "function"
+        .Const => "const"
+        .Struct => "struct"
+        .Enum => "enum"
+        .Type => "type"
+        .Trait => "trait"
+        .Impl => "impl"
+        .Service => "service"
+        .Layer => "layer"
+        .Bundle => "bundle"
+        .Test => "test"
+    }
+}
+
+priv fn keyword(w: str) -> Option<ItemKind> {
+    match w {
+        "fn" => .Some(.Fn)
+        "const" => .Some(.Const)
+        "struct" => .Some(.Struct)
+        "enum" => .Some(.Enum)
+        "type" => .Some(.Type)
+        "trait" => .Some(.Trait)
+        "impl" => .Some(.Impl)
+        "service" => .Some(.Service)
+        "layer" => .Some(.Layer)
+        "bundle" => .Some(.Bundle)
+        "test" => .Some(.Test)
+        "prop" => .Some(.Test)
+        _ => .None
+    }
+}
+
+priv fn is_modifier(w: str) -> bool {
+    w == "pub" || w == "priv" || w == "linear" || w == "shareable" || w == "extern"
+}
+
+/// Attributes that let something outside the source use the item.
+priv fn is_external_attr(w: str) -> bool {
+    w == "export" || w == "c_fn" || w == "deriver" || w == "lang" || w == "prelude" || w == "c_symbol" || w == "interpolator" || w == "implementation"
+}
+
+pub fn text_of(source: str, t: fallow.lex.Token) -> view str from { source } { source[t.lo..t.hi] }
+
+pub fn word_at(source: str, tokens: [fallow.lex.Token], i: u64) -> view str from { source } {
+    if i < tokens.len() { source[tokens[i].lo..tokens[i].hi] } else { source[0..0] }
+}
+
+/// `+1` for an opening bracket, `-1` for a closing one.
+pub fn bracket(source: str, t: fallow.lex.Token) -> i64 {
+    if !(t.kind is .Punct) || t.inner { return 0 }
+    let c = source.byte(t.lo)
+    if c == '{' || c == '(' || c == '[' { return 1 }
+    if c == '}' || c == ')' || c == ']' { return - 1 }
+    0
+}
+
+/// The end of a dotted name at `i`: the index after its last word.
+pub fn chain_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
+    let k = i + 1
+    while k + 1 < tokens.len() && word_at(source, tokens, k) == "." && tokens[k + 1].kind is .Word && !tokens[k].nl { k += 2 }
+    k
+}
+
+pub fn chain_text(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> str {
+    let out = ""
+    for k in from..to { out.push(text_of(source, tokens[k])) }
+    out
+}
+
+/// The index after the attribute whose `@` is at `i`.
+priv fn attr_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
+    let k = chain_end(source, tokens, i + 1)
+    if word_at(source, tokens, k) != "(" || tokens[k].nl { return k }
+    skip_brackets(source, tokens, k)
+}
+
+/// The index after the bracket group that opens at `i`.
+pub fn skip_brackets(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
+    let depth: i64 = 0
+    for k in i..tokens.len() {
+        depth += bracket(source, tokens[k])
+        if depth <= 0 { return k + 1 }
+    }
+    tokens.len()
+}
+
+struct Head { kind: Option<ItemKind>, visibility: Visibility, external: bool, name_at: u64 }
+
+/// Reads attributes and modifiers up to the item keyword.
+priv fn head(source: str, tokens: [fallow.lex.Token], start: u64) -> Head {
+    let out = Head { kind: .None, visibility: .Bare, external: false, name_at: start }
+    let derives = false
+    let i = start
+    while i < tokens.len() {
+        let w = word_at(source, tokens, i)
+        if w == "@" {
+            let attr = word_at(source, tokens, i + 1)
+            if is_external_attr(attr) { out.external = true }
+            if attr == "derive" { derives = true }
+            i = attr_end(source, tokens, i)
+            continue
+        }
+        if w == "pub" { out.visibility = .Pub }
+        if w == "priv" { out.visibility = .Priv }
+        if is_modifier(w) {
+            i += 1
+            continue
+        }
+        out.kind = keyword(w)
+        out.name_at = i + 1
+        break
+    }
+    // Generated code uses a function or a service with a derive, for example a route handler.
+    if derives && out.kind is .Some(.Fn | .Service) { out.external = true }
+    out
+}
+
+priv fn starts_item(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
+    let w = word_at(source, tokens, i)
+    if w == "@" { return true }
+    if !(tokens[i].kind is .Word) { return false }
+    if is_modifier(w) || w == "namespace" { return true }
+    // `test` and `type` are also ordinary words, so the next token decides.
+    keyword(w).is_some() && word_at(source, tokens, i + 1) != "." && word_at(source, tokens, i + 1) != ":"
+}
+
+/// The type after `for`, or the first type of an inherent `impl`.
+priv fn impl_target(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> u64 {
+    for k in from..to {
+        let w = word_at(source, tokens, k)
+        if w == "for" { return k + 1 }
+        if w == "{" { break }
+    }
+    from
+}
+
+/// The index of the first token of each item, and of each `namespace` line.
+priv fn starts(source: str, tokens: [fallow.lex.Token]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let depth: i64 = 0
+    let attrs_to: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if depth == 0 && t.nl && !t.inner && i >= attrs_to && starts_item(source, tokens, i) {
+            out.push(i)
+            // Attributes on their own lines belong to the item after them.
+            let k = i
+            while word_at(source, tokens, k) == "@" { k = attr_end(source, tokens, k) }
+            attrs_to = k + 1
+        }
+        depth += bracket(source, t)
+    }
+    out
+}
+
+pub fn items(source: str, tokens: [fallow.lex.Token]) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let ns = ""
+    let all = starts(source, tokens)
+    for n in 0..all.len() {
+        let start = all[n]
+        let end = if n + 1 < all.len() { all[n + 1] } else { tokens.len() }
+        if word_at(source, tokens, start) == "namespace" {
+            ns = chain_text(source, tokens, start + 1, chain_end(source, tokens, start + 1))
+            continue
+        }
+        let h = head(source, tokens, start)
+        let .Some(kind) = h.kind else { continue }
+        if h.name_at >= end { continue }
+        let at = if kind is .Impl { impl_target(source, tokens, h.name_at, end) } else { h.name_at }
+        if at >= end { continue }
+        let name = if kind is .Test { text_of(source, tokens[at]).to_owned() } else { chain_text(source, tokens, at, chain_end(source, tokens, at)) }
+        let path = if ns.is_empty() || is_absolute(name) { name } else { "$ns.$name" }
+        out.push(Item {
+            kind, visibility: h.visibility, path, ns: ns.clone(), start, end
+            line: tokens[h.name_at].line, end_line: tokens[end - 1].line, external: h.external
+        })
+    }
+    out
+}
+
+/// `fn git.internal.read` gives its full path, also in `namespace git.index`. The first word of a
+/// companion such as `Line.total` is a type, and types start with a capital.
+priv fn is_absolute(name: str) -> bool { name.contains(".") && name.byte(0) >= 'a' && name.byte(0) <= 'z' }
+
+@derive(Copy, Eq)
+enum Brace { Plain, Branch, Arms }
+
+/// Measures the function in `from..to`. `match` and `catch` count each arm after the first.
+priv fn measure(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> (u64, u64) {
+    let (cyclomatic, cognitive, nesting) = (1u64, 0u64, 0u64)
+    let braces: Vec<Brace> = []
+    let pending: Brace = .Plain
+    let parens: u64 = 0
+    let arms: Vec<u64> = []
+    let last_logic = ""
+    for i in from..to {
+        let t = tokens[i]
+        if t.inner { continue }
+        let w = text_of(source, t)
+        if t.kind is .Word {
+            let member = i > from && word_at(source, tokens, i - 1) == "."
+            if member { continue }
+            let chained = i > from && word_at(source, tokens, i - 1) == "else"
+            if w == "if" || w == "while" || w == "for" {
+                cyclomatic += 1
+                cognitive += if chained { 0 } else { 1 + nesting }
+                pending = .Branch
+                last_logic = ""
+            } else if w == "else" {
+                cognitive += 1
+                if word_at(source, tokens, i + 1) != "if" { pending = .Branch }
+            } else if w == "loop" {
+                cognitive += 1 + nesting
+                pending = .Branch
+            } else if w == "match" || w == "catch" {
+                cognitive += 1 + nesting
+                pending = .Arms
+            }
+            continue
+        }
+        if !(t.kind is .Punct) { continue }
+        if w == "(" || w == "[" { parens += 1 }
+        if (w == ")" || w == "]") && parens > 0 { parens -= 1 }
+        if w == "{" {
+            braces.push(pending)
+            if pending is .Arms { arms.push(0) }
+            if !(pending is .Plain) { nesting += 1 }
+            pending = .Plain
+        } else if w == "}" {
+            let closed = braces.pop() ?? .Plain
+            if !(closed is .Plain) && nesting > 0 { nesting -= 1 }
+            if closed is .Arms {
+                let count = arms.pop() ?? 0
+                if count > 1 { cyclomatic += count - 1 }
+            }
+        } else if w == "=>" {
+            if braces.len() > 0 && braces[braces.len() - 1] is .Arms { arms[arms.len() - 1] += 1 }
+        } else if w == "&&" || w == "||" {
+            cyclomatic += 1
+            if w != last_logic { cognitive += 1 }
+            last_logic = w.to_owned()
+        }
+        if t.nl || w == "{" || w == "}" { last_logic = "" }
+    }
+    (cyclomatic, cognitive)
+}
+
+/// The functions of one item: itself, or the operations of an `impl`, a `layer` or a `trait`.
+pub fn functions(source: str, tokens: [fallow.lex.Token], item: Item) -> Vec<Function> {
+    let out: Vec<Function> = []
+    if item.kind is .Fn {
+        let (cyclomatic, cognitive) = measure(source, tokens, item.start, item.end)
+        out.push(Function { name: item.path.clone(), line: item.line, end_line: item.end_line, cyclomatic, cognitive })
+        return out
+    }
+    if !(item.kind is .Impl | .Layer | .Trait | .Service) { return out }
+    let depth: i64 = 0
+    let i = item.start
+    while i < item.end {
+        depth += bracket(source, tokens[i])
+        if depth == 1 && !tokens[i].inner && word_at(source, tokens, i) == "fn" && i + 1 < item.end && tokens[i + 1].kind is .Word {
+            let end = operation_end(source, tokens, i, item.end)
+            if end > i {
+                let (cyclomatic, cognitive) = measure(source, tokens, i, end)
+                let name = text_of(source, tokens[i + 1])
+                out.push(Function { name: "${item.path}.$name", line: tokens[i].line, end_line: tokens[end - 1].line, cyclomatic, cognitive })
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The index after the body of the operation at `from`, or `from` when it has no body. The last
+/// brace group before the next operation is the body, because `needs {}` and `fails {}` come first.
+priv fn operation_end(source: str, tokens: [fallow.lex.Token], from: u64, limit: u64) -> u64 {
+    let end = from
+    let i = from + 1
+    while i < limit {
+        let w = word_at(source, tokens, i)
+        if w == "}" { break }
+        if tokens[i].nl && (w == "fn" || w == "pub" || w == "priv" || w == "@") { break }
+        if w == "fn" && word_at(source, tokens, i - 1) == "}" { break }
+        if w == "{" || w == "(" || w == "[" {
+            let row = word_at(source, tokens, i - 1)
+            i = skip_brackets(source, tokens, i)
+            if w == "{" && row != "needs" && row != "fails" && row != "from" { return i }
+            continue
+        }
+        i += 1
+    }
+    end
+}
+
+priv const NEXT_LINE: str = "// fallow-ignore-next-line"
+priv const WHOLE_FILE: str = "// fallow-ignore-file"
+
+pub fn suppressions(source: str, comments: [fallow.lex.Comment]) -> Vec<Suppression> {
+    let out: Vec<Suppression> = []
+    for c in comments {
+        let text = source[c.lo..c.hi]
+        let next = text.starts_with(NEXT_LINE)
+        if !next && !text.starts_with(WHOLE_FILE) { continue }
+        let from = c.lo + if next { NEXT_LINE.len() } else { WHOLE_FILE.len() }
+        for rule in names(source, from, c.hi) { out.push(Suppression { rule: rule.clone(), line: c.line, target: if next { c.line + 1 } else { 0 } }) }
+    }
+    out
+}
+
+/// The words in `from..to`, up to a `--`. Spaces and commas separate them.
+priv fn names(source: str, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for i in from..to {
+        let c = source.byte(i)
+        if c == '-' && word.is_empty() { break }
+        if c == ' ' || c == ',' || c == '\r' {
+            if !word.is_empty() { out.push(word.clone()) }
+            word = ""
+        } else {
+            word.push(source[i..i + 1])
+        }
+    }
+    if !word.is_empty() { out.push(move word) }
+    out
+}
