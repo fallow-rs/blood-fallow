@@ -3,14 +3,14 @@
   "tool": {
     "name": "blood-fallow",
     "version": "0.1.0",
-    "commit": "616920e557d057a07098131647904f35594c8eb5",
+    "commit": "c99b1dcda2fb749f931ba7f8df0555d0bd1c618c",
     "blood_version": "blood 0.0.26 (#26b18274, store vintage #33f2e756)",
     "platform": "darwin-arm64",
     "measured_on": "2026-12-29"
   },
   "binary_size": {
     "platform": "darwin-arm64",
-    "release_bytes": 969609
+    "release_bytes": 1019225
   },
   "corpus": {
     "batatui": {
@@ -1233,10 +1233,10 @@
       "files": 37,
       "lines": 6646,
       "runs": 5,
-      "wall_ms_median": 14,
-      "wall_ms_min": 11,
-      "wall_ms_max": 16,
-      "peak_rss_bytes": 14712832
+      "wall_ms_median": 35,
+      "wall_ms_min": 12,
+      "wall_ms_max": 64,
+      "peak_rss_bytes": 13565952
     },
     {
       "project": "bloodyframes",
@@ -1245,10 +1245,10 @@
       "files": 222,
       "lines": 42893,
       "runs": 5,
-      "wall_ms_median": 129,
-      "wall_ms_min": 58,
-      "wall_ms_max": 175,
-      "peak_rss_bytes": 63012864
+      "wall_ms_median": 435,
+      "wall_ms_min": 303,
+      "wall_ms_max": 696,
+      "peak_rss_bytes": 57802752
     },
     {
       "project": "bone-native",
@@ -1257,10 +1257,10 @@
       "files": 134,
       "lines": 30568,
       "runs": 5,
-      "wall_ms_median": 305,
-      "wall_ms_min": 76,
-      "wall_ms_max": 798,
-      "peak_rss_bytes": 45875200
+      "wall_ms_median": 235,
+      "wall_ms_min": 162,
+      "wall_ms_max": 454,
+      "peak_rss_bytes": 47415296
     },
     {
       "project": "blood-scanner",
@@ -1269,10 +1269,10 @@
       "files": 124,
       "lines": 14853,
       "runs": 5,
-      "wall_ms_median": 45,
-      "wall_ms_min": 44,
-      "wall_ms_max": 123,
-      "peak_rss_bytes": 19595264
+      "wall_ms_median": 34,
+      "wall_ms_min": 27,
+      "wall_ms_max": 66,
+      "peak_rss_bytes": 19709952
     },
     {
       "project": "retina",
@@ -1281,10 +1281,10 @@
       "files": 133,
       "lines": 23329,
       "runs": 5,
-      "wall_ms_median": 112,
-      "wall_ms_min": 107,
-      "wall_ms_max": 142,
-      "peak_rss_bytes": 44285952
+      "wall_ms_median": 64,
+      "wall_ms_min": 51,
+      "wall_ms_max": 211,
+      "peak_rss_bytes": 42958848
     },
     {
       "project": "blooddb",
@@ -1293,10 +1293,10 @@
       "files": 54,
       "lines": 7165,
       "runs": 5,
-      "wall_ms_median": 16,
-      "wall_ms_min": 13,
-      "wall_ms_max": 19,
-      "peak_rss_bytes": 14712832
+      "wall_ms_median": 33,
+      "wall_ms_min": 22,
+      "wall_ms_max": 52,
+      "peak_rss_bytes": 14385152
     },
     {
       "project": "blooddesk",
@@ -1305,10 +1305,10 @@
       "files": 23,
       "lines": 10442,
       "runs": 5,
-      "wall_ms_median": 19,
-      "wall_ms_min": 16,
-      "wall_ms_max": 22,
-      "peak_rss_bytes": 13795328
+      "wall_ms_median": 31,
+      "wall_ms_min": 20,
+      "wall_ms_max": 60,
+      "peak_rss_bytes": 14254080
     },
     {
       "project": "humanize",
@@ -1317,10 +1317,10 @@
       "files": 18,
       "lines": 773,
       "runs": 5,
-      "wall_ms_median": 7,
-      "wall_ms_min": 5,
-      "wall_ms_max": 11,
-      "peak_rss_bytes": 4505600
+      "wall_ms_median": 15,
+      "wall_ms_min": 9,
+      "wall_ms_max": 62,
+      "peak_rss_bytes": 4620288
     },
     {
       "project": "bpdf",
@@ -1329,10 +1329,10 @@
       "files": 7,
       "lines": 4252,
       "runs": 5,
-      "wall_ms_median": 29,
-      "wall_ms_min": 11,
-      "wall_ms_max": 58,
-      "peak_rss_bytes": 6717440
+      "wall_ms_median": 28,
+      "wall_ms_min": 15,
+      "wall_ms_max": 74,
+      "peak_rss_bytes": 6733824
     },
     {
       "project": "microgpt-blood",
@@ -1341,10 +1341,10 @@
       "files": 2,
       "lines": 888,
       "runs": 5,
-      "wall_ms_median": 24,
-      "wall_ms_min": 17,
-      "wall_ms_max": 41,
-      "peak_rss_bytes": 4177920
+      "wall_ms_median": 9,
+      "wall_ms_min": 6,
+      "wall_ms_max": 12,
+      "peak_rss_bytes": 4161536
     },
     {
       "project": "bandage",
@@ -1353,10 +1353,10 @@
       "files": 64,
       "lines": 10494,
       "runs": 5,
-      "wall_ms_median": 100,
-      "wall_ms_min": 42,
-      "wall_ms_max": 185,
-      "peak_rss_bytes": 18137088
+      "wall_ms_median": 34,
+      "wall_ms_min": 16,
+      "wall_ms_max": 43,
+      "peak_rss_bytes": 17661952
     },
     {
       "project": "blood-cloc",
@@ -1365,10 +1365,10 @@
       "files": 42,
       "lines": 7385,
       "runs": 5,
-      "wall_ms_median": 67,
-      "wall_ms_min": 36,
-      "wall_ms_max": 153,
-      "peak_rss_bytes": 11616256
+      "wall_ms_median": 28,
+      "wall_ms_min": 22,
+      "wall_ms_max": 32,
+      "peak_rss_bytes": 12304384
     },
     {
       "project": "bloodwork",
@@ -1377,10 +1377,10 @@
       "files": 9,
       "lines": 1707,
       "runs": 5,
-      "wall_ms_median": 7,
-      "wall_ms_min": 6,
-      "wall_ms_max": 31,
-      "peak_rss_bytes": 5160960
+      "wall_ms_median": 13,
+      "wall_ms_min": 10,
+      "wall_ms_max": 24,
+      "peak_rss_bytes": 5292032
     },
     {
       "project": "lancet",
@@ -1389,10 +1389,10 @@
       "files": 12,
       "lines": 4301,
       "runs": 5,
-      "wall_ms_median": 26,
-      "wall_ms_min": 7,
-      "wall_ms_max": 49,
-      "peak_rss_bytes": 6930432
+      "wall_ms_median": 20,
+      "wall_ms_min": 16,
+      "wall_ms_max": 47,
+      "peak_rss_bytes": 7258112
     },
     {
       "project": "lava",
@@ -1402,9 +1402,9 @@
       "lines": 13416,
       "runs": 5,
       "wall_ms_median": 46,
-      "wall_ms_min": 17,
-      "wall_ms_max": 131,
-      "peak_rss_bytes": 18612224
+      "wall_ms_min": 21,
+      "wall_ms_max": 59,
+      "peak_rss_bytes": 18137088
     },
     {
       "project": "urubu",
@@ -1413,10 +1413,10 @@
       "files": 83,
       "lines": 12866,
       "runs": 5,
-      "wall_ms_median": 44,
-      "wall_ms_min": 24,
-      "wall_ms_max": 59,
-      "peak_rss_bytes": 18137088
+      "wall_ms_median": 25,
+      "wall_ms_min": 18,
+      "wall_ms_max": 96,
+      "peak_rss_bytes": 18841600
     },
     {
       "project": "blood",
@@ -1425,10 +1425,10 @@
       "files": 6061,
       "lines": 2134643,
       "runs": 3,
-      "wall_ms_median": 41731,
-      "wall_ms_min": 39804,
-      "wall_ms_max": 42964,
-      "peak_rss_bytes": 445038592
+      "wall_ms_median": 20325,
+      "wall_ms_min": 17241,
+      "wall_ms_max": 21734,
+      "peak_rss_bytes": 544047104
     }
   ]
 }

@@ -2,7 +2,7 @@
 
 # blood-fallow quality ledger
 
-Measured on 2026-12-29 with `blood-fallow` 0.1.0 (`616920e557d0`) and `blood 0.0.26 (#26b18274, store vintage #33f2e756)` on `darwin-arm64`.
+Measured on 2026-12-29 with `blood-fallow` 0.1.0 (`c99b1dcda2fb`) and `blood 0.0.26 (#26b18274, store vintage #33f2e756)` on `darwin-arm64`.
 See `docs/ledger.md` for the method, corpus split, and oracle matching rules.
 
 ## Compiler-judged dead code (precision and recall)
@@ -67,27 +67,27 @@ Held-out missed dead items by kind: fn (97), struct (19), enum (5), const (4), s
 
 ## Performance and binary size
 
-Release binary (`darwin-arm64`): 946.9 KiB (969609 B).
+Release binary (`darwin-arm64`): 995.3 KiB (1019225 B).
 
 | Project | Role | Files | Lines | Runs | Median wall | Range | Peak RSS |
 |---|---|---|---|---|---|---|---|
-| batatui | `held_out` | 37 | 6646 | 5 | 14 ms | 11 to 16 ms | 14.0 MiB |
-| bloodyframes | `held_out` | 222 | 42893 | 5 | 129 ms | 58 to 175 ms | 60.1 MiB |
-| bone-native | `held_out` | 134 | 30568 | 5 | 305 ms | 76 to 798 ms | 43.8 MiB |
-| blood-scanner | `held_out` | 124 | 14853 | 5 | 45 ms | 44 to 123 ms | 18.7 MiB |
-| retina | `held_out` | 133 | 23329 | 5 | 112 ms | 107 to 142 ms | 42.2 MiB |
-| blooddb | `held_out` | 54 | 7165 | 5 | 16 ms | 13 to 19 ms | 14.0 MiB |
-| blooddesk | `held_out` | 23 | 10442 | 5 | 19 ms | 16 to 22 ms | 13.2 MiB |
-| humanize | `held_out` | 18 | 773 | 5 | 7 ms | 5 to 11 ms | 4.3 MiB |
-| bpdf | `held_out` | 7 | 4252 | 5 | 29 ms | 11 to 58 ms | 6.4 MiB |
-| microgpt-blood | `held_out` | 2 | 888 | 5 | 24 ms | 17 to 41 ms | 4.0 MiB |
-| bandage | `tuning` | 64 | 10494 | 5 | 100 ms | 42 to 185 ms | 17.3 MiB |
-| blood-cloc | `tuning` | 42 | 7385 | 5 | 67 ms | 36 to 153 ms | 11.1 MiB |
-| bloodwork | `tuning` | 9 | 1707 | 5 | 7 ms | 6 to 31 ms | 4.9 MiB |
-| lancet | `tuning` | 12 | 4301 | 5 | 26 ms | 7 to 49 ms | 6.6 MiB |
-| lava | `tuning` | 135 | 13416 | 5 | 46 ms | 17 to 131 ms | 17.8 MiB |
-| urubu | `tuning` | 83 | 12866 | 5 | 44 ms | 24 to 59 ms | 17.3 MiB |
-| blood | `tuning` | 6061 | 2134643 | 3 | 41731 ms | 39804 to 42964 ms | 424.4 MiB |
+| batatui | `held_out` | 37 | 6646 | 5 | 35 ms | 12 to 64 ms | 12.9 MiB |
+| bloodyframes | `held_out` | 222 | 42893 | 5 | 435 ms | 303 to 696 ms | 55.1 MiB |
+| bone-native | `held_out` | 134 | 30568 | 5 | 235 ms | 162 to 454 ms | 45.2 MiB |
+| blood-scanner | `held_out` | 124 | 14853 | 5 | 34 ms | 27 to 66 ms | 18.8 MiB |
+| retina | `held_out` | 133 | 23329 | 5 | 64 ms | 51 to 211 ms | 41.0 MiB |
+| blooddb | `held_out` | 54 | 7165 | 5 | 33 ms | 22 to 52 ms | 13.7 MiB |
+| blooddesk | `held_out` | 23 | 10442 | 5 | 31 ms | 20 to 60 ms | 13.6 MiB |
+| humanize | `held_out` | 18 | 773 | 5 | 15 ms | 9 to 62 ms | 4.4 MiB |
+| bpdf | `held_out` | 7 | 4252 | 5 | 28 ms | 15 to 74 ms | 6.4 MiB |
+| microgpt-blood | `held_out` | 2 | 888 | 5 | 9 ms | 6 to 12 ms | 4.0 MiB |
+| bandage | `tuning` | 64 | 10494 | 5 | 34 ms | 16 to 43 ms | 16.8 MiB |
+| blood-cloc | `tuning` | 42 | 7385 | 5 | 28 ms | 22 to 32 ms | 11.7 MiB |
+| bloodwork | `tuning` | 9 | 1707 | 5 | 13 ms | 10 to 24 ms | 5.0 MiB |
+| lancet | `tuning` | 12 | 4301 | 5 | 20 ms | 16 to 47 ms | 6.9 MiB |
+| lava | `tuning` | 135 | 13416 | 5 | 46 ms | 21 to 59 ms | 17.3 MiB |
+| urubu | `tuning` | 83 | 12866 | 5 | 25 ms | 18 to 96 ms | 18.0 MiB |
+| blood | `tuning` | 6061 | 2134643 | 3 | 20325 ms | 17241 to 21734 ms | 518.8 MiB |
 
 ## Corpus
 
