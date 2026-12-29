@@ -130,8 +130,18 @@ export const precisionErrors = (rows, corpus) => {
   return errors;
 };
 
-/** Markdown lines for the summary, with the held-out findings at the time of the sample. */
-export const precisionLines = (rows) => {
+/** Held-out findings for each rule in the latest inventory. */
+export const heldOutCounts = (inventory, corpus) => {
+  const counts = new Map();
+  for (const { project, rules } of inventory) {
+    if (corpus[project]?.role !== "held_out") continue;
+    for (const [rule, n] of Object.entries(rules)) counts.set(rule, (counts.get(rule) ?? 0) + n);
+  }
+  return counts;
+};
+
+/** Markdown lines for the summary. A sample describes the rule at its commit, so `now` shows later changes. */
+export const precisionLines = (rows, now = new Map()) => {
   if (!rows?.length) return [];
   const lines = [
     "",
@@ -139,9 +149,10 @@ export const precisionLines = (rows) => {
     "",
     "Two independent AI reviewers judged each finding in a seeded random sample of the held-out projects.",
     "A third judged the disagreements. Ranges are exact 95% Clopper-Pearson intervals and leave out `unsure`.",
+    "Each row describes the rule at the sampled commit. `Now` is the number of findings in this measurement.",
     "",
-    "| Rule | Findings | Sampled | Real | Noise | Unsure | Precision | First two agree |",
-    "|---|---|---|---|---|---|---|---|",
+    "| Rule | Commit | Findings | Now | Sampled | Real | Noise | Unsure | Precision | First two agree |",
+    "|---|---|---|---|---|---|---|---|---|---|",
   ];
   const classes = new Map();
   for (const row of rows) {
@@ -149,7 +160,7 @@ export const precisionLines = (rows) => {
     const rate = rateSummary(real, real + noise);
     const text = rate ? `${rate.estimate.toFixed(1)}% (${rate.low.toFixed(1)} to ${rate.high.toFixed(1)})` : "n/a";
     lines.push(
-      `| \`${row.rule}\` | ${row.findings} | ${row.samples.length} | ${real} | ${noise} | ${unsure} | ${text} | ${row.agreements}/${row.samples.length} |`,
+      `| \`${row.rule}\` | \`${row.tool_commit.slice(0, 12)}\` | ${row.findings} | ${now.get(row.rule) ?? 0} | ${row.samples.length} | ${real} | ${noise} | ${unsure} | ${text} | ${row.agreements}/${row.samples.length} |`,
     );
     for (const s of row.samples) {
       if (s.verdict !== "noise") continue;

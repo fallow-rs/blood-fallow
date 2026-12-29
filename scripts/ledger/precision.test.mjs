@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildRow, precisionErrors, precisionLines, seededSample } from "./precision.mjs";
+import { buildRow, heldOutCounts, precisionErrors, precisionLines, seededSample } from "./precision.mjs";
 
 const finding = (n) => ({ project: "alpha", id: `f${n}`, location: { path: "src/a.blood", line: n } });
 const many = (n) => Array.from({ length: n }, (_, i) => finding(i));
@@ -51,8 +51,12 @@ describe("rule precision", () => {
     assert.deepEqual(precisionErrors([rowOf("code-duplication")], corpus), []);
     assert.match(precisionErrors([rowOf("unused-dependency")], corpus).join(), /below 80%/);
     assert.match(precisionErrors([rowOf("code-duplication")], {}).join(), /not in corpus/);
-    const text = precisionLines([rowOf("code-duplication")]).join("\n");
-    assert.match(text, /\| 30 \| 30 \| 20 \| 10 \| 0 \| 66\.7%/);
+    const now = heldOutCounts(
+      [{ project: "alpha", rules: { "code-duplication": 7 } }, { project: "beta", rules: { "code-duplication": 9 } }],
+      { ...corpus, beta: { role: "tuning" } },
+    );
+    const text = precisionLines([rowOf("code-duplication")], now).join("\n");
+    assert.match(text, /\| 30 \| 7 \| 30 \| 20 \| 10 \| 0 \| 66\.7%/);
     assert.match(text, /import list \(10\)/);
     assert.deepEqual(precisionLines([]), []);
   });

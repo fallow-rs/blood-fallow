@@ -3,6 +3,8 @@
  * Measures, checks, and updates the blood-fallow quality ledger.
  *
  *   measure  run the Blood compiler oracle and blood-fallow on the pinned corpus
+ *   sample   write seeded samples of held-out findings for review
+ *   record   add the verdicts of the reviewers to the ledger
  *   summary  write benchmarks/ledger-summary.md from benchmarks/ledger.json
  *   check    fail when the ledger is invalid, transitions reverse, or summary is stale
  *   retire   move a corpus project one-way from held_out to tuning
@@ -43,6 +45,7 @@ import {
 import {
   SAMPLED_RULES,
   buildRow,
+  heldOutCounts,
   precisionErrors,
   precisionLines,
   seededSample,
@@ -52,7 +55,7 @@ const ledgerErrors = (ledger) => [
   ...coreErrors(ledger),
   ...precisionErrors(ledger.rule_precision ?? [], ledger.corpus ?? {}),
 ];
-const renderSummary = (ledger) => renderCore(ledger, precisionLines(ledger.rule_precision));
+const renderSummary = (ledger) => renderCore(ledger, precisionLines(ledger.rule_precision, heldOutCounts(ledger.rules_inventory, ledger.corpus)));
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const LEDGER_PATH = join(REPO_ROOT, "benchmarks/ledger.json");
