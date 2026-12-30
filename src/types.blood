@@ -11,12 +11,20 @@ enum Owner {
     Type(str)
     /// A type outside the project, with its last name.
     Outside(str)
+    /// A number, an array or a tuple, which have only methods of `std`.
+    Builtin
     /// A trait, a service or a type parameter. Its operations are in an `impl` or a `layer`, and never a function such as `File.close`.
     Nowhere
 }
 
 /// A type as the source has it, with the namespace and the package that give its names a meaning.
 struct Type { text: str, ns: str, package: u64 }
+
+/// A function with its result and the types of its parameters, as `fallow.receiver` describes them. `at` gives the names a meaning.
+struct Signature { result: str, params: Vec<str>, at: Type }
+
+/// A call: its function, the type arguments that it has in the source, and the type of its first argument.
+struct Call { of: Signature, given: Vec<str>, first: Option<Type> }
 
 /// What the head of a type names. The indexes are definitions with one path.
 enum Head { Known(Vec<u64>), Outside(str), Unknown }
@@ -62,16 +70,18 @@ priv fn head(g: Graph, t: Type) -> Head {
 priv fn is_standard(name: str) -> bool {
     match name {
         "Vec" | "Map" | "Set" | "Option" | "Result" | "Box" | "Ordering" | "Atomic" | "Mutex" | "Shared" | "NotFound" => true
-        "str" | "bool" | "buf" | "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" | "f32" | "f64" => true
-        _ => name.starts_with("std.")
+        "str" | "bool" | "buf" => true
+        _ => is_number(name) || name.starts_with("std.")
     }
 }
+
+priv fn is_number(name: str) -> bool { name is "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" | "f32" | "f64" }
 
 /// The type arguments of a type, such as `K` and `V` of `Map<K,V>`, the item type of `[T]`, or the parts of
 /// `(A,B)`.
 priv fn arguments(text: str) -> Vec<str> {
     let out: Vec<str> = []
-    let from = if text.starts_with("[") || text.starts_with("(") { 1 } else { end_of_name(text) + 1 }
+    let from = if text.starts_with("[") || text.starts_with("(") { 1 } else if text.starts_with("&(") { 2 } else { end_of_name(text) + 1 }
     let depth: u64 = 0
     let start = from
     for i in from..text.len() {
@@ -100,25 +110,169 @@ priv fn shape(g: Graph, ids: Vec<u64>) -> str {
     first.clone()
 }
 
-/// The result of the functions `ids`.
-priv fn result(g: Graph, ids: Vec<u64>) -> Option<Type> {
+/// The signature that a shape of `fallow.receiver` or a line of `fallow.standard` describes.
+priv fn signature(text: str, ns: str, package: u64) -> Option<Signature> {
+    if text.is_empty() { return .None }
+    let at = text.find("|") ?? text.len()
+    let params: Vec<str> = if at < text.len() { arguments(text[at + 1..text.len()]) } else { [] }
+    .Some(Signature { result: text[0..at].clone(), params, at: Type { text: "", ns: ns.clone(), package } })
+}
+
+/// The signature of the functions `ids`.
+priv fn signature_of(g: Graph, ids: Vec<u64>) -> Option<Signature> {
+    if ids.is_empty() { .None } else { signature(shape(g, ids), g.defs[ids[0]].ns, g.defs[ids[0]].package) }
+}
+
+/// The constant that `ids` define.
+priv fn constant(g: Graph, ids: Vec<u64>) -> Option<Type> {
     let text = shape(g, ids)
     if text.is_empty() { return .None }
     .Some(Type { text, ns: g.defs[ids[0]].ns.clone(), package: g.defs[ids[0]].package })
 }
 
+/// The length of the longest type with the types of a call in it. Each call can repeat a type, so a chain of calls could
+/// otherwise need any amount of memory.
+priv const MAX_TEXT: u64 = 1000
+
+/// More type parameters than this leave the others unknown.
+priv const MAX_PARAMETERS: u64 = 8
+
+priv fn is_name_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '#' }
+
+/// The text of the type with the full path of each name, so that it has the same meaning at `home`. A name that is not
+/// certain there becomes `?`. The type `'2` becomes the item `2` of `bound`.
+priv fn full(g: Graph, t: Type, bound: Vec<str>, home: Type) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < t.text.len() {
+        if out.len() > MAX_TEXT { return "?" }
+        let c = t.text.byte(i)
+        let parameter = c == '\''
+        let end = if parameter { i + 1 } else { i }
+        while end < t.text.len() && is_name_byte(t.text.byte(end)) { end += 1 }
+        if end == i {
+            // A literal gets its type from other code, such as another argument.
+            out.push(if c == '+' { "?" } else { t.text[i..i + 1] })
+            i += 1
+            continue
+        }
+        let name = t.text[if parameter { i + 1 } else { i }..end].clone()
+        if parameter {
+            if (try std.num.parse_u64(name)).ok() is .Some(n) { out.push(if n < bound.len() && !bound[n].is_empty() { bound[n] } else { "?" }) } else { out.push(t.text[i..end]) }
+        } else { out.push(full_name(g, t, name, home)) }
+        i = end
+    }
+    if out.len() > MAX_TEXT { "?" } else { out }
+}
+
+priv fn full_name(g: Graph, t: Type, name: str, home: Type) -> str {
+    let ids = find(g, t.package, t.ns, name)
+    if !ids.is_empty() { return if g.visible[home.package][g.defs[ids[0]].package] { g.defs[ids[0]].path.clone() } else { "?" } }
+    if is_standard(name) && !is_known(g, t.package, t.ns, name) && !is_known(g, home.package, home.ns, name) { name.clone() } else { "?" }
+}
+
+/// The name of a type without the `std.` that a name of the prelude can have.
+priv fn short(name: view str) -> view str from { name } {
+    if name.starts_with("std.") && is_standard(name[4..name.len()]) { name[4..name.len()] } else { name }
+}
+
+priv fn short_head(text: view str) -> view str from { text } { short(text[0..end_of_name(text)]) }
+
+/// Finds the type parameters of a function: `want` is the type of a parameter, such as `Vec<'0>`, and `have` is the type of
+/// its argument. Two different types for one parameter leave it unknown.
+priv fn bind(want: str, have: str, mut bound: Vec<str>) {
+    if !want.contains("'") { return }
+    if want.starts_with("'") {
+        let n = std.num.parse_u64(want[1..want.len()]) ?? { return }
+        for _ in bound.len()..n + 1 { bound.push("") }
+        bound[n] = if bound[n].is_empty() || bound[n] == have { have.clone() } else { "?" }
+        return
+    }
+    if have.is_empty() { return }
+    let (a, b) = (want.byte(0), have.byte(0))
+    // A `Vec<T>` can be the argument for `[T]`.
+    let same = if a == '[' { b == '[' || short_head(have) == "Vec" } else if a == '(' { b == '(' } else {
+        a != '&' && short_head(want) == short_head(have)
+    }
+    if !same { return }
+    let (wants, haves) = (arguments(want), arguments(have))
+    if a != '[' && wants.len() != haves.len() { return }
+    for i in 0..if a == '[' { std.num.min(1u64, haves.len()) } else { wants.len() } { bind(wants[i], haves[i], mut bound) }
+}
+
+/// The type parameters of the function, as far as the call shows them.
+priv fn bound_of(g: Graph, call: Call, home: Type) -> Vec<str> {
+    let bound = call.given.clone()
+    let f = call.of
+    // Type arguments in the source are exact.
+    if bound.is_empty() && !f.params.is_empty() && call.first is .Some(t) {
+        let names = ["'$n" for n in 0..MAX_PARAMETERS]
+        bind(full(g, Type { text: f.params[0].clone(), ns: f.at.ns.clone(), package: f.at.package }, names, home), full(g, t, [], home), mut bound)
+    }
+    bound
+}
+
+/// The result of the call.
+priv fn result(g: Graph, call: Call, home: Type) -> Option<Type> {
+    let f = call.of
+    if f.result.is_empty() { return .None }
+    if !f.result.contains("'") { return .Some(Type { text: f.result.clone(), ns: f.at.ns.clone(), package: f.at.package }) }
+    like(home, full(g, Type { text: f.result.clone(), ns: f.at.ns.clone(), package: f.at.package }, bound_of(g, call, home), home))
+}
+
+/// The type of a name in a closure that the call gets. `place` is the text after the `&`. A method has its value as the first
+/// parameter, so `skip` is `1` there.
+priv fn closure(g: Graph, call: Call, place: str, skip: u64, home: Type) -> Option<Type> {
+    let parts = place.split(":")
+    let later = parts[0].starts_with(">")
+    let at = std.num.parse_u64(if later { parts[0][1..parts[0].len()] } else { parts[0] }) ?? { return .None }
+    let nth = std.num.parse_u64(parts[1]) ?? { return .None }
+    let count = std.num.parse_u64(parts[2]) ?? { return .None }
+    let params = call.of.params
+    at += skip
+    if later {
+        // Parameters with a value of their own can come before the closure.
+        let found = [k for k in at..std.num.max(at, params.len()) if params[k].starts_with("&") || params[k] == "?"]
+        if found.len() != 1 { return .None }
+        at = found[0]
+    }
+    if at >= params.len() || !params[at].starts_with("&(") || params[at] == "&()" { return .None }
+    let names = arguments(params[at])
+    if names.len() != count || nth >= count { return .None }
+    let text = full(g, Type { text: names[nth].clone(), ns: call.of.at.ns.clone(), package: call.of.at.package }, bound_of(g, call, home), home)
+    like(home, text)
+}
+
 /// The type of the member `name` of a struct, or `Variant.name` of an enum.
 priv fn field(g: Graph, t: Type, name: str) -> Option<Type> {
-    let .Known(ids) = head(g, t) else { return .None }
-    for part in shape(g, ids).split("|") {
+    let at = Type { text: "", ns: "", package: t.package }
+    let all = match head(g, t) {
+        .Known(ids) => {
+            at = Type { text: "", ns: g.defs[ids[0]].ns.clone(), package: g.defs[ids[0]].package }
+            shape(g, ids)
+        }
+        .Outside(_) => fallow.standard.shape(standard_name(t.text))
+        .Unknown => ""
+    }
+    for part in all.split("|") {
         if part.len() > name.len() && part.starts_with(name) && part.byte(name.len()) == ':' {
-            let text = part[name.len() + 1..part.len()].clone()
+            at.text = part[name.len() + 1..part.len()].clone()
             // The field has the type of an argument, such as `File` for `value: T` of `Box<File>`.
-            if text.starts_with("'") { return nth(t, text[1..text.len()]) }
-            return .Some(Type { text: fallow.receiver.forget(text), ns: g.defs[ids[0]].ns.clone(), package: g.defs[ids[0]].package })
+            return if at.text.contains("'") { like(t, full(g, at, [full(g, x, [], t) for x in [Type { text: a.clone(), ns: t.ns.clone(), package: t.package } for a in arguments(t.text)]], t)) } else { .Some(at) }
         }
     }
     .None
+}
+
+/// The name of a type outside the project in `fallow.standard`.
+priv fn standard_name(text: str) -> str {
+    if text.starts_with("[") { return "std.slice" }
+    let name = short_head(text)
+    match name {
+        "str" => "std.text"
+        "Atomic" | "Mutex" | "Shared" => "std.sync.$name"
+        _ => name.to_owned()
+    }
 }
 
 priv fn nth(t: Type, index: str) -> Option<Type> {
@@ -135,70 +289,50 @@ priv fn part(g: Graph, t: Type, step: str) -> Option<Type> {
     let member = step[at + 1..step.len()]
     if is_builtin(g, t, "Option") { return if name == "Some" { payload(g, t) } else { .None } }
     if is_builtin(g, t, "Result") { return if name == "Ok" { nth(t, "0") } else if name == "Err" { nth(t, "1") } else { .None } }
-    let .Known(ids) = head(g, t) else { return .None }
-    if g.defs[ids[0]].kind is .Enum { field(g, t, "$name.$member") } else { field(g, t, member) }
+    match head(g, t) {
+        .Known(ids) => if g.defs[ids[0]].kind is .Enum { field(g, t, "$name.$member") } else { field(g, t, member) }
+        .Outside(_) => {
+            let own = last_name(t.text[0..end_of_name(t.text)])
+            if name == own { field(g, t, member) } else { field(g, t, "$name.$member") }
+        }
+        .Unknown => .None
+    }
 }
 
-priv fn method(g: Graph, t: Type, name: str) -> Option<Type> {
+/// The type arguments in `f<T,U>`, for the code at `home`.
+priv fn given(g: Graph, name: str, home: Type) -> Vec<str> {
+    let end = end_of_name(name)
+    if end == name.len() { return [] }
+    [full(g, Type { text: text.clone(), ns: home.ns.clone(), package: home.package }, [], home) for text in arguments(name)]
+}
+
+/// The call of the method `step` on a value of the type `t`.
+priv fn method(g: Graph, t: Type, step: str, home: Type) -> Option<Call> {
+    let name = step[0..end_of_name(step)]
     if is_veiled(g, name) { return .None }
-    match head(g, t) {
+    let of: Option<Signature> = match head(g, t) {
         .Known(ids) => {
             let path = g.defs[ids[0]].path
-            let own = [id for id in g.methods_named(t.package, name) if g.is_method_of(id, path)]
-            if !own.is_empty() { return result(g, own) }
+            signature_of(g, [id for id in g.methods_named(t.package, name) if g.is_method_of(id, path)])
         }
-        .Outside(_) => { if standard(t.text, name) is .Some(text) { return like(t, text) } }
-        .Unknown => {}
+        .Outside(_) => {
+            let own = standard_name(t.text)
+            let text = fallow.standard.shape("$own.$name")
+            if text.is_empty() && own == "Vec" { text = fallow.standard.shape("std.slice.$name") }
+            signature(text, "", t.package)
+        }
+        .Unknown => .None
     }
-    // Each type has these two.
-    if name == "clone" || name == "to_owned" { .Some(t.clone()) } else { .None }
+    let .Some(found) = of else { return .None }
+    .Some(Call { of: found, given: given(g, step, home), first: .Some(t.clone()) })
 }
 
-/// The result of a common method of `std`, as `std.sig` of the Blood toolchain has it.
-priv fn standard(text: str, name: str) -> Option<str> {
-    let kind = if text.starts_with("[") { "[]" } else { text[0..end_of_name(text)].clone() }
-    let args = arguments(text)
-    match kind {
-        "str" => match name {
-            "split" | "lines" | "split_whitespace" => .Some("Vec<str>")
-            "trim" | "trim_start" | "trim_end" | "replace" | "repeat" => .Some("str")
-            _ => .None
-        }
-        "Vec" | "[]" if !args.is_empty() => match name {
-            "to_vec" | "slice" | "filter" => .Some("Vec<${args[0]}>")
-            "try_pop" | "try_remove" => .Some("Option<${args[0]}>")
-            "swap_remove" | "take" | "replace" => .Some("${args[0]}^")
-            "view_of" => .Some("[${args[0]}]")
-            "get" | "pop" | "remove" => .Some("${args[0]}^")
-            "get_view" | "get_cloned" | "find" => .Some("Option<${args[0]}>")
-            _ => .None
-        }
-        "Map" if args.len() == 2 => match name {
-            "get" => .Some("${args[1]}^")
-            "get_view" | "get_cloned" | "lookup" | "remove" | "shift_remove" | "replace" => .Some("Option<${args[1]}>")
-            "take_or" => .Some("${args[1]}")
-            "keys" => .Some("Vec<${args[0]}>")
-            "values" => .Some("Vec<${args[1]}>")
-            "keys_view" => .Some("[${args[0]}]")
-            "values_view" => .Some("[${args[1]}]")
-            _ => .None
-        }
-        "Set" if args.len() == 1 && name == "items_view" => .Some("[${args[0]}]")
-        "Set" if args.len() == 1 && name == "items" => .Some("Vec<${args[0]}>")
-        "Option" if args.len() == 1 => match name {
-            "unwrap_or" | "unwrap_or_else" => .Some("${args[0]}")
-            "take" | "filter" | "cloned" => .Some("Option<${args[0]}>")
-            "get" => .Some("${args[0]}^")
-            _ => .None
-        }
-        "Result" if args.len() == 2 => match name {
-            "ok" => .Some("Option<${args[0]}>")
-            "err" => .Some("Option<${args[1]}>")
-            "unwrap_or" | "unwrap_or_else" => .Some("${args[0]}")
-            _ => .None
-        }
-        _ => .None
-    }
+/// The type after the method `name` when no signature shows it.
+priv fn plain_method(g: Graph, t: Type, name: str) -> Option<Type> {
+    // Each type has these two.
+    if name == "clone" || name == "to_owned" { return .Some(t.clone()) }
+    let number = t.text == "+" || (is_number(t.text) && head(g, t) is .Outside)
+    if number && name.starts_with("to_") && is_number(name[3..name.len()]) { like(t, name[3..name.len()].clone()) } else { .None }
 }
 
 /// Whether the type is `name` of `std`, and not a type of the project with that name.
@@ -235,7 +369,7 @@ priv fn literal(g: Graph, start: Type) -> Option<Type> {
 /// The constant, the variant or the type that a dotted name shows.
 priv fn named(g: Graph, start: Type) -> Option<Type> {
     let ids = find(g, start.package, start.ns, start.text)
-    if !ids.is_empty() && ids.all({ id => g.defs[id].kind is .Const }) { return result(g, ids) }
+    if !ids.is_empty() && ids.all({ id => g.defs[id].kind is .Const }) { return constant(g, ids) }
     if literal(g, start) is .Some(t) { return .Some(t) }
     // The name can also be a namespace, or a field of a constant.
     let single = !start.text.contains(".") && fallow.syntax.is_upper(start.text)
@@ -244,24 +378,28 @@ priv fn named(g: Graph, start: Type) -> Option<Type> {
 }
 
 priv fn first(g: Graph, base: str, start: Type) -> Option<Type> {
-    if base == ":" { return .Some(start.clone()) }
-    if base == "{" { return literal(g, start) }
-    if base == "@" { return named(g, start) }
-    let ids = find(g, start.package, start.ns, start.text)
-    if !ids.is_empty() { return if ids.any({ id => !(g.defs[id].kind is .Fn) }) { .None } else { result(g, ids) } }
-    if is_known(g, start.package, start.ns, start.text) { return .None }
-    match start.text {
-        "Vec.new" | "Vec.with_capacity" | "Vec.filled" => like(start, "Vec<?>")
-        "Map.new" | "Map.with_capacity" => like(start, "Map<?,?>")
-        "Set.new" | "Set.with_capacity" => like(start, "Set<?>")
-        "std.json.Value.parse" => like(start, "std.json.Value^")
-        "std.test.TempDir.with_prefix" => like(start, "std.test.TempDir^")
-        "std.sys.Fs.list" => like(start, "Vec<std.sys.DirEntry>^")
-        "std.sys.Fs.read_text" => like(start, "str^")
-        "std.path.join" | "std.path.normalize" | "std.path.relative" | "std.text.join" => like(start, "str")
-        "std.os.args" => like(start, "Vec<str>")
-        _ => if is_constructor(start.text) { like(start, start.text[0..start.text.len() - ".new".len()].clone()) } else { literal(g, start) }
+    match base {
+        ":" => .Some(start.clone())
+        "{" => literal(g, start)
+        "@" => named(g, start)
+        _ => .None
     }
+}
+
+/// The call of the function `step`, such as `app.make<T>`.
+priv fn function(g: Graph, step: str, first: Option<Type>, home: Type) -> Option<Call> {
+    let name = step[0..end_of_name(step)]
+    let ids = find(g, home.package, home.ns, name)
+    let of: Option<Signature> = if !ids.is_empty() { if ids.any({ id => !(g.defs[id].kind is .Fn) }) { .None } else { signature_of(g, ids) } } else if is_known(g, home.package, home.ns, name) { .None } else { signature(fallow.standard.shape(short(name)), "", home.package) }
+    let .Some(found) = of else { return .None }
+    .Some(Call { of: found, given: given(g, step, home), first: first.clone() })
+}
+
+/// The type of `f(..)` when `f` has no signature: a variant with its value, or `new` of `std`.
+priv fn made(g: Graph, step: str, home: Type) -> Option<Type> {
+    let start = Type { text: step.clone(), ns: home.ns.clone(), package: home.package }
+    if !find(g, home.package, home.ns, step).is_empty() || is_known(g, home.package, home.ns, step) { return .None }
+    if is_constructor(step) { like(start, step[0..step.len() - ".new".len()].clone()) } else { literal(g, start) }
 }
 
 /// `new` of a type in `std` gives that type, except for the numbers with a rule, such as `std.NonZeroU8`.
@@ -270,29 +408,59 @@ priv fn is_constructor(text: str) -> bool { text.starts_with("std.") && text.end
 /// The type of the value `text`, or `.None` when the source leaves a doubt.
 priv fn value(g: Graph, package: u64, ns: str, text: str) -> Option<Type> {
     let steps = text.split("|")
-    let start = Type { text: steps[0][1..steps[0].len()].clone(), ns: ns.clone(), package }
-    let .Some(t) = first(g, steps[0][0..1], start) else { return .None }
-    for i in 1..steps.len() {
+    let home = Type { text: "", ns: ns.clone(), package }
+    let base = steps[0][0..1]
+    let t: Option<Type> = first(g, base, Type { text: steps[0][1..steps[0].len()].clone(), ns: ns.clone(), package })
+    let i: u64 = if base == "=" { 0 } else { 1 }
+    while i < steps.len() {
         let s = steps[i]
-        let name = s[1..s.len()]
-        let fails = t.text.ends_with("^")
-        let next: Option<Type> = match s[0..1] {
-            // `?` on an `Option` or a `Result` gives the value inside of it.
-            "?" => if fails { like(t, t.text[0..t.text.len() - 1].clone()) } else { payload(g, t) }
-            "~" => if payload(g, t).is_some() { if fails { .None } else { payload(g, t) } } else if fails { like(t, t.text[0..t.text.len() - 1].clone()) } else { .None }
-            "^" => if fails { like(t, "Result<${t.text[0..t.text.len() - 1]},?>") } else { .None }
-            _ if fails => .None
-            "." => field(g, t, name)
-            "(" => method(g, t, name)
-            "[" => item(g, t)
-            "*" => item(g, t)
-            "-" => if is_builtin(g, t, "str") { .Some(t.clone()) } else if item(g, t) is .Some(x) { like(x, "[${x.text}]") } else { .None }
-            "#" => if t.text.starts_with("(") { nth(t, name) } else { .None }
-            _ => part(g, t, name)
+        let name = s[1..s.len()].clone()
+        let kind = s[0..1]
+        i += 1
+        if kind == "=" || kind == ")" || kind == "(" {
+            if t is .Some(x) { t = like(x, success(x.text)) }
+            if kind == "(" && t.is_none() { continue }
+            let call: Option<Call> = .None
+            if kind != "(" { call = function(g, name, t, home) } else if t is .Some(x) { call = method(g, x, name, home) }
+            if i < steps.len() && steps[i].starts_with("&") {
+                t = if call is .Some(f) { closure(g, f, steps[i][1..steps[i].len()], if kind == "(" { 1 } else { 0 }, home) } else { .None }
+                i += 1
+                continue
+            }
+            let next: Option<Type> = .None
+            if call is .Some(f) { next = result(g, f, home) } else if kind != "(" { next = made(g, name, home) }
+            if next.is_none() && kind == "(" && t is .Some(x) { next = plain_method(g, x, name) }
+            t = move next
+            continue
         }
-        t = next ?? { return .None }
+        let .Some(x) = t else { continue }
+        // Without a `?`, a function that can fail only by its closure does not fail here.
+        t = if kind is "?" | "~" | "^" | "%" { step(g, x, kind, name) } else { step(g, Type { text: success(x.text), ns: x.ns.clone(), package: x.package }, kind, name) }
     }
-    if t.text.ends_with("^") { .None } else { .Some(t) }
+    let .Some(x) = t else { return .None }
+    like(x, success(x.text))
+}
+
+/// The type without the failure of a call.
+priv fn success(text: str) -> str { text[0..text.find("^") ?? text.len()].clone() }
+
+/// The type after one step that is not a call.
+priv fn step(g: Graph, t: Type, kind: str, name: str) -> Option<Type> {
+    let fails = t.text.contains("^")
+    let error = if fails { t.text[success(t.text).len() + 1..t.text.len()].clone() } else { "" }
+    match kind {
+        // `?` on an `Option` or a `Result` gives the value inside of it.
+        "?" => if fails { like(t, success(t.text)) } else { payload(g, t) }
+        "~" => if payload(g, t).is_some() { if fails { .None } else { payload(g, t) } } else if fails { like(t, success(t.text)) } else { .None }
+        "^" => if fails { like(t, "Result<${success(t.text)},${if error.is_empty() { "?" } else { error }}>") } else { .None }
+        "%" => like(t, error)
+        "." => field(g, t, name)
+        "[" | "*" => item(g, t)
+        "]" => like(t, "[${t.text};?]")
+        "-" => if is_builtin(g, t, "str") { .Some(t.clone()) } else if item(g, t) is .Some(x) { like(x, "[${x.text}]") } else { .None }
+        "#" => if t.text.starts_with("(") { nth(t, name) } else { .None }
+        _ => part(g, t, name)
+    }
 }
 
 priv fn is_interface(g: Graph, ids: Vec<u64>) -> bool { !ids.is_empty() && ids.all({ id => g.defs[id].kind is .Trait | .Service }) }
@@ -303,6 +471,8 @@ priv fn owner(g: Graph, package: u64, ns: str, text: str) -> Option<Owner> {
     let .Some(t) = value(g, package, ns, text) else { return .None }
     // A type parameter has only the operations of its traits.
     if t.text.starts_with("'") && !is_known(g, t.package, t.ns, t.text[1..t.text.len()]) { return .Some(.Nowhere) }
+    // The compiler does not show which `len` the call on an array finds, but it is never one of the project.
+    if t.text == "+" || (t.text.starts_with("(") && (t.text == "()" || arguments(t.text).len() > 1)) || (t.text.starts_with("[") && t.text.contains(";")) { return .Some(.Builtin) }
     match head(g, t) {
         .Known(ids) => .Some(.Type(g.defs[ids[0]].path.clone()))
         .Outside(name) => .Some(.Outside(name.clone()))

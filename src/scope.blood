@@ -19,11 +19,17 @@ pub enum Origin {
     Value
     /// `for x in values`.
     Item
+    /// `f(.. { x => .. })`. The function that gets the closure shows the type.
+    Closure
+    /// `catch { x => .. }`. The errors before the `catch` show the type.
+    Caught
 }
 
-/// The tokens `lo..hi` show the type of the pattern `from..to`. Without a clear start, `lo` is `0`.
+/// The tokens `lo..hi` show the type of the pattern `from..to`. Without a clear start, `lo` is `0`. For a closure, `lo` is
+/// its first token, `hi` is the bracket around it, and the name is number `nth` of its `count` names. For an error, `lo` is
+/// the `catch` and `count` is the number of its arms.
 @derive(Copy)
-pub struct Source { pub origin: Origin, pub lo: u64, pub hi: u64, pub from: u64 = 0, pub to: u64 = 0 }
+pub struct Source { pub origin: Origin, pub lo: u64, pub hi: u64, pub from: u64 = 0, pub to: u64 = 0, pub nth: u64 = 0, pub count: u64 = 0 }
 
 /// The name has its local value in the tokens `from..to`.
 pub struct Binding {
@@ -65,7 +71,7 @@ struct Found { names: Vec<u64>, loose: Vec<u64> }
 /// One of the names in `(a: T = value, b)`. The type is in the tokens `lo..hi` and the value in
 /// `value..end`. An index is `0` when the part is absent.
 @derive(Copy)
-struct Piece { name: u64, lo: u64 = 0, hi: u64 = 0, value: u64 = 0, end: u64 = 0 }
+pub struct Piece { pub name: u64, pub lo: u64 = 0, pub hi: u64 = 0, pub value: u64 = 0, pub end: u64 = 0 }
 
 /// The tokens of one item. `left` is the number of tokens that the readers of the item can still visit.
 pub struct Code { pub source: view str, pub tokens: [fallow.lex.Token], pub start: u64, pub end: u64, left: view std.sync.Atomic<i64> }
@@ -254,7 +260,7 @@ pub fn has_line_parts(c: Code, from: u64, to: u64) -> bool {
 }
 
 /// Reads a list such as `a: T, mut b: U = value, c` in the tokens `from..to`.
-priv fn pieces(c: Code, from: u64, to: u64, mut out: Vec<Binding>) -> Vec<Piece> {
+pub fn pieces(c: Code, from: u64, to: u64, mut out: Vec<Binding>) -> Vec<Piece> {
     let list: Vec<Piece> = []
     let i = from
     while i < to {
@@ -322,6 +328,12 @@ priv fn is_equal(c: Code, i: u64) -> bool { sign(c, i) == .Equal || sign(c, i) =
 pub fn type_end(c: Code, from: u64, limit: u64) -> u64 {
     let depth: u64 = 0
     let i = from
+    // The `,` in `|A, B| -> C` separates the parameters of a function type.
+    if sign(c, i) == .Bar {
+        i += 1
+        while i < limit && sign(c, i) != .Bar { i = after(c, i) }
+        i += 1
+    }
     while i < limit {
         match sign(c, i) {
             .Less => depth += 1
@@ -367,10 +379,15 @@ pub fn block(c: Code, from: u64, limit: u64) -> u64 {
 pub fn has_header(c: Code, from: u64, to: u64) -> bool {
     let i = from
     while i < to {
+        // `request.scope` is a field.
+        if i > from && sign(c, i) == .Dot {
+            i += 2
+            continue
+        }
         match sign(c, i) {
-            .If | .Else | .Match | .For | .While | .Loop | .Catch | .Provide | .Quote => return true
+            .If | .Else | .Match | .For | .While | .Loop | .Catch | .Provide => return true
             // `try f()` has no block.
-            .Try => if sign(c, i + 1) == .Brace { return true }
+            .Try | .Quote => if sign(c, i + 1) == .Brace { return true }
             .Scope | .Fork | .All | .Race | .RaceOk | .Timeout => if sign(c, i + 1) == .Brace || sign(c, i + 1) == .Paren { return true }
             _ => {}
         }
@@ -400,6 +417,8 @@ priv fn next_statement(c: Code, from: u64, at: u64, limit: u64) -> u64 {
                 if !has_header(c, from, i) { return i }
             } else if w == .Dot && is_upper(c, i + 1) { return i }
         }
+        // `x ?? break` has no value after the `break`.
+        if c.tokens[i].nl && c.tokens[i].kind is .Word && sign(c, i - 1) is .Break | .Continue | .Return && sign(c, i - 2) == .Fallback { return i }
         i = after(c, i)
     }
     limit
@@ -474,14 +493,36 @@ priv fn is_names(c: Code, at: u64, stack: Vec<Frame>, mut out: Vec<Binding>) {
         bind(c, found, Source { origin: .Value, lo: 0, hi: at, from: at + 1, to: end }, end, after(c, body), mut out)
         return
     }
+    // The rest of a chain of `&&` runs only after a match.
+    let stop = if next == .And { and_end(c, end, f.close) } else { end }
+    bind(c, found, Source { origin: .Value, lo: 0, hi: at, from: at + 1, to: end }, end, stop, mut out)
     // `[f for x in xs if x is .Some(f)]` uses the name before the pattern.
     let k = stack.len() - 1
     while k > 0 && sign(c, stack[k].open) != .Brace {
         blur(c, found, stack[k].open + 1, c.end, mut out)
         k -= 1
     }
-    blur(c, found, end, c.end, mut out)
+    blur(c, found, stop, c.end, mut out)
 }
+
+/// The end of the operands of `&&` that starts at `from`, or an earlier place.
+priv fn and_end(c: Code, from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit {
+        let w = sign(c, i)
+        if w is .Or | .Comma | .Semicolon | .Case | .Brace | .Equal | .Fallback | .Range | .Bar && !(w == .Bar && i + 1 < c.end && c.tokens[i + 1].kind is .Punct) || (fallow.sign.is_keyword(w) && w != .Is) { return i }
+        if i > from && c.tokens[i].nl && w != .And && sign(c, i - 1) != .And { return i }
+        i = after(c, i)
+    }
+    std.num.min(i, limit)
+}
+
+/// Whether an `if`, a `while` or a `match` waits for its braces.
+priv fn is_waiting(f: Frame) -> bool { f.condition > 0 || f.matching }
+
+/// The end of the value in a header with its braces at `open`. In `match scope {`, the last word is a name, because a value
+/// with braces needs parentheses there.
+priv fn header_end(c: Code, open: u64) -> u64 { if sign(c, open - 1) is .Scope | .Quote | .Fork | .All | .Race | .RaceOk | .Timeout { open - 1 } else { open } }
 
 priv fn has_or(c: Code, from: u64, to: u64) -> bool {
     let i = from
@@ -515,23 +556,19 @@ pub fn arrow(c: Code, from: u64, to: u64) -> u64 {
     std.num.min(i, to)
 }
 
-/// The value of the name at `name`, one of `count` names of the closure that opens at `open`. It is an item
-/// when the closure is an argument of `xs.any(..)` or of another method that calls it for the items.
-priv fn argument(c: Code, open: u64, name: u64, count: u64) -> Source {
-    let at = open
-    // `any({ x => .. })` or `any { x => .. }`.
-    if at > c.start && sign(c, at - 1) == .Paren { at -= 1 }
-    if at < c.start + 3 || c.tokens[at - 1].inner || sign(c, at - 2) != .Dot { return NOTHING }
-    let wanted: u64 = match word(c, at - 1) {
-        "any" | "all" | "filter" | "find" | "find_index" | "count" | "map" | "retain" | "for_each" => 1
-        "sort_by" | "sort_unstable_by" | "dedup_by" => 2
-        _ => 0
+/// Binds the names of the closure that starts at `open`, in the brackets that open at `around`. A name without a type
+/// gets it from the function that the closure goes to.
+priv fn bind_closure(c: Code, list: Vec<Piece>, open: u64, around: u64, from: u64, to: u64, mut out: Vec<Binding>) {
+    for k in 0..list.len() {
+        let p = list[k]
+        if p.lo > 0 || p.value > 0 { bind_pieces(c, [p], from, to, mut out) } else {
+            bind(c, one(c, p.name), Source { origin: .Closure, lo: open, hi: around, from: p.name, to: p.name + 1, nth: k, count: list.len() }, from, to, mut out)
+        }
     }
-    if count == wanted { Source { origin: .Item, lo: 0, hi: at - 2, from: name, to: name + 1 } } else { NOTHING }
 }
 
 /// The names of a closure such as `{ a, b => .. }` or `{ (a: T) -> R => .. }`.
-priv fn closure_names(c: Code, open: u64, close: u64, mut out: Vec<Binding>) {
+priv fn closure_names(c: Code, open: u64, close: u64, around: u64, mut out: Vec<Binding>) {
     let body = arrow(c, open + 1, close)
     if body == close { return }
     // Only the arms of a `match` have two arrows, and `match` did not announce these braces.
@@ -549,10 +586,10 @@ priv fn closure_names(c: Code, open: u64, close: u64, mut out: Vec<Binding>) {
             return
         }
     }
+    let known = out.len()
     let list = pieces(c, first, last, mut out)
-    for p in list {
-        if p.lo > 0 { bind_pieces(c, [p], body + 1, close, mut out) } else { bind(c, one(c, p.name), argument(c, open, p.name, list.len()), body + 1, close, mut out) }
-    }
+    // With a lost name, the position of the others is not clear.
+    if out.len() > known || has_line_parts(c, first, last) { bind_pieces(c, list, body + 1, close, mut out) } else { bind_closure(c, list, open, around, body + 1, close, mut out) }
 }
 
 /// Whether the token at `i` can be the end of a value that an operator or an index can follow.
@@ -561,8 +598,8 @@ pub fn is_value_end(c: Code, i: u64) -> bool {
     w == .ParenEnd || w == .SquareEnd || w == .BraceEnd || w == .Question || (!(c.tokens[i].kind is .Punct) && !fallow.sign.is_keyword(w))
 }
 
-/// Binds the names of `|a: T, mut b| -> R { .. }` when it is an argument of a call, so that the `|` is not an operator.
-/// The scope is then certain. The result is `false` for any other form.
+/// Binds the names of `|a: T, mut b| -> R { .. }` or `|a| value` when it is an argument of a call, so that the `|` is not an
+/// operator. The scope is then certain. The result is `false` for any other form.
 priv fn bar_closure(c: Code, open: u64, f: Frame, mut out: Vec<Binding>) -> bool {
     if open == 0 || !(sign(c, open - 1) is .Paren | .Comma) || sign(c, f.open) != .Paren { return false }
     let last = open + 1
@@ -573,11 +610,28 @@ priv fn bar_closure(c: Code, open: u64, f: Frame, mut out: Vec<Binding>) -> bool
     if last >= f.close { return false }
     let body = last + 1
     if sign(c, body) == .Arrow { while body < f.close && sign(c, body) != .Brace { body = after(c, body) } }
-    if sign(c, body) != .Brace || sign(c, body - 1) is .Fails | .Needs | .From { return false }
+    if body >= f.close || sign(c, body - 1) is .Fails | .Needs | .From { return false }
     let end = after(c, body)
-    if sign(c, end) != .Comma && end != f.close { return false }
-    bind_pieces(c, pieces(c, open + 1, last, mut out), body, end, mut out)
+    if sign(c, body) != .Brace { end = value_end(c, body, f.close) }
+    if end == 0 || (sign(c, end) != .Comma && end != f.close) { return false }
+    let known = out.len()
+    let list = pieces(c, open + 1, last, mut out)
+    if out.len() > known || has_line_parts(c, open + 1, last) { bind_pieces(c, list, body, end, mut out) } else { bind_closure(c, list, open, f.open, body, end, mut out) }
     true
+}
+
+/// The end of the argument that starts at `from`, or `0` when its end is not clear. A new line can start another argument,
+/// and a closure in it can have a `,` between its names.
+priv fn value_end(c: Code, from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit && sign(c, i) != .Comma {
+        // After a value, a `|` or a `||` is an operator. In other places, it starts a closure.
+        if sign(c, i) is .Bar | .Or && (i == from || !is_value_end(c, i - 1)) { return 0 }
+        // The `,` in `f<A, B>(x)` does not end the argument.
+        if sign(c, i) is .Semicolon | .Case | .Less || (i > from && c.tokens[i].nl) { return 0 }
+        i = after(c, i)
+    }
+    if i == from || has_header(c, from, i) { 0 } else { std.num.min(i, limit) }
 }
 
 /// The names of a closure in the older form `|a, mut b| ..`. The end of its body is not clear. `a | b | c`
@@ -631,6 +685,8 @@ pub fn arm_end(c: Code, to: u64, close: u64) -> Option<u64> {
 
 /// Binds the names of the arms between the braces of a `match` or a `catch`.
 priv fn arm_names(c: Code, open: u64, close: u64, subject: u64, mut out: Vec<Binding>) {
+    let caught = sign(c, open - 1) == .Catch
+    let single = caught && arrow(c, arrow(c, open + 1, close) + 1, close) >= close
     let at = open + 1
     let to = arrow(c, at, close)
     while to < close {
@@ -640,7 +696,7 @@ priv fn arm_names(c: Code, open: u64, close: u64, subject: u64, mut out: Vec<Bin
         let found = Found { names: [], loose: [] }
         let guard = pattern(c, at, to, false, mut found)
         if guard == to || (guard > 0 && sign(c, guard) == .If) {
-            let source = if subject > 0 { Source { origin: .Value, lo: subject, hi: open, from: at, to: guard } } else { NOTHING }
+            let source = if subject > 0 { Source { origin: .Value, lo: subject, hi: open, from: at, to: guard } } else if caught { Source { origin: .Caught, lo: open - 1, hi: open, from: at, to: guard, count: if single { 1 } else { 2 } } } else { NOTHING }
             bind(c, found, source, guard, to, mut out)
             bind(c, found, source, to + 1, if end == 0 { to + 1 } else { end }, mut out)
         } else { lose(c, at, to, mut out) }
@@ -687,7 +743,7 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
                 let f = stack[top]
                 stack[top].matching = false
                 stack[top].condition = 0
-                if !f.matching { closure_names(c, i, close, mut out) } else if f.subject > 0 && (has_header(c, f.subject, i) || sign(c, close + 1) == .Brace) { lose_all(c, mut out) } else { arm_names(c, i, close, f.subject, mut out) }
+                if !f.matching { closure_names(c, i, close, f.open, mut out) } else if f.subject > 0 && (has_header(c, f.subject, header_end(c, i)) || (sign(c, close + 1) == .Brace && !c.tokens[close + 1].nl)) { lose_all(c, mut out) } else { arm_names(c, i, close, f.subject, mut out) }
             }
             stack.push(Frame { open: i, close })
             continue
@@ -719,7 +775,7 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
             // `if is(x)` calls a function with the name `is`.
             .Is if sign(c, i + 1) != .Paren || is_value_end(c, i - 1) || fallow.sign.is_name(sign(c, i - 1)) => is_names(c, i, stack, mut out)
             .Const if top > 0 => lose(c, i + 1, i + 2, mut out)
-            .Quote if sign(c, i + 1) == .Brace => {
+            .Quote if sign(c, i + 1) == .Brace && !((is_waiting(stack[top]) || sign(c, i - 1) == .In) && header_end(c, i + 1) == i && (sign(c, after(c, i + 1)) != .Brace || c.tokens[after(c, i + 1)].nl)) => {
                 lose_all(c, mut out)
                 out.push(Binding { name: QUOTED, from: c.start, to: c.end, vague: true, lost: true })
             }
