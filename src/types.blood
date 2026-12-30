@@ -45,10 +45,20 @@ priv fn head(g: Graph, t: Type) -> Head {
     let name = t.text[0..end_of_name(t.text)]
     let ids = find(g, t.package, t.ns, name)
     if ids.is_empty() {
-        return if is_known(g, t.package, t.ns, name) { .Unknown } else { .Outside(last_name(name).clone()) }
+        return if is_standard(name) && !is_known(g, t.package, t.ns, name) { .Outside(last_name(name).clone()) } else { .Unknown }
     }
     // A type with a rule can use the methods of the type behind it. A trait has the methods of each type.
     if ids.any({ id => !(g.defs[id].kind is .Struct | .Enum) }) { .Unknown } else { .Known(ids) }
+}
+
+/// Whether the name is a type of Blood or of `std`. Any other name without a definition can come from code that
+/// this project does not show.
+priv fn is_standard(name: str) -> bool {
+    match name {
+        "Vec" | "Map" | "Set" | "Option" | "Result" | "Box" | "Ordering" | "Atomic" | "Mutex" | "Shared" | "NotFound" => true
+        "str" | "bool" | "buf" | "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" | "f32" | "f64" => true
+        _ => name.starts_with("std.")
+    }
 }
 
 /// The type arguments of a type, such as `K` and `V` of `Map<K,V>`, the item type of `[T]`, or the parts of
@@ -184,13 +194,16 @@ priv fn payload(g: Graph, t: Type) -> Option<Type> {
     if list.len() != 1 { .None } else { like(t, list[0]) }
 }
 
-/// The value of `Type { .. }` or `Type.Variant { .. }`.
+/// The value of `Type { .. }` or `Type.Variant { .. }`. A name after an enum is a variant only when the enum
+/// has it. It can also be a function of a trait.
 priv fn literal(g: Graph, start: Type) -> Option<Type> {
     match head(g, start) { .Known(_) => return .Some(start.clone()), _ => {} }
     let at = start.text.len() - last_name(start.text).len()
     if at < 2 { return .None }
     let t = Type { text: start.text[0..at - 1].clone(), ns: start.ns.clone(), package: start.package }
-    match head(g, t) { .Known(ids) if g.defs[ids[0]].kind is .Enum => .Some(t), _ => .None }
+    let .Known(ids) = head(g, t) else { return .None }
+    let name = last_name(start.text)
+    if g.defs[ids[0]].kind is .Enum && shape(g, ids).split("|").any({ part => part.len() == name.len() + 1 && part.starts_with(name) && part.ends_with("=") }) { .Some(t) } else { .None }
 }
 
 /// The constant, the variant or the type that a dotted name shows.
@@ -200,7 +213,8 @@ priv fn named(g: Graph, start: Type) -> Option<Type> {
     if literal(g, start) is .Some(t) { return .Some(t) }
     // The name can also be a namespace, or a field of a constant.
     let single = !start.text.contains(".") && fallow.syntax.is_upper(start.text)
-    if single && !is_known(g, start.package, start.ns, start.text) { .Some(start.clone()) } else { .None }
+    if !single { return .None }
+    match head(g, start) { .Outside(_) => .Some(start.clone()), _ => .None }
 }
 
 priv fn first(g: Graph, base: str, start: Type) -> Option<Type> {

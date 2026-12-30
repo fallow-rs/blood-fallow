@@ -139,3 +139,85 @@ test "a method of a trait stays alive for each type that has it" {
         assert unused("pub fn main() -> u64 { run(make()) }\n$more")? == "Sock.close"
     }
 }
+
+/// Each program here calls `Sock.close`. Another part of it shows a `File` to a reader that takes the wrong
+/// name or the wrong end of a value.
+priv fn keeps_sock(codes: [str], more: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    for code in codes { assert "$code: ${unused("$HELPERS$more\npub fn main() -> u64 {\n let f = make()\n let n = f.n\n $code\n}\n")?.contains("Sock.close")}" == "$code: false" }
+}
+
+priv const HELPERS: str = """
+    fn sock() -> Sock { Sock { n: 1 } }
+    fn call(run: (Sock) -> u64) -> u64 { let s = sock(); run(s) }
+    fn call_two(run: (File, Sock) -> u64) -> u64 { let a = make(); let b = sock(); run(a, b) }
+    fn some() -> Option<Sock> { .Some(sock()) }
+    fn fails_sock() -> Sock fails { Bad } { if LEVEL.n == 0 { fail Bad {} }; sock() }
+    pub enum Way { A, B }
+
+    """
+
+test "a function of a trait after the name of an enum is not a variant" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        // `Way` has a method `close` too, so a wrong type for the call is visible.
+        let more = "pub fn Way.close(w: Way) -> u64 { 1 }\npub trait Open { fn open(w: Self) -> Sock\n fn first() -> Sock }\nimpl Open for Way { fn open(w: Way) -> Sock { sock() }\n fn first() -> Sock { sock() } }"
+        keeps_sock(["n + Way.open(Way.A).close()", "n + Way.first().close()", "let f = Way.open(Way.A)\n n + f.close()"], more)?
+    }
+}
+
+test "a closure parameter with a type hides a local with its name" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "n + call({ f: Sock => f.close() })"
+            "n + call { f: Sock => f.close() }"
+            "n + call_two({ g, f: Sock => g.n + f.close() })"
+            "n + call_two({ g: File, f => g.n + f.close() })"
+            "n + call(|f: Sock| f.close())"
+        ], "")?
+    }
+}
+
+test "the code after a block is a part of the value" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let more = "pub fn File.sock(f: File) -> Sock { Sock { n: f.n } }\npub fn Pair.close(p: Pair) -> u64 { p.sock.n }"
+        keeps_sock([
+            "let g = if n > 0 { pair() } else { pair() }.sock\n g.close()"
+            "let g = if n > 0 { make() } else { make() }.sock()\n g.close()"
+            "let g = if n > 0 { some() } else { some() } ?? sock()\n g.close()"
+            "let g = try { open()? } catch { Bad {} => make() }.sock()\n g.close()"
+        ], more)?
+    }
+}
+
+test "a value in a loop header hides a local with its name" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock(["n + loop (f = sock()) { break f.close() }", "n + loop (i = 0u64, f = sock()) { break f.close() + i }"], "")?
+    }
+}
+
+test "a name from a condition or a struct pattern hides a local with its name" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "let xs = [some()]\n n + [f.close() for x in xs if x is .Some(f)].len()"
+            "let k: u64 = 0\n for Pair { sock: f, .. } in [pair()] { k += f.close() }\n n + k"
+        ], "")?
+    }
+}
+
+test "a local can start with a capital" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "let LEVEL = sock()\n n + LEVEL.close()"
+            "let k: u64 = 0\n for LEVEL in [sock()] { k += LEVEL.close() }\n n + k"
+            "n + run(sock())"
+        ], "fn run(LEVEL: Sock) -> u64 { LEVEL.close() }")?
+    }
+}
+
+test "the braces and the lines after a header belong to its value" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let more = "pub fn Way.close(w: Way) -> u64 { 1 }"
+        keeps_sock(["n + match Way.A { .A => sock(), .B => sock() }.close()"], more)?
+        let code = "let g = sock()\n let f = sock()\n let f: File = if g.n > 0\n { File { n: f.close() } } else { make() }\n n + f.n"
+        keeps_sock([code], "")?
+    }
+}
