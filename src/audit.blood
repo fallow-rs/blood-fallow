@@ -186,6 +186,8 @@ pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<
     }
     try {
         std.sys.Fs.make_dir_all(tree)?
+        // It ends the search for a workspace, so a file in the folder of the system for temporary files has no effect.
+        std.sys.write_text("$dir/workspace.blood", "Workspace { members: [] }\n")?
         // Git runs in `root`, so a relative TMPDIR would give another folder.
         let place = std.sys.Fs.resolve(dir)?
         let base_root = extract(root, commit, place)?

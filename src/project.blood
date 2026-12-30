@@ -97,6 +97,17 @@ pub fn join(a: str, b: str) -> str {
 pub fn unquote(source: str, t: fallow.lex.Token) -> str {
     let raw = source.byte(t.lo) == 'r'
     let (lo, hi) = (t.lo, t.hi)
+    if raw {
+        // `r#"a"#`: a quote without the same number of `#` is part of the text.
+        let from = lo + 1
+        while from < hi && source.byte(from) == '#' { from += 1 }
+        let hashes = from - lo - 1
+        if from >= hi || source.byte(from) != '"' { return "" }
+        let end = hi
+        while end > from + 1 && hi - end < hashes && source.byte(end - 1) == '#' { end -= 1 }
+        if end > from + 1 && source.byte(end - 1) == '"' { end -= 1 }
+        return source[from + 1..end].clone()
+    }
     while lo < hi && source.byte(lo) != '"' { lo += 1 }
     while hi > lo && source.byte(hi - 1) != '"' { hi -= 1 }
     let width: u64 = if hi >= lo + 6 && source[lo..hi].starts_with("\"\"\"") { 3 } else { 1 }
@@ -104,7 +115,6 @@ pub fn unquote(source: str, t: fallow.lex.Token) -> str {
     // A damaged block can end with fewer quotes, and the bytes before them can be a part of a character.
     let closing: u64 = if source[lo..hi].ends_with("\"\"\"") { width } else { 1 }
     let body = source[lo + width..hi - closing]
-    if raw { return body.clone() }
     if width == 1 { return unescape(body) }
     if block(body.clone()) is .Some(text) { unescape(text) } else { unescape(body).trim().clone() }
 }
@@ -218,20 +228,54 @@ pub fn stem(path: str) -> Option<str> {
     .None
 }
 
-priv fn is_member(patterns: Vec<str>, dir: str) -> bool {
-    for raw in patterns {
-        let p = std.path.normalize(raw)
-        if (p == "**" && !dir.is_empty()) || (p == "*" && !dir.is_empty() && !dir.contains("/")) { return true }
-        if p == dir || (p == "." && dir.is_empty()) { return true }
-        if p.ends_with("/**") && dir.starts_with(p[0..p.len() - 2]) { return true }
-        if p.ends_with("/*") && dir.starts_with(p[0..p.len() - 1]) && !dir[p.len() - 1..dir.len()].contains("/") { return true }
+/// The folder that a path in a manifest names, or `.None` when Blood does not accept the path. `""` is the folder of the
+/// manifest.
+priv fn inside(path: str) -> Option<str> {
+    let parts = path.split("/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let last = i + 1 == parts.len()
+        if parts[i] == "." || (parts[i].is_empty() && last && (i == 0 || !parts[i - 1].is_empty())) { continue }
+        if parts[i].is_empty() || parts[i] == ".." { return .None }
+        out.push(parts[i].clone())
+    }
+    .Some(std.text.join(out, "/"))
+}
+
+/// The text before the `*` or the `**` at the end of a member, for example `pkg/`, and whether it was `**`.
+priv fn wildcard(member: str) -> Option<(str, bool)> {
+    let deep = member.ends_with("**")
+    if !member.ends_with("*") { return .None }
+    let before = member[0..member.len() - if deep { 2 } else { 1 }]
+    if before.is_empty() || before.ends_with("/") { .Some((before.clone(), deep)) } else { .None }
+}
+
+/// The path with at most one `/` at its end.
+priv fn with_one_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' && path.byte(end - 2) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+/// Whether the members of a workspace have the folder. From a folder in the workspace, Blood does not find it through a
+/// wildcard with an empty part, such as `pkg//*`. From the workspace itself (`own`), it does.
+priv fn is_member(members: Vec<str>, dir: str, own: bool) -> bool {
+    for m in members {
+        let .Some((before, deep)) = wildcard(m) else {
+            if inside(m) is .Some(folder) && folder == dir { return true }
+            continue
+        }
+        if before.starts_with("/") || (!own && before.ends_with("//")) { continue }
+        let .Some(base) = inside(with_one_slash(before)) else { continue }
+        let from = if base.is_empty() { 0 } else if dir.starts_with("$base/") { base.len() + 1 } else { dir.len() }
+        if from < dir.len() && (deep || (try dir.find_from("/", from)).is_err()) { return true }
     }
     false
 }
 
 /// Whether the text of a `workspace.blood` lists the folder `dir`, which is relative to that file.
 pub fn lists_member(workspace: str, dir: str) -> bool {
-    is_member(strings(workspace, fallow.lex.lex(workspace).tokens, "members"), dir)
+    is_member(strings(workspace, fallow.lex.lex(workspace).tokens, "members"), dir, false)
 }
 
 /// The name of the manifest field at `i`, or `""`. Blood accepts `r#entry` for `entry`.
@@ -375,14 +419,17 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
 struct Mistake { line: u64, cause: str }
 
 /// What Blood accepts as the value of a field.
-enum Shape { Name, Text, Texts, Items(str), Marks, Source, Any }
+enum Shape { Name, Text, Folder, Texts, Patterns, Chain, Items(str), Marks, Source, Any }
 
 /// The shape of the fields that the analyses read. A later version of Blood can have more fields.
 priv fn shape(kind: str, field: str) -> Shape {
     match (kind, field) {
         ("Package", "name") => .Name
-        ("Package", "entry") | ("Package", "src") | ("Dep", "name") | ("Batch", "name") | ("Path", "path") | ("Git", "url") | ("Git", "path") | ("Git", "tag") | ("Git", "branch") | ("Git", "rev") => .Text
-        ("Package", "unloaded") | ("Workspace", "members") | ("Batch", "include") | ("Batch", "exclude") | ("Grant", "via") => .Texts
+        ("Package", "src") => .Folder
+        ("Package", "entry") | ("Dep", "name") | ("Batch", "name") | ("Path", "path") | ("Git", "url") | ("Git", "path") | ("Git", "tag") | ("Git", "branch") | ("Git", "rev") => .Text
+        ("Workspace", "members") => .Texts
+        ("Package", "unloaded") | ("Batch", "include") | ("Batch", "exclude") => .Patterns
+        ("Grant", "via") => .Chain
         ("Package", "deps") | ("Package", "test_deps") => .Items("Dep")
         ("Package", "batches") => .Items("Batch")
         ("Package", "grants") | ("Workspace", "grants") => .Items("Grant")
@@ -435,7 +482,7 @@ priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
 /// Whether the escapes of a string are correct. `unescape` gives other text for a wrong one, so it could name another
 /// definition.
 priv fn is_literal(text: str) -> bool {
-    // Blood has no raw block.
+    // Blood has no raw block without `#`.
     if text.starts_with("r") { return !text.starts_with("r\"\"\"") }
     if !text.starts_with("\"") { return false }
     if text.starts_with("\"\"\"") && (text.len() < 6 || block(text[3..text.len() - 3].clone()).is_none()) { return false }
@@ -476,6 +523,8 @@ priv fn is_literal(text: str) -> bool {
 priv fn is_package_name(name: str) -> bool {
     if name.is_empty() || name.len() > 128 { return false }
     let first = true
+    // `_` alone is a wildcard.
+    if name.split(".").contains("_") { return false }
     for i in 0..name.len() {
         let c = name.byte(i)
         let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
@@ -542,10 +591,21 @@ priv fn misshapen(source: str, tokens: [fallow.lex.Token], kind: str, lo: u64, h
         match shape(kind, field) {
             .Any => {}
             .Name => if !is_text(source, tokens, a, b) || !is_package_name(unquote(source, tokens[a])) { return .Some(Mistake { line, cause: "the field `$field` must be a name such as `app` or `ui.app`" }) }
-            .Text => if !is_text(source, tokens, a, b) { return .Some(Mistake { line, cause: "the field `$field` must be a string" }) }
-            .Texts => {
-                let list = is_group(source, tokens, "[", a, b)
-                if !list || parts(source, tokens, a + 1, b - 1).any({ part => !is_text(source, tokens, part.0, part.1) }) { return .Some(Mistake { line, cause: "the field `$field` must be a list of strings" }) }
+            .Text => {
+                if !is_text(source, tokens, a, b) { return .Some(Mistake { line, cause: "the field `$field` must be a string" }) }
+                if kind == "Path" && unquote(source, tokens[a]).is_empty() { return .Some(Mistake { line, cause: "the field `$field` must not be empty" }) }
+            }
+            .Folder => {
+                if !is_text(source, tokens, a, b) { return .Some(Mistake { line, cause: "the field `$field` must be a string" }) }
+                if inside(unquote(source, tokens[a])).is_none() { return .Some(Mistake { line, cause: "the field `$field` must be a folder in the package" }) }
+            }
+            .Texts | .Patterns | .Chain => {
+                if texts(source, tokens, a, b) is .Some(list) {
+                    if shape(kind, field) is .Patterns && list.any({ p => is_outside(p) }) { return .Some(Mistake { line, cause: "the field `$field` has a path that is not in the package" }) }
+                    if shape(kind, field) is .Chain && (list.len() < 2 || list.contains("") || has_twice(list)) { return .Some(Mistake { line, cause: "the field `$field` must have two or more different names" }) }
+                } else {
+                    return .Some(Mistake { line, cause: "the field `$field` must be a list of strings" })
+                }
             }
             .Items(name) => {
                 if !is_group(source, tokens, "[", a, b) { return .Some(Mistake { line, cause: "the field `$field` must be a list of `$name`" }) }
@@ -572,6 +632,26 @@ priv fn misshapen(source: str, tokens: [fallow.lex.Token], kind: str, lo: u64, h
         }
     }
     if named || needed.is_empty() { .None } else { .Some(Mistake { line: tokens[std.num.min(lo, tokens.len() - 1)].line, cause: "`$kind` needs a field `$needed`" }) }
+}
+
+/// The strings of the list `lo..hi`, or `.None` when it is not such a list.
+priv fn texts(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> Option<Vec<str>> {
+    if !is_group(source, tokens, "[", lo, hi) { return .None }
+    let out: Vec<str> = []
+    for (from, to) in parts(source, tokens, lo + 1, hi - 1) {
+        if !is_text(source, tokens, from, to) { return .None }
+        out.push(unquote(source, tokens[bare(source, tokens, from)]))
+    }
+    .Some(out)
+}
+
+/// Whether Blood refuses the pattern because it can name a file outside the package.
+priv fn is_outside(pattern: str) -> bool { pattern.starts_with("/") || pattern.contains("\\") || pattern.split("/").contains("..") }
+
+priv fn has_twice(names: Vec<str>) -> bool {
+    let seen: Set<str> = Set.new()
+    for n in names { if !seen.insert(n.clone()) { return true } }
+    false
 }
 
 /// Whether `lo..hi` is one pair of brackets that starts with `open`.
@@ -601,13 +681,17 @@ priv fn read_manifest(path: str, kind: str) -> str needs { std.sys.Fs } fails { 
     let l = fallow.lex.lex(source)
     if fallow.partial.mistake(source, l) is .Some(m) { fail refused(path, Mistake { line: m.line, cause: m.cause.clone() }) }
     let (name, open) = constructor(source, l.tokens, 0, l.tokens.len()) ?? ("", 0)
-    let right = if kind == "Workspace" { is_manifest(source) } else { name == kind || name == ".$kind" }
-    if !right || fallow.syntax.word_at(source, l.tokens, open) != "{" { fail Problem { message: "$path must start with `$kind {`", manifest: true } }
+    if (name != kind && name != ".$kind") || fallow.syntax.word_at(source, l.tokens, open) != "{" { fail Problem { message: "$path must start with `$kind {`", manifest: true } }
     if l.tokens[open].nl { fail refused(path, Mistake { line: l.tokens[open].line, cause: "the `{` must be on the line of `$kind`" }) }
     let end = fallow.syntax.skip_brackets(l.tokens, open)
     if end < l.tokens.len() { fail refused(path, Mistake { line: l.tokens[end].line, cause: "there is text after the end of `$kind`" }) }
     if repeated(source, l.tokens) is .Some(m) { fail refused(path, m) }
     if misshapen(source, l.tokens, kind, open + 1, end - 1) is .Some(m) { fail refused(path, m) }
+    if kind == "Package" {
+        // The dependencies are also there for the tests, so one name in both lists is a mistake too.
+        let seen: Set<str> = Set.new()
+        for d in Package.parse(source, "").deps { if !seen.insert(d.name.clone()) { fail refused(path, Mistake { line: d.line, cause: "the dependency `${d.name}` occurs twice" }) } }
+    }
     source
 }
 
@@ -682,8 +766,8 @@ pub fn walk(root: str, mut unread: Vec<Unread>) -> Vec<str> needs { std.sys.Fs }
             }
         }
         for raw in listing.invalid {
-            let name = fallow.text.escaped(raw)
-            if !name.starts_with(".") && stem(name).is_some() { unread.push(Unread { path: join(dir, std.text.from_utf8_lossy(raw)), reason: "its name is not UTF-8 text", folder: false, exact: join(dir, name) }) }
+            let name = std.text.from_utf8_lossy(raw)
+            if !name.starts_with(".") && stem(name).is_some() { unread.push(Unread { path: join(dir, name), reason: "its name is not UTF-8 text", folder: false, exact: join(dir, fallow.text.escaped(raw)) }) }
         }
         for e in listing.entries {
             if e.name.starts_with(".") { continue }
@@ -716,7 +800,7 @@ priv fn owner(packages: Vec<Package>, path: str) -> Option<u64> {
 
 /// Whether a member of the workspace can be in `dir` or below it.
 priv fn can_have_member(patterns: Vec<str>, dir: str) -> bool {
-    is_member(patterns, dir) || patterns.any({ p => std.path.normalize(p).starts_with("$dir/") })
+    is_member(patterns, dir, true) || patterns.any({ p => std.path.normalize(p).starts_with("$dir/") })
 }
 
 /// Whether the package loads source files from `dir`, a folder that is not in another package.
@@ -744,7 +828,14 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     if own {
         let source = read_manifest(join(root, "workspace.blood"), "Workspace")?
         let tokens = fallow.lex.lex(source).tokens
-        members = .Some(strings(source, tokens, "members"))
+        let list = strings(source, tokens, "members")
+        for m in list {
+            if wildcard(m).is_some() { continue }
+            let found = if inside(m) is .Some(dir) { std.sys.Fs.exists(if dir.is_empty() { "." } else { join(root, dir) }) ?? false } else { false }
+            if !found { fail Problem { message: "${join(root, "workspace.blood")}: the member `$m` is not a folder of the workspace", manifest: true } }
+        }
+        if has_twice([inside(m) ?? "" for m in list if wildcard(m).is_none()]) { fail Problem { message: "${join(root, "workspace.blood")}: a member occurs twice", manifest: true } }
+        members = .Some(list)
         granted = strings(source, tokens, "grants")
     }
     let packages: Vec<Package> = []
@@ -753,7 +844,7 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     for path in paths {
         if !is_file(path, "package.blood") { continue }
         let dir = if path == "package.blood" { "" } else { path[0..path.len() - "/package.blood".len()].clone() }
-        let part = match members { .None => dir.is_empty(), .Some(m) => is_member(m, dir) }
+        let part = match members { .None => dir.is_empty(), .Some(m) => is_member(m, dir, true) }
         if part { packages.push(Package.parse(read_manifest(join(root, path), "Package")?, dir)) } else { outside.push("$dir/") }
     }
     // Blood also leaves out another workspace in a folder. A member in it is a package with a deeper folder.
@@ -766,6 +857,7 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     }
     if packages.is_empty() && own { fail nothing_found("the workspace in $root has no package; add the folder of one or more packages to `members` in workspace.blood", unread) }
     if packages.is_empty() { fail nothing_found("there is no package.blood or workspace.blood in $root", unread) }
+    if has_twice([p.name.clone() for p in packages]) { fail Problem { message: "two packages in $root have the same name", manifest: true } }
     let files: Vec<File> = []
     let prefix = if members.is_some() { "" } else { prefix(root)? }
     for path in paths {

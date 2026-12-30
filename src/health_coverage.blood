@@ -41,14 +41,27 @@ priv fn data(text: str) -> Option<Line> {
     .Some(Line { line, ran: n > 0 })
 }
 
-/// The records that the metrics do not need.
-priv const OTHER: [str; 17] = ["TN", "VER", "FN", "FNL", "FNA", "FNDA", "FNF", "FNH", "BA", "BRDA", "BRF", "BRH", "MCDC", "MCF", "MCH", "LF", "LH"]
-
-/// Whether the line is a comment or one of the other records. A damaged `DA` has another name.
+/// Whether the line is a comment or a record that the metrics do not need. A damaged `DA` has another name. A damaged
+/// number can hide the `DA` after it on the same line.
 priv fn is_other(line: str) -> bool {
-    let end = line.find(":") ?? 0
-    for name in OTHER { if line[0..end] == name { return true } }
-    line.starts_with("#")
+    if line.starts_with("#") { return true }
+    let end = line.find(":") ?? { return false }
+    let fields = line[end + 1..line.len()].clone().split(",")
+    match line[0..end] {
+        "TN" | "VER" => true
+        "FNF" | "FNH" | "BRF" | "BRH" | "MCF" | "MCH" | "LF" | "LH" => fields.len() == 1 && is_count(fields[0])
+        "FN" | "FNDA" | "FNL" | "FNA" | "MCDC" => fields.len() > 1 && is_count(fields[0])
+        "BA" => fields.len() == 2 && is_count(fields[0]) && is_count(fields[1])
+        // A branch has a number, or an expression that can have commas.
+        "BRDA" => fields.len() > 3 && is_count(fields[0]) && (fields.len() == 4 || !is_count(fields[2])) && (fields[fields.len() - 1].trim() == "-" || is_count(fields[fields.len() - 1]))
+        _ => false
+    }
+}
+
+/// Whether the text is a number, which some tools write with a `-` after an overflow.
+priv fn is_count(text: str) -> bool {
+    let n = text.trim()
+    number(if n.starts_with("-") { n[1..n.len()].clone() } else { n.clone() }).is_some()
 }
 
 /// The path from the project root. `root` is the absolute path of the project.

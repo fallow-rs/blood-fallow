@@ -956,6 +956,16 @@ test("report refuses gates that its findings contradict, and repeated members", 
   const gates = swapped.gate_outcomes;
   [gates.health, gates.parse] = [gates.parse, gates.health];
   replay(2, JSON.stringify(swapped));
+  // The visible warning of `parse` does not take the place of the hidden error of `health`.
+  write("main.blood", clean);
+  write("bad.blood", Buffer.from("namespace app\n// \xff\n", "latin1"));
+  write("blood-fallow.json", '{"rules":{"parse-error":"warn","high-crap-score":"error"}}');
+  const mixed = run(1, "health", "--max-crap=1", "--top=0", "-fjson");
+  replay(0, mixed);
+  const moved = JSON.parse(mixed);
+  const { health, parse } = moved.gate_outcomes;
+  Object.assign(moved.gate_outcomes, { health: parse, parse: health });
+  replay(2, JSON.stringify(moved));
 });
 
 test("report refuses each health number that has no text", (t) => {
@@ -985,6 +995,9 @@ test("report refuses each health number that has no text", (t) => {
     summary.covered_files = summary.runtime_files;
     summary.file_coverage_pct = 100;
   });
+  replay(2, (saved) => (saved.coverage_gaps.exports[0].line = 0));
+  replay(2, (saved) => (saved.coverage.files_matched = saved.coverage.files_total + 1));
+  replay(2, (saved) => (saved.targets[0].factors[0].value = -1));
   // The decoder has a default for these members, but the schema needs them.
   replay(2, (saved) => delete saved.coverage_gaps.summary.file_coverage_pct);
   replay(2, (saved) => delete saved.file_scores[0].maintainability_index);
@@ -1084,6 +1097,22 @@ test("audit reads the workspace of a member also in the base version", (t) => {
   }
 });
 
+test("audit does not read a workspace in the folder for temporary files", (t) => {
+  const { cwd, spawned, write } = project(t);
+  write("app/package.blood", 'Package { name: "app", entry: "app.main" }');
+  const code = (body) => `namespace app\npub fn main() {${body}}\npriv fn gone() {}\n`;
+  write("app/main.blood", code(" gone() "));
+  const top = join(cwd, "app");
+  git(top, "init", "-q", "-b", "main");
+  git(top, "add", ".");
+  git(top, "commit", "-q", "-m", "one");
+  write("app/main.blood", code(""));
+  write("temporary/workspace.blood", Buffer.from([0xff]));
+  const env = { ...process.env, TMPDIR: join(cwd, "temporary") };
+  const { stdout } = spawned(1, ["audit", "--base=HEAD", "--root=app", "-fjson"], { env });
+  assert.equal(JSON.parse(stdout).total_issues, 1);
+});
+
 test("a damaged workspace around a member stops each analysis", (t) => {
   const { run, write } = member(t);
   run(0, "fix", "--dry-run", "--root=ws/app");
@@ -1123,6 +1152,68 @@ test("a manifest pattern does not select a name that is not UTF-8", { skip: only
   const batch = 'Batch { name: "m", include: ["main.blood", "é*.blood"] }';
   write("package.blood", `Package { name: "app", batches: [${batch}] }`);
   run(0, "doctor");
+});
+
+test("a damaged name with the other extension of Blood is not lost", { skip: onlyUtf8 }, (t) => {
+  const { cwd, run, write } = project(t);
+  write("main.blood", clean);
+  writeFileSync(bytes(cwd, "x\xff.\xf0\x9f\xa9\xb8"), "namespace app\n");
+  run(2, "doctor");
+  assert.match(run(1, "dead-code", "-fcompact"), /parse-error/);
+});
+
+test("a pattern in a raw string keeps its quotes", (t) => {
+  const { run, write } = project(t);
+  write("main.blood", "namespace app\npub fn main() { helper() }\npriv fn used() {}\n");
+  write("helper.blood", "namespace app\npub fn helper() { used() }\n");
+  write('""helper.blood', "namespace app\n)\n");
+  write(
+    "package.blood",
+    'Package { name: "app", entry: "app.main", unloaded: [r#"""helper.blood"#] }',
+  );
+  assert.doesNotMatch(run(0, "fix", "--dry-run"), /app\.used/);
+  run(0, "doctor");
+});
+
+test("only the members that Blood finds use the workspace", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("ws/pkg/app/package.blood", 'Package { name: "app", entry: "app.main" }');
+  write("ws/pkg/app/main.blood", clean);
+  write("ws/lib/package.blood", 'Package { name: "lib" }');
+  write("ws/lib/lib.blood", Buffer.from("namespace lib\n// \xff\n", "latin1"));
+  const doctor = (status, path) => {
+    write("ws/workspace.blood", `Workspace { members: ["lib", "${path}"] }`);
+    run(status, "doctor", "--root=ws/pkg/app");
+  };
+  // A listed project also needs `lib`, which is damaged.
+  for (const path of ["pkg/app", "pkg/app/", "./pkg/./app/.", "pkg/*", "pkg/./*", "./pkg/**", "**"])
+    doctor(2, path);
+  for (const path of ["pkg/app//", "pkg//app", "pkg//*", "pkg/*/", "x/../pkg/app", "/pkg/app", "*"])
+    doctor(0, path);
+  // A member that does not exist is a mistake in the workspace itself.
+  write("ws/lib/lib.blood", "namespace lib\n");
+  for (const [status, path] of [
+    [0, "pkg/app"],
+    [0, "pkg//*"],
+    [2, "pkg/none"],
+    [2, "pkg/app//"],
+    [2, "../ws/lib"],
+    [2, "./lib"],
+  ]) {
+    write("ws/workspace.blood", `Workspace { members: ["lib", "${path}"] }`);
+    run(status, "doctor", "--root=ws");
+  }
+});
+
+test("a workspace manifest can have a raw name or parentheses", (t) => {
+  const { run, write } = project(t);
+  write("main.blood", clean);
+  for (const name of ["Workspace", ".Workspace", "r#Workspace", "(Workspace)"]) {
+    write("workspace.blood", `${name} { members: ["."] }`);
+    run(0, "dead-code");
+  }
 });
 
 test("a source file with the name workspace.blood is not a workspace", (t) => {
@@ -1211,7 +1302,20 @@ test("the name of a package must be one that Blood accepts", (t) => {
   };
   write("main.blood", clean + "pub fn f(a: u64) -> bool { a > 1 }\n");
   for (const name of ["app", "ui.app", "_a-1._b", "a".repeat(128)]) named(0, name);
-  for (const name of ["", "a\0b", "a\\0b", "a..b", ".a", "a.", "1a", "a.1", "é", "a".repeat(129)])
+  for (const name of [
+    "_",
+    "app._",
+    "",
+    "a\0b",
+    "a\\0b",
+    "a..b",
+    ".a",
+    "a.",
+    "1a",
+    "a.1",
+    "é",
+    "a".repeat(129),
+  ])
     named(2, name);
 });
 
@@ -1237,6 +1341,12 @@ test("a manifest field with the wrong shape stops the run", (t) => {
     ['deps: [Dep { name: "a", source: .Workspace {} }]', "`.Workspace` has no fields"],
     ["grants: [Grant {}]", "`Grant` needs a field `via`"],
     ["grants: [Grant { via: 1 }]", "`via` must be a list of strings"],
+    ["grants: [Grant { via: [] }]", "`via` must have two or more different names"],
+    ['grants: [Grant { via: ["a", "a"] }]', "`via` must have two or more different names"],
+    ['src: "a/.."', "`src` must be a folder in the package"],
+    ['unloaded: ["../a.blood"]', "`unloaded` has a path that is not in the package"],
+    ['deps: [Dep { name: "a" }, Dep { name: "a" }]', "the dependency `a` occurs twice"],
+    ['deps: [Dep { name: "a" }], test_deps: [Dep { name: "a" }]', "`a` occurs twice"],
     ['deps: [Dep { name: "a", source: . }]', "`source` must be a source"],
     ['deps: [Dep { name: "a", source: .Git {} }]', "`Git` needs a field `url`"],
     ...["\\u{D800}", "\\u{110000}", "\\u{}", "\\u6e", "\\x80", "\\q", "$x", "${}"].map((escape) => [

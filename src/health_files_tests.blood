@@ -118,7 +118,7 @@ test "a coverage report that is missing, malformed or of another project is an e
         let files = [("package.blood", APP), ("a.blood", "namespace app\npub fn main() {}\n")]
         let missing: Option<fallow.health.files.Code> = try code(files, c)
         assert missing.is_none()
-        for text in ["", "not a report\n", "SF:other.blood\nDA:1,1\nend_of_record\n", "SF:a.blood\nDA:x,1\nend_of_record\n", "SF:a.blood\nDA:2,1\nFNH:1\0DA:3,0\n"] {
+        for text in ["", "not a report\n", "SF:other.blood\nDA:1,1\nend_of_record\n", "SF:a.blood\nDA:x,1\nend_of_record\n", "SF:a.blood\nDA:2,1\nFNH:1\0DA:3,0\n", "SF:a.blood\nDA:2,1\nFNH:1DA:3,0\n", "SF:a.blood\nDA:2,1\nLF:1\u{feff}DA:3,0\n", "SF:a.blood\nBRDA:2,0,0,1DA:3,0\n"] {
             std.sys.write_text("/p/lcov.info", text)?
             let bad: Option<fallow.health.files.Code> = try code(files, c)
             assert bad.is_none()

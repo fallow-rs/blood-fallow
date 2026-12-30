@@ -87,11 +87,11 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
     for check in saved.gate_outcomes.keys_view() {
         let .Some(gate) = saved.gate_outcomes.get_view(check) else { fail invalid() }
         let (bad, every) = shown.get_cloned(check) ?? (0, 0)
-        let most = every + if check == "health" { hidden } else { 0 }
-        if gate.observed < bad || gate.observed > most || gate.observed > left { fail invalid() }
+        let unseen = if check == "health" { hidden } else { 0 }
+        if gate.observed < bad || gate.observed > every + unseen || gate.observed > left { fail invalid() }
         left -= gate.observed
-        if hidden == 0 && gate.observed != bad { strict = false }
-        if gate.observed < every || (hidden == 0 && gate.observed != every) { all = false }
+        if unseen == 0 && gate.observed != bad { strict = false }
+        if gate.observed < every || (unseen == 0 && gate.observed != every) { all = false }
     }
     for check in shown.keys_view() { if !saved.gate_outcomes.contains(check) { fail invalid() } }
     if left > 0 { all = false }
