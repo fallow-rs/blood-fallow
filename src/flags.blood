@@ -55,11 +55,17 @@ pub fn is_toggle(name: str) -> bool {
     words.any({ w => w == "feature" || w == "features" || w == "ff" || w == "flag" || w == "flags" || w == "enable" || w == "enabled" || w == "disable" || w == "disabled" || w == "experimental" })
 }
 
+/// The answers for the last use of an item. A search that comes to the place of that use has the same answer, so the
+/// searches for many uses in one long line do not read it again.
+@derive(Copy)
+struct Last { at: u64 = std.u64.MAX, inside: bool = false, end: u64 = 0, binds: bool = false }
+
 /// Whether the token at `i` is in the condition of an `if` or a `while`.
-priv fn in_condition(source: str, tokens: [fallow.lex.Token], from: u64, i: u64) -> bool {
+priv fn in_condition(source: str, tokens: [fallow.lex.Token], from: u64, i: u64, last: Last) -> bool {
     let k = i
     let depth: i64 = 0
-    while k > from && i - k < MAX_CONDITION {
+    while k > from {
+        if k == last.at && depth == 0 { return last.inside }
         // A condition can continue on the next line only inside brackets or after an operator.
         if tokens[k].nl && depth == 0 && !(tokens[k - 1].kind is .Punct) && !(tokens[k].kind is .Punct) { return false }
         k -= 1
@@ -71,16 +77,16 @@ priv fn in_condition(source: str, tokens: [fallow.lex.Token], from: u64, i: u64)
     false
 }
 
-/// Whether the condition at `i` only reads the value into a name, as `if x is .Some(v)` does.
-priv fn binds(source: str, tokens: [fallow.lex.Token], i: u64, to: u64) -> bool {
+/// Whether the condition at `i` only reads the value into a name, as `if x is .Some(v)` does, and the end of the search.
+priv fn binds(source: str, tokens: [fallow.lex.Token], i: u64, to: u64) -> (bool, u64) {
     let k = i
-    while k + 4 < to && k - i < MAX_CONDITION && at(source, tokens, k) != "{" && at(source, tokens, k) != "&&" && at(source, tokens, k) != "||" {
+    while k + 4 < to && at(source, tokens, k) != "{" && at(source, tokens, k) != "&&" && at(source, tokens, k) != "||" {
         if at(source, tokens, k) == "is" && at(source, tokens, k + 1) == "." && at(source, tokens, k + 3) == "(" {
-            return tokens[k + 4].kind is .Word && at(source, tokens, k + 4) != "_"
+            return (tokens[k + 4].kind is .Word && at(source, tokens, k + 4) != "_", k)
         }
         k += 1
     }
-    false
+    (false, k)
 }
 
 /// The tokens that a constant never runs, for `if NAME {` and `if !NAME {`.
@@ -99,9 +105,6 @@ priv fn dead_branch(source: str, tokens: [fallow.lex.Token], from: u64, to: u64,
     let end = fallow.syntax.skip_brackets(tokens, open)
     .Some(fallow.syntax.Span { start: open, end })
 }
-
-/// More tokens than a condition has.
-priv const MAX_CONDITION: u64 = 1000
 
 /// Whether the item declares `name` as a local variable, a parameter or a loop variable.
 priv fn is_local(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, name: str) -> bool {
@@ -151,7 +154,16 @@ priv fn checks_flag(chain: str) -> bool {
     }
 }
 
-priv fn is_condition(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, i: u64) -> bool { in_condition(source, tokens, item.start, i) && !binds(source, tokens, i, item.end) }
+priv fn is_condition(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, i: u64, mut last: Last) -> bool {
+    last.inside = in_condition(source, tokens, item.start, i, last)
+    last.at = i
+    if last.inside && i >= last.end {
+        let (found, end) = binds(source, tokens, i, item.end)
+        last.binds = found
+        last.end = end
+    }
+    last.inside && !last.binds
+}
 
 priv fn read_file(s: fallow.facts.Source, items: Vec<fallow.syntax.Item>, base: u64, constants: Map<str, Constant>) -> Found {
     let out = Found { uses: [], dynamic: 0 }
@@ -161,6 +173,7 @@ priv fn read_file(s: fallow.facts.Source, items: Vec<fallow.syntax.Item>, base: 
         let i = item.start
         let dead: Vec<fallow.syntax.Span> = []
         let locals: Map<str, bool> = Map.new()
+        let last = Last {}
         while i < item.end {
             if !(l.tokens[i].kind is .Word) {
                 i += 1
@@ -177,7 +190,7 @@ priv fn read_file(s: fallow.facts.Source, items: Vec<fallow.syntax.Item>, base: 
                 let fixed = end + 1 < item.end && l.tokens[end + 1].kind is .Text && is_fixed(s.text, l.tokens[end + 1])
                 if fixed && (at(s.text, l.tokens, end + 2) == ")" || at(s.text, l.tokens, end + 2) == ",") {
                     let name = fallow.project.unquote(s.text, l.tokens[end + 1])
-                    if !name.is_empty() { out.uses.push(Use { name, kind: if env { "environment" } else { "check" }, item: base + n, line, skipped, conditional: is_condition(s.text, l.tokens, item, i), dead_branch: .None }) }
+                    if !name.is_empty() { out.uses.push(Use { name, kind: if env { "environment" } else { "check" }, item: base + n, line, skipped, conditional: is_condition(s.text, l.tokens, item, i, mut last), dead_branch: .None }) }
                 } else if env {
                     out.dynamic += 1
                 }
@@ -198,7 +211,7 @@ priv fn read_file(s: fallow.facts.Source, items: Vec<fallow.syntax.Item>, base: 
                         dead.retain { d => d.end > i }
                         dead.push(b)
                     }
-                    out.uses.push(Use { name, kind: "constant", item: base + n, line, skipped, conditional: is_condition(s.text, l.tokens, item, i), dead_branch: lines })
+                    out.uses.push(Use { name, kind: "constant", item: base + n, line, skipped, conditional: is_condition(s.text, l.tokens, item, i, mut last), dead_branch: lines })
                 }
             }
             i = end

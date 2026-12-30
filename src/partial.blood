@@ -527,12 +527,17 @@ pub fn quoted(source: str, l: fallow.lex.Lexed) -> Set<u64> {
 
 priv const STARTS: [str; 9] = ["pub ", "priv ", "fn ", "test \"", "const ", "struct ", "enum ", "impl ", "trait "]
 
-/// The files that Blood can accept, but whose layout shows that a bracket can be missing. They have no finding.
+/// The files that Blood can accept, but whose layout shows that a bracket can be missing, and the items that need too
+/// many steps. They have no finding.
 pub fn hints(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<str> {
     let out: Vec<str> = []
     for f in 0..facts.len() {
         if facts[f].failure.is_none() && facts[f].outdented is .Some(o) {
             out.push("${sources[f].path}:${o.line}: this function is in the braces of a definition above it, but not indented; a bracket can be missing, so the results leave out what this code can use")
+        }
+        for n in facts[f].over {
+            let item: view fallow.syntax.Item = facts[f].items[n]
+            out.push("${sources[f].path}:${item.line}: `${item.path}` needs too many steps to read, so the types of its values are unknown and the results leave out what it can use")
         }
     }
     out

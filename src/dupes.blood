@@ -350,11 +350,25 @@ priv fn tokens_in(r: Row, at: u64, len: u64) -> u64 {
     if r.outer.is_empty() { len } else { r.outer[at + len] - r.outer[at] }
 }
 
-priv fn length(rows: Vec<Row>, a: (u64, u64), b: (u64, u64)) -> u64 {
+/// Whether two copies of `len` tokens can be one token longer.
+priv fn grows(left: Row, right: Row, a: (u64, u64), b: (u64, u64), len: u64) -> bool {
+    (a.0 != b.0 || a.1 + len < b.1) && a.1 + len < left.len() && right.hash_at(b.1 + len) != 0 && token(right, b.1 + len, len) == token(left, a.1 + len, len)
+}
+
+/// The end of the long copies in the second row, for each pair of rows and each distance between the places. Two places
+/// that are equal up to an end stay equal up to it when both move on, so `length` starts there.
+struct Ends { known: Map<(u64, u64, u64), u64> = Map.new() }
+
+priv const LONG: u64 = 256
+
+priv fn length(rows: Vec<Row>, a: (u64, u64), b: (u64, u64), mut ends: Ends) -> u64 {
     let left: view Row = rows[a.0]
     let right: view Row = rows[b.0]
-    let len: u64 = 0
-    while (a.0 != b.0 || a.1 + len < b.1) && right.hash_at(b.1 + len) != 0 && token(right, b.1 + len, len) == token(left, a.1 + len, len) { len += 1 }
+    let key = (a.0, b.0, b.1 + left.len() - a.1)
+    let from = if ends.known.is_empty() { 0 } else { ends.known.get_cloned(key) ?? 0 }
+    let len = if from > b.1 { from - b.1 } else { 0 }
+    while grows(left, right, a, b, len) { len += 1 }
+    if len > LONG { ends.known.insert(key, b.1 + len) }
     len
 }
 
@@ -413,11 +427,15 @@ priv fn frequencies(rows: Vec<Row>, size: u64, twice: Vec<u64>) -> Map<u64, u64>
     counts
 }
 
-priv fn longest(rows: Vec<Row>, first: Copy2, more: Map<u64, Vec<(u64, u64)>>, hash: u64) -> Copy2 {
+priv fn longest(rows: Vec<Row>, first: Copy2, more: Map<u64, Vec<(u64, u64)>>, hash: u64, mut ends: Ends) -> Copy2 {
     let .Some(starts) = more.get_view(hash) else { return first }
     let best = first
     for at in starts {
-        let n = length(rows, at, first.second)
+        // The two copies cannot overlap, and the starts are in the order of the file.
+        if at.0 == first.second.0 && at.1 + best.len >= first.second.1 { break }
+        // A start that differs at the end of the best copy cannot give a longer one.
+        if !grows(rows[at.0], rows[first.second.0], at, first.second, best.len) { continue }
+        let n = length(rows, at, first.second, mut ends)
         if n > best.len { best = Copy2 { first: at, second: first.second, len: n } }
         if rows[first.second.0].hash_at(first.second.1 + n) == 0 { break }
     }
@@ -438,6 +456,7 @@ priv fn copies(rows: Vec<Row>, options: fallow.config.Duplication) -> Vec<Copy2>
     let counts = if options.minOccurrences > 2 { frequencies(rows, options.minTokens, twice) } else { Map.new<u64, u64>() }
     let starts: Map<u64, (u64, u64)> = Map.new()
     let more: Map<u64, Vec<(u64, u64)>> = Map.new()
+    let ends = Ends {}
     let keep_prefixes = options.mode == "structural" || options.minOccurrences > 2
     for f in 0..rows.len() {
         let r: view Row = rows[f]
@@ -454,8 +473,8 @@ priv fn copies(rows: Vec<Row>, options: fallow.config.Duplication) -> Vec<Copy2>
                 i += 1
                 continue
             }
-            let first = Copy2 { first: at, second: (f, i), len: length(rows, at, (f, i)) }
-            let c = if keep_prefixes { longest(rows, first, more, h) } else { first }
+            let first = Copy2 { first: at, second: (f, i), len: length(rows, at, (f, i), mut ends) }
+            let c = if keep_prefixes { longest(rows, first, more, h, mut ends) } else { first }
             if keep_prefixes && r.hash_at(i + c.len) != 0 { more.push_entry(h, (f, i)) }
             if tokens_in(r, i, c.len) < options.minTokens {
                 i += 1

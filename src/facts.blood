@@ -32,6 +32,8 @@ pub struct Facts {
     pub doubt: Option<fallow.partial.Doubt> = .None
     /// An operation whose place shows that a bracket can be missing before it.
     pub outdented: Option<fallow.partial.Outdented> = .None
+    /// The indexes of the items that need too many steps. See `fallow.scope.is_over`.
+    pub over: Vec<u64> = []
     /// The traits, the services and their operations.
     pub declared: Vec<str> = []
     /// Words in raw strings that can be code.

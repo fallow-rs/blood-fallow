@@ -733,13 +733,17 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
 
 priv fn set(left: std.sync.Atomic<i64>, count: i64) { left.store(count, .Relaxed) }
 
-/// Sets `left` for the item.
+/// Adds the steps for the item to what the items before it in the file did not use.
 pub fn code(source: view str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, left: view std.sync.Atomic<i64>) -> Code {
-    set(left, MIN_STEPS + STEPS * (item.end - item.start).to_i64())
+    set(left, std.num.max(rest_of(left), MIN_STEPS) + STEPS * (item.end - item.start).to_i64())
     Code { source, tokens, start: item.start, end: item.end, left }
 }
 
-priv const MIN_STEPS: i64 = 16384
+/// The steps for a file, apart from the ones for each token of its items. One string with 1,000 calls needs about 10 million
+/// steps. Damaged code uses all of them in less than a second.
+pub const FILE_STEPS: i64 = 20000000
+/// The least number for an item when the items before it used the steps of the file.
+priv const MIN_STEPS: i64 = 100000
 priv const STEPS: i64 = 64
 
 /// The locals of the item, sorted by the start of their scopes. For one start, a vague scope is the last.

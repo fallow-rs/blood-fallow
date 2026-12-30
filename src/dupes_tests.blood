@@ -423,7 +423,23 @@ test "file dictionaries preserve hashes even when local codes differ" {
     assert !a.codes.is_empty() && !b.codes.is_empty()
     assert a.codes[0] != b.codes[1]
     assert windows(a, 5)[0] == windows(b, 5)[1]
-    assert length([a, b], (0, 0), (1, 1)) == 5
+    let ends = Ends {}
+    assert length([a, b], (0, 0), (1, 1), mut ends) == 5
+}
+
+test "the comparison of two long copies starts at the end of the copy before it" {
+    let hashes = [i % 7 + 10 for i in 0u64..600]
+    hashes.push(1)
+    for i in 0u64..600 { hashes.push(i % 7 + 10) }
+    hashes.push(0)
+    let rows: Vec<Row> = [Row { hashes }]
+    let ends = Ends {}
+    for i in 0u64..300 {
+        assert length(rows, (0, i), (0, 601 + i), mut ends) == 600 - i
+        assert ends.known.values() == [1201]
+    }
+    // An end after the place that ends the first copy does not count.
+    assert length(rows, (0, 590), (0, 601 + 2), mut ends) == 10
 }
 
 test "a collision in the repeat filter cannot create a copy" {

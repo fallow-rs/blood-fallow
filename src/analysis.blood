@@ -178,6 +178,7 @@ priv fn scan(s: fallow.facts.Source, c: fallow.config.Config, analyses: Vec<str>
     } else {
         fallow.graph.capture(s.text, l.tokens, facts.items, detail is .Sites, fallow.partial.unsure_from(facts))
     }
+    facts.over = names.over.clone()
     let dupes = analyses.contains("duplication")
     let row = if dupes || analyses.contains("health") { fallow.dupes.row(s, l.tokens, facts, c.duplication) } else { fallow.dupes.Row {} }
     let candidates = if detail is .Near { fallow.dupes.candidates(s, l.tokens, facts, c) } else { [] }
