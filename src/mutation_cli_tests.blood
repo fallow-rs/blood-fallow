@@ -7,7 +7,9 @@ priv const MUTATION_CODE: str = "namespace app\npub fn main() {}\npub fn adult(a
 priv fn mutation_run(dir: str, args: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     let all: Vec<str> = ["mutation", "--quiet", "--root", dir.clone()]
     for a in args { all.push(a.clone()) }
-    run(parse(all)?)?
+    let o = parse(all)?
+    validate(o)?
+    run(o)?
 }
 
 /// The message of a refused command, or `""`.

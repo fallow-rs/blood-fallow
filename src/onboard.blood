@@ -16,26 +16,11 @@ priv const END: str = "<!-- blood-fallow guide end -->"
 
 priv fn problem(move message: str) -> fallow.project.Problem { fallow.project.Problem { message } }
 
-pub fn owner(flag: str) -> Option<str> {
-    for name in fallow.schema.INIT_FLAGS { if flag == name { return .Some("init") } }
-    for name in fallow.schema.HOOK_FLAGS { if flag == name { return .Some("setup") } }
-    .None
-}
-
 /// The files that `init` and `setup hooks` can write, from the project root.
 pub fn files() -> Vec<str> {
     let out: Vec<str> = [fallow.config.FILE.clone(), "AGENTS.md"]
     for target in fallow.hooks.TARGETS { out.push(fallow.hooks.file_of(target)) }
     out
-}
-
-priv fn accepts(command: str, flag: str) -> bool {
-    match flag {
-        "--ci" => command == "schema"
-        "-c" | "--config" => command == "doctor"
-        "-r" | "--root" | "-f" | "--format" | "-q" | "--quiet" | "-o" | "--output-file" | "--pretty" => true
-        _ => owner(flag) == .Some(command.clone())
-    }
 }
 
 priv fn envelope(kind: str, fields: str, code: u8) -> str {
@@ -132,6 +117,9 @@ priv fn discovery(root: str) -> Check needs { std.sys.Fs } {
         if pkg.name.is_empty() { return check("project", "error", "${fallow.project.join(pkg.dir, "package.blood")} needs a package name") }
     }
     for u in p.unread { return check("project", "error", u.failure()) }
+    for f in p.files {
+        let _ = try { fallow.facts.source(root, f)? } catch { u => return check("project", "error", u.failure()) }
+    }
     let file = if std.sys.Fs.exists(fallow.project.join(root, "workspace.blood")) ?? false { "workspace.blood" } else { "package.blood" }
     check("project", "ok", "$file, packages: ${p.packages.len()}, source files: ${p.files.len()}")
 }
@@ -170,7 +158,7 @@ priv fn own_program() -> Check needs { std.sys.Env, std.sys.Fs } {
 /// An installed hook without the program blocks each commit, or does nothing in a coding tool.
 priv fn warn_program(hooks: Vec<fallow.hooks.Status>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if !hooks.any({ h => h.installed }) || program("blood-fallow").is_some() { return }
-    std.sys.Stdio.eprintln("blood-fallow: there is no blood-fallow on PATH, so the hooks cannot start it; put the binary in a folder on PATH")
+    fallow.text.say("blood-fallow: there is no blood-fallow on PATH, so the hooks cannot start it; put the binary in a folder on PATH")
 }
 
 priv fn ci(root: str) -> Check needs { std.sys.Fs } {
@@ -259,9 +247,6 @@ priv fn setup(args: Vec<str>, flags: Vec<str>, selection: str, root: str, json: 
 }
 
 pub fn run(command: str, args: Vec<str>, flags: Vec<str>, target: str, root: str, config: str, format: fallow.report.Format) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
-    for flag in flags {
-        if !accepts(command, flag) { fail problem("$command does not accept $flag") }
-    }
     if command != "setup" && !args.is_empty() { fail problem("unexpected argument ${args[0]}") }
     if command == "schema" { return (fallow.schema.document(), 0) }
     if !(format is .Human | .Json) { fail problem("use --format human or --format json with $command") }

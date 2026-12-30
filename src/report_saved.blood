@@ -166,7 +166,7 @@ priv fn with_prefix(doc: std.json.Value, prefix: Option<str>) -> std.json.Value 
 }
 
 pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
-    let text = try { std.sys.Fs.read_text(path)? } catch {
+    let text = try { fallow.text.read(path)? } catch {
         std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
         std.Malformed { .. } => fail fallow.project.Problem { message: "$path is not UTF-8 text" }
     }

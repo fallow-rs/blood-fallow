@@ -404,15 +404,129 @@ test("a missing output folder stops fix before it edits a file", (t) => {
 
 test("a reader that stops early does not change the gate result", (t) => {
   const { cwd } = project(t);
-  // CI runners often ignore SIGPIPE, and then the write fails.
-  const script = `trap '' PIPE; { sleep 0.3; "$0" "$@"; echo "exit $?" >&2; } | true; wait`;
-  for (const [args, code] of [
-    [[], 1],
-    [["--report-only"], 0],
-  ]) {
-    const result = spawnSync("bash", ["-c", script, binary, ...args], { cwd, encoding: "utf8" });
-    assert.equal(result.stderr, `exit ${code}\n`);
+  // A shell keeps the default action of SIGPIPE, which ends a program. CI runners often ignore the signal.
+  for (const start of ["", "trap '' PIPE; "]) {
+    const script = `${start}{ sleep 0.3; "$0" "$@"; echo "exit $?" >&2; } | true; wait`;
+    for (const [args, code] of [
+      [[], 1],
+      [["--report-only"], 0],
+      [["watch", "--once", "-fjson"], 1],
+      [["--help"], 0],
+    ]) {
+      const result = spawnSync("bash", ["-c", script, binary, ...args], { cwd, encoding: "utf8" });
+      assert.equal(result.stderr, `exit ${code}\n`);
+    }
   }
+  const script = `{ sleep 0.3; "$0" none 2>&1 >&3 3>&-; echo "exit $?" >&4; } 3>/dev/null 4>&1 | true`;
+  const result = spawnSync("bash", ["-c", `exec 5>&1; ${script.replace("4>&1", "4>&5")}`, binary], {
+    cwd,
+    encoding: "utf8",
+  });
+  assert.equal(result.stdout, "exit 2\n");
+});
+
+test("a character that Blood does not accept is a problem and hides no definition", (t) => {
+  const { run, write } = project(t);
+  for (const character of ["\0", "\u00a0", "#"]) {
+    write("main.blood", clean + character + "priv fn lost() {}\n");
+    const rows = run(1, "-fcompact");
+    assert.match(
+      rows,
+      /^main\.blood:3: parse-error: Blood does not accept a character on this line$/m,
+    );
+    assert.match(rows, /nothing uses function `app\.lost`/);
+  }
+  write("main.blood", clean + "/* note */\n");
+  assert.match(run(1, "-fcompact"), /^main\.blood:3: parse-error/m);
+});
+
+test("white space and a first line for an interpreter hide no definition", (t) => {
+  const { run, write } = project(t);
+  const lost = "priv fn lost() {}\n";
+  for (const text of [
+    clean + "\f" + lost,
+    clean + "\v" + lost,
+    "namespace app\rpub fn main() {}\r" + lost,
+    clean + "// note\r" + lost,
+    '#!/usr/bin/env -S blood run "{\n' + clean + lost,
+  ]) {
+    write("main.blood", text);
+    assert.match(run(1, "-fcompact"), /^main\.blood:\d: dead-private: .*`app\.lost`\n$/);
+  }
+  // The name in the string ends before the letter that is not ASCII.
+  write("main.blood", 'namespace app\npub fn main() -> str { "$Aé" }\npriv const A: u64 = 1\n');
+  assert.equal(run(0, "-fcompact"), "");
+});
+
+test("each file that blood-fallow reads can start with a byte order mark", (t) => {
+  const { cwd, run, read, write } = project(t);
+  const mark = "\ufeff";
+  write("lines.info", mark + "SF:main.blood\nDA:2,1\nend_of_record\n");
+  run(1, "health", "--coverage", "lines.info", "--max-crap", "1", "--fail-on-findings");
+  const preview = run(0, "fix", "--dry-run", "-fjson");
+  write("saved.json", mark + run(1, "-fjson"));
+  assert.match(run(0, "report", "--from", "saved.json"), /app\.lost/);
+  run(1, "--save-baseline", "base.json");
+  write("base.json", mark + read("base.json"));
+  run(0, "--baseline", "base.json");
+  write("blood-fallow.json", mark + '{"rules":{"dead-private":"warn"}}');
+  run(0);
+  rmSync(join(cwd, "blood-fallow.json"));
+  mkdirSync(join(cwd, ".claude"));
+  write(".claude/settings.json", mark + '{"model":"x"}');
+  run(0, "setup", "hooks", "claude");
+  const settings = read(".claude/settings.json");
+  assert.ok(settings.startsWith(mark + "{") && settings.includes("blood-fallow setup hooks run"));
+  assert.equal(JSON.parse(settings.slice(1)).model, "x");
+  write("plan.json", mark + preview);
+  run(0, "fix", "--plan", "plan.json");
+  assert.equal(read("main.blood"), clean);
+});
+
+test(
+  "doctor reports a source file that the system refuses to read",
+  { skip: process.getuid?.() === 0 && "root can read each file" },
+  (t) => {
+    const { cwd, run, write } = project(t);
+    write("secret.blood", clean);
+    chmodSync(join(cwd, "secret.blood"), 0);
+    assert.match(
+      run(2, "doctor"),
+      /^\[error\] project: cannot read the file secret\.blood: Permission denied$/m,
+    );
+  },
+);
+
+test("each command refuses the options that cannot change its result", (t) => {
+  const { run } = project(t);
+  for (const [option, ...commands] of [
+    ["--coverage=x", "architecture", "dead-code", "duplication", "security", "audit"],
+    ["--max-crap=9", "architecture", "dead-code", "duplication", "security"],
+    ["--mode=loose", "architecture", "dead-code", "security"],
+    ["--near", "architecture", "dead-code", "health", "security", "fix"],
+    ["--no-baseline", "audit", "fix"],
+    ["--all", "fix", "flags", "doctor"],
+    ["--skipped", "fix", "health"],
+    ["--ci", "schema", "mutation"],
+    ["--config=x", "report", "init", "setup", "schema"],
+  ])
+    for (const command of commands)
+      assert.match(
+        JSON.parse(run(2, command, option, "-fjson")).message,
+        new RegExp(`^\`${option.split("=")[0]}\` does not apply to \`${command}\`; it applies to `),
+      );
+  // A script can give these options to each command.
+  const common = ["--root=.", "--quiet", "-fjson", "-o", "out.json"];
+  for (const command of ["dead-code", "architecture", "duplication", "health", "security"])
+    run(command === "dead-code" ? 1 : 0, command, ...common);
+  for (const args of [
+    ["flags"],
+    ["schema"],
+    ["trace", "app.main"],
+    ["explain", "dead-public"],
+    ["setup", "hooks", "--status"],
+  ])
+    run(0, ...args, ...common);
 });
 
 test(

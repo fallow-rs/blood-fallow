@@ -52,6 +52,31 @@ with `--only-rules` and `--skip-rules` (including the v4 groups `unused-deps`, `
 and `suppressions`). `--only-analyses` and `--only-rules` need one or more names: an empty value, for example from an
 unset CI variable, stops the run with exit code 2. An empty `--skip-rules` skips nothing.
 
+### Options and commands
+
+An option that cannot change the result of a command stops the run with exit code 2. The message names the option and the
+commands that use it, for example for `architecture --coverage lcov.info`. Each command accepts `--root`, `--format`,
+`--output-file`, `--pretty` and `--quiet`. The commands that use the configuration also accept `--config`. `lsp`, `mcp` and
+`setup hooks run` have a fixed output, so they accept fewer options.
+
+| Options | Commands |
+| --- | --- |
+| `--json-file`, `--sarif-file`, `--report-path-prefix`, `--lean`, `--all` | bare, the analyses, `security`, `audit`, `watch`, `report` (`--all` also with `mutation`) |
+| `--report-only`, `--fail-on-findings`, `--ci` | bare, the analyses, `security`, `audit`, `watch` (`--report-only` also with `mutation`) |
+| `--only-analyses`, `--skip-analyses` | bare, `audit`, `watch` |
+| `--only-rules`, `--skip-rules` | the analyses, `security`, `fix` |
+| `--baseline`, `--no-baseline` | bare, the analyses, `security`, `watch`, `inspect`, `guard` |
+| `--save-baseline` | bare, the analyses, `security` |
+| `--changed-since`, `--base` | `audit`, `mutation` |
+| `--mode`, `--min-tokens`, `--min-lines`, `--min-occurrences`, `--skip-local` | bare, `duplication`, `health`, `audit`, `watch`, `inspect`, `fix` |
+| `--near` | bare, `duplication`, `audit`, `watch` |
+| `--max-cyclomatic`, `--max-cognitive`, `--max-crap` | bare, `health`, `audit`, `watch`, `inspect`, `fix` |
+| `--coverage` | bare, `health`, `watch`, `inspect`, `fix` |
+| `--type-aware` | bare, `dead-code`, `health`, `watch` |
+
+Bare is a run without a command. The analyses are `dead-code`, `architecture`, `duplication` and `health`. The other options
+belong to the command that describes them.
+
 ## Reports and watch mode
 
 Use `-f` or `--format` to select an analysis report.
@@ -100,10 +125,12 @@ Exit code 2 means invalid input or an execution error.
 The exit code stays the same when a program such as `head` stops reading the output.
 Errors fail a gate by default. A source file or folder that the system refuses to read gives a `parse-error` finding and
 a message on stderr. The same applies to a symbolic link and to a source name that is not UTF-8, because Blood does not
-load them. The other files still get their checks, but the gate fails, also with a baseline and in `audit`.
+load them.
+The other files still get their checks, but the gate fails, also with a baseline and in `audit`.
 The report then leaves out what the missing code could make wrong: definitions that it could use, dependencies, and
 comments without a finding. Correct the permissions, or add the path to `ignore` to accept this. `mutation` stops
 instead, and `fix` makes no edits.
+A character that Blood does not accept in code, such as a NUL byte, also gives a `parse-error` finding, on its line.
 Use `--report-only` to keep exit code 0 for findings.
 Use `--fail-on-findings` to fail on warnings too. `--ci` also selects SARIF and quiet mode.
 
@@ -182,7 +209,7 @@ UTF-8 text, or when it is a link to a file outside the project. The output gives
 
 `doctor` reads local files and checks for an executable `blood` on `PATH`. It also tells if `blood-fallow` is not on
 `PATH`, because the hooks start it by name.
-It checks the root, package or workspace, source files, config, hooks and CI files.
+It checks the root, package or workspace, config, hooks and CI files, and that it can read each source file.
 It accepts `human` and `json`. A broken project, invalid config or missing tool returns 2.
 The config, hooks and CI files are optional.
 
@@ -286,10 +313,8 @@ For an operation inside a block, use its full name from `health`.
 The lookup shows the enclosing block because the graph tracks references at that level.
 
 Use absolute file paths or paths relative to the project root.
-Lookups refuse an option that cannot change their answer. All of them accept `--root`, `--config`, `--quiet`,
-`--output-file` and `--pretty`. `inspect` and `duplication --trace` also accept `--mode`, `--min-tokens`, `--min-lines`,
-`--min-occurrences` and `--skip-local`. `inspect` also accepts the complexity limits and `--coverage`. `inspect` and
-`guard` accept `--baseline` and `--no-baseline`.
+Lookups refuse an option that cannot change their answer, as in [the table of options](#options-and-commands).
+`duplication --trace` accepts `--mode`, `--min-tokens`, `--min-lines`, `--min-occurrences` and `--skip-local`.
 Lookups accept `-f human` and `-f json`. They return 0 for a known target, even with findings.
 Unknown targets, ambiguous names, and invalid paths return 2.
 

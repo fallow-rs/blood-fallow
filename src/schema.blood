@@ -1,9 +1,6 @@
 /// The capability manifest is also a JSON Schema for protocol v1 documents.
 namespace fallow.schema
 
-pub const INIT_FLAGS: [str; 3] = ["--guide", "--agents", "--hooks"]
-pub const HOOK_FLAGS: [str; 4] = ["--target", "--status", "--check", "--remove"]
-
 @derive(std.Json)
 struct Rule { id: str, analysis: str, default_severity: str, meaning: str, fix: str, fixable: bool }
 
@@ -23,23 +20,9 @@ priv fn manifest(rules: Vec<Rule>, kinds: Vec<str>) -> str {
     for name in ["watch", "report", "trace", "inspect", "guard", "fix", "mutation", "flags", "lsp", "mcp", "explain", "init", "doctor", "setup", "schema", "help", "version"] {
         commands.push(name.clone())
     }
-    let flags: Vec<str> = [
-        "-r", "--root", "-c", "--config", "-f", "--format", "-q", "--quiet",
-        "--from", "--once", "--report-path-prefix", "--pretty", "--lean", "-o", "--output-file", "--sarif-file", "--json-file",
-        "--only-analyses", "--skip-analyses", "--only-rules", "--skip-rules", "--changed-since", "--base",
-        "--baseline", "--save-baseline", "--no-baseline", "--mode", "--min-tokens", "--min-lines",
-        "--min-occurrences", "--skip-local", "--near", "--type-aware",
-        "--max-cyclomatic", "--max-cognitive", "--report-only", "--fail-on-findings", "--ci", "--all",
-        "--max-crap", "--coverage", "--score", "--complexity", "--file-scores", "--hotspots",
-        "--targets", "--coverage-gaps", "--top", "--sort", "--since", "--min-commits",
-        "--file", "--symbol", "--path", "--dependency", "--trace", "--dry-run", "--plan",
-        "--candidates", "--skipped", "--max-mutants", "--mutant-time-cap", "-v", "-V", "--version", "-h", "--help"
-    ]
-    for flag in INIT_FLAGS { flags.push(flag.clone()) }
-    for flag in HOOK_FLAGS { flags.push(flag.clone()) }
     """
     "manifest_version":"2",${fallow.report.HEADER},
-    "commands":${std.json.encode(commands)},"global_flags":${std.json.encode(flags)},
+    "commands":${std.json.encode(commands)},"global_flags":${std.json.encode(fallow.options.flags())},
     "subcommands":{"setup":["hooks"],"setup hooks":["install","status","uninstall","run"]},
     "hook_targets":["git","claude","codex","all"],
     "output_formats":["human","json","compact","github-annotations","sarif","markdown","codeclimate","github-summary","pr-comment-github","pr-comment-gitlab","badge"],

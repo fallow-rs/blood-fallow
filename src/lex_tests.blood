@@ -32,3 +32,45 @@ test "ranges and tuple fields are not fractions" {
 test "a string without an end is a failure with its line" {
     assert fallow.lex.lex("a\n\"b").failure == .Some(fallow.lex.Failure { line: 2 })
 }
+
+/// The line and the cause of the first failure, and the words that the lexer still finds.
+priv fn failure(source: str) -> (u64, str, Vec<str>) {
+    let at = fallow.lex.lex(source).failure ?? fallow.lex.Failure { line: 0 }
+    (at.line, "${at.cause}", words(source))
+}
+
+test "a character that Blood does not accept is a failure and does not hide the code after it" {
+    for c in ["\0", "\u{1}", "\u{7f}", "#", "`", "\\", "é", "\u{a0}", "\u{feff}", "\u{2028}"] {
+        assert failure("a\n${c}b\n") == (2, "Cause.Character", ["a", "b"])
+        assert failure("// $c\na") == (0, "Cause.Open", ["a"])
+        if c != "\\" { assert fallow.lex.lex("\"$c\" b").failure.is_none() }
+    }
+    assert failure("a /* b */").0 == 1
+    assert failure("let c = 'a\nb") == (1, "Cause.Character", ["let", "c", "=", "'a", "b"])
+    assert failure("a = b / 2").0 == 0
+}
+
+test "Blood takes a form feed, a vertical tab and a lone carriage return as white space" {
+    for c in ["\u{b}", "\u{c}", "\r"] {
+        let l = fallow.lex.lex("a\n${c}b")
+        assert l.failure.is_none() && l.tokens.len() == 2 && l.tokens[1].nl && l.tokens[1].line == 2
+    }
+    assert !fallow.lex.lex("a\u{c}b").tokens[1].nl
+    // Only a carriage return ends a line, and the line number stays the one of Blood.
+    let l = fallow.lex.lex("a // x\rb")
+    assert l.tokens.len() == 2 && l.tokens[1].nl && l.tokens[1].line == 1
+    assert words("a // x\u{c}b\r\nc") == ["a", "c"]
+}
+
+test "the first line can name an interpreter" {
+    for start in ["", "\u{feff}"] {
+        assert failure("$start#!/usr/bin/env -S blood run \"{\nb") == (0, "Cause.Open", ["b"])
+        assert failure("$start#!blood\rb") == (0, "Cause.Open", ["b"])
+    }
+    assert failure("a\n#!b").0 == 2
+}
+
+test "an interpolated name ends before a character that is not ASCII" {
+    let source = "\"$${name}: $$nameé\""
+    assert ["${source[t.lo..t.hi]}" for t in fallow.lex.lex(source).tokens if t.inner] == ["name", "name"]
+}

@@ -39,7 +39,7 @@ priv fn redirected(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
     let path = fallow.project.join(root, ".git/config")
     if !std.sys.Fs.exists(path)? { return false }
     if !(std.sys.Fs.stat(path)?.kind is .File) { fail problem("$path is not a regular file") }
-    let text = std.sys.Fs.read_text(path) ?? { fail problem("cannot read $path as UTF-8") }
+    let text = fallow.text.read(path) ?? { fail problem("cannot read $path as UTF-8") }
     let core = false
     for raw in text.lines() {
         let line = std.text.ascii_lower_str(raw.trim())
@@ -169,9 +169,11 @@ priv fn settings_file(path: str, target: str, action: Action) -> (str, Edit) nee
     let exists = std.sys.Fs.exists(path)?
     if exists && !(std.sys.Fs.stat(path)?.kind is .File) { fail problem("$path is not a regular file") }
     let text = if exists { std.sys.Fs.read_text(path) ?? { fail problem("cannot read $path as UTF-8") } } else { "{}" }
-    let (state, change) = settings(text, path, target, action)?
-    if !exists && change is .Replace(body) {
-        (state, Edit.Create(body.clone(), 0o600))
+    // The new text keeps a byte order mark of the file.
+    let from = fallow.lex.text_start(text)
+    let (state, change) = settings(text[from..text.len()], path, target, action)?
+    if change is .Replace(body) {
+        (state, if exists { Edit.Replace("${text[0..from]}$body") } else { Edit.Create(body.clone(), 0o600) })
     } else {
         (state, change)
     }

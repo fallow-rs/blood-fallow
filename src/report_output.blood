@@ -59,7 +59,7 @@ priv fn indent(text: str) -> str fails { fallow.project.Problem } {
 pub fn Output.send(o: Output, move text: str, json: bool) needs { std.sys.Fs, std.sys.Stdio } fails { fallow.project.Problem, std.sys.IoError } {
     let primary = if o.lean { actions(text, false)? } else { text }
     let result = if o.pretty && json { indent(primary)? } else { primary }
-    if o.primary.is_empty() { std.sys.Stdio.write_out(result)? } else { write(o.primary, result)? }
+    if o.primary.is_empty() { fallow.text.send(result)? } else { write(o.primary, result)? }
 }
 
 pub fn prefix(path: str) -> str fails { fallow.project.Problem } {

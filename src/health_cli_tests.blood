@@ -128,8 +128,7 @@ test "health flags have checks" {
         for command in ["combined", "audit", "dead-code"] {
             for flag in ["--hotspots", "--file-scores", "--score", "--top=1", "--since=1y", "--sort=lines"] {
                 let args: Vec<str> = if command == "combined" { ["--root", "/p", flag.clone()] } else { [command.clone(), "--root", "/p", flag.clone()] }
-                let r: Option<(str, u8)> = try run(parse(args)?)
-                assert r.is_none()
+                assert fallow.cli.command(args) == 2
             }
         }
     }
