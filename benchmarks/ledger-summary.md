@@ -2,7 +2,7 @@
 
 # blood-fallow quality ledger
 
-Measured on 2026-12-30 with `blood-fallow` 0.1.0 (`1dc35f22ebe7`) and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
+Measured on 2026-12-30 with `blood-fallow` 0.1.0 (`f92c8029bbe9`) and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
 See `docs/ledger.md` for the method, corpus split, and oracle matching rules.
 
 ## Compiler-judged dead code (precision and recall)
@@ -16,7 +16,7 @@ Each public `main` is an entry point. A `main` in a test file counts as a test.
 |---|---|---|---|---|---|---|---|---|---|---|
 | `held_out` | 10 | `dead-public` / `dead-private` | 527 | 446 | 446 | 0 | 81 | 100.0% (99.2 to 100.0) | 84.6% (81.3 to 87.6) | 0 |
 | `held_out` | 10 | `unused-file` | - | 0 | 0 | 0 | - | n/a | - | 0 |
-| `held_out` | 10 | `test-only` | 764 | 484 | 481 | 3 | 283 | 99.4% (98.2 to 99.9) | 63.0% (59.4 to 66.4) | 0 |
+| `held_out` | 10 | `test-only` | 764 | 474 | 471 | 3 | 293 | 99.4% (98.2 to 99.9) | 61.6% (58.1 to 65.1) | 0 |
 | `tuning` | 6 | `dead-public` / `dead-private` | 2 | 2 | 2 | 0 | 0 | 100.0% (15.8 to 100.0) | 100.0% (15.8 to 100.0) | 0 |
 | `tuning` | 6 | `unused-file` | - | 0 | 0 | 0 | - | n/a | - | 0 |
 | `tuning` | 6 | `test-only` | 34 | 33 | 33 | 0 | 1 | 100.0% (89.4 to 100.0) | 97.1% (84.7 to 99.9) | 0 |
@@ -26,7 +26,7 @@ Each public `main` is an entry point. A `main` in a test file counts as a test.
 | Project | Role | Mode | Files | Compiler dead | Dead TP | Dead FP | Dead FN | Unused files (ok/fp) | Test-only TP/FP/FN | Parse errors |
 |---|---|---|---|---|---|---|---|---|---|---|
 | batatui | `held_out` | `default` | 37 | 9 | 9 | 0 | 0 | 0/0 | 14/0/1 | 0 |
-| bloodyframes | `held_out` | `default` | 222 | 154 | 113 | 0 | 41 | 0/0 | 198/0/127 | 0 |
+| bloodyframes | `held_out` | `default` | 222 | 154 | 113 | 0 | 41 | 0/0 | 188/0/137 | 0 |
 | bone-native | `held_out` | `internal` | 134 | 331 | 295 | 0 | 36 | 0/0 | 114/3/154 | 0 |
 | blood-scanner | `held_out` | `internal` | 124 | 2 | 2 | 0 | 0 | 0/0 | 3/0/0 | 0 |
 | retina | `held_out` | `internal` | 133 | 16 | 13 | 0 | 3 | 0/0 | 75/0/1 | 0 |
@@ -46,7 +46,7 @@ Held-out missed dead items by kind: fn (56), struct (16), const (4), enum (4), s
 
 ## Dead code with `--type-aware`
 
-Measured on 2026-12-30 with `blood-fallow` commit `1dc35f22ebe7` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
+Measured on 2026-12-30 with `blood-fallow` commit `f92c8029bbe9` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
 The Blood compiler resolves the method calls here, so the oracle is not independent for those calls.
 The entry points and the reachability rules are those of blood-fallow.
 
@@ -83,7 +83,7 @@ The entry points and the reachability rules are those of blood-fallow.
 | Project | Role | Files | Lines | Health | Dead | Deps | Cycles | Size | Complexity | Dupes | Parse |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | batatui | `held_out` | 37 | 6646 | 92.5 (A) | 23 | 0 | 0 | 5 | 18 | 1 | 0 |
-| bloodyframes | `held_out` | 222 | 42893 | 96.4 (A) | 311 | 0 | 0 | 22 | 183 | 15 | 0 |
+| bloodyframes | `held_out` | 222 | 42893 | 96.4 (A) | 301 | 0 | 0 | 22 | 183 | 15 | 0 |
 | bone-native | `held_out` | 134 | 30568 | 96.6 (A) | 1 | 0 | 0 | 25 | 83 | 28 | 0 |
 | blood-scanner | `held_out` | 124 | 14853 | 96.5 (A) | 1 | 0 | 0 | 12 | 57 | 4 | 0 |
 | retina | `held_out` | 133 | 23329 | 88.3 (A) | 88 | 0 | 0 | 47 | 54 | 54 | 0 |
@@ -98,7 +98,7 @@ The entry points and the reachability rules are those of blood-fallow.
 | lancet | `tuning` | 12 | 4301 | 69.7 (C) | 3 | 0 | 0 | 14 | 20 | 9 | 0 |
 | lava | `tuning` | 135 | 13416 | 97.5 (A) | 0 | 0 | 0 | 5 | 23 | 6 | 0 |
 | urubu | `tuning` | 83 | 12866 | 100 (A) | 0 | 0 | 0 | 0 | 0 | 12 | 0 |
-| blood | `tuning` | 6061 | 2134643 | 86.5 (A) | 993 | 2 | 7 | 4573 | 8104 | 5108 | 0 |
+| blood | `tuning` | 6061 | 2134643 | 86.5 (A) | 980 | 2 | 7 | 4573 | 8104 | 5108 | 0 |
 
 ## Reviewed precision of the other rules
 

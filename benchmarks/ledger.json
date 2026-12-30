@@ -3,7 +3,7 @@
   "tool": {
     "name": "blood-fallow",
     "version": "0.1.0",
-    "commit": "1dc35f22ebe773a4c6964f5916b3ed05b1a20336",
+    "commit": "f92c8029bbe931d69e4795c39e7f98a714059c95",
     "blood_version": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
     "platform": "linux-x64",
     "measured_on": "2026-12-30"
@@ -258,19 +258,19 @@
         },
         "test_only": {
           "compiler": 764,
-          "reported": 484,
-          "true_positives": 481,
+          "reported": 474,
+          "true_positives": 471,
           "false_positives": 3,
-          "false_negatives": 283,
+          "false_negatives": 293,
           "precision": {
             "estimate": 99.4,
             "low": 98.2,
             "high": 99.9
           },
           "recall": {
-            "estimate": 63,
-            "low": 59.4,
-            "high": 66.4
+            "estimate": 61.6,
+            "low": 58.1,
+            "high": 65.1
           }
         }
       },
@@ -404,17 +404,17 @@
         },
         "test_only": {
           "compiler": 325,
-          "reported": 198,
-          "true_positives": 198,
+          "reported": 188,
+          "true_positives": 188,
           "false_positives": 0,
-          "false_negatives": 127,
+          "false_negatives": 137,
           "false_positive_items": [],
           "missed_by_kind": {
-            "const": 8,
-            "enum": 13,
-            "fn": 60,
+            "const": 9,
+            "enum": 14,
+            "fn": 67,
             "service": 1,
-            "struct": 45
+            "struct": 46
           }
         }
       },
@@ -1063,7 +1063,7 @@
   },
   "dead_code_type_aware": {
     "tool": {
-      "commit": "1dc35f22ebe773a4c6964f5916b3ed05b1a20336",
+      "commit": "f92c8029bbe931d69e4795c39e7f98a714059c95",
       "blood_version": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
       "platform": "linux-x64",
       "measured_on": "2026-12-30"
@@ -1900,7 +1900,7 @@
         "dead-public": 99,
         "high-crap-score": 461,
         "large-function": 22,
-        "test-only": 198
+        "test-only": 188
       }
     },
     {
@@ -2129,7 +2129,7 @@
         "code-duplication": 5108,
         "complexity": 8104,
         "dead-private": 65,
-        "dead-public": 195,
+        "dead-public": 182,
         "high-crap-score": 11898,
         "large-function": 4573,
         "test-only": 733,
