@@ -4,8 +4,10 @@ namespace fallow.project
 /// Where Blood finds the package of a dependency.
 @derive(Copy, Eq, Show)
 pub enum Origin {
-    /// Another member of the workspace, by its name.
+    /// No source. Another member of the workspace, by its name.
     Member
+    /// Another member of the workspace, with the source `.Workspace`.
+    Workspace
     /// A package of the Blood release. Its namespaces start with its name.
     Blood
     /// A folder.
@@ -299,7 +301,7 @@ pub fn lists_member(workspace: str, dir: str) -> bool {
 }
 
 /// The name of the manifest field at `i`, or `""`. Blood accepts `r#entry` for `entry`.
-priv fn field_at(source: str, tokens: [fallow.lex.Token], i: u64) -> str {
+pub fn field_at(source: str, tokens: [fallow.lex.Token], i: u64) -> str {
     if i >= tokens.len() || tokens[i].inner || !(tokens[i].kind is .Word) || fallow.syntax.word_at(source, tokens, i + 1) != ":" { return "" }
     let w = fallow.syntax.text_of(source, tokens[i])
     if w.starts_with("r#") { w[2..w.len()].clone() } else { w.to_owned() }
@@ -418,6 +420,7 @@ priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: boo
                     "Git" => { dep.origin = .Git }
                     "Path" => { dep.origin = .Path }
                     "Blood" => { dep.origin = .Blood }
+                    "Workspace" => { dep.origin = .Workspace }
                     _ => {}
                 }
                 if w == "path" && dep.dir.is_none() && value < stop && tokens[value].kind is .Text { dep.dir = .Some(folder(dir, unquote(source, tokens[value]))) }
@@ -943,13 +946,16 @@ pub fn Project.outside(p: Project) -> Outside needs { std.sys.Fs } fails { Probl
                 out.other_files[i] = patterns
                 continue
             }
-            if !is_manifest(source) { continue }
             let tokens = fallow.lex.lex(source).tokens
+            let clear = is_manifest(source)
+            // Blood accepts more spellings, for example `(Workspace) { .. }`, but only in the folder of the workspace.
+            if !clear && !tokens.any({ t => source[t.lo..t.hi] == "Workspace" || source[t.lo..t.hi] == "r#Workspace" }) { continue }
+            let texts = [unquote(source, t) for t in tokens if t.kind is .Text]
             let place = if file == join(dir, "workspace.blood") { "" } else { std.path.relative(std.path.parent(file) ?? "/", dir) }
-            if !is_member(strings(source, tokens, "members"), place, true) { continue }
+            if !is_member(if clear { strings(source, tokens, "members") } else { texts.clone() }, place, true) { continue }
             out.shared[i] = true
             if patterns && place != own { out.other_files[i] = true }
-            if seen.insert(file.clone()) { for name in strings(source, tokens, "grants") { out.granted.push(name.clone()) } }
+            if seen.insert(file.clone()) { for name in if clear { strings(source, tokens, "grants") } else { texts } { out.granted.push(name.clone()) } }
         }
     }
     out
@@ -1148,6 +1154,10 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
             let nested = is_there(join(root, join(folder, "package.blood"))) || is_workspace(join(root, join(folder, "workspace.blood")))
             if nested { fail Problem { message: "${join(root, join(p.dir, "package.blood"))}: the folder `${p.src}` in `src` is in the package or workspace of `$folder`", manifest: true } }
         }
+    }
+    for p in packages {
+        if p.src.is_empty() || p.src == "." { continue }
+        if link_in(root, join(p.dir, p.src)) is .Some(path) { fail Problem { message: "${join(root, join(p.dir, "package.blood"))}: the folder `${p.src}` in `src` is not usable, because `$path` is a symbolic link, which Blood does not load", manifest: true } }
     }
     // Packages with a source file, also when the manifest leaves out that file.
     let filled = [p.batches for p in packages]

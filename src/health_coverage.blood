@@ -93,7 +93,16 @@ priv fn is_block(text: str) -> bool { is_count(if text.starts_with("e") { text[1
 /// Whether a branch record has the name of a record with measured lines in it. That can be the text of an expression, or
 /// the next record without the line break before it.
 priv fn is_doubtful(line: str) -> bool {
-    line.starts_with("BRDA:") && line.split(",").len() > 4 && ["DA:", "SF:"].any({ name => line["BRDA:".len()..line.len()].contains(name) })
+    if !line.starts_with("BRDA:") || line.split(",").len() < 5 { return false }
+    // No line number and no path starts with a quote, as in `x == "DA:"`.
+    for at in "BRDA:".len()..line.len() {
+        if line.byte(at) != 'D' && line.byte(at) != 'S' { continue }
+        let rest = line[at..line.len()]
+        if !rest.starts_with("DA:") && !rest.starts_with("SF:") { continue }
+        let value = rest["DA:".len()..rest.len()].trim()
+        if !value.is_empty() && !value.starts_with("\"") && !value.starts_with("'") { return true }
+    }
+    false
 }
 
 /// Whether the record has a control character, which can be in the place of a line break.

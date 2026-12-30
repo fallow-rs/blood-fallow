@@ -1002,6 +1002,21 @@ test("report refuses two rows for one untested export", (t) => {
   run(2, "report", "--from", "saved.json");
 });
 
+test("report refuses untested exports in more files than it has", (t) => {
+  const { run, write } = project(t);
+  write(
+    "main.blood",
+    'namespace app\npub fn main() { foo()\n bar() }\npub fn foo() {}\npub fn bar() {}\ntest "calls" { foo() }\n',
+  );
+  const saved = JSON.parse(run(0, "health", "--coverage-gaps", "-fjson"));
+  assert.equal(saved.coverage_gaps.exports.length, 2);
+  write("saved.json", JSON.stringify(saved));
+  run(0, "report", "--from", "saved.json");
+  saved.coverage_gaps.exports[1].path = "other.blood";
+  write("saved.json", JSON.stringify(saved));
+  run(2, "report", "--from", "saved.json");
+});
+
 test("report refuses each health number that has no text", (t) => {
   const { run, write } = project(t);
   write(
@@ -1673,6 +1688,100 @@ test("the folder in src must not be in another package", (t) => {
     write("x/src/sub/package.blood", 'Package { name: "other" }');
     run(0, "doctor");
   }
+});
+
+test("fix sees a workspace around it with each spelling", (t) => {
+  const { cwd, read, run, write } = project(t);
+  rmSync(join(cwd, "main.blood"));
+  write("package.blood", 'Package { name: "outer" }');
+  write("app/package.blood", 'Package { name: "app", entry: "app.main", src: ".src" }');
+  write("lib/package.blood", 'Package { name: "lib", deps: [Dep { name: "app" }] }');
+  write("lib/lib.blood", "namespace lib\npub fn f() { app.used() }\n");
+  const code = "namespace app\npub fn main() {}\npub fn used() {}\n";
+  const apply = () => {
+    write("app/.src/main.blood", code);
+    write("plan.json", run(0, "fix", "--dry-run", "--root=app", "-fjson"));
+    run(0, "fix", "--root=app", "--plan=plan.json");
+    return read("app/.src/main.blood");
+  };
+  for (const name of ["Workspace", "(Workspace)", "r#Workspace", "((r#Workspace))"]) {
+    write("workspace.blood", `${name} { members: ["app", "lib"] }`);
+    assert.equal(apply(), code, name);
+  }
+  // A workspace without the package and a source file with this name do not count.
+  for (const text of ['(Workspace) { members: ["lib"] }', "namespace outer\n"]) {
+    write("workspace.blood", text);
+    assert.doesNotMatch(apply(), /used/, text);
+  }
+});
+
+test("fix adds no second list of test dependencies", (t) => {
+  const { read, run, write } = project(t);
+  write("main.blood", clean + 'test "uses" { csv.x() }\n');
+  const manifest = (lists) => `Package { name: "app", entry: "app.main", ${lists} }`;
+  const apply = (lists) => {
+    write("package.blood", manifest(lists));
+    write("plan.json", run(0, "fix", "--dry-run", "-fjson"));
+    run(0, "fix", "--plan=plan.json");
+    return read("package.blood");
+  };
+  const dep = 'Dep { name: "csv", source: .Blood }';
+  for (const lists of [`deps: [${dep}], test_deps: ([])`, `deps: ([${dep}])`])
+    assert.equal(apply(lists), manifest(lists));
+  const raw = apply(`r#deps: [${dep}], r#test_deps: []`);
+  assert.ok(raw.includes(`r#test_deps: [${dep}]`), raw);
+});
+
+test("a link in src stops the run", { skip: process.platform === "win32" }, (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "main.blood"));
+  write("file.txt", "text");
+  const batch = ', batches: [Batch { name: "b", include: [] }]';
+  for (const src of ["src", "a/src"]) {
+    write("package.blood", `Package { name: "app", src: "${src}"${batch} }`);
+    mkdirSync(join(cwd, "a"), { recursive: true });
+    run(0, "doctor");
+    for (const target of ["missing", join(cwd, "file.txt")]) {
+      symlinkSync(target, join(cwd, src));
+      run(2, "doctor");
+      run(2, "mutation", "--all", "--plan");
+      run(2, "fix", "--dry-run");
+      rmSync(join(cwd, src));
+    }
+  }
+});
+
+test("fix keeps a suppression that another workspace can need", (t) => {
+  const { cwd, read, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("workspace.blood", 'Workspace { members: ["app/app"] }');
+  write("app/workspace.blood", 'Workspace { members: ["app"] }');
+  write("app/app/package.blood", 'Package { name: "app", entry: "app.main" }');
+  const code =
+    "namespace app\npub fn main() { used() }\n// fallow-ignore-next-line dead-private\npriv fn used() {}\n";
+  write("app/app/main.blood", code);
+  const apply = (root) => {
+    write("plan.json", run(0, "fix", "--dry-run", `--root=${root}`, "-fjson"));
+    run(0, "fix", `--root=${root}`, "--plan=plan.json");
+    return read("app/app/main.blood");
+  };
+  for (const root of [".", "app", "app/app"]) assert.equal(apply(root), code, root);
+  rmSync(join(cwd, "app/workspace.blood"));
+  assert.equal(apply("app/app"), code);
+  assert.doesNotMatch(apply("."), /fallow-ignore/);
+});
+
+test("a branch expression can have the name of a coverage record", (t) => {
+  const { run, write } = project(t);
+  const coverage = (status, expression) => {
+    write("lcov.info", `SF:main.blood\nDA:2,1\nBRDA:2,0,${expression},0\nend_of_record\n`);
+    run(status, "health", "--coverage=lcov.info");
+  };
+  coverage(0, 'f("DA:", value)');
+  coverage(0, 'é("SF:", value)');
+  coverage(2, "x,1DA:3");
+  coverage(2, "x,1,SF:other.blood");
 });
 
 test("two grants for one package stop the run", (t) => {

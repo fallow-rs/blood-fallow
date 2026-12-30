@@ -99,6 +99,9 @@ pub fn View.is_valid(v: View) -> bool {
     for e in v.gaps.exports { exports.insert(e.path.clone(), (exports.get_cloned(e.path) ?? 0) + 1) }
     // Each export of a file without a test is in the list.
     if v.gaps.files.any({ f => f.value_export_count != (exports.get_cloned(f.path) ?? 0) }) { return false }
+    let covered: Set<str> = Set.new()
+    for e in v.gaps.exports { if !files.contains(e.path) { covered.insert(e.path.clone()) } }
+    if covered.len() > gaps.covered_files { return false }
     gaps.untested_files == v.gaps.files.len() && gaps.untested_exports == v.gaps.exports.len() && gaps.file_coverage_pct == fallow.health.number.percent(gaps.covered_files, gaps.runtime_files)
 }
 
