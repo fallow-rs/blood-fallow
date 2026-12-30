@@ -1507,23 +1507,22 @@ test(
 );
 
 test("a project in a folder whose name is not UTF-8 text is refused", { skip: onlyUtf8 }, (t) => {
-  const { cwd, write } = project(t);
+  const { cwd, spawned, write } = project(t);
   write("dir/workspace.blood", 'Workspace { members: ["app"] }');
   write("dir/app/package.blood", 'Package { name: "app", entry: "app.main" }');
   write("dir/app/main.blood", problem);
-  const check = (status, folder) => {
+  const check = (status) => {
     for (const args of [["health", "--score"], ["fix", "--dry-run"], ["doctor"]]) {
-      // The shell enters the folder, because Node accepts only text for it.
-      const script = `cd "$(printf '${folder}')/$1" && shift && exec "$0" "$@"`;
-      for (const place of ["app", "."]) {
-        const shell = spawnSync("sh", ["-c", script, binary, place, ...args], { cwd });
-        assert.equal(shell.status, status, `${args} ${place} ${shell.stderr}`);
-      }
+      // Node accepts only text for the folder of a command. The system gives the command the folder behind the link.
+      for (const place of ["link/app", "link"]) spawned(status, args, { cwd: join(cwd, place) });
     }
   };
-  check(0, "dir");
+  symlinkSync("dir", join(cwd, "link"));
+  check(0);
+  rmSync(join(cwd, "link"));
   renameSync(join(cwd, "dir"), bytes(cwd, "dir\xff"));
-  check(2, "dir\\377");
+  symlinkSync(Buffer.from("dir\xff", "latin1"), join(cwd, "link"));
+  check(2);
   renameSync(bytes(cwd, "dir\xff"), join(cwd, "dir"));
 });
 
