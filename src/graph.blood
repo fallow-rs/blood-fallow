@@ -260,6 +260,8 @@ pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax
         }
     }
     out.offsets.push(out.data.len())
+    // The copy has no unused space. All files stay in memory up to `build`.
+    out.data = out.data.clone()
     out
 }
 
@@ -296,15 +298,21 @@ priv fn choose(g: Graph, package: u64, ns: str, value: [u8], from: u64, mut owne
         n += 1
         n <= from || match found {
             .Type(path) => g.is_method_of(id, path)
-            .Outside(name) => type_name(g.defs[id].path) == name
+            .Outside(name) => has_type_name(g.defs[id].path, name)
         }
     }
 }
 
-/// `File` for `app.File.close`.
-priv fn type_name(path: str) -> str {
+/// Whether the path of a method, such as `app.File.close`, has the type `name`, here `File`. Each method with a common
+/// name comes here, so this makes no text.
+priv fn has_type_name(path: str, name: str) -> bool {
     let at = last_dot(path)
-    if at < 2 { "" } else { last_name(path[0..at - 1]) }
+    if at < 2 { return name.is_empty() }
+    let end = at - 1
+    if name.is_empty() { return path.byte(end - 1) == '.' }
+    if end < name.len() || (end > name.len() && path.byte(end - name.len() - 1) != '.') { return false }
+    for i in 0..name.len() { if path.byte(end - name.len() + i) != name.byte(i) { return false } }
+    true
 }
 
 /// Whether the function `id` can be a method of the type `path`. A function whose type is not in the graph
@@ -312,7 +320,7 @@ priv fn type_name(path: str) -> str {
 pub fn Graph.is_method_of(g: Graph, id: u64, path: str) -> bool {
     match g.owners[id] {
         .Some(t) => g.defs[t].path == path
-        .None => type_name(g.defs[id].path) == last_name(path)
+        .None => has_type_name(g.defs[id].path, last_name(path))
     }
 }
 
