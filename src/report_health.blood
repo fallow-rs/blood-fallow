@@ -35,9 +35,16 @@ pub fn restore(doc: std.json.Cursor, top: Option<u64>) -> Option<View> fails { s
 pub fn View.is_valid(v: View) -> bool {
     for f in v.files {
         if !in_range(f.maintainability_index, 100.0) || !in_range(f.dead_code_ratio, 1.0) { return false }
-        if !in_range(f.complexity_density, std.f64.MAX) || !in_range(f.crap_max, std.f64.MAX) { return false }
+        if !in_range(f.complexity_density, LARGEST) || !in_range(f.crap_max, LARGEST) { return false }
     }
-    !v.hot.hotspots.any({ h => !in_range(h.score, 100.0) })
+    for h in v.hot.hotspots {
+        if !in_range(h.score, 100.0) || !in_range(h.weighted_commits, LARGEST) || !in_range(h.complexity_density, LARGEST) { return false }
+    }
+    for t in v.plan.targets { if !in_range(t.priority, 100.0) || !in_range(t.efficiency, 100.0) { return false } }
+    in_range(v.gaps.summary.file_coverage_pct, 100.0)
 }
+
+/// The text of a number is from an integer with more digits, which must fit in 64 bits.
+priv const LARGEST: f64 = 1_000_000_000_000_000.0
 
 priv fn in_range(n: f64, most: f64) -> bool { std.f64.is_finite(n) && n >= 0.0 && n <= most }

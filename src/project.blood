@@ -208,14 +208,28 @@ pub fn lists_member(workspace: str, dir: str) -> bool {
     is_member(strings(workspace, fallow.lex.lex(workspace).tokens, "members"), dir)
 }
 
+/// The name of the manifest field at `i`, or `""`. Blood accepts `r#entry` for `entry`.
+priv fn field_at(source: str, tokens: [fallow.lex.Token], i: u64) -> str {
+    if i >= tokens.len() || tokens[i].inner || !(tokens[i].kind is .Word) || fallow.syntax.word_at(source, tokens, i + 1) != ":" { return "" }
+    let w = fallow.syntax.text_of(source, tokens[i])
+    if w.starts_with("r#") { w[2..w.len()].clone() } else { w.to_owned() }
+}
+
+/// The start of the value at `i`, which can be in parentheses.
+priv fn bare(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
+    let at = i
+    while fallow.syntax.word_at(source, tokens, at) == "(" { at += 1 }
+    at
+}
+
 /// The strings of a manifest field: one string, or a list of strings.
 priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str> {
     let out: Vec<str> = []
     let depth: i64 = 0
     for i in 0..tokens.len() {
         depth += fallow.syntax.bracket(tokens[i])
-        if depth != 1 || fallow.syntax.word_at(source, tokens, i) != field || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
-        let end = if fallow.syntax.word_at(source, tokens, i + 2) == "[" { fallow.syntax.skip_brackets(tokens, i + 2) } else { i + 3 }
+        if depth != 1 || field_at(source, tokens, i) != field { continue }
+        let end = fallow.syntax.skip_brackets(tokens, i + 2)
         for k in i + 2..std.num.min(end, tokens.len()) {
             if tokens[k].kind is .Text { out.push(unquote(source, tokens[k])) }
         }
@@ -227,6 +241,9 @@ priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str>
 /// Whether the first batch of the manifest that has `path` is for tests. The path starts at the root of the
 /// workspace, or of the package when there is no workspace.
 pub fn Package.is_test_batch(p: Package, path: str) -> bool { p.batch_of(path) == .Some(true) }
+
+/// Whether Blood loads the source file. The path starts at the same place as for `is_test_batch`.
+pub fn Package.loads(p: Package, path: str) -> bool { !p.unloaded.any({ g => has_path(g, path) }) && (!p.batches || p.batch_of(path).is_some()) }
 
 /// `.Some(true)` for a batch of tests, `.Some(false)` for another batch, and `.None` without a batch.
 priv fn Package.batch_of(p: Package, path: str) -> Option<bool> {
@@ -246,7 +263,7 @@ priv fn has_field(source: str, tokens: [fallow.lex.Token], field: str) -> bool {
     let depth: i64 = 0
     for i in 0..tokens.len() {
         depth += fallow.syntax.bracket(tokens[i])
-        if depth == 1 && fallow.syntax.word_at(source, tokens, i) == field && fallow.syntax.word_at(source, tokens, i + 1) == ":" { return true }
+        if depth == 1 && field_at(source, tokens, i) == field { return true }
     }
     false
 }
@@ -261,7 +278,7 @@ priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: boo
     let depth: i64 = 0
     for i in 0..tokens.len() {
         depth += fallow.syntax.bracket(tokens[i])
-        if depth != 1 || fallow.syntax.word_at(source, tokens, i) != field || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
+        if depth != 1 || field_at(source, tokens, i) != field { continue }
         let end = fallow.syntax.skip_brackets(tokens, i + 2)
         let k = i + 2
         while k < end {
@@ -273,12 +290,13 @@ priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: boo
             let dep = Dep { name: "", line: tokens[k].line, in_test: test_only, git: false, lo: tokens[k].lo, hi: tokens[stop - 1].hi, plain: true, dir: .None }
             let level: i64 = 0
             for j in k + 1..stop {
-                let w = fallow.syntax.word_at(source, tokens, j)
+                let w = field_at(source, tokens, j)
+                let value = bare(source, tokens, j + 2)
                 level += fallow.syntax.bracket(tokens[j])
-                if level == 1 && fallow.syntax.word_at(source, tokens, j + 1) == ":" && w != "name" && w != "source" { dep.plain = false }
-                if w == "name" && dep.name.is_empty() && j + 2 < stop { dep.name = unquote(source, tokens[j + 2]) }
-                if w == "Git" { dep.git = true }
-                if w == "path" && level == 2 && dep.dir.is_none() && j + 2 < stop && tokens[j + 2].kind is .Text { dep.dir = .Some(folder(dir, unquote(source, tokens[j + 2]))) }
+                if level == 1 && !w.is_empty() && w != "name" && w != "source" { dep.plain = false }
+                if w == "name" && dep.name.is_empty() && value < stop { dep.name = unquote(source, tokens[value]) }
+                if fallow.syntax.word_at(source, tokens, j) == "Git" { dep.git = true }
+                if w == "path" && dep.dir.is_none() && value < stop && tokens[value].kind is .Text { dep.dir = .Some(folder(dir, unquote(source, tokens[value]))) }
             }
             out.push(move dep)
             k = stop
@@ -317,26 +335,130 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     }
 }
 
+/// A place in a manifest that Blood does not accept.
+struct Mistake { line: u64, cause: str }
+
+/// What Blood accepts as the value of a field.
+enum Shape { Text, Texts, Items(str), Source, Any }
+
+/// The shape of the fields that the analyses read. A later version of Blood can have more fields.
+priv fn shape(kind: str, field: str) -> Shape {
+    match (kind, field) {
+        ("Package", "name") | ("Package", "entry") | ("Package", "src") | ("Dep", "name") | ("Batch", "name") | ("Path", "path") => .Text
+        ("Package", "unloaded") | ("Workspace", "members") | ("Batch", "include") | ("Batch", "exclude") => .Texts
+        ("Package", "deps") | ("Package", "test_deps") => .Items("Dep")
+        ("Package", "batches") => .Items("Batch")
+        ("Package", "grants") | ("Workspace", "grants") => .Items("Grant")
+        ("Dep", "source") => .Source
+        _ => .Any
+    }
+}
+
+/// The parts of `lo..hi` between the commas and the line breaks. A line break after a `:` separates nothing.
+priv fn parts(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from = lo
+    let i = lo
+    while i < hi {
+        if fallow.syntax.word_at(source, tokens, i) == "," {
+            out.push((from, i))
+            i += 1
+            from = i
+            continue
+        }
+        if i > from && tokens[i].nl && fallow.syntax.word_at(source, tokens, i) != ":" && fallow.syntax.word_at(source, tokens, i - 1) != ":" {
+            out.push((from, i))
+            from = i
+        }
+        i = if tokens[i].inner { i + 1 } else { fallow.syntax.skip_brackets(tokens, i) }
+    }
+    if from < hi { out.push((from, hi)) }
+    out
+}
+
+/// The tokens `lo..hi` without the parentheses around them.
+priv fn unwrap(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> (u64, u64) {
+    let (from, to) = (lo, hi)
+    while from + 1 < to && fallow.syntax.word_at(source, tokens, from) == "(" && fallow.syntax.skip_brackets(tokens, from) == to {
+        from += 1
+        to -= 1
+    }
+    (from, to)
+}
+
+/// Whether `lo..hi` is one string without code in it.
+priv fn is_text(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> bool {
+    let (from, to) = unwrap(source, tokens, lo, hi)
+    from + 1 == to && tokens[from].kind is .Text
+}
+
+/// Finds a value that the analyses would read as an absent field, for example `entry: app.main` without its quotes.
+priv fn misshapen(source: str, tokens: [fallow.lex.Token], kind: str, lo: u64, hi: u64) -> Option<Mistake> {
+    let named = false
+    let needed = match kind { "Package" | "Dep" => "name", "Workspace" => "members", "Path" => "path", _ => "" }
+    for (from, to) in parts(source, tokens, lo, hi) {
+        let line = tokens[std.num.min(from, tokens.len() - 1)].line
+        let field = if from < to { field_at(source, tokens, from) } else { "" }
+        if field.is_empty() { return .Some(Mistake { line, cause: "`$kind` needs a field with a `:` here" }) }
+        if field == needed { named = true }
+        let (a, b) = unwrap(source, tokens, from + 2, to)
+        match shape(kind, field) {
+            .Any => {}
+            .Text => if !is_text(source, tokens, a, b) { return .Some(Mistake { line, cause: "the field `$field` must be a string" }) }
+            .Texts => {
+                let list = is_group(source, tokens, "[", a, b)
+                if !list || parts(source, tokens, a + 1, b - 1).any({ part => !is_text(source, tokens, part.0, part.1) }) { return .Some(Mistake { line, cause: "the field `$field` must be a list of strings" }) }
+            }
+            .Items(name) => {
+                if !is_group(source, tokens, "[", a, b) { return .Some(Mistake { line, cause: "the field `$field` must be a list of `$name`" }) }
+                for (x, y) in parts(source, tokens, a + 1, b - 1) {
+                    let (p, q) = unwrap(source, tokens, x, y)
+                    if fallow.syntax.word_at(source, tokens, p) != name || !is_group(source, tokens, "{", p + 1, q) { return .Some(Mistake { line: tokens[x].line, cause: "the field `$field` must be a list of `$name`" }) }
+                    if misshapen(source, tokens, name, p + 2, q - 1) is .Some(m) { return .Some(m) }
+                }
+            }
+            .Source => {
+                if fallow.syntax.word_at(source, tokens, a) != "." { return .Some(Mistake { line, cause: "the field `$field` must start with a `.`" }) }
+                if fallow.syntax.word_at(source, tokens, a + 1) != "Path" { continue }
+                if !is_group(source, tokens, "{", a + 2, b) { return .Some(Mistake { line, cause: "`.Path` needs a field `path`" }) }
+                if misshapen(source, tokens, "Path", a + 3, b - 1) is .Some(m) { return .Some(m) }
+            }
+        }
+    }
+    if named || needed.is_empty() { .None } else { .Some(Mistake { line: tokens[std.num.min(lo, tokens.len() - 1)].line, cause: "`$kind` needs a field `$needed`" }) }
+}
+
+/// Whether `lo..hi` is one pair of brackets that starts with `open`.
+priv fn is_group(source: str, tokens: [fallow.lex.Token], open: str, lo: u64, hi: u64) -> bool {
+    lo + 1 < hi && fallow.syntax.word_at(source, tokens, lo) == open && fallow.syntax.skip_brackets(tokens, lo) == hi
+}
+
 /// The first field that its `{ .. }` already has. The analyses would read only one of the two values.
-priv fn repeated(source: str, tokens: [fallow.lex.Token]) -> Option<fallow.lex.Token> {
+priv fn repeated(source: str, tokens: [fallow.lex.Token]) -> Option<Mistake> {
     let open: Vec<Set<str>> = []
     for i in 0..tokens.len() {
         let step = fallow.syntax.bracket(tokens[i])
         if step > 0 { open.push(Set.new()) }
         if step < 0 { let _ = (try open.pop()).ok() }
-        if open.is_empty() || tokens[i].inner || !(tokens[i].kind is .Word) || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
-        if !open[open.len() - 1].insert(fallow.syntax.text_of(source, tokens[i]).to_owned()) { return .Some(tokens[i]) }
+        let field = field_at(source, tokens, i)
+        if open.is_empty() || field.is_empty() { continue }
+        if !open[open.len() - 1].insert(field.clone()) { return .Some(Mistake { line: tokens[i].line, cause: "the field `$field` occurs twice" }) }
     }
     .None
 }
+
+priv fn refused(path: str, m: Mistake) -> Problem { Problem { message: "$path:${m.line}: ${m.cause}, so Blood does not accept this manifest", manifest: true } }
 
 /// Reads a manifest. With a mistake in it, the packages, their dependencies and thus all findings can be wrong.
 priv fn read_manifest(path: str, kind: str) -> str needs { std.sys.Fs } fails { Problem } {
     let source = read(path)?
     let l = fallow.lex.lex(source)
-    if fallow.partial.mistake(source, l) is .Some(m) { fail Problem { message: "$path:${m.line}: ${m.cause}, so Blood does not accept this manifest", manifest: true } }
+    if fallow.partial.mistake(source, l) is .Some(m) { fail refused(path, Mistake { line: m.line, cause: m.cause.clone() }) }
     if fallow.syntax.word_at(source, l.tokens, 0) != kind || fallow.syntax.word_at(source, l.tokens, 1) != "{" { fail Problem { message: "$path must start with `$kind {`", manifest: true } }
-    if repeated(source, l.tokens) is .Some(t) { fail Problem { message: "$path:${t.line}: the field `${fallow.syntax.text_of(source, t)}` occurs twice, so Blood does not accept this manifest", manifest: true } }
+    let end = fallow.syntax.skip_brackets(l.tokens, 1)
+    if end < l.tokens.len() { fail refused(path, Mistake { line: l.tokens[end].line, cause: "there is text after the end of `$kind`" }) }
+    if repeated(source, l.tokens) is .Some(m) { fail refused(path, m) }
+    if misshapen(source, l.tokens, kind, 2, end - 1) is .Some(m) { fail refused(path, m) }
     source
 }
 

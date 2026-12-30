@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 
@@ -37,7 +37,10 @@ const problem = clean + "priv fn lost() {}\n";
 function project(t) {
   const cwd = mkdtempSync(join(tmpdir(), "blood-fallow-report-"));
   t.after(() => rmSync(cwd, { force: true, recursive: true }));
-  const write = (file, value) => writeFileSync(join(cwd, file), value);
+  const write = (file, value) => {
+    mkdirSync(dirname(join(cwd, file)), { recursive: true });
+    writeFileSync(join(cwd, file), value);
+  };
   const read = (file) => readFileSync(join(cwd, file), "utf8");
   write("package.blood", 'Package { name: "app", entry: "app.main" }');
   write("main.blood", problem);
@@ -840,7 +843,7 @@ test(
   "the Git history of a name that is not UTF-8 goes to no other file",
   { skip: onlyUtf8 },
   (t) => {
-    const { cwd, run, write } = project(t);
+    const { cwd, run, spawned, write } = project(t);
     write("a\ufffd.blood", "namespace app.a\npub fn f() {}\n");
     writeFileSync(bytes(cwd, "a\xff.blood"), "namespace app.b\n\n\n\n\n");
     git(cwd, "init", "-q", "-b", "main");
@@ -851,9 +854,15 @@ test(
     const spot = JSON.parse(run(0, ...args)).hotspots.find((h) => h.path === "a\ufffd.blood");
     assert.deepEqual([spot.commits, spot.lines_added], [1, 2]);
     git(cwd, "commit", "-q", "-a", "-m", "two");
-    // The first commit is the base, and only the other file changed after it.
-    const plan = JSON.parse(run(0, "mutation", "--plan", "--base", "HEAD~1", "-fjson"));
-    assert.equal(plan.total_mutants ?? plan.mutants.length, 0);
+    // Git tells only about a new file with the damaged name.
+    write("a\ufffd.blood", "namespace app.a\npub fn f(a: u64) -> bool { a > 1 }\n");
+    const script = `#!/bin/sh\n[ "$1" = ls-files ] && printf 'a\\377.blood\\0'\n[ "$1" != diff ] && echo 0\nexit 0\n`;
+    write("bin/git", script);
+    chmodSync(join(cwd, "bin/git"), 0o755);
+    const env = { ...process.env, PATH: `${join(cwd, "bin")}:${process.env.PATH}` };
+    const plan = (...more) => spawned(0, ["mutation", "--plan", ...more, "-fjson"], { env }).stdout;
+    assert.match(plan("--all"), /"operator"/);
+    assert.doesNotMatch(plan("--base", "main"), /"operator"/);
   },
 );
 
@@ -894,6 +903,112 @@ test("report refuses an exit code that its gates contradict, and a score out of 
   replay(0, health);
   health.file_scores[0].maintainability_index = -1;
   replay(2, health);
+});
+
+test("report refuses gates that its findings contradict, and repeated members", (t) => {
+  const { run, write } = project(t);
+  const replay = (status, text) => {
+    write("saved.json", text);
+    run(status, "report", "--from", "saved.json");
+  };
+  const text = run(1, "-fjson");
+  replay(0, text);
+  const failed = JSON.parse(text);
+  failed.exit_code = 0;
+  Object.assign(failed.gate_outcomes["dead-code"], { status: "pass", observed: 0 });
+  replay(2, JSON.stringify(failed));
+  const gate = '"dead-code":{"status":"pass","enforced":true,"observed":0,"threshold":0}';
+  const twice = text.replace('"exit_code":1', '"exit_code":0');
+  replay(2, twice.replace('"gate_outcomes":{', `"gate_outcomes":{${gate},`));
+  replay(2, text.replace('"exit_code":1', '"exit_code":1,"exit_code":1'));
+});
+
+test("report refuses each health number that has no text", (t) => {
+  const { run, write } = project(t);
+  write(
+    "main.blood",
+    clean + "pub fn f(a: u64) -> bool { a > 1 }\npriv fn gone() {}\npriv fn lost() {}\n",
+  );
+  const args = ["health", "--targets", "--coverage-gaps", "--file-scores", "-fjson"];
+  const text = run(0, ...args);
+  const replay = (status, change) => {
+    const saved = JSON.parse(text);
+    change(saved);
+    write("saved.json", JSON.stringify(saved));
+    run(status, "report", "--from", "saved.json");
+  };
+  replay(0, () => {});
+  replay(2, (saved) => (saved.targets[0].priority = -1));
+  replay(2, (saved) => (saved.targets[0].efficiency = 101));
+  replay(2, (saved) => (saved.coverage_gaps.summary.file_coverage_pct = 105));
+  replay(2, (saved) => (saved.file_scores[0].complexity_density = 1e18));
+});
+
+test("doctor and mutation accept a damaged file that Blood does not load", (t) => {
+  const { cwd, run, write } = project(t);
+  const accepts = () => {
+    run(0, "doctor", "--root=app");
+    assert.match(run(0, "mutation", "--plan", "--all", "--root=app"), /2 mutants/);
+  };
+  write("app/main.blood", clean + "pub fn f(a: u64) -> bool { a > 1 }\n");
+  write("app/bad_tests.blood", Buffer.from("namespace app\n// \xff\n", "latin1"));
+  const manifest = (more) => write("app/package.blood", `Package { name: "app"${more} }`);
+  const batch = (files) => `, batches: [Batch { name: "main", include: [${files}] }]`;
+  manifest(batch('"main.blood"'));
+  accepts();
+  manifest(batch('"main.blood", "bad_tests.blood"'));
+  run(2, "doctor", "--root=app");
+  run(2, "mutation", "--plan", "--all", "--root=app");
+  // The patterns start at the workspace.
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("workspace.blood", 'Workspace { members: ["app"] }');
+  manifest(', unloaded: ["app/bad_tests.blood"]');
+  accepts();
+  manifest("");
+  run(2, "doctor", "--root=app");
+});
+
+test("a manifest field with the wrong shape stops the run", (t) => {
+  const { run, write } = project(t);
+  const parse = (manifest) => {
+    write("package.blood", manifest);
+    return run(2, "fix", "--dry-run", "-fjson");
+  };
+  for (const [more, message] of [
+    ["entry: app.gone", "the field `entry` must be a string"],
+    ['entry: "app.${gone}"', "the field `entry` must be a string"],
+    ['entry "app.gone"', "`Package` needs a field with a `:` here"],
+    ['unloaded: "x"', "the field `unloaded` must be a list of strings"],
+    ["unloaded: [x]", "the field `unloaded` must be a list of strings"],
+    ['deps: ["a"]', "the field `deps` must be a list of `Dep`"],
+    ["deps: [Dep { source: .Blood }]", "`Dep` needs a field `name`"],
+    ['deps: [Dep { name: "a", source: .Path { path: x } }]', "the field `path` must be a string"],
+    ['batches: [Batch { name: "a", include: "x" }]', "`include` must be a list of strings"],
+  ])
+    assert.ok(parse(`Package { name: "app", ${more} }`).includes(message), more);
+  assert.match(parse("Package { }"), /needs a field `name`/);
+  assert.match(parse('Package { name: "app" } x'), /there is text after the end of `Package`/);
+  write("main.blood", clean + "priv fn gone() {}\n");
+  // Blood accepts parentheses, line breaks for commas and raw names.
+  for (const entry of ['entry: ("app.gone")', 'r#entry: "app.gone"', 'entry:\n"app.gone"']) {
+    write("package.blood", `Package {\nname: "app"\n${entry}\n}`);
+    assert.match(run(0, "fix", "--dry-run"), /Nothing to fix/);
+  }
+  write("app/package.blood", 'Package { name: "app" }');
+  write("app/main.blood", clean + "pub fn f(a: u64) -> bool { a > 1 }\n");
+  for (const members of ["", "members: [1]"]) {
+    write("workspace.blood", `Workspace { ${members} }`);
+    run(2, "mutation", "--plan", "--all", "--root=app");
+  }
+});
+
+test("a baseline leaves a warning for a file that is not UTF-8 text", (t) => {
+  const { run, spawned, write } = project(t);
+  write("main.blood", Buffer.from(clean + "// \xff\n", "latin1"));
+  run(1, "dead-code", "--save-baseline=saved");
+  const { stderr } = spawned(0, ["dead-code", "--baseline=saved"]);
+  assert.match(stderr, /main\.blood:3: the file is not UTF-8 text on this line/);
 });
 
 test("doctor finds the CI file when it is not UTF-8 text", (t) => {
@@ -1102,7 +1217,7 @@ test("code after a mistake in a file keeps the definitions that it can use", (t)
   const { run, write } = project(t);
   write(
     "package.blood",
-    'Package { name: "app", entry: "app.main", deps: [Dep { name: "extra", source: .Path("extra") }] }',
+    'Package { name: "app", entry: "app.main", deps: [Dep { name: "extra", source: .Path { path: "extra" } }] }',
   );
   const helper =
     "namespace app\npub fn help() -> u64 { 1 }\npub fn alone() {}\n" +

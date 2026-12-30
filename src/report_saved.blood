@@ -62,6 +62,7 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
     }
     let rules = fallow.finding.rules()
     let list: Vec<fallow.finding.Finding> = []
+    let shown: Map<str, u64> = Map.new()
     for row in saved.findings {
         if !rules.any({ r => r.name == row.rule && r.check == row.check }) { fail invalid() }
         if row.check == "security" && saved.kind != "security" { fail invalid() }
@@ -71,16 +72,38 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
             _ => fail invalid()
         }
         if row.location.line == 0 || row.location.end_line < row.location.line { fail invalid() }
+        if severity is .Error { let _ = shown.insert(row.check.clone(), (shown.get_cloned(row.check) ?? 0) + 1) }
         list.push(fallow.finding.Finding {
             id: row.id.clone(), rule: row.rule.clone(), severity, message: row.message.clone()
             place: row.location.clone(), related: row.related_locations.clone(), action: ""
         })
+    }
+    // A gate also counts what `--top` leaves out, but never less than the errors in the report.
+    for check in shown.keys_view() {
+        let .Some(gate) = saved.gate_outcomes.get_view(check) else { fail invalid() }
+        if gate.observed < (shown.get_cloned(check) ?? 0) { fail invalid() }
     }
     if saved.summary is .Some(s) {
         let visible = errors(list)
         if s.errors < visible || s.errors - visible > saved.total_issues - list.len() { fail invalid() }
     }
     list
+}
+
+/// Whether an object in the report has a member twice. The decoder would use only one of them.
+priv fn has_repeated(doc: std.json.Value) -> bool {
+    match doc {
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() { if !seen.insert(keys[i].clone()) || has_repeated(values[i]) { return true } }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if has_repeated(items[i]) { return true } }
+            false
+        }
+        _ => false
+    }
 }
 
 /// Move common actions to the rule table. Keep exceptions on the finding itself.
@@ -174,6 +197,7 @@ pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs 
         std.Malformed { .. } => fail fallow.project.Problem { message: "$path is not UTF-8 text" }
     }
     try {
+        if has_repeated(std.json.Value.parse(text)?) { fail invalid() }
         let full = if std.json.Cursor.new(text).get_field("_meta")?.is_some() { actions(text, true)? } else { text }
         let saved = std.json.decode<Saved>(full)?
         let list = restore_rows(saved)?

@@ -80,6 +80,13 @@ pub fn workspace(root: str) -> str needs { std.sys.Fs } {
     }
 }
 
+/// The path from the workspace of the project to the project, `""` when they are the same. The patterns of a manifest start
+/// at the workspace. `root` is absolute.
+pub fn prefix(root: str) -> str needs { std.sys.Fs } {
+    let base = workspace(root)
+    if root == base { "" } else { std.path.relative(base, root) }
+}
+
 priv fn is_below(path: str, dir: str) -> bool { path == dir || path.starts_with(if dir.ends_with("/") { dir.clone() } else { "$dir/" }) }
 
 /// A repository folder can point back to the real checkout, so a test must not find it.

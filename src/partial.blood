@@ -485,8 +485,9 @@ pub fn unreported(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Fac
     let out: Vec<str> = []
     for f in 0..facts.len() {
         let .Some(line) = facts[f].failure else { continue }
-        if facts[f].doubt.is_none() || findings.any({ x => x.rule == "parse-error" && x.place.path == sources[f].path }) { continue }
-        out.push("${sources[f].path}:$line: ${facts[f].cause}; the result leaves out findings that depend on this file")
+        if findings.any({ x => x.rule == "parse-error" && x.place.path == sources[f].path }) { continue }
+        let effect = if facts[f].doubt.is_none() { "the results can be wrong" } else { "the result leaves out findings that depend on this file" }
+        out.push("${sources[f].path}:$line: ${facts[f].cause}; $effect")
     }
     out
 }

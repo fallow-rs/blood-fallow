@@ -41,6 +41,15 @@ priv fn data(text: str) -> Option<Line> {
     .Some(Line { line, ran: n > 0 })
 }
 
+/// Whether the line is a comment, or a record that the metrics do not need. A damaged `DA` or `SF` is no such record.
+priv fn is_other(line: str) -> bool {
+    if line.starts_with("#") { return true }
+    let end = line.find(":") ?? { return false }
+    let name = line[0..end]
+    for i in 0..end { if !(name.byte(i) >= 'A' && name.byte(i) <= 'Z') && !(name.byte(i) >= '0' && name.byte(i) <= '9') && name.byte(i) != '_' { return false } }
+    end > 0 && name != "SF" && name != "DA"
+}
+
 /// The path from the project root. `root` is the absolute path of the project.
 priv fn local(path: str, root: str) -> str {
     let clean = std.path.normalize(path)
@@ -70,7 +79,7 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
             let known = out.files.remove(path) ?? []
             known.push(d)
             out.files.insert(path.clone(), known)
-        } else if !line.is_empty() && !line.contains(":") {
+        } else if !line.is_empty() && !is_other(line) {
             fail Bad { line: n }
         }
     }

@@ -117,7 +117,10 @@ priv fn discovery(root: str) -> Check needs { std.sys.Fs } {
         if pkg.name.is_empty() { return check("project", "error", "${fallow.project.join(pkg.dir, "package.blood")} needs a package name") }
     }
     for u in p.unread { return check("project", "error", u.failure()) }
+    let prefix = if (try std.sys.Fs.resolve(root)).ok() is .Some(full) { fallow.mutation.run.prefix(full) } else { "" }
     for f in p.files {
+        // Blood reads no other file.
+        if !p.packages[f.package].loads(fallow.project.join(prefix, f.path)) { continue }
         let source = try { fallow.facts.source(root, f)? } catch { u => return check("project", "error", u.failure()) }
         if source.malformed is .Some(line) { return check("project", "error", "${f.path}:$line: the file is not UTF-8 text on this line") }
     }

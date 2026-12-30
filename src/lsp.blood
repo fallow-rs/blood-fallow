@@ -118,6 +118,7 @@ priv fn execute(s: Session, id: str, params: std.json.Value, run: (str, Vec<str>
     let input: std.json.Value = .Null
     if params.get_view("arguments") is .Some(list) {
         if !list.is_array() && !list.is_null() { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "`arguments` must be a list") }
+        if list.at_view(1).is_some() { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "`arguments` must have one object") }
         if list.at_view(0) is .Some(first) { input = first.to_owned() }
     }
     let args = try { fallow.tools.arguments(name, input)? } catch {
