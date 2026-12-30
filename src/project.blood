@@ -735,12 +735,36 @@ pub fn workspace(root: str) -> str needs { std.sys.Fs } {
     if lists_member(std.sys.Fs.read_text(file) ?? "", std.path.relative(dir, root)) { dir } else { root.clone() }
 }
 
+priv fn strings_of(path: str, field: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let source = read(path)?
+    strings(source, fallow.lex.lex(source).tokens, field)
+}
+
+/// Fails for a member that Blood refuses: a path that is not in the workspace, a folder without a package, or a repeated
+/// folder. A wildcard can match nothing. Without `files`, only the paths count, because the base version of `audit` has no
+/// other members.
+priv fn check_members(root: str, members: Vec<str>, files: bool) needs { std.sys.Fs } fails { Problem } {
+    let file = join(root, "workspace.blood")
+    let seen: Set<str> = Set.new()
+    for m in members {
+        if wildcard(m) is .Some((before, _)) {
+            if before.contains("\0") || inside(with_one_slash(before)).is_none() { fail Problem { message: "$file: the member `${fallow.text.line(m)}` is not in the workspace", manifest: true } }
+            continue
+        }
+        let dir: Option<str> = if m.contains("\0") { .None } else { inside(m) }
+        let .Some(d) = dir else { fail Problem { message: "$file: the member `${fallow.text.line(m)}` is not in the workspace", manifest: true } }
+        if files && !(std.sys.Fs.exists(join(root, join(d, "package.blood"))) ?? false) { fail Problem { message: "$file: the member `${fallow.text.line(m)}` is not a folder with a package.blood", manifest: true } }
+        if !seen.insert(d) { fail Problem { message: "$file: the member `${fallow.text.line(m)}` occurs twice", manifest: true } }
+    }
+}
+
 /// The path from the workspace of the project to the project, `""` when they are the same. Fails when the nearest
 /// workspace above the project has a mistake. Blood then refuses the project, also when the list does not name it.
 priv fn prefix(root: str) -> str needs { std.sys.Fs } fails { Problem } {
     let full = std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() }) ?? { return "" }
     if outer(full)? is .Some(file) { let _ = read_manifest(file, "Workspace")? }
     let base = workspace(full)
+    if full != base { check_members(base, strings_of(join(base, "workspace.blood"), "members")?, false)? }
     if full == base { "" } else { std.path.relative(base, full) }
 }
 
@@ -804,11 +828,11 @@ priv fn can_have_member(patterns: Vec<str>, dir: str) -> bool {
 }
 
 /// Whether the package loads source files from `dir`, a folder that is not in another package.
-priv fn Package.loads_from(p: Package, dir: str, prefix: str) -> bool {
+priv fn Package.loads_from(p: Package, dir: str, prefix: str, folder: bool) -> bool {
     let src = join(p.dir, p.src)
     if !src.is_empty() && !"$dir/".starts_with("$src/") && !src.starts_with("$dir/") { return false }
     let place = join(prefix, dir)
-    !p.unloaded.any({ g => has_path(g, place) || has_path(g, "$place/") })
+    !p.unloaded.any({ g => has_path(g, place) || (folder && has_path(g, "$place/")) })
 }
 
 /// `message`, with the folders that can be the cause.
@@ -829,12 +853,7 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         let source = read_manifest(join(root, "workspace.blood"), "Workspace")?
         let tokens = fallow.lex.lex(source).tokens
         let list = strings(source, tokens, "members")
-        for m in list {
-            if wildcard(m).is_some() { continue }
-            let found = if inside(m) is .Some(dir) { std.sys.Fs.exists(if dir.is_empty() { "." } else { join(root, dir) }) ?? false } else { false }
-            if !found { fail Problem { message: "${join(root, "workspace.blood")}: the member `$m` is not a folder of the workspace", manifest: true } }
-        }
-        if has_twice([inside(m) ?? "" for m in list if wildcard(m).is_none()]) { fail Problem { message: "${join(root, "workspace.blood")}: a member occurs twice", manifest: true } }
+        check_members(root, list, true)?
         members = .Some(list)
         granted = strings(source, tokens, "grants")
     }
@@ -880,7 +899,7 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         if outside.any({ o => o.len() > 1 && "${u.path}/".starts_with(o) }) { return false }
         let .Some(i) = owner(packages, "${u.path}/") else { return false }
         let path = if u.exact.is_empty() { u.path } else { u.exact }
-        packages[i].loads_from(path, prefix) && (u.folder || packages[i].loads(join(prefix, path)))
+        packages[i].loads_from(path, prefix, u.folder) && (u.folder || packages[i].loads(join(prefix, path)))
     }
     for i in 0..unread.len() {
         if unread[i].folder && members is .Some(m) && can_have_member(m, unread[i].path) { continue }

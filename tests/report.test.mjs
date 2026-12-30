@@ -956,6 +956,15 @@ test("report refuses gates that its findings contradict, and repeated members", 
   const gates = swapped.gate_outcomes;
   [gates.health, gates.parse] = [gates.parse, gates.health];
   replay(2, JSON.stringify(swapped));
+  // Without the summary, two errors are also too many for one hidden finding and two warnings.
+  write("main.blood", clean + "pub fn a() {}\npub fn b() {}\n");
+  const three = JSON.parse(
+    run(1, "health", "--max-crap=1", "--top=2", "--fail-on-findings", "-fjson"),
+  );
+  delete three.summary;
+  replay(0, JSON.stringify(three));
+  three.gate_outcomes.health.observed = 2;
+  replay(2, JSON.stringify(three));
   // The visible warning of `parse` does not take the place of the hidden error of `health`.
   write("main.blood", clean);
   write("bad.blood", Buffer.from("namespace app\n// \xff\n", "latin1"));
@@ -998,6 +1007,9 @@ test("report refuses each health number that has no text", (t) => {
   replay(2, (saved) => (saved.coverage_gaps.exports[0].line = 0));
   replay(2, (saved) => (saved.coverage.files_matched = saved.coverage.files_total + 1));
   replay(2, (saved) => (saved.targets[0].factors[0].value = -1));
+  replay(2, (saved) => {
+    saved.targets[0].factors.find((f) => f.metric === "dead_code_ratio").value = 2;
+  });
   // The decoder has a default for these members, but the schema needs them.
   replay(2, (saved) => delete saved.coverage_gaps.summary.file_coverage_pct);
   replay(2, (saved) => delete saved.file_scores[0].maintainability_index);
@@ -1097,6 +1109,24 @@ test("audit reads the workspace of a member also in the base version", (t) => {
   }
 });
 
+test("audit reads a source file with the name workspace.blood in both versions", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("ws/workspace.blood", 'Workspace { members: ["app", "lib"] }');
+  write("ws/lib/package.blood", 'Package { name: "lib" }');
+  write("ws/lib/lib.blood", "namespace lib\n");
+  write("ws/app/package.blood", 'Package { name: "app", entry: "app.main" }');
+  write("ws/app/workspace.blood", problem);
+  const top = join(cwd, "ws");
+  git(top, "init", "-q", "-b", "main");
+  git(top, "add", ".");
+  git(top, "commit", "-q", "-m", "one");
+  for (const root of ["ws", "ws/app"]) run(0, "audit", "--base=HEAD", `--root=${root}`);
+  write("ws/app/workspace.blood", problem + "priv fn gone() {}\n");
+  for (const root of ["ws", "ws/app"]) run(1, "audit", "--base=HEAD", `--root=${root}`);
+});
+
 test("audit does not read a workspace in the folder for temporary files", (t) => {
   const { cwd, spawned, write } = project(t);
   write("app/package.blood", 'Package { name: "app", entry: "app.main" }');
@@ -1160,6 +1190,11 @@ test("a damaged name with the other extension of Blood is not lost", { skip: onl
   writeFileSync(bytes(cwd, "x\xff.\xf0\x9f\xa9\xb8"), "namespace app\n");
   run(2, "doctor");
   assert.match(run(1, "dead-code", "-fcompact"), /parse-error/);
+  // The pattern selects files in the folders of the package, and not the file itself.
+  write("folder/file.blood", "namespace app\n");
+  write("package.blood", 'Package { name: "app", unloaded: ["*/*"] }');
+  run(2, "doctor");
+  assert.match(run(1, "dead-code", "-fcompact"), /parse-error/);
 });
 
 test("a pattern in a raw string keeps its quotes", (t) => {
@@ -1192,6 +1227,8 @@ test("only the members that Blood finds use the workspace", (t) => {
     doctor(2, path);
   for (const path of ["pkg/app//", "pkg//app", "pkg//*", "pkg/*/", "x/../pkg/app", "/pkg/app", "*"])
     doctor(0, path);
+  mkdirSync(join(cwd, "ws/empty"));
+  write("ws/file", "");
   // A member that does not exist is a mistake in the workspace itself.
   write("ws/lib/lib.blood", "namespace lib\n");
   for (const [status, path] of [
@@ -1201,6 +1238,11 @@ test("only the members that Blood finds use the workspace", (t) => {
     [2, "pkg/app//"],
     [2, "../ws/lib"],
     [2, "./lib"],
+    [2, "empty"],
+    [2, "file"],
+    [2, "../*"],
+    [2, "lib\\0/*"],
+    [0, "none/*"],
   ]) {
     write("ws/workspace.blood", `Workspace { members: ["lib", "${path}"] }`);
     run(status, "doctor", "--root=ws");

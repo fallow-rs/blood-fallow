@@ -28,8 +28,8 @@
 - A manifest now stops the run when a field that the analyses read has a value that Blood refuses, for example
   `entry: app.main` without its quotes or with a wrong escape. Before, `fix` could propose to delete the entry point.
   The same applies to a wrong package name, a path outside the package or a grant with fewer than two names. It also
-  applies to a dependency, member or package that occurs twice.
-- A manifest now also works with the parentheses that Blood accepts, for example `entry: ("app.main")` or
+  applies to a dependency, member or package that occurs twice, and to a member without a `package.blood`.
+- A manifest now also works with parentheses around a value or a name before `{`, for example `entry: ("app.main")` or
   `(Dep) { name: "lib" }`.
 - A pattern such as `r#"""a.blood"#` now keeps its quotes. A block string in a manifest keeps the indentation that its
   last line does not have, as in Blood.

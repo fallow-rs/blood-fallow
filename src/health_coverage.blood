@@ -50,12 +50,25 @@ priv fn is_other(line: str) -> bool {
     match line[0..end] {
         "TN" | "VER" => true
         "FNF" | "FNH" | "BRF" | "BRH" | "MCF" | "MCH" | "LF" | "LH" => fields.len() == 1 && is_count(fields[0])
-        "FN" | "FNDA" | "FNL" | "FNA" | "MCDC" => fields.len() > 1 && is_count(fields[0])
+        "FN" | "FNDA" | "MCDC" => fields.len() > 1 && is_count(fields[0])
+        "FNL" => (fields.len() == 2 || fields.len() == 3) && !fields.any({ f => !is_count(f) })
+        "FNA" => fields.len() > 2 && is_count(fields[0]) && is_count(fields[1])
         "BA" => fields.len() == 2 && is_count(fields[0]) && is_count(fields[1])
         // A branch has a number, or an expression that can have commas.
-        "BRDA" => fields.len() > 3 && is_count(fields[0]) && (fields.len() == 4 || !is_count(fields[2])) && (fields[fields.len() - 1].trim() == "-" || is_count(fields[fields.len() - 1]))
+        "BRDA" => fields.len() > 3 && is_count(fields[0]) && !fields.any({ f => is_joined(f) }) && (fields[fields.len() - 1].trim() == "-" || is_count(fields[fields.len() - 1]))
         _ => false
     }
+}
+
+/// Whether the number at the end of a branch record and the name of the next record are one field, as in `1DA:3`.
+priv fn is_joined(field: str) -> bool {
+    let end = field.find(":") ?? { return false }
+    for name in ["DA", "SF", "LF", "LH", "BRDA", "BRF", "BRH"] {
+        if end < name.len() || !field[0..end].ends_with(name) { continue }
+        let before = field[0..end - name.len()].clone().replace("\u{feff}", "")
+        if before == "-" || is_count(before) { return true }
+    }
+    false
 }
 
 /// Whether the text is a number, which some tools write with a `-` after an overflow.

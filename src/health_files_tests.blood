@@ -101,7 +101,7 @@ test "an LCOV report replaces the estimate for the functions that it measures" {
         ], fallow.config.Config {})?
         assert function(r, "app.far").coverage_source == "estimated"
         // Two of the four measured lines of `far` ran.
-        std.sys.write_text("/cov/lcov.info", "TN:\nSF:/p/b.blood\nDA:3,4\nDA:4,1,abc\nDA:5,0\nDA:6,0\nend_of_record\nSF:gone.blood\nDA:1,1\nend_of_record\n")?
+        std.sys.write_text("/cov/lcov.info", "TN:\nSF:/p/b.blood\nFNL:0,3,6\nFNA:0,4,f\nBRDA:3,0,0,x(1, b),1\nBRDA:3,e0,1,-\nDA:3,4\nDA:4,1,abc\nDA:5,0\nDA:6,0\nend_of_record\nSF:gone.blood\nDA:1,1\nend_of_record\n")?
         let m = code([], c)?
         let far = function(m, "app.far")
         // 10^2 * 0.5^3 + 10
@@ -118,7 +118,7 @@ test "a coverage report that is missing, malformed or of another project is an e
         let files = [("package.blood", APP), ("a.blood", "namespace app\npub fn main() {}\n")]
         let missing: Option<fallow.health.files.Code> = try code(files, c)
         assert missing.is_none()
-        for text in ["", "not a report\n", "SF:other.blood\nDA:1,1\nend_of_record\n", "SF:a.blood\nDA:x,1\nend_of_record\n", "SF:a.blood\nDA:2,1\nFNH:1\0DA:3,0\n", "SF:a.blood\nDA:2,1\nFNH:1DA:3,0\n", "SF:a.blood\nDA:2,1\nLF:1\u{feff}DA:3,0\n", "SF:a.blood\nBRDA:2,0,0,1DA:3,0\n"] {
+        for text in ["", "not a report\n", "SF:other.blood\nDA:1,1\nend_of_record\n", "SF:a.blood\nDA:x,1\nend_of_record\n", "SF:a.blood\nDA:2,1\nFNH:1\0DA:3,0\n", "SF:a.blood\nDA:2,1\nFNH:1DA:3,0\n", "SF:a.blood\nDA:2,1\nLF:1\u{feff}DA:3,0\n", "SF:a.blood\nBRDA:2,0,0,1DA:3,0\n", "SF:a.blood\nBRDA:2,0,0,-\u{feff}DA:3,0\n", "SF:a.blood\nFNL:0,2,4DA:3,0\n", "SF:a.blood\nFNL:0,2,4\u{feff}DA:3,0\n", "SF:a.blood\nFNA:0,x,main\n"] {
             std.sys.write_text("/p/lcov.info", text)?
             let bad: Option<fallow.health.files.Code> = try code(files, c)
             assert bad.is_none()

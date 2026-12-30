@@ -90,7 +90,7 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
         let unseen = if check == "health" { hidden } else { 0 }
         if gate.observed < bad || gate.observed > every + unseen || gate.observed > left { fail invalid() }
         left -= gate.observed
-        if unseen == 0 && gate.observed != bad { strict = false }
+        if gate.observed - bad > unseen { strict = false }
         if gate.observed < every || (unseen == 0 && gate.observed != every) { all = false }
     }
     for check in shown.keys_view() { if !saved.gate_outcomes.contains(check) { fail invalid() } }
