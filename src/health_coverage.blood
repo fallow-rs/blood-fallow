@@ -32,7 +32,7 @@ priv fn number(text: str) -> Option<u64> { (try std.num.parse_u64(text.trim())).
 /// that overflowed.
 priv fn data(text: str) -> Option<Line> {
     let parts = text.split(",")
-    if parts.len() < 2 { return .None }
+    if parts.len() < 2 || parts.len() > 3 { return .None }
     let .Some(line) = number(parts[0]) else { return .None }
     if line == 0 { return .None }
     let hits = parts[1].trim()

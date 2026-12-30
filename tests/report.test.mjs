@@ -784,15 +784,144 @@ test(
   },
 );
 
+const onlyUtf8 = process.platform === "darwin" && "macOS accepts only UTF-8 names";
+const bytes = (cwd, name) => Buffer.concat([Buffer.from(cwd + "/"), Buffer.from(name, "latin1")]);
+
 test(
-  "mutation names a file that its copy leaves out",
-  { skip: process.platform === "darwin" && "macOS accepts only UTF-8 names" },
+  "mutation names a file that its copy leaves out, also with --quiet",
+  { skip: onlyUtf8 },
   (t) => {
     const { cwd, spawned, write } = project(t);
     write("main.blood", clean + "pub fn f(a: u64) -> bool { a > 1 }\n");
-    writeFileSync(Buffer.concat([Buffer.from(join(cwd, "a")), Buffer.from([0xff])]), "");
-    const { stderr } = spawned(0, ["mutation", "--all", "--max-mutants=1"], { timeout: 60000 });
-    assert.match(stderr, /the copy has no .*a\ufffd, because its name is not UTF-8 text/);
+    writeFileSync(bytes(cwd, "a\xff"), "");
+    const args = ["mutation", "--all", "--max-mutants=1", "--quiet"];
+    const { stderr } = spawned(0, args, { timeout: 60000 });
+    assert.match(stderr, /^the copy has no .*a\ufffd, because its name is not UTF-8 text\n$/);
+  },
+);
+
+test("mutation stops for a damaged file that gets no mutants", (t) => {
+  const { spawned, write } = project(t);
+  for (const main of [clean, clean + "pub fn f(a: u64) -> bool { a > 1 }\n"]) {
+    write("main.blood", main);
+    write("main_tests.blood", Buffer.from("namespace app\n// \xff\n", "latin1"));
+    for (const more of [[], ["--plan"]])
+      assert.match(
+        spawned(2, ["mutation", "--all", ...more]).stderr,
+        /main_tests\.blood is not UTF-8/,
+      );
+    write("main_tests.blood", "namespace app\n)\n");
+    assert.match(spawned(2, ["mutation", "--all"]).stderr, /cannot read main_tests\.blood:2/);
+  }
+});
+
+test("an argument that is not UTF-8 does not select another file", { skip: onlyUtf8 }, (t) => {
+  const { cwd, write } = project(t);
+  write("c\ufffd", '{"rules":{"dead-private":"off"}}');
+  writeFileSync(bytes(cwd, "c\xff"), "{}");
+  // Node cannot pass such an argument, so the shell makes it.
+  const run = (more) =>
+    spawnSync("sh", ["-c", `"$1" --config "$(printf 'c\\377')" ${more}`, "sh", binary], {
+      cwd,
+      encoding: "utf8",
+    });
+  const human = run("");
+  assert.equal(human.status, 2);
+  assert.equal(human.stdout, "");
+  assert.match(human.stderr, /an argument is not UTF-8 text/);
+  const json = run("-fjson");
+  assert.equal(json.status, 2);
+  assert.equal(JSON.parse(json.stdout).exit_code, 2);
+});
+
+test(
+  "the Git history of a name that is not UTF-8 goes to no other file",
+  { skip: onlyUtf8 },
+  (t) => {
+    const { cwd, run, write } = project(t);
+    write("a\ufffd.blood", "namespace app.a\npub fn f() {}\n");
+    writeFileSync(bytes(cwd, "a\xff.blood"), "namespace app.b\n\n\n\n\n");
+    git(cwd, "init", "-q", "-b", "main");
+    git(cwd, "add", ".");
+    git(cwd, "commit", "-q", "-m", "one");
+    rmSync(bytes(cwd, "a\xff.blood"));
+    const args = ["health", "--hotspots", "--min-commits=1", "-fjson"];
+    const spot = JSON.parse(run(0, ...args)).hotspots.find((h) => h.path === "a\ufffd.blood");
+    assert.deepEqual([spot.commits, spot.lines_added], [1, 2]);
+    git(cwd, "commit", "-q", "-a", "-m", "two");
+    // The first commit is the base, and only the other file changed after it.
+    const plan = JSON.parse(run(0, "mutation", "--plan", "--base", "HEAD~1", "-fjson"));
+    assert.equal(plan.total_mutants ?? plan.mutants.length, 0);
+  },
+);
+
+test("a repeated rule or manifest field stops the run", (t) => {
+  const { run, write } = project(t);
+  const message = (...args) => JSON.parse(run(2, ...args, "-fjson")).message;
+  write("blood-fallow.json", '{"rules":{"dead-private":"error","dead-private":"off"}}');
+  assert.match(message(), /the rule `dead-private` occurs twice/);
+  write("blood-fallow.json", "{}");
+  for (const more of [
+    'entry: "app.lost"',
+    'deps: [Dep { name: "a", name: "b", source: .Path { path: "x" } }]',
+  ]) {
+    write("package.blood", `Package { name: "app", entry: "app.main",\n${more} }`);
+    assert.match(
+      message("fix", "--dry-run"),
+      /package\.blood:2: the field `(entry|name)` occurs twice/,
+    );
+  }
+  // Two entries of a list can have the same fields.
+  const dep = (name) => `Dep { name: "${name}", source: .Path { path: "../${name}" } }`;
+  write("package.blood", `Package { name: "app", deps: [${dep("a")}, ${dep("b")}] }`);
+  run(1);
+});
+
+test("report refuses an exit code that its gates contradict, and a score out of range", (t) => {
+  const { run, write } = project(t);
+  const replay = (status, saved) => {
+    write("saved.json", JSON.stringify(saved));
+    run(status, "report", "--from", "saved.json");
+  };
+  const failed = JSON.parse(run(1, "-fjson"));
+  replay(2, { ...failed, exit_code: 0 });
+  const advice = JSON.parse(run(0, "-fjson", "--report-only"));
+  replay(0, advice);
+  replay(2, { ...advice, exit_code: 1 });
+  const health = JSON.parse(run(0, "health", "-fjson"));
+  replay(0, health);
+  health.file_scores[0].maintainability_index = -1;
+  replay(2, health);
+});
+
+test("doctor finds the CI file when it is not UTF-8 text", (t) => {
+  const { run, write } = project(t);
+  write(".gitlab-ci.yml", Buffer.from("# caf\xe9\nrun: blood-fallow\n", "latin1"));
+  const checks = JSON.parse(run(0, "doctor", "-fjson")).checks;
+  assert.equal(checks.find((c) => c.name === "CI").status, "ok");
+});
+
+test(
+  "watch sees a new source file with a name that is not UTF-8",
+  { skip: onlyUtf8 },
+  async (t) => {
+    const { cwd, write } = project(t);
+    write("main.blood", clean);
+    const child = spawn(binary, ["watch", "-fcompact", "--output-file=out.txt"], { cwd });
+    t.after(() => child.kill());
+    const until = async (matches) => {
+      for (let i = 0; i < 400; i++) {
+        if (existsSync(join(cwd, "out.txt")) && matches(readFileSync(join(cwd, "out.txt"), "utf8")))
+          return;
+        await new Promise((wake) => setTimeout(wake, 25));
+      }
+      assert.fail("no new report");
+    };
+    await until((text) => !text.includes("parse-error"));
+    writeFileSync(bytes(cwd, "bad\xff.blood"), "namespace app\n");
+    await until((text) => text.includes("parse-error"));
+    rmSync(bytes(cwd, "bad\xff.blood"));
+    await until((text) => !text.includes("parse-error"));
   },
 );
 

@@ -317,13 +317,33 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     }
 }
 
+/// The first field that its `{ .. }` already has. The analyses would read only one of the two values.
+priv fn repeated(source: str, tokens: [fallow.lex.Token]) -> Option<fallow.lex.Token> {
+    let open: Vec<Set<str>> = []
+    for i in 0..tokens.len() {
+        let step = fallow.syntax.bracket(tokens[i])
+        if step > 0 { open.push(Set.new()) }
+        if step < 0 { let _ = (try open.pop()).ok() }
+        if open.is_empty() || tokens[i].inner || !(tokens[i].kind is .Word) || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
+        if !open[open.len() - 1].insert(fallow.syntax.text_of(source, tokens[i]).to_owned()) { return .Some(tokens[i]) }
+    }
+    .None
+}
+
 /// Reads a manifest. With a mistake in it, the packages, their dependencies and thus all findings can be wrong.
 priv fn read_manifest(path: str, kind: str) -> str needs { std.sys.Fs } fails { Problem } {
     let source = read(path)?
     let l = fallow.lex.lex(source)
     if fallow.partial.mistake(source, l) is .Some(m) { fail Problem { message: "$path:${m.line}: ${m.cause}, so Blood does not accept this manifest", manifest: true } }
     if fallow.syntax.word_at(source, l.tokens, 0) != kind || fallow.syntax.word_at(source, l.tokens, 1) != "{" { fail Problem { message: "$path must start with `$kind {`", manifest: true } }
+    if repeated(source, l.tokens) is .Some(t) { fail Problem { message: "$path:${t.line}: the field `${fallow.syntax.text_of(source, t)}` occurs twice, so Blood does not accept this manifest", manifest: true } }
     source
+}
+
+/// Fails when Blood refuses the `workspace.blood` at `path`. With other text, it is a source file.
+pub fn check_workspace(path: str) needs { std.sys.Fs } fails { Problem } {
+    let source = read(path)?
+    if fallow.syntax.word_at(source, fallow.lex.lex(source).tokens, 0) == "Workspace" { let _ = read_manifest(path, "Workspace")? }
 }
 
 /// Whether a file with the name `workspace.blood` in a folder is a manifest. With other text, it is a source file.

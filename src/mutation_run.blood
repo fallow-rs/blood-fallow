@@ -51,15 +51,27 @@ struct Baseline { evaluated: str, test_seconds: u64 }
 
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
 
+/// Fails when the nearest `workspace.blood` above the project has a mistake. Blood then refuses the project, also when the
+/// list does not name it, but the copy for the tests could leave that file out.
+pub fn check_workspace(root: str) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let dir = root.clone()
+    loop {
+        let file = fallow.project.join(dir, "workspace.blood")
+        if std.sys.Fs.exists(file) ?? false { return fallow.project.check_workspace(file)? }
+        let up = std.path.parent(dir) ?? { return }
+        if up == dir || up.is_empty() { return }
+        dir = up
+    }
+}
+
 /// The nearest folder with a `workspace.blood` that lists the project, because a member can use its siblings.
 pub fn workspace(root: str) -> str needs { std.sys.Fs } {
     let dir = root.clone()
     loop {
         let file = fallow.project.join(dir, "workspace.blood")
         if std.sys.Fs.exists(file) ?? false {
-            // Blood reads a project outside the list on its own. It refuses a member of a workspace with a damaged manifest,
-            // so the bytes that are not UTF-8 must not hide the list.
-            let member = dir == root || fallow.project.lists_member(fallow.text.read_lossy(file) ?? "", std.path.relative(dir, root))
+            // Blood reads a project outside the list on its own.
+            let member = dir == root || fallow.project.lists_member(std.sys.Fs.read_text(file) ?? "", std.path.relative(dir, root))
             return if member { dir } else { root.clone() }
         }
         let up = std.path.parent(dir) ?? { return root.clone() }
@@ -73,27 +85,30 @@ priv fn is_below(path: str, dir: str) -> bool { path == dir || path.starts_with(
 /// A repository folder can point back to the real checkout, so a test must not find it.
 priv fn is_repository(name: str) -> bool { name == ".git" || name == ".hg" || name == ".jj" || name == ".svn" }
 
+/// Tells what the copy leaves out, also with `--quiet`, because a test can need it.
+priv fn warn(text: str) needs { std.sys.Stdio } { say(false, text) }
+
 /// A link into the project gets its target in the copy. A linked file from another place becomes a copy. A
 /// linked folder from another place stays out, because a test could write to the real folder.
-priv fn copy_link(from: str, to: str, base: str, tree: str, quiet: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn copy_link(from: str, to: str, base: str, tree: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let target = std.sys.Fs.resolve(from) ?? { return }
     if is_below(target, base) {
         std.sys.Fs.symlink(fallow.project.join(tree, std.path.relative(base, target)), to)?
     } else if std.sys.Fs.stat(target)?.kind is .File {
         let _ = std.sys.Fs.copy_file_with(target, to, std.sys.CopyOptions {})?
     } else {
-        say(quiet, "the copy has no $from, because this link goes to a folder outside the project")
+        warn("the copy has no $from, because this link goes to a folder outside the project")
     }
 }
 
 /// Copies the project to `clean`. The links in it are for the place `tree`.
-priv fn copy_project(base: str, clean: str, tree: str, quiet: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn copy_project(base: str, clean: str, tree: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let open: Vec<str> = [""]
     while (try open.pop()).ok() is .Some(dir) {
         std.sys.Fs.make_dir_all(fallow.project.join(clean, dir))?
         let listing = std.sys.Fs.list_lossless(fallow.project.join(base, dir))?
         for raw in listing.invalid {
-            say(quiet, "the copy has no ${fallow.project.join(fallow.project.join(base, dir), std.text.from_utf8_lossy(raw))}, because its name is not UTF-8 text")
+            warn("the copy has no ${fallow.project.join(fallow.project.join(base, dir), std.text.from_utf8_lossy(raw))}, because its name is not UTF-8 text")
         }
         for e in listing.entries {
             if is_repository(e.name) { continue }
@@ -104,7 +119,7 @@ priv fn copy_project(base: str, clean: str, tree: str, quiet: bool) needs { std.
                 .File => {
                     let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
                 }
-                .Symlink => copy_link(from, to, base, tree, quiet)?
+                .Symlink => copy_link(from, to, base, tree)?
                 .Other => {}
             }
         }
@@ -433,7 +448,7 @@ pub fn run(root: str, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, st
     let lab = Lab { dir: dir.clone(), clean: "$dir/clean", tree: "$dir/run/tree", tmp: "$dir/run/tmp", store: "$dir/store", prefix: if project == base { "" } else { std.path.relative(base, project) } }
     try {
         say(quiet, "copying $base to $dir")
-        copy_project(base, lab.clean, lab.tree, quiet)?
+        copy_project(base, lab.clean, lab.tree)?
         let out = run_in(lab, mutants, sources, limit, cap, quiet, signals)?
         if !discard(dir) { std.sys.Stdio.eprintln("blood-fallow: cannot remove the temporary folder $dir") }
         out

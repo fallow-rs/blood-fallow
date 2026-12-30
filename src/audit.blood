@@ -7,6 +7,19 @@ priv fn git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { 
 /// The output of Git with its spaces, because a file name can start with one.
 pub fn git_output(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { fallow.project.Problem } { run_git(root, args, .None)? }
 
+/// The fields of `git .. -z`. A name that is not UTF-8 becomes empty.
+pub fn git_fields(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { fallow.project.Problem } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    let out = try { std.sys.run_bytes(cmd, 0)? } catch {
+        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot run git: ${kind.message()}" }
+    }
+    if out.truncated { fail fallow.project.Problem { message: "git ${std.text.join(args, " ")} has too much output" } }
+    if !(out.status is .Code(0)) { fail fallow.project.Problem { message: "git ${std.text.join(args, " ")} failed: ${std.text.from_utf8_lossy(out.stderr).trim().replace("\n", "; ")}" } }
+    fallow.text.fields(out.stdout)
+}
+
 /// `env` replaces the environment of this process.
 priv fn run_git(root: str, args: Vec<str>, env: Option<Vec<str>>) -> str needs { std.sys.Process } fails { fallow.project.Problem } {
     let cmd = std.sys.command("git")

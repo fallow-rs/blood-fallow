@@ -49,11 +49,14 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
         if saved.kind != "health" { fail invalid() }
         if saved.summary is .Some(s) && s.top.is_none() { fail invalid() }
     }
+    let failed = false
     for key in saved.gate_outcomes.keys_view() {
         let .Some(gate) = saved.gate_outcomes.get_view(key) else { fail invalid() }
         let status = if gate.observed == 0 { "pass" } else { "fail" }
         if gate.status != status || gate.threshold != 0 { fail invalid() }
+        if gate.enforced && gate.observed > 0 { failed = true }
     }
+    if failed != (saved.exit_code == 1) { fail invalid() }
     for check in saved.checks {
         if !names.contains(check) || !saved.gate_outcomes.contains(check) { fail invalid() }
     }
@@ -186,6 +189,7 @@ pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs 
         c.prefix = files.prefix.clone() ?? prefix(saved.report_path_prefix)?
         let top: Option<u64> = if c.summary is .Some(s) { s.top } else { .None }
         let sections = fallow.health.view.restore(doc, top)?
+        if sections is .Some(v) && !v.is_valid() { fail invalid() }
         // The output flags select the layout even when the saved report has indentation.
         let json = if format is .Json || !files.json.is_empty() { "${with_prefix(std.json.Value.parse(full)?, files.prefix).encode()}\n" } else { "" }
         emit(c, list, sections, format, files, all, json)?

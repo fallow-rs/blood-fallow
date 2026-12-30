@@ -131,6 +131,18 @@ priv fn git(root: str, args: [str], refused: str) -> Result<str, str> needs { st
     }
 }
 
+/// `git` for a log with the names of files. A name that is not UTF-8 is no file of the project.
+priv fn git_log(root: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    for a in args { cmd.args.push(a.clone()) }
+    let run = try std.sys.run_bytes(cmd, 0)
+    match run {
+        .Ok(out) => if out.status is .Code(0) && !out.truncated { .Ok(fallow.text.fields(out.stdout)) } else { .Err("git-failed") }
+        .Err(_) => .Err("git-not-available")
+    }
+}
+
 priv fn unavailable(reason: str) -> History { History { reason: reason.clone(), shallow: false, now: 0, files: Map.new() } }
 
 /// The history of the `.blood` files below `root`. No history is a result, not a failure.
@@ -155,8 +167,8 @@ pub fn read(root: str, window: Window) -> History needs { std.sys.Process } {
         args.push(a.clone())
         filtered.push(a.clone())
     }
-    let first = git(root, filtered, "git-failed")
-    let result = if first is .Ok(_) { first } else { git(root, args, "git-failed") }
+    let first = git_log(root, filtered)
+    let result = if first is .Ok(_) { first } else { git_log(root, args) }
     match result {
         .Ok(log) => History { reason: "", shallow, now, files: parse(log, cutoff) }
         .Err(reason) => unavailable(reason)

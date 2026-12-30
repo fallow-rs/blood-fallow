@@ -77,11 +77,11 @@ pub fn changed_files(text: str) -> Vec<(str, str)> {
     out
 }
 
-/// The options keep the settings of the user out of the output.
-priv fn diff(root: str, more: [str]) -> str needs { std.sys.Process } fails { fallow.project.Problem } {
+/// The arguments of `git diff`. They keep the settings of the user out of the output.
+priv fn diff(more: [str]) -> Vec<str> {
     let args: Vec<str> = ["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "-M", "--relative"]
     for a in more { args.push(a.clone()) }
-    fallow.audit.git_output(root, args)?
+    args
 }
 
 /// The changes since the merge base of HEAD and `base`, also those without a commit.
@@ -89,12 +89,16 @@ priv fn changed(root: str, base: str, known: Vec<str>) -> Scope needs { std.sys.
     if base.starts_with("-") { fail problem("`$base` is not a Git revision") }
     let commit = fallow.audit.merge_base(root, base)?
     let touched: Map<str, Vec<Lines>> = Map.new()
-    for (path, old) in changed_files(diff(root, ["--name-status", "-z", commit.clone(), "--"])?) {
+    for (path, old) in changed_files(fallow.audit.git_fields(root, diff(["--name-status", "-z", commit.clone(), "--"]))?) {
         if !known.contains(path) { continue }
-        let lines = hunks(diff(root, ["--unified=0", "--inter-hunk-context=0", commit.clone(), "--", old.clone(), path.clone()])?)
+        // Without the old name, each line of a renamed file counts as changed.
+        let paths: Vec<str> = if old.is_empty() || old == path { [path.clone()] } else { [old.clone(), path.clone()] }
+        let args = diff(["--unified=0", "--inter-hunk-context=0", commit.clone(), "--"])
+        for p in paths { args.push(p.clone()) }
+        let lines = hunks(fallow.audit.git_output(root, args)?)
         touched.insert(path.clone(), lines)
     }
-    for path in fallow.audit.git_output(root, ["ls-files", "--others", "--exclude-standard", "-z"])?.split("\0") {
+    for path in fallow.audit.git_fields(root, ["ls-files", "--others", "--exclude-standard", "-z"])?.split("\0") {
         if known.contains(path) { touched.insert(path.clone(), [Lines { from: 0, to: std.u64.MAX, gap: false }]) }
     }
     Scope { mode: "changed", base: base.clone(), commit, paths: [], touched }

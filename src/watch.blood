@@ -8,7 +8,8 @@ priv fn config_path(o: Options) -> str {
 priv fn snapshot(o: Options) -> Vec<(str, Option<std.sys.Stat>)> needs { std.sys.Fs } fails { fallow.project.Problem } {
     // The compiler also reads the calls from the other members of a workspace.
     let root = if o.type_aware { fallow.mutation.run.workspace((try std.sys.Fs.resolve(o.root)).ok() ?? o.root.clone()) } else { o.root.clone() }
-    let paths = [fallow.project.join(root, path) for path in fallow.project.walk(root, mut [])?]
+    let unread: Vec<fallow.project.Unread> = []
+    let paths = [fallow.project.join(root, path) for path in fallow.project.walk(root, mut unread)?]
     paths.push(config_path(o))
     let c = fallow.config.load(o.root, o.config) ?? fallow.config.Config {}
     let coverage = coverage_path(o, c)
@@ -19,6 +20,7 @@ priv fn snapshot(o: Options) -> Vec<(str, Option<std.sys.Stat>)> needs { std.sys
     }
     let out: Vec<(str, Option<std.sys.Stat>)> = []
     for path in paths { out.push((path.clone(), (try std.sys.Fs.stat(path)).ok())) }
+    for u in unread { out.push((u.failure(), .None)) }
     out
 }
 

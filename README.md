@@ -123,7 +123,7 @@ blood-fallow watch --only-analyses dead-code -f compact
   Press Ctrl+C to stop continuous checks.
 
 Exit code 0 means success. Exit code 1 means that an enforced gate failed.
-Exit code 2 means invalid input or an execution error.
+Exit code 2 means invalid input or an execution error. An argument that is not UTF-8 text is invalid input.
 The exit code stays the same when a program such as `head` stops reading the output.
 Errors fail a gate by default. A source file or folder that the system refuses to read gives a `parse-error` finding and
 a message on stderr. The same applies to a symbolic link and to a source name that is not UTF-8, because Blood does not
@@ -511,7 +511,7 @@ gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=`
 }
 ```
 
-A setting with an unknown name stops the run with exit code 2. The key `$schema` is permitted.
+A setting with an unknown name, or a rule that occurs twice, stops the run with exit code 2. The key `$schema` is permitted.
 `baseline` names a file from `--save-baseline`. Its path and the path in `health.coverage` start at the
 project root, unless they are absolute.
 

@@ -30,3 +30,14 @@ pub fn restore(doc: std.json.Cursor, top: Option<u64>) -> Option<View> fails { s
     let coverage = doc.field("coverage")?.decode<fallow.health.files.CoverageInput>()?
     .Some(View { sections, top, findings: [], metrics: Map.new(), files, hot, plan, gaps, coverage })
 }
+
+/// Whether the scores are in their ranges. The text of a report has no place for other numbers.
+pub fn View.is_valid(v: View) -> bool {
+    for f in v.files {
+        if !in_range(f.maintainability_index, 100.0) || !in_range(f.dead_code_ratio, 1.0) { return false }
+        if !in_range(f.complexity_density, std.f64.MAX) || !in_range(f.crap_max, std.f64.MAX) { return false }
+    }
+    !v.hot.hotspots.any({ h => !in_range(h.score, 100.0) })
+}
+
+priv fn in_range(n: f64, most: f64) -> bool { std.f64.is_finite(n) && n >= 0.0 && n <= most }

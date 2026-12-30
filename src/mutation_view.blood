@@ -85,6 +85,7 @@ priv fn plan(r: Request, c: fallow.config.Config) -> Plan needs { std.sys.Fs, st
     // The copy for the tests needs each file of the project.
     for u in input.project.unread { fail problem("cannot list ${u.path}: ${u.reason}") }
     let full = std.sys.Fs.resolve(r.root) ?? { fail problem("cannot resolve `${r.root}`") }
+    fallow.mutation.run.check_workspace(full)?
     let base = fallow.mutation.run.workspace(full)
     let prefix = if full == base { "" } else { std.path.relative(base, full) }
     let known: Vec<str> = [s.path.clone() for s in input.sources if !s.in_test && !input.project.packages[s.package].is_test_batch(fallow.project.join(prefix, s.path)) && !c.ignore.any({ g => fallow.project.glob(g, s.path) })]
@@ -97,9 +98,10 @@ priv fn plan(r: Request, c: fallow.config.Config) -> Plan needs { std.sys.Fs, st
     for s in move input.sources {
         let failure = failures[i]
         i += 1
-        if !wanted.contains(s.path) || !out.scope.has_file(s.path) { continue }
+        // Blood needs each file for the tests, also a file that gets no mutants.
         if !s.intact { fail problem("${s.path} is not UTF-8 text") }
         if failure is .Some(line) { fail problem("cannot read ${s.path}:$line; run `blood check` and correct the syntax error") }
+        if !wanted.contains(s.path) || !out.scope.has_file(s.path) { continue }
         let (list, functions) = fallow.mutation.plan(s.path, s.text, { first, last => out.scope.selects(s.path, first, last) })
         out.functions += functions
         for m in move list { if m.skip_reason.is_empty() { out.mutants.push(m) } else { out.skipped.push(m) } }

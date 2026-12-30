@@ -164,7 +164,7 @@ test "LCOV data is exact, and a name keeps its spaces" {
     assert part > 66.66 && part < 66.67 && (r.percent(" a.blood", 1, 3) ?? 1.0) == 0.0
     // 18 of 29 lines: 16^2 * (11/29)^3 + 16 is 29.97, and a rounded coverage gives 29.9.
     assert fallow.health.files.crap(16, 18.0 / 29.0 * 100.0) == 30.0
-    for data in ["3,-garbage", "3,--1", "3,-", "0,1", "3"] {
+    for data in ["3,-garbage", "3,--1", "3,-", "0,1", "3", "2,1,DA:3,0"] {
         let bad: Option<fallow.health.coverage.Lines> = try fallow.health.coverage.parse("SF:a.blood\nDA:$data\n", "/p")
         assert bad.is_none()
     }

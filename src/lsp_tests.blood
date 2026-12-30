@@ -90,6 +90,8 @@ test "commands and hover give the CLI answers" {
         input.push(call(10, "textDocument/hover", "{\"textDocument\":{\"uri\":\"file:///p/a%20b.blood\"},\"position\":{\"line\":18446744073709551615,\"character\":0}}"))
         input.push(call(8, run, "{\"command\":\"blood-fallow.trace\",\"arguments\":[{\"symbol\":\"nothing.here\"}]}"))
         input.push(call(9, run, "{\"command\":\"rm\"}"))
+        input.push(call(11, run, "{\"command\":\"blood-fallow.check\",\"arguments\":{\"analysis\":\"health\"}}"))
+        input.push(call(12, run, "{\"command\":\"blood-fallow.trace\",\"arguments\":[{\"from,to\":\"a\"}]}"))
         let m = session([], full(input), 0)?
         assert get(m[2], "result") == cli(["trace", "app.lost"])?
         assert get(m[3], "result") == cli(["inspect", "--file", "a b.blood"])?
@@ -97,7 +99,8 @@ test "commands and hover give the CLI answers" {
         assert get(m[5], "result") == cli(["explain", "dead-private"])?
         assert text(m[6], "result.contents.value").contains("dead-private")
         assert get(m[7], "result").is_null()
-        assert text(m[8], "id").is_empty() && get(m[8], "id").as_u64() == .Some(10) && get(m[8], "result").is_null()
+        assert get(m[11], "error.code").as_i64() == .Some(-32602) && get(m[12], "error.code").as_i64() == .Some(-32602)
+        assert get(m[8], "id").as_u64() == .Some(10) && get(m[8], "result").is_null()
         assert get(m[9], "error.code").as_i64() == .Some(-32803)
         assert get(m[10], "error.code").as_i64() == .Some(-32602)
     }

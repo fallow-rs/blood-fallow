@@ -171,7 +171,7 @@ priv fn ci(root: str) -> Check needs { std.sys.Fs } {
         }
     }
     for path in paths {
-        let text = std.sys.Fs.read_text(path) ?? { continue }
+        let text = fallow.text.read_lossy(path) ?? { continue }
         if text.contains("blood-fallow") { return check("CI", "ok", path.clone()) }
     }
     check("CI", "info", "no blood-fallow reference in GitHub Actions or GitLab CI")

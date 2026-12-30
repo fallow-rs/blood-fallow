@@ -234,10 +234,31 @@ test "only a listed project uses the workspace around it" {
         assert fallow.mutation.run.workspace("/w/libs/a") == "/w"
         assert fallow.mutation.run.workspace("/w/other") == "/w/other"
         assert fallow.mutation.run.workspace("/w") == "/w"
-        // Blood refuses this workspace, so the run must not go on without it.
-        let latin: Vec<u8> = std.bytes.of_str("Workspace { members: [\"libs/*\"] } // ")
+    }
+}
+
+/// Why Blood refuses the workspace around `root`, or `""`.
+priv fn workspace_mistake(root: str) -> str needs { std.sys.Fs } {
+    try {
+        fallow.mutation.run.check_workspace(root)?
+        ""
+    } catch {
+        fallow.project.Problem { message, .. } => message.clone()
+    }
+}
+
+test "mutation stops for a damaged workspace, also when the list does not name the project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/other")?
+        for good in ["Workspace { members: [\"libs/*\"] }", "namespace workspace\n", ""] {
+            std.sys.write_text("/w/workspace.blood", good)?
+            assert workspace_mistake("/w/other").is_empty()
+        }
+        std.sys.write_text("/w/workspace.blood", "Workspace { members: [\"b\" }")?
+        assert workspace_mistake("/w/other").contains("/w/workspace.blood:1: ")
+        let latin: Vec<u8> = std.bytes.of_str("Workspace { members: [\"b\"] } // ")
         latin.push(0xe9)
         std.sys.Fs.write("/w/workspace.blood", latin)?
-        assert fallow.mutation.run.workspace("/w/libs/a") == "/w"
+        assert workspace_mistake("/w/other") == "/w/workspace.blood is not UTF-8 text"
     }
 }
