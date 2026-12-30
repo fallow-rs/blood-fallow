@@ -146,6 +146,22 @@ test "only a file URI of this machine gives a path" {
     }
 }
 
+test "a project folder that is not on this machine stops the start" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        for uri in ["file://server/p", "vscode-remote://ssh/p", "untitled:p", ""] {
+            for fields in ["\"rootUri\":\"$uri\"", "\"rootUri\":\"file:///p\",\"workspaceFolders\":[{\"uri\":\"$uri\",\"name\":\"p\"}]"] {
+                let start = frame(START.replace("\"rootUri\":\"file:///p\"", fields))
+                let m = session([], full("").replace(frame(START), start), 1)?
+                assert get(m[0], "error.code").as_i64() == .Some(-32803)
+                assert text(m[0], "error.message").contains("`$uri`")
+                assert !m.any({ v => text(v, "method") == "textDocument/publishDiagnostics" })
+                assert text(session(["-r/p"], full("").replace(frame(START), start), 0)?[1], "params.uri") == "file:///p/a%20b.blood"
+            }
+        }
+    }
+}
+
 test "the root on the command line has priority" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         fixture()?

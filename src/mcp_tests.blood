@@ -68,6 +68,19 @@ test "initialize, ping, notifications and tools/list follow the protocol" {
     }
 }
 
+test "the last message needs no line break, but it must be complete" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let ping = request(1, "ping", "{}")
+        for input in [ping[0..ping.len() - 1].clone(), "$ping  "] {
+            let m = session(input, 0)?
+            assert m.len() == 1 && get(m[0], "result").is_object()
+        }
+        for cut in ["{\"jsonrpc\":\"2.0\",\"id\":2,", "x"] {
+            assert session("$ping$cut", 1)?.len() == 1
+        }
+    }
+}
+
 test "only the protocol version 2025-03-26 has batches" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"

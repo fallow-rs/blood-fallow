@@ -61,8 +61,9 @@ priv fn hides_dead(facts: fallow.facts.Facts, s: fallow.syntax.Suppression) -> b
     facts.items.any({ d => fallow.graph.is_named(d.kind) && (d.visibility is .Priv) == (s.rule == "dead-private") && (s.target == 0 || s.target == d.line) })
 }
 
-/// Sets severities and removes findings that the configuration, rule filters, or a comment turns off.
-priv fn settle(move all: Vec<fallow.finding.Finding>, facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, c: fallow.config.Config, analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>) -> Vec<fallow.finding.Finding> {
+/// Sets severities and removes findings that the configuration, rule filters, or a comment turns off. `complete` tells
+/// that the run read the whole project. Without it, a comment without a finding can be necessary.
+priv fn settle(move all: Vec<fallow.finding.Finding>, facts: Vec<fallow.facts.Facts>, sources: Vec<fallow.facts.Source>, c: fallow.config.Config, analyses: Vec<str>, only_rules_set: bool, only_rules: Vec<str>, skip_rules: Vec<str>, complete: bool) -> Vec<fallow.finding.Finding> {
     let rules = fallow.finding.rules()
     let files: Map<str, u64> = Map.new()
     for i in 0..sources.len() { files.insert(sources[i].path.clone(), i) }
@@ -88,7 +89,7 @@ priv fn settle(move all: Vec<fallow.finding.Finding>, facts: Vec<fallow.facts.Fa
             if used[i][n] { continue }
             let s = facts[i].suppressions[n]
             let s_check = check_of(s.rule, rules)
-            if !s_check.is_empty() && !analyses.contains(s_check) { continue }
+            if !s_check.is_empty() && (!complete || !analyses.contains(s_check)) { continue }
             all.push(fallow.finding.make("stale-suppression", "${s.rule}:${s.line}@${sources[i].path}", "no `${s.rule}` finding matches this comment", fallow.finding.Place {
                 path: sources[i].path.clone(), line: s.line, end_line: s.line
             }))
@@ -171,16 +172,26 @@ priv fn scan(s: fallow.facts.Source, c: fallow.config.Config, analyses: Vec<str>
     Scan { facts, names, row, candidates, digest, security }
 }
 
-/// Keep the original text for callers that work on the source itself.
+/// Reads the whole project for a caller that needs the text of each file. An unread part stops it.
 pub fn load(root: str, c: fallow.config.Config, analyses: Vec<str>) -> Input needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
-    prepare(root, c, analyses, .Sources)?
+    let input = prepare(root, c, analyses, .Sources)?
+    for u in input.project.unread { fail fallow.project.Problem { message: u.failure() } }
+    input
 }
 
-priv fn read_batch(root: str, files: [fallow.project.File], mut sources: Vec<fallow.facts.Source>) needs { std.sys.Fs } fails { fallow.project.Problem } {
+/// Reads the next files. A file that the system refuses to read goes from `files` to `unread`, so `files` and
+/// `sources` keep the same order.
+priv fn read_batch(root: str, mut files: Vec<fallow.project.File>, mut unread: Vec<fallow.project.Unread>, mut sources: Vec<fallow.facts.Source>) needs { std.sys.Fs } {
     let start = sources.len()
     let bytes: u64 = 0
-    for i in start..std.num.min(start + 64, files.len()) {
-        let source = fallow.facts.source(root, files[i])?
+    while sources.len() < std.num.min(start + 64, files.len()) {
+        let source = try { fallow.facts.source(root, files[sources.len()])? } catch {
+            u => {
+                unread.push(u)
+                let _ = (try files.remove(sources.len())).ok()
+                continue
+            }
+        }
         bytes += source.text.len()
         sources.push(source)
         if bytes >= 4 * 1024 * 1024 { break }
@@ -202,7 +213,7 @@ priv fn scan_all(root: str, c: fallow.config.Config, analyses: Vec<str>, detail:
     // Bound the text in each batch by file count and bytes. A large file can fill a batch alone.
     while sources.len() < project.files.len() {
         let start = sources.len()
-        read_batch(root, project.files, mut sources)?
+        read_batch(root, mut project.files, mut project.unread, mut sources)
         let batch = std.tasks.par_map_dynamic(sources[start..sources.len()], 4) { s => scan(s, c, analyses, detail) }
         for result in move batch {
             let at = facts.len()
@@ -223,7 +234,7 @@ priv fn scan_all(root: str, c: fallow.config.Config, analyses: Vec<str>, detail:
     }
     if !keep_names { refs = [] }
     let path = if analyses.contains("health") { c.health.coverage.clone() } else { "" }
-    let coverage = fallow.health.files.report(root, sources, path)?
+    let coverage = fallow.health.files.report(root, sources, path, project.unread.is_empty())?
     Input { project, sources, facts, graph, coverage, refs, clones, candidates, security }
 }
 
@@ -258,8 +269,9 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
     }
     for u in p.unread {
         // The `/` at the end shows that the path is a folder, and patterns such as `data/*` then match it.
-        let path = "${u.path}/"
-        all.push(fallow.finding.make("parse-error", path.clone(), "cannot read this folder (${u.reason}), so its files are not in the report and other findings can be wrong", fallow.finding.Place { path, line: 1, end_line: 1 }))
+        let path = if u.folder { "${u.path}/" } else { u.path.clone() }
+        let what = if u.folder { "this folder (${u.reason}), so its files are" } else { "this file (${u.reason}), so it is" }
+        all.push(fallow.finding.make("parse-error", fallow.unread.identity(u), "cannot read $what not in the report; the report leaves out findings that depend on this code", fallow.finding.Place { path, line: 1, end_line: 1 }))
     }
     let definitions: u64 = 0
     let want_dead = analyses.contains("dead-code") || want_health
@@ -272,7 +284,7 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
         let g: view fallow.graph.Graph = input.graph
         for d in g.defs { if !d.in_test && fallow.graph.is_named(d.kind) { definitions += 1 } }
         if want_dead {
-            let reach = fallow.dead.trace(g, input.types, fallow.dead.api(g, p.packages, c.internalPackages), p.packages)
+            let reach = fallow.unread.widen(fallow.dead.trace(g, input.types, fallow.dead.api(g, p.packages, c.internalPackages), p.packages), g, p.unread)
             if want_health {
                 code = fallow.health.files.collect(g, reach, facts, sources, input.coverage, c)
                 let scores = fallow.health.files.findings(code.functions, c.health.maxCrap)
@@ -283,7 +295,9 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
                 if f.rule == "dead-public" || f.rule == "dead-private" { dead_count += 1 }
                 all.push(f)
             }
-            for f in fallow.deps.check(g, p) {
+            // An unread part can use each dependency, or define the namespaces of one.
+            let dependencies: Vec<fallow.finding.Finding> = if p.unread.is_empty() { fallow.deps.check(g, p) } else { [] }
+            for f in dependencies {
                 if f.rule == "unused-dependency" { unused_dep_count += 1 }
                 all.push(f.clone())
             }
@@ -320,7 +334,7 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
     if analyses.contains("security") {
         for f in fallow.security.check(p, input.security, facts) { all.push(f.clone()) }
     }
-    let findings = settle(move all, facts, sources, c, analyses, only_rules_set, only_rules, skip_rules)
+    let findings = settle(move all, facts, sources, c, analyses, only_rules_set, only_rules, skip_rules, p.unread.is_empty())
     let use_filtered = analyses.len() == ANALYSES.len() && !only_rules_set && skip_rules.is_empty()
     let counts = fallow.health.Counts {
         definitions, dead: if use_filtered { count(findings, "dead-public") + count(findings, "dead-private") } else { dead_count }
@@ -342,7 +356,7 @@ test "a file of four MiB fills a batch on its own" {
         std.sys.write_text("/big.blood", std.text.repeat(" ", 4 * 1024 * 1024))?
         let files = [fallow.project.File { path: p.clone(), package: 0, in_test: false } for p in ["big.blood", "next.blood"]]
         let sources: Vec<fallow.facts.Source> = []
-        read_batch("/", files, mut sources)?
+        read_batch("/", mut files, mut [], mut sources)
         assert sources.len() == 1 && sources[0].path == "big.blood"
     }
 }

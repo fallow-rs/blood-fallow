@@ -98,9 +98,12 @@ blood-fallow watch --only-analyses dead-code -f compact
 Exit code 0 means success. Exit code 1 means that an enforced gate failed.
 Exit code 2 means invalid input or an execution error.
 The exit code stays the same when a program such as `head` stops reading the output.
-Errors fail a gate by default. A folder that blood-fallow cannot list gives a `parse-error` finding and a message on
-stderr. The other files still get their checks, but the gate fails, because the report can miss code. Correct the
-permissions, or add the folder to `ignore` to accept this. `mutation` stops instead.
+Errors fail a gate by default. A source file or folder that the system refuses to read gives a `parse-error` finding and
+a message on stderr. The same applies to a symbolic link and to a source name that is not UTF-8, because Blood does not
+load them. The other files still get their checks, but the gate fails, also with a baseline and in `audit`.
+The report then leaves out what the missing code could make wrong: definitions that it could use, dependencies, and
+comments without a finding. Correct the permissions, or add the path to `ignore` to accept this. `mutation` stops
+instead, and `fix` makes no edits.
 Use `--report-only` to keep exit code 0 for findings.
 Use `--fail-on-findings` to fail on warnings too. `--ci` also selects SARIF and quiet mode.
 
@@ -169,8 +172,13 @@ blood-fallow schema
 ```
 
 `init` writes the default settings to `blood-fallow.json`.
-Use `--guide` for a project guide and `--hooks` for the Git pre-commit hook.
-`init` skips existing files. The output tells if it did not install the Git hook, and why. Use `--root DIR` to select another project.
+Use `--guide` for a guide in `AGENTS.md` and `--hooks` for the Git pre-commit hook.
+`init` skips an existing `blood-fallow.json` and an existing Git hook. The output tells if it did not install the Git hook, and why. Use `--root DIR` to select another project.
+
+`blood new` also creates `AGENTS.md`, so `--guide` adds its text at the end, between two lines that start with
+`<!-- blood-fallow guide`. A second run replaces only the text between these lines. Write your own text above or below them.
+`init` does not change the file when one of the lines is missing or occurs twice, when the file is read-only or not
+UTF-8 text, or when it is a link to a file outside the project. The output gives the reason.
 
 `doctor` reads local files and checks for an executable `blood` on `PATH`. It also tells if `blood-fallow` is not on
 `PATH`, because the hooks start it by name.
@@ -191,7 +199,8 @@ A hook is inactive if its matcher does not cover shell commands or if `disableAl
   The installer keeps other settings and hooks.
   The shell hook checks direct `git commit` and `git push` commands, including commands after shell separators.
   It follows `cd`, `pushd`, `popd`, `git -C` and `git --work-tree` to the folder of the command. For
-  `git --git-dir=app/.git` without a work tree, it uses `app`. It does nothing in a folder without a Blood project.
+  `git --git-dir=app/.git` without a work tree, it uses `app`. `GIT_WORK_TREE=app git commit` and
+  `GIT_DIR=app/.git git commit` give the same folders, but it does not follow an earlier `export`. It does nothing in a folder without a Blood project.
   It does not see Git commands inside scripts, aliases or wrapper programs such as `timeout`.
   It uses the enclosing workspace when you run a command in a member package.
   It reads the command from a `PreToolUse` event and never executes it.
@@ -277,6 +286,10 @@ For an operation inside a block, use its full name from `health`.
 The lookup shows the enclosing block because the graph tracks references at that level.
 
 Use absolute file paths or paths relative to the project root.
+Lookups refuse an option that cannot change their answer. All of them accept `--root`, `--config`, `--quiet`,
+`--output-file` and `--pretty`. `inspect` and `duplication --trace` also accept `--mode`, `--min-tokens`, `--min-lines`,
+`--min-occurrences` and `--skip-local`. `inspect` also accepts the complexity limits and `--coverage`. `inspect` and
+`guard` accept `--baseline` and `--no-baseline`.
 Lookups accept `-f human` and `-f json`. They return 0 for a known target, even with findings.
 Unknown targets, ambiguous names, and invalid paths return 2.
 

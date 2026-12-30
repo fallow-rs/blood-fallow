@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -497,7 +498,7 @@ test(
   "a folder without read permission fails the gate, but the other files get their checks",
   { skip: process.getuid?.() === 0 && "root can read each folder" },
   (t) => {
-    const { cwd, run, read, write, spawned } = project(t);
+    const { cwd, run, write, spawned } = project(t);
     const folder = join(cwd, "data");
     mkdirSync(folder);
     write("data/x.blood", "namespace app.x\npub fn go() { app.lost() }\n");
@@ -507,18 +508,14 @@ test(
       assert.match(stderr, /cannot list the folder data: Permission denied/);
       assert.deepEqual(
         JSON.parse(stdout).findings.map((f) => [f.rule, f.location.path]),
-        [
-          ["parse-error", "data/"],
-          ["dead-private", "main.blood"],
-        ],
+        [["parse-error", "data/"]],
       );
       run(1, "dead-code", "--only-rules", "test-only");
       run(0, "--report-only");
       run(2, "mutation", "--all", "--plan");
       run(2, "doctor");
       // The folder can have a use of `lost`.
-      write("plan.json", run(0, "fix", "--dry-run", "-fjson"));
-      assert.equal(JSON.parse(read("plan.json")).fixes[0].skip_reason, "incomplete_analysis");
+      assert.deepEqual(JSON.parse(run(0, "fix", "--dry-run", "-fjson")).fixes, []);
       assert.match(spawned(0, ["trace", "app.lost"]).stderr, /cannot list the folder data/);
       write("blood-fallow.json", '{"ignore":["data/*"]}');
       run(0, "dead-code", "--only-rules", "test-only");
@@ -533,6 +530,171 @@ test(
     }
   },
 );
+
+test(
+  "a source file that the system refuses to read fails the gate without wrong findings",
+  { skip: process.getuid?.() === 0 && "root can read each file" },
+  (t) => {
+    const { cwd, run, read, write, spawned } = project(t);
+    const branches = Array.from({ length: 8 }, (_, i) => `    if a == ${i} { return ${i} }\n`);
+    const copy = (name) =>
+      `priv fn ${name}(a: u64) -> u64 {\n${branches.join("")}    std.sys.Env.var("HOME")\n    a\n}\n`;
+    write(
+      "package.blood",
+      `Package { name: "app", entry: "app.main", deps: [Dep { name: "kit" }], caps: [.Env, .Net] }`,
+    );
+    write("main.blood", clean + copy("lost") + "priv fn T.own() {}\n");
+    write(
+      "z.blood",
+      "namespace app\n// fallow-ignore-next-line dead-public\npub fn kept() {}\n" + copy("lost2"),
+    );
+    write("secret.blood", "namespace app.s\npub fn main() { app.lost(1); kit.run() }\n");
+    write("saved.json", '{"schema_version":1,"ids":[]}');
+    // Neither the unused dependency nor the comment is wrong when the file is readable.
+    const before = new Set(JSON.parse(run(1, "-fjson")).findings.map((f) => f.rule));
+    assert.ok(!before.has("unused-dependency") && !before.has("stale-suppression"));
+    const file = join(cwd, "secret.blood");
+    chmodSync(file, 0);
+    try {
+      const { stdout, stderr } = spawned(1, ["-fjson", "--max-crap", "20"]);
+      assert.match(stderr, /cannot read the file secret\.blood: Permission denied/);
+      const { findings, exit_code: code } = JSON.parse(stdout);
+      assert.equal(code, 1);
+      assert.deepEqual(
+        findings.map((f) => [f.rule, f.location.path]),
+        [
+          ["parse-error", "secret.blood"],
+          ["dead-private", "main.blood"],
+          ["code-duplication", "main.blood"],
+        ],
+      );
+      // Only its own file can name `T.own`.
+      assert.match(findings[1].message, /`app\.T\.own`/);
+      for (const args of [["duplication"], ["architecture"], ["dead-code"], ["health"]])
+        assert.match(run(1, ...args, "-fcompact"), /^secret\.blood:1: parse-error: /);
+      const { findings: risks } = JSON.parse(run(1, "security", "--candidates", "-fjson"));
+      assert.deepEqual(
+        risks.map((f) => f.rule),
+        ["parse-error"],
+      );
+      // A baseline cannot make the run look clean.
+      run(1, "dead-code", "--save-baseline", "saved.json");
+      assert.equal(JSON.parse(read("saved.json")).ids.length, 1);
+      assert.match(run(1, "dead-code", "--baseline", "saved.json", "-fcompact"), /parse-error/);
+      run(0, "--report-only");
+      assert.equal(JSON.parse(run(0, "fix", "--dry-run", "-fjson")).plan.files.length, 0);
+      for (const args of [
+        ["mutation", "--all", "--plan"],
+        ["inspect", "--file", "secret.blood"],
+      ])
+        assert.match(spawned(2, args).stderr, /cannot read the file secret\.blood/);
+      assert.match(run(0, "trace", "app.lost"), /could not read can use it/);
+      assert.match(spawned(0, ["flags"]).stderr, /cannot read the file secret\.blood/);
+      write("blood-fallow.json", '{"ignore":["secret.blood"]}');
+      assert.match(spawned(0, ["architecture"]).stderr, /cannot read the file secret\.blood/);
+    } finally {
+      chmodSync(file, 0o600);
+    }
+  },
+);
+
+test(
+  "an unread file hides no findings of a package that it cannot use",
+  { skip: process.getuid?.() === 0 && "root can read each file" },
+  (t) => {
+    const { cwd, run, write } = project(t);
+    rmSync(join(cwd, "package.blood"));
+    rmSync(join(cwd, "main.blood"));
+    write("workspace.blood", 'Workspace { members: ["a", "b", "c"] }');
+    for (const [name, deps] of [
+      ["a", 'Dep { name: "b", source: .Path { path: "../b" } }'],
+      ["b", ""],
+      ["c", ""],
+    ]) {
+      mkdirSync(join(cwd, name));
+      write(
+        name + "/package.blood",
+        `Package { name: "${name}", entry: "${name}.main", deps: [${deps}] }`,
+      );
+      write(name + "/m.blood", `namespace ${name}\npub fn main() {}\npub fn spare() {}\n`);
+    }
+    write("a/x.blood", "namespace a.x\npub fn go() { b.spare() }\n");
+    chmodSync(join(cwd, "a/x.blood"), 0);
+    const rows = run(1, "dead-code", "-fcompact").trim().split("\n");
+    assert.deepEqual(
+      rows.map((row) => row.split(": ").slice(0, 2).join(" ")),
+      ["a/x.blood:1 parse-error", "c/m.blood:3 dead-public"],
+    );
+  },
+);
+
+test("a link or a name that Blood does not load is a problem and hides no use", (t) => {
+  const { cwd, run, write, spawned } = project(t);
+  const other = project(t);
+  other.write("main.blood", "namespace app.x\npub fn main() { app.lost() }\n");
+  mkdirSync(join(cwd, "src"));
+  write("package.blood", 'Package { name: "app", entry: "app.main", src: "src" }');
+  write("src/main.blood", problem);
+  // The package does not load this folder.
+  symlinkSync(other.cwd, join(cwd, "docs"));
+  assert.equal(spawned(1, []).stderr, "");
+  const links = [
+    ["file.blood", "main.blood", "src/file.blood"],
+    ["none.blood", "nothing", "src/none.blood"],
+    ["dir", "", "src/dir/"],
+  ];
+  for (const [name, target, path] of links) {
+    symlinkSync(join(other.cwd, target), join(cwd, "src", name));
+    assert.match(spawned(1, []).stderr, /it is a symbolic link, which Blood does not load/);
+    assert.deepEqual(
+      JSON.parse(run(1, "-fjson")).findings.map((f) => [f.rule, f.location.path]),
+      [["parse-error", path]],
+    );
+    rmSync(join(cwd, "src", name));
+  }
+  // A link to another file type is no source.
+  symlinkSync("main.blood", join(cwd, "src/notes.txt"));
+  assert.match(run(1, "-fcompact"), /dead-private/);
+});
+
+test(
+  "a source name that is not UTF-8 is a problem",
+  { skip: process.platform === "darwin" && "macOS accepts only UTF-8 names" },
+  (t) => {
+    const { cwd, run } = project(t);
+    writeFileSync(
+      Buffer.concat([Buffer.from(join(cwd, "q")), Buffer.from([0xff]), Buffer.from(".blood")]),
+      clean,
+    );
+    assert.match(run(1, "-fcompact"), /^q\ufffd\.blood:1: parse-error: .*not UTF-8 text/);
+  },
+);
+
+test("mcp answers a last message without a line break or tells that it is cut off", (t) => {
+  const { spawned } = project(t);
+  const ping = '{"jsonrpc":"2.0","id":1,"method":"ping"}';
+  assert.equal(JSON.parse(spawned(0, ["mcp"], { input: ping }).stdout).id, 1);
+  const cut = spawned(1, ["mcp"], { input: ping + "\n" + ping.slice(0, 20) });
+  assert.equal(JSON.parse(cut.stdout).id, 1);
+  assert.match(cut.stderr, /mcp: the input ended inside a message/);
+});
+
+test("init --guide keeps the text of AGENTS.md, its mode and a read-only file", (t) => {
+  const { cwd, run, read, write } = project(t);
+  const text = "This is a Blood package.\r\n";
+  const file = join(cwd, "AGENTS.md");
+  write("AGENTS.md", text);
+  chmodSync(file, 0o444);
+  assert.match(run(0, "init", "--guide"), /skipped .*AGENTS\.md: it is read-only/);
+  assert.equal(read("AGENTS.md"), text);
+  chmodSync(file, 0o640);
+  assert.match(run(0, "init", "--guide"), /added the guide to/);
+  assert.ok(read("AGENTS.md").startsWith(text));
+  assert.equal(statSync(file).mode & 0o777, 0o640);
+  assert.match(run(0, "init", "--guide"), /unchanged/);
+  writeFileSync(file, Buffer.from([0xff, 0x0a]));
+  assert.match(run(0, "init", "--guide"), /not UTF-8/);
+});
 
 test("mutation tells how to correct a shallow clone", (t) => {
   const { cwd, run, write } = project(t);

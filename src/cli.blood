@@ -127,7 +127,7 @@ priv const HELP: str = """
           --fail-on-findings      promote warnings and fail on any finding
           --ci                    equivalent to --format sarif --fail-on-findings --quiet
           --all                   show every finding in the human format
-          --guide, --agents       create AGENTS.md with init
+          --guide, --agents       add a guide for coding tools to AGENTS.md with init
           --hooks                 install the Git pre-commit hook with init
           --target TARGET         git, claude, codex or all (default)
           --status                show hook status without changes
@@ -273,7 +273,11 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
         let raw = args[i]
         i += 1
         if !raw.starts_with("-") || raw == "-" {
-            if o.command.is_empty() { o.command = raw.clone() } else { o.operands.push(raw.clone()) }
+            if o.command.is_empty() {
+                // An unset variable in a script would run all analyses.
+                if raw.is_empty() { fail problem("the command is empty; leave it out to run all analyses") }
+                o.command = raw.clone()
+            } else { o.operands.push(raw.clone()) }
             continue
         }
         let (a, inline) = split_opt(raw)
@@ -548,8 +552,8 @@ priv fn is_dead_code_rule(rule: str) -> bool {
     false
 }
 
-priv fn save_baseline(path: str, findings: Vec<fallow.finding.Finding>, dead_code_only: bool) needs { std.sys.Fs } fails { fallow.project.Problem } {
-    let ids = [f.id.clone() for f in findings if !dead_code_only || is_dead_code_rule(f.rule)]
+priv fn save_baseline(path: str, findings: Vec<fallow.finding.Finding>, unread: Vec<fallow.project.Unread>, dead_code_only: bool) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let ids = fallow.unread.known([f.id.clone() for f in findings if !dead_code_only || is_dead_code_rule(f.rule)], unread)
     ids.sort()
     let text = std.json.encode_pretty(Baseline { schema_version: 1, ids })
     fallow.report.write(path, "$text\n")?
@@ -629,25 +633,22 @@ priv fn settings(o: Options) -> fallow.config.Config needs { std.sys.Fs } fails 
     c
 }
 
-priv fn apply_baseline(o: Options, c: fallow.config.Config, mut r: fallow.analysis.Report) needs { std.sys.Fs } fails { fallow.project.Problem } {
+priv fn apply_baseline(o: Options, c: fallow.config.Config, unread: Vec<fallow.project.Unread>, mut r: fallow.analysis.Report) needs { std.sys.Fs } fails { fallow.project.Problem } {
     if o.no_baseline { return }
     let path = if o.baseline_set { o.baseline.clone() } else { from_root(o.root, c.baseline) }
-    if !path.is_empty() { subtract(mut r, read_baseline(path)?, o.command == "combined" || o.command == "inspect") }
+    if !path.is_empty() { subtract(mut r, fallow.unread.known(read_baseline(path)?, unread), o.command == "combined" || o.command == "inspect") }
 }
 
 /// Writes a message to stderr. A CI runner also reads commands there, so the message stays on one line.
 priv fn complain(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("blood-fallow: ${fallow.text.line(message)}") }
 
-/// The analyses report these folders as parse errors, and the other commands only have this message.
-priv fn warn_unread(folders: Vec<fallow.project.Unread>) needs { std.sys.Stdio } {
-    for u in folders { complain("cannot list the folder ${u.path}: ${u.reason}; the results can be wrong without its files") }
+/// The analyses report these paths as parse errors, and the other commands only have this message.
+priv fn warn_unread(paths: Vec<fallow.project.Unread>) needs { std.sys.Stdio } {
+    for u in paths { complain("${u.failure()}; the results can be wrong without this code") }
 }
 
 priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
-    if o.only_analyses_set || o.skip_analyses_set || o.only_rules_set || o.skip_rules_set {
-        fail problem("a lookup does not accept analysis or rule filters")
-    }
-    if o.save_baseline_set || o.changed_since_set { fail problem("a lookup cannot save a baseline or compare revisions") }
+    for flag in o.flags { if !q.accepts(flag) { fail problem("`$flag` does not apply to `${q.command()}`") } }
     let c = settings(o)?
     let checks = q.checks()
     let detail: fallow.analysis.Detail = if q is .Trace(_) | .Dependency(_) | .File(_) | .Symbol(_) { .Sites } else { .Report }
@@ -659,7 +660,7 @@ priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, st
         input.clones.findings.clone()
     } else {
         let r = fallow.analysis.evaluate(input, c, checks, false, [], [])
-        apply_baseline(o, c, mut r)?
+        apply_baseline(o, c, input.project.unread, mut r)?
         r.findings
     }
     fallow.lookup.render(q, input, c, findings, o.format)?
@@ -863,13 +864,13 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     let r = fallow.analysis.evaluate(input, c, selected, o.only_rules_set, o.only_rules, skip)
     if audit {
         if fallow.audit.base_report(o.root, o.changed_since, c, r.checks)? is .Some(base) {
-            subtract(mut r, [f.id.clone() for f in base.findings], false)
+            subtract(mut r, fallow.unread.known([f.id.clone() for f in base.findings], input.project.unread), false)
             r.near_clone_groups = fallow.dupes.introduced(r.near_clone_groups, base.near_clone_groups)
         }
     }
     let dead_only_baseline = o.command == "combined"
-    if o.save_baseline_set { save_baseline(o.save_baseline, r.findings, dead_only_baseline)? }
-    if !audit && !o.save_baseline_set { apply_baseline(o, c, mut r)? }
+    if o.save_baseline_set { save_baseline(o.save_baseline, r.findings, input.project.unread, dead_only_baseline)? }
+    if !audit && !o.save_baseline_set { apply_baseline(o, c, input.project.unread, mut r)? }
     if o.command == "health" {
         fallow.health.view.narrow(o.health, mut r.findings)
         r.view = .Some(fallow.health.view.build(o.root, o.health, r.code, r.findings, c.health)?)

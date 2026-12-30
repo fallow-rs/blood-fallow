@@ -38,12 +38,15 @@ test "the folder follows cd, subshells and the -C option" {
     for command in [
         "git --work-tree=a commit", "git --work-tree a push", "git --git-dir=a/.git commit", "git --git-dir a/.git/ commit"
         "git --git-dir=/store/x.git --work-tree=a commit", "git --work-tree=a -C /p commit", "git --work-tree=/p/a --git-dir=b/.git commit"
+        "GIT_DIR=a/.git git commit", "GIT_WORK_TREE=a git push", "GIT_DIR=/store/x.git GIT_WORK_TREE='a' git commit", "env GIT_DIR=/p/a/.git git commit"
+        "GIT_DIR=b/.git git --git-dir=a/.git commit", "GIT_WORK_TREE=b git --work-tree=a commit", "GIT_WORK_TREE=a git -C /p commit"
         "pushd a && git commit", "pushd -- a >/dev/null; git push", "pushd a; pushd /q; popd; git commit", "pushd a; pushd /q; pushd; git commit"
     ] {
         assert "$command: ${std.text.join(writes(command), " ")}" == "$command: /p/a"
     }
     for command in [
         "pushd a; make; popd && git commit", "(pushd a; pushd b); popd; git commit", "pushd +1; git commit", "pushd -n a; git commit", "popd; git commit"
+        "GIT_DIR=.git git commit", "GIT_DIR=/store/x.git git commit", "GIT_WORK_TREE=$$HOME git commit", "GIT_DIR=a/.git git status; git commit"
         "git --git-dir=.git commit", "git --git-dir=/store/x.git commit", "git --work-tree=$$HOME commit"
     ] {
         assert "$command: ${std.text.join(writes(command), " ")}" == "$command: /p"

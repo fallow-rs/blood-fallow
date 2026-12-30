@@ -38,8 +38,19 @@ pub struct File {
     pub in_test: bool
 }
 
-/// A folder that the run could not list.
-pub struct Unread { pub path: str, pub reason: str }
+/// A folder that the run could not list, or a source file that it could not read or that Blood does not load.
+pub struct Unread {
+    pub path: str
+    pub reason: str
+    pub folder: bool
+    /// The package that loads the path, or `.None` when a folder can have a package of its own.
+    pub package: Option<u64> = .None
+}
+
+/// The first part of a message about the path.
+pub fn Unread.failure(u: Unread) -> str {
+    if u.folder { "cannot list the folder ${u.path}: ${u.reason}" } else { "cannot read the file ${u.path}: ${u.reason}" }
+}
 
 pub struct Project {
     pub root: str
@@ -47,7 +58,8 @@ pub struct Project {
     pub files: Vec<File>
     /// The names in the `grants` field of `workspace.blood`.
     pub granted: Vec<str>
-    /// The folders that can have source files of the project and that the run could not list.
+    /// The folders that can have source files of the project and that the run could not list, and the source files
+    /// that it could not read. `files` does not have these files.
     pub unread: Vec<Unread>
 }
 
@@ -254,23 +266,38 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     }
 }
 
+priv fn links_folder(path: str) -> bool needs { std.sys.Fs } {
+    let target = std.sys.Fs.resolve(path) ?? { return false }
+    let stat = std.sys.Fs.stat(target) ?? { return false }
+    stat.kind is .Dir
+}
+
 /// All `.blood` files below `root`, sorted. Hidden folders are left out, as in Blood. A folder that the system
-/// refuses to list goes to `unread`, but `root` itself must be readable.
+/// refuses to list goes to `unread`, but `root` itself must be readable. Blood refuses a project with links or with
+/// source names that are not UTF-8, so these go to `unread` too.
 pub fn walk(root: str, mut unread: Vec<Unread>) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let out: Vec<str> = []
     let open: Vec<str> = [""]
     while (try open.pop()).ok() is .Some(dir) {
         let full = join(root, dir)
-        let entries = try { std.sys.Fs.list(if full.is_empty() { "." } else { full.clone() })? } catch {
+        let listing = try { std.sys.Fs.list_lossless(if full.is_empty() { "." } else { full.clone() })? } catch {
             std.sys.IoError { kind, .. } => {
                 if dir.is_empty() { fail Problem { message: "cannot list $root: ${kind.message()}" } }
-                unread.push(Unread { path: dir, reason: "${kind.message()}" })
+                unread.push(Unread { path: dir, reason: "${kind.message()}", folder: true })
                 continue
             }
         }
-        for e in entries {
+        for raw in listing.invalid {
+            let name = std.text.from_utf8_lossy(raw)
+            if !name.starts_with(".") && name.ends_with(".blood") { unread.push(Unread { path: join(dir, name), reason: "its name is not UTF-8 text", folder: false }) }
+        }
+        for e in listing.entries {
             if e.name.starts_with(".") { continue }
             let path = join(dir, e.name)
+            if e.kind is .Symlink {
+                let folder = links_folder(join(root, path))
+                if folder || e.name.ends_with(".blood") { unread.push(Unread { path: path.clone(), reason: "it is a symbolic link, which Blood does not load", folder }) }
+            }
             if e.kind is .Dir { open.push(path) } else if e.kind is .File && e.name.ends_with(".blood") { out.push(path) }
         }
     }
@@ -349,9 +376,14 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     }
     if files.is_empty() { fail nothing_found("no package in $root has a source file", unread) }
     unread.retain { u =>
-        if members is .Some(m) && can_have_member(m, u.path) { return true }
+        if u.folder && members is .Some(m) && can_have_member(m, u.path) { return true }
         if outside.any({ o => o.len() > 1 && "${u.path}/".starts_with(o) }) { return false }
-        if owner(packages, "${u.path}/") is .Some(i) { packages[i].loads_from(u.path) } else { false }
+        let .Some(i) = owner(packages, "${u.path}/") else { return false }
+        packages[i].loads_from(u.path)
+    }
+    for i in 0..unread.len() {
+        if unread[i].folder && members is .Some(m) && can_have_member(m, unread[i].path) { continue }
+        unread[i].package = owner(packages, "${unread[i].path}/")
     }
     Project { root: root.clone(), packages, files, granted, unread }
 }

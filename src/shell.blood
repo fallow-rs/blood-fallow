@@ -94,7 +94,14 @@ priv fn end_command(mut r: Reader) {
     let words = std.mem.take(mut r.words)
     r.skip = .Nothing
     let at: u64 = 0
-    while at < words.len() && is_prefix(words[at]) { at += 1 }
+    // Git reads these variables when the command does not have the option.
+    let work_tree = ""
+    let git_dir = ""
+    while at < words.len() && is_prefix(words[at]) {
+        if words[at].starts_with("GIT_WORK_TREE=") { work_tree = words[at][14..words[at].len()].clone() }
+        if words[at].starts_with("GIT_DIR=") { git_dir = words[at][8..words[at].len()].clone() }
+        at += 1
+    }
     if at == words.len() { return }
     if words[at] == "cd" {
         at += 1
@@ -109,8 +116,6 @@ priv fn end_command(mut r: Reader) {
     }
     if words[at] != "git" && !words[at].ends_with("/git") { return }
     let dir = r.dir.clone()
-    let work_tree = ""
-    let git_dir = ""
     at += 1
     while at < words.len() && words[at].starts_with("-") {
         let next = if at + 1 < words.len() { words[at + 1].clone() } else { "" }

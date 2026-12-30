@@ -36,8 +36,42 @@ test "init writes the default config and leaves the guide and Git hook optional"
         std.sys.write_text("/p/AGENTS.md", "Keep this")?
         std.sys.write_text("/p/.git/hooks/pre-commit", "custom")?
         let _ = invoke(["init", "--guide", "--hooks"], 0)?
-        assert std.sys.Fs.read_text("/p/AGENTS.md")? == "Keep this"
+        assert std.sys.Fs.read_text("/p/AGENTS.md")?.starts_with("Keep this\n\n<!-- blood-fallow guide start")
         assert std.sys.Fs.read_text("/p/.git/hooks/pre-commit")? == "custom"
+    }
+}
+
+test "init adds the guide to the file of blood new and to the target of a link" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let text = "This is a Blood package.\n"
+        std.sys.write_text("/p/AGENTS.md", text)?
+        assert invoke(["init", "--guide"], 0)?.contains("added the guide to /p/AGENTS.md")
+        let first = std.sys.Fs.read_text("/p/AGENTS.md")?
+        assert first.starts_with(text) && first.contains("blood-fallow doctor")
+        assert invoke(["init", "--guide"], 0)?.contains("unchanged /p/AGENTS.md")
+        std.sys.write_text("/p/AGENTS.md", first.replace("blood-fallow doctor", "old"))?
+        assert invoke(["init", "--guide"], 0)?.contains("updated the guide in /p/AGENTS.md")
+        assert std.sys.Fs.read_text("/p/AGENTS.md")? == first
+        let start = first.lines()[2].clone()
+        assert start.starts_with("<!-- blood-fallow guide start")
+        std.sys.write_text("/p/AGENTS.md", "$text$start\n")?
+        assert invoke(["init", "--guide"], 0)?.contains("skipped /p/AGENTS.md: the start and end lines")
+        assert std.sys.Fs.read_text("/p/AGENTS.md")? == "$text$start\n"
+        std.sys.Fs.remove("/p/AGENTS.md")?
+        std.sys.write_text("/p/CLAUDE.md", text)?
+        std.sys.write_text("/other.md", text)?
+        std.sys.Fs.symlink("CLAUDE.md", "/p/AGENTS.md")?
+        let _ = invoke(["init", "--guide"], 0)?
+        assert std.sys.Fs.stat("/p/AGENTS.md")?.kind is .Symlink
+        assert std.sys.Fs.read_text("/p/CLAUDE.md")? == first
+        for (target, reason) in [("/other.md", "outside the project"), ("none.md", "a missing file")] {
+            std.sys.Fs.remove("/p/AGENTS.md")?
+            std.sys.Fs.symlink(target, "/p/AGENTS.md")?
+            assert invoke(["init", "--guide"], 0)?.contains(reason)
+        }
+        assert std.sys.Fs.read_text("/other.md")? == text
+        assert !std.sys.Fs.exists("/p/none.md")?
     }
 }
 
@@ -143,7 +177,7 @@ test "the CLI rejects misplaced options before it writes files" {
         fixture()?
         let cases: Vec<Vec<str>> = [["setup"], ["setup", "hooks", "--check", "--remove"], ["doctor", "--hooks"],
                      ["init", "--file", "abc"], ["init", "--save-baseline", "abc"], ["health", "--guide"],
-                     ["doctor", "-f", "sarif"], ["setup", "hooks", "--target", "bogus"]]
+                     ["doctor", "-f", "sarif"], ["setup", "hooks", "--target", "bogus"], ["setup", "hooks", ""]]
         for args in cases {
             let _ = invoke(args, 2)?
         }

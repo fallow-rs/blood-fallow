@@ -39,6 +39,32 @@ pub fn request(command: str, args: Vec<str>, option: Option<Query>) -> Option<Qu
     }
 }
 
+/// Whether the option changes the answer of the query.
+pub fn Query.accepts(q: Query, flag: str) -> bool {
+    let findings = q is .File(_) | .Symbol(_) | .Guard(_)
+    let functions = q is .File(_) | .Symbol(_)
+    match flag {
+        "-r" | "--root" | "-c" | "--config" | "-f" | "--format" | "-q" | "--quiet" | "-o" | "--output-file" | "--pretty" => true
+        "--path" | "--dependency" | "--trace" | "--file" | "--symbol" => true
+        "--baseline" | "--no-baseline" => findings
+        "--mode" | "--min-tokens" | "--min-lines" | "--min-occurrences" | "--skip-local" => functions || q is .Clone(_)
+        "--max-cyclomatic" | "--max-cognitive" | "--max-crap" | "--coverage" => functions
+        _ => false
+    }
+}
+
+/// The command as the user writes it.
+pub fn Query.command(q: Query) -> str {
+    match q {
+        .Trace(_) => "trace"
+        .Path(_, _) => "trace --path"
+        .Dependency(_) => "trace --dependency"
+        .Clone(_) => "duplication --trace"
+        .File(_) | .Symbol(_) => "inspect"
+        .Guard(_) => "guard"
+    }
+}
+
 pub fn Query.checks(q: Query) -> Vec<str> {
     match q {
         .Trace(_) | .Path(_, _) | .Dependency(_) => []
@@ -60,6 +86,7 @@ priv fn file_id(input: fallow.analysis.Input, path: str) -> u64 needs { std.sys.
     for i in 0..input.sources.len() {
         if input.sources[i].path == relative { return i }
     }
+    for u in input.project.unread { if u.path == relative { fail problem(u.failure()) } }
     fail problem("unknown source file `$path`")
 }
 
@@ -86,7 +113,10 @@ priv fn candidates(input: fallow.analysis.Input, name: str, file: Option<u64>) -
 priv fn symbol_id(input: fallow.analysis.Input, raw: str) -> u64 needs { std.sys.Fs } fails { fallow.project.Problem } {
     let file: Option<u64> = .None
     let name = raw.clone()
-    if (try raw.find(":")).ok() is .Some(at) {
+    // A file name can have a colon, but a symbol cannot.
+    let parts = raw.split(":")
+    if parts.len() > 1 {
+        let at = raw.len() - parts[parts.len() - 1].len() - 1
         file = .Some(file_id(input, raw[0..at])?)
         name = raw[at + 1..raw.len()].clone()
     }
@@ -150,7 +180,10 @@ priv fn reachability(input: fallow.analysis.Input, c: fallow.config.Config, id: 
         status = "test-only"
         path = shortest(g.edges, tests, id)
     }
-    if path.is_empty() { return ("dead", "No entry point, public API, external caller, or test reaches this definition.") }
+    if path.is_empty() {
+        let missing = if fallow.unread.reachable(g, input.project.unread)[id] { " Code that blood-fallow could not read can use it." } else { "" }
+        return ("dead", "No entry point, public API, external caller, or test reaches this definition.$missing")
+    }
     let root = g.defs[path[0]]
     let reason = if status == "test-only" { "Test" } else if root.external { "External caller" } else if api[root.package] && !root.bencher && !fallow.dead.is_entry(input.project.packages, root) { "Public API" } else { "Entry point" }
     let chain = [g.defs[i].path.clone() for i in path]
