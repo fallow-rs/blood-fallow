@@ -21,6 +21,8 @@ pub struct Facts {
     /// For each function, the index of its item.
     pub owners: Vec<u64>
     pub suppressions: Vec<fallow.syntax.Suppression>
+    /// For each rule and target of `suppressions`, the indexes of the comments. `matching` reads it.
+    pub hidden: Map<str, Vec<u64>> = Map.new()
     pub lines: u64
     /// The first line that the run cannot read.
     pub failure: Option<u64>
@@ -30,6 +32,8 @@ pub struct Facts {
     pub doubt: Option<fallow.partial.Doubt> = .None
     /// An operation whose place shows that a bracket can be missing before it.
     pub outdented: Option<fallow.partial.Outdented> = .None
+    /// The indexes of the items that need too many steps. See `fallow.scope.is_over`.
+    pub over: Vec<u64> = []
     /// The traits, the services and their operations.
     pub declared: Vec<str> = []
     /// Words in raw strings that can be code.
@@ -88,11 +92,33 @@ priv fn first_replaced(bytes: [u8], text: str) -> u64 {
 
 /// The line that a comment above `line` is about. Documentation, attributes and modifiers can come
 /// before the name of a definition, and its findings are on the line of the name.
-priv fn protected(l: fallow.lex.Lexed, items: Vec<fallow.syntax.Item>, line: u64) -> u64 {
+priv fn protected(l: fallow.lex.Lexed, items: Vec<fallow.syntax.Item>, line: u64, at: u64) -> u64 {
+    // The items are in the order of the file.
+    let n = items.view_of().partition_point({ item => l.tokens[item.start].line < at })
+    if n < items.len() && l.tokens[items[n].start].line == at { items[n].line } else { line }
+}
+
+/// The first line from `line` that has code or no comment.
+priv fn after_comments(l: fallow.lex.Lexed, line: u64) -> u64 {
     let at = line
-    while l.comments.any({ c => c.line == at }) && !l.tokens.any({ t => t.line == at }) { at += 1 }
-    for item in items { if l.tokens[item.start].line == at { return item.line } }
-    line
+    let c = l.comments.view_of().partition_point({ c => c.line < at })
+    let t = l.tokens.view_of().partition_point({ t => t.line < at })
+    loop {
+        while c < l.comments.len() && l.comments[c].line < at { c += 1 }
+        while t < l.tokens.len() && l.tokens[t].line < at { t += 1 }
+        if c == l.comments.len() || l.comments[c].line != at || (t < l.tokens.len() && l.tokens[t].line == at) { return at }
+        at += 1
+    }
+}
+
+/// The indexes of the suppressions that turn `rule` off for the line.
+pub fn matching(facts: Facts, rule: str, line: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if facts.suppressions.is_empty() { return out }
+    if facts.hidden.get_cloned("$rule:0") is .Some(all) { out = all }
+    if line == 0 { return out }
+    if facts.hidden.get_cloned("$rule:$line") is .Some(all) { for n in all { out.push(n) } }
+    out
 }
 
 pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
@@ -121,8 +147,20 @@ pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
             out.cause = "the file is not UTF-8 text on this line"
         }
     }
+    // The comments of one block have the same line after them.
+    let (from_line, to_line) = (0u64, 0u64)
     for n in 0..out.suppressions.len() {
-        if out.suppressions[n].target != 0 { out.suppressions[n].target = protected(l, out.items, out.suppressions[n].target) }
+        let line = out.suppressions[n].target
+        if line == 0 { continue }
+        if line < from_line || line > to_line {
+            from_line = line
+            to_line = after_comments(l, line)
+        }
+        out.suppressions[n].target = protected(l, out.items, line, to_line)
+    }
+    for n in 0..out.suppressions.len() {
+        let key = "${out.suppressions[n].rule}:${out.suppressions[n].target}"
+        out.hidden.push_entry(key, n)
     }
     for n in 0..out.items.len() {
         let item = out.items[n]

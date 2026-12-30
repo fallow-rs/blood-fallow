@@ -21,8 +21,9 @@ priv fn spans(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item)
     fallow.syntax.operations(source, tokens, item)
 }
 
+/// `outer` is the index of the binding with the same name that this one hides, or `NONE`.
 @derive(Copy)
-struct Binding { name: u64, depth: u64, last: u64 }
+struct Binding { name: u64, depth: u64, last: u64, outer: u64 }
 
 @derive(Copy)
 enum Scope { None, Here, Body }
@@ -34,9 +35,12 @@ priv fn local_name(source: str, t: fallow.lex.Token) -> bool {
     (c < 'A' || c > 'Z') && w != "_" && w != "true" && w != "false"
 }
 
+/// More tokens than a pattern has.
+priv const MAX_PATTERN: u64 = 1000
+
 /// Mark the names in a pattern, except for constructors, fields and the wildcard.
 priv fn pattern(source: str, tokens: [fallow.lex.Token], start: u64, scope: Scope, mut names: Vec<Scope>) {
-    for i in start..tokens.len() {
+    for i in start..std.num.min(tokens.len(), start + MAX_PATTERN) {
         if i > start && tokens[i].nl && fallow.syntax.word_at(source, tokens, i - 1) != "," { break }
         let w = fallow.syntax.text_of(source, tokens[i])
         match w {
@@ -109,34 +113,47 @@ priv fn binders(source: str, tokens: [fallow.lex.Token]) -> Vec<Scope> {
     names
 }
 
-priv fn previous(mut stack: Vec<Binding>, name: u64, i: u64) -> u64 {
-    let k = stack.len()
-    while k > 0 {
-        k -= 1
-        if stack[k].name == name {
-            let d = i - stack[k].last
-            stack[k].last = i
-            return d
-        }
-    }
-    std.u64.MAX
+/// The open bindings. `last` has the index of the last binding of each name in `stack`, or `NONE`.
+struct Names { stack: Vec<Binding> = [], last: Map<u64, u64> = Map.new() }
+
+priv const NONE: u64 = std.u64.MAX
+
+priv fn Names.push(mut n: Names, name: u64, depth: u64, at: u64) {
+    let outer = n.last.get_cloned(name) ?? NONE
+    n.last.insert(name, n.stack.len())
+    n.stack.push(Binding { name, depth, last: at, outer })
 }
 
-priv fn reference(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
+priv fn Names.close(mut n: Names, depth: u64) {
+    while !n.stack.is_empty() && n.stack[n.stack.len() - 1].depth >= depth {
+        let b = n.stack.pop() ?? break
+        n.last.insert(b.name, b.outer)
+    }
+}
+
+/// The distance from the token at `i` to the last use of its binding.
+priv fn Names.previous(mut n: Names, name: u64, i: u64) -> u64 {
+    let k = n.last.get_cloned(name) ?? NONE
+    if k == NONE { return NONE }
+    let d = i - n.stack[k].last
+    n.stack[k].last = i
+    d
+}
+
+/// `at` is the last `{` before the token at `i`, or `0`.
+priv fn reference(source: str, tokens: [fallow.lex.Token], i: u64, at: u64) -> bool {
     let prev = fallow.syntax.word_at(source, tokens, i - 1)
     let next = fallow.syntax.word_at(source, tokens, i + 1)
     if prev == "." || next == ":" { return false }
     if (prev != "{" && prev != ",") || (next != "," && next != "}") { return true }
     // A shorthand field also names a member of its struct.
-    let at = i - 1
-    while at > 0 && fallow.syntax.word_at(source, tokens, at) != "{" { at -= 1 }
     if at == 0 { return true }
     let owner = tokens[at - 1]
     !(owner.kind is .Word) || local_name(source, owner)
 }
 
-/// In a comprehension, the result expression precedes its local declaration.
-priv fn comprehension(source: str, tokens: [fallow.lex.Token], open: u64, mut names: Vec<Scope>, mut links: [u64]) {
+/// `before` is the last `{` before the list, or `0`. In a comprehension, the result expression precedes its local declaration.
+priv fn comprehension(source: str, tokens: [fallow.lex.Token], open: u64, before: u64, mut names: Vec<Scope>, mut links: [u64]) {
     let end = fallow.syntax.skip_brackets(tokens, open)
     let at = open + 1
     while at < end {
@@ -149,8 +166,10 @@ priv fn comprehension(source: str, tokens: [fallow.lex.Token], open: u64, mut na
         if !(names[k] is .Body) { continue }
         names[k] = .None
         let last = k
+        let brace = before
         for j in open + 1..at {
-            if tokens[j].hash != tokens[k].hash || !reference(source, tokens, j) { continue }
+            if tokens[j - 1].sign == .Brace { brace = j - 1 }
+            if tokens[j].hash != tokens[k].hash || !reference(source, tokens, j, brace) { continue }
             links[j] = if last == k { 0 } else { j - last }
             last = j
         }
@@ -158,31 +177,29 @@ priv fn comprehension(source: str, tokens: [fallow.lex.Token], open: u64, mut na
     }
 }
 
-priv fn close_scope(mut stack: Vec<Binding>, depth: u64) {
-    while !stack.is_empty() && stack[stack.len() - 1].depth >= depth { let _ = stack.pop() ?? break }
-}
-
 /// Record the distance to the previous use of the same binding. Restore outer names at a closing brace.
 priv fn locals(source: str, tokens: [fallow.lex.Token], mut links: [u64]) {
     let names = binders(source, tokens)
-    let stack: Vec<Binding> = []
+    let open = Names {}
     let depth: u64 = 0
+    let brace: u64 = 0
     for i in 1..tokens.len() {
         let t = tokens[i]
+        if tokens[i - 1].sign == .Brace { brace = i - 1 }
         let w = fallow.syntax.text_of(source, t)
-        if !t.inner && w == "[" { comprehension(source, tokens, i, mut names, mut links) }
+        if !t.inner && w == "[" { comprehension(source, tokens, i, brace, mut names, mut links) }
         if !t.inner && w == "{" { depth += 1 }
         if !t.inner && w == "}" {
-            close_scope(mut stack, depth)
+            open.close(depth)
             if depth > 0 { depth -= 1 }
         }
         if !(t.kind is .Word) || w == "_" || links[i] != std.u64.MAX { continue }
         if !(names[i] is .None) {
             let scope = if names[i] is .Body { depth + 1 } else { depth }
-            stack.push(Binding { name: t.hash, depth: scope, last: i })
+            open.push(t.hash, scope, i)
             links[i] = 0
-        } else if reference(source, tokens, i) {
-            links[i] = previous(mut stack, t.hash, i)
+        } else if reference(source, tokens, i, brace) {
+            links[i] = open.previous(t.hash, i)
         }
     }
 }
@@ -333,11 +350,25 @@ priv fn tokens_in(r: Row, at: u64, len: u64) -> u64 {
     if r.outer.is_empty() { len } else { r.outer[at + len] - r.outer[at] }
 }
 
-priv fn length(rows: Vec<Row>, a: (u64, u64), b: (u64, u64)) -> u64 {
+/// Whether two copies of `len` tokens can be one token longer.
+priv fn grows(left: Row, right: Row, a: (u64, u64), b: (u64, u64), len: u64) -> bool {
+    (a.0 != b.0 || a.1 + len < b.1) && a.1 + len < left.len() && right.hash_at(b.1 + len) != 0 && token(right, b.1 + len, len) == token(left, a.1 + len, len)
+}
+
+/// The end of the long copies in the second row, for each pair of rows and each distance between the places. Two places
+/// that are equal up to an end stay equal up to it when both move on, so `length` starts there.
+struct Ends { known: Map<(u64, u64, u64), u64> = Map.new() }
+
+priv const LONG: u64 = 256
+
+priv fn length(rows: Vec<Row>, a: (u64, u64), b: (u64, u64), mut ends: Ends) -> u64 {
     let left: view Row = rows[a.0]
     let right: view Row = rows[b.0]
-    let len: u64 = 0
-    while (a.0 != b.0 || a.1 + len < b.1) && right.hash_at(b.1 + len) != 0 && token(right, b.1 + len, len) == token(left, a.1 + len, len) { len += 1 }
+    let key = (a.0, b.0, b.1 + left.len() - a.1)
+    let from = if ends.known.is_empty() { 0 } else { ends.known.get_cloned(key) ?? 0 }
+    let len = if from > b.1 { from - b.1 } else { 0 }
+    while grows(left, right, a, b, len) { len += 1 }
+    if len > LONG { ends.known.insert(key, b.1 + len) }
     len
 }
 
@@ -396,11 +427,15 @@ priv fn frequencies(rows: Vec<Row>, size: u64, twice: Vec<u64>) -> Map<u64, u64>
     counts
 }
 
-priv fn longest(rows: Vec<Row>, first: Copy2, more: Map<u64, Vec<(u64, u64)>>, hash: u64) -> Copy2 {
+priv fn longest(rows: Vec<Row>, first: Copy2, more: Map<u64, Vec<(u64, u64)>>, hash: u64, mut ends: Ends) -> Copy2 {
     let .Some(starts) = more.get_view(hash) else { return first }
     let best = first
     for at in starts {
-        let n = length(rows, at, first.second)
+        // The two copies cannot overlap, and the starts are in the order of the file.
+        if at.0 == first.second.0 && at.1 + best.len >= first.second.1 { break }
+        // A start that differs at the end of the best copy cannot give a longer one.
+        if !grows(rows[at.0], rows[first.second.0], at, first.second, best.len) { continue }
+        let n = length(rows, at, first.second, mut ends)
         if n > best.len { best = Copy2 { first: at, second: first.second, len: n } }
         if rows[first.second.0].hash_at(first.second.1 + n) == 0 { break }
     }
@@ -421,6 +456,7 @@ priv fn copies(rows: Vec<Row>, options: fallow.config.Duplication) -> Vec<Copy2>
     let counts = if options.minOccurrences > 2 { frequencies(rows, options.minTokens, twice) } else { Map.new<u64, u64>() }
     let starts: Map<u64, (u64, u64)> = Map.new()
     let more: Map<u64, Vec<(u64, u64)>> = Map.new()
+    let ends = Ends {}
     let keep_prefixes = options.mode == "structural" || options.minOccurrences > 2
     for f in 0..rows.len() {
         let r: view Row = rows[f]
@@ -437,8 +473,8 @@ priv fn copies(rows: Vec<Row>, options: fallow.config.Duplication) -> Vec<Copy2>
                 i += 1
                 continue
             }
-            let first = Copy2 { first: at, second: (f, i), len: length(rows, at, (f, i)) }
-            let c = if keep_prefixes { longest(rows, first, more, h) } else { first }
+            let first = Copy2 { first: at, second: (f, i), len: length(rows, at, (f, i), mut ends) }
+            let c = if keep_prefixes { longest(rows, first, more, h, mut ends) } else { first }
             if keep_prefixes && r.hash_at(i + c.len) != 0 { more.push_entry(h, (f, i)) }
             if tokens_in(r, i, c.len) < options.minTokens {
                 i += 1
@@ -557,7 +593,7 @@ pub fn candidates(s: fallow.facts.Source, tokens: [fallow.lex.Token], facts: fal
     for item in facts.items {
         for f in spans(s.text, tokens, item) {
             let line = tokens[f.start].line
-            if facts.suppressions.any({ rule => rule.rule == "code-duplication" && (rule.target == 0 || rule.target == line) }) { continue }
+            if !fallow.facts.matching(facts, "code-duplication", line).is_empty() { continue }
             if candidate(s, tokens, f, config.duplication) is .Some(c) { out.push(c) }
         }
     }

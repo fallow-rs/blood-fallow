@@ -1,0 +1,112 @@
+/// Checks code with very many levels or with a short text that it repeats.
+namespace fallow.extreme.tests
+
+priv fn failure(source: str) -> Option<fallow.lex.Failure> { fallow.lex.lex(source).failure }
+
+priv fn deep_strings(n: u64) -> str { "a\n${"\"$${".repeat(n)}b${"}\"".repeat(n)}\nc" }
+
+test "128 strings in each other are code and one more is a mistake" {
+    assert failure(deep_strings(128)).is_none()
+    assert failure(deep_strings(129)) == .Some(fallow.lex.Failure { line: 2, cause: .Deep })
+    let l = fallow.lex.lex(deep_strings(30000))
+    // The failure hides the code from the outermost string.
+    assert l.deep == .Some(1) && l.lines == fallow.lex.lex(deep_strings(1)).lines
+}
+
+test "256 brackets in each other are code and one more is a mistake" {
+    for (open, close) in [("(", ")"), ("[", "]"), ("{", "}"), ("(\n", ")")] {
+        assert failure("${open.repeat(256)}a${close.repeat(256)}").is_none()
+        let f = failure("${open.repeat(257)}a${close.repeat(257)}") ?? fallow.lex.Failure { line: 0 }
+        assert f.cause == .Deep
+    }
+    // Brackets that close do not count.
+    assert failure("()".repeat(1000)).is_none()
+    let inside = "(".repeat(257)
+    assert failure("\"$${$inside") == .Some(fallow.lex.Failure { line: 1, cause: .Deep })
+}
+
+priv fn rules(code: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+    std.sys.write_text("/p/a.blood", code)?
+    std.sys.write_text("/p/b.blood", "namespace app\npub fn main() { app.b.first() }\nnamespace app.b\npub fn first() { app.a.g() }\npub fn second() {}\npub fn third() {}\n")?
+    let c = fallow.config.load("/p", "")?
+    c.duplication.minTokens = 5
+    c.duplication.mode = "structural"
+    let analyses: Vec<str> = ["dead-code", "duplication", "health", "security"]
+    let input = fallow.analysis.open("/p", c, analyses, false, [], [], false)?
+    ["${f.rule} ${f.place.path}:${f.place.line}" for f in fallow.analysis.evaluate(input, c, analyses.clone(), false, [], []).findings]
+}
+
+test "a name after too many brackets is a use" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let (open, close) = ("(".repeat(300), ")".repeat(300))
+        let found = rules("namespace app.a\n\npub fn g() { ${open}1$close\napp.b.second() }\n")?
+        assert found.contains("parse-error a.blood:3") && found.contains("dead-public b.blood:6")
+        assert !found.contains("dead-public b.blood:5")
+    }
+}
+
+/// Runs the analyses on a function that uses `app.b.second` and then repeats `text`. If the work grows with the square
+/// of the size, the test stops at the limit of the test engine for steps.
+priv fn repeated(text: str, n: u64, end: str) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, fallow.project.Problem } {
+    let found = rules("namespace app.a\npub fn g() {\napp.b.second()\n${text.repeat(n)}$end\n")?
+    assert !found.contains("dead-public b.blood:5")
+}
+
+test "code that repeats a short text gives a result" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for text in ["let a: Vec<", "if a {} else ", "a.b().", "for a in ", "(a, b) => c, ", "let a = b\n", "a < b, ", "@a ", "match a ", ":: ", "\"$${a}\" "] { repeated(text, 100, "\n}")? }
+    }
+}
+
+test "many quotes without a partner need one search for the end of the line" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } { repeated("'\\", 10000, "")? }
+}
+
+test "each short range on a long line needs a search only up to its end" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } { repeated("'", 20000, "")? }
+}
+
+test "many operations without a body need one search for a body" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let found = rules("namespace app.a\npub fn g() {}\ntrait T {\n${"fn f ".repeat(5000)}")?
+        assert found.contains("parse-error a.blood:3")
+    }
+}
+
+test "a string with many calls keeps the findings" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let calls = "$${s.close()} ".repeat(75)
+        let types = "pub struct File { n: u64 }\npub struct Sock { n: u64 }\npub fn File.close(f: File) {}\npub fn Sock.close(s: Sock) {}"
+        let found = rules("namespace app.a\n$types\npub fn g() {\nlet s = Sock { n: 1 }\nlet t = \"$calls\"\n}\n")?
+        assert found.contains("dead-public a.blood:2") && found.contains("dead-public a.blood:4")
+        assert !found.contains("dead-public a.blood:5")
+    }
+}
+
+priv fn file(text: str) -> fallow.facts.Source { fallow.facts.Source { path: "a.blood", text: text.clone(), package: 0, in_test: false, intact: true } }
+
+test "after too many steps each name of the item is unknown and a message names the item" {
+    let source = "fn f() { let a = 1\n a.b() }"
+    let l = fallow.lex.lex(source)
+    let facts = fallow.facts.read(file(source), l)
+    let left = std.sync.Atomic.new(0i64)
+    let c = fallow.scope.code(source, l.tokens, facts.items[0], left)
+    assert !fallow.scope.is_over(c) && fallow.scope.after(c, 0) == 1
+    assert !fallow.scope.locals(c, facts.items[0]).any({ b => b.name == fallow.scope.QUOTED })
+    fallow.scope.spend(c, 100000000)
+    assert fallow.scope.is_over(c) && fallow.scope.after(c, 0) == l.tokens.len()
+    let lost = fallow.scope.locals(c, facts.items[0])
+    assert lost.any({ b => b.name == fallow.scope.QUOTED }) && !lost.any({ b => !b.lost })
+    facts.over = [0]
+    let found = fallow.partial.messages([file(source)], [facts])
+    assert found.len() == 1 && found[0].starts_with("a.blood:1: `f` needs too many steps")
+}
+
+test "the comments of a block hide the findings of the next definition and of the file" {
+    let source = "// fallow-ignore-next-line a, b\n// fallow-ignore-next-line a\nfn f() {}\n// fallow-ignore-file a\n"
+    let facts = fallow.facts.read(file(source), fallow.lex.lex(source))
+    assert fallow.facts.matching(facts, "a", 3) == [3, 0, 2] && fallow.facts.matching(facts, "b", 3) == [1]
+    assert fallow.facts.matching(facts, "a", 1) == [3] && fallow.facts.matching(facts, "b", 4).is_empty()
+}

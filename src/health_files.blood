@@ -124,7 +124,7 @@ priv fn is_test(d: fallow.graph.Def) -> bool { d.in_test || d.kind is .Test }
 /// Whether a comment or the configuration turns the rule off for the line.
 priv fn is_off(rule: str, line: u64, facts: fallow.facts.Facts, c: fallow.config.Config) -> bool {
     if (c.rules.get_cloned(rule) ?? "") == "off" { return true }
-    facts.suppressions.any({ s => s.rule == rule && (s.target == 0 || s.target == line) })
+    !fallow.facts.matching(facts, rule, line).is_empty()
 }
 
 /// Counts the files on both sides of each use. An edge to an `impl` comes from its type, not from a

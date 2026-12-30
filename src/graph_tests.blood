@@ -25,3 +25,10 @@ test "an item that reaches an uncertain line gives no types" {
     // The call in `one` has type of `f` before it.
     assert names.offsets[1] == names.offsets[2] - names.offsets[1] + ":File".len() + 1
 }
+
+test "the search for the end of a list of types has a limit" {
+    let few = fallow.lex.lex("x.f<b ".repeat(100)).tokens
+    let many = fallow.lex.lex("x.f<b ".repeat(1000)).tokens
+    // Without a limit, the search reads each token after each `<` of damaged code.
+    assert !is_type_list(few, 3, few.len()) && is_type_list(many, 3, many.len())
+}

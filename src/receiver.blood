@@ -30,6 +30,7 @@ pub struct Locals {
 /// The limits for values that depend on other values.
 priv const MAX_DEPTH: u64 = 8
 priv const MAX_STEPS: u64 = 12
+priv const MAX_PARTS: u64 = 100
 
 struct Value { start: u64, text: str }
 
@@ -39,6 +40,8 @@ priv fn add_generics(c: fallow.scope.Code, i: u64, numbers: bool, mut out: Map<u
     let depth: u64 = 0
     let count: u64 = 0
     for k in i..c.end {
+        fallow.scope.spend(c, 1)
+        if fallow.scope.is_over(c) { return }
         let w = fallow.scope.sign(c, k)
         if w == .Less { depth += 1 } else if w == .More {
             depth -= 1
@@ -82,22 +85,28 @@ pub fn Locals.new(c: fallow.scope.Code, item: fallow.syntax.Item, move found: Ve
     Locals { found, last, before, lost, generics: generics(c, item) }
 }
 
+/// Blood reads at most 128 types in each other.
+priv const MAX_TYPES: u64 = 128
+
 /// The type in the tokens `from..to` without spaces, or `""` when it is not a simple type. An argument that is not
 /// a simple type, such as a function, becomes `?`.
-priv fn type_text(c: fallow.scope.Code, generics: Map<u64, str>, from: u64, to: u64) -> str {
+priv fn type_text(c: fallow.scope.Code, generics: Map<u64, str>, from: u64, to: u64) -> str { nested_type(c, generics, from, to, MAX_TYPES) }
+
+priv fn nested_type(c: fallow.scope.Code, generics: Map<u64, str>, from: u64, to: u64, depth: u64) -> str {
+    if depth == 0 { return "" }
     let i = from
     while i < to && is_mode(fallow.scope.sign(c, i)) { i += 1 }
     if i >= to || c.tokens[i].inner { return "" }
     if fallow.scope.sign(c, i) == .Paren {
         if fallow.scope.after(c, i) != to { return "" }
-        let list = type_list(c, generics, i + 1, to - 1)
+        let list = type_list(c, generics, i + 1, to - 1, depth)
         return "($list)"
     }
     if fallow.scope.sign(c, i) == .Square {
         if fallow.scope.after(c, i) != to { return "" }
         let end = i + 1
         while end + 1 < to && fallow.scope.sign(c, end) != .Semicolon { end = fallow.scope.after(c, end) }
-        let item = argument(c, generics, i + 1, end)
+        let item = argument(c, generics, i + 1, end, depth)
         return if end + 1 < to { "[$item;?]" } else { "[$item]" }
     }
     let end = fallow.syntax.chain_end(c.source, c.tokens, i)
@@ -105,26 +114,26 @@ priv fn type_text(c: fallow.scope.Code, generics: Map<u64, str>, from: u64, to: 
     let out = generics.get_cloned(c.tokens[i].hash) ?? if fallow.scope.sign(c, i) == .BigSelf { "?" } else { fallow.syntax.chain_text(c.source, c.tokens, i, end) }
     if end == to { return out }
     if fallow.scope.sign(c, end) != .Less || fallow.scope.sign(c, to - 1) != .More { return "" }
-    let list = type_list(c, generics, end + 1, to - 1)
+    let list = type_list(c, generics, end + 1, to - 1, depth)
     "$out<$list>"
 }
 
 /// The types between commas, without spaces.
-priv fn type_list(c: fallow.scope.Code, generics: Map<u64, str>, from: u64, to: u64) -> str {
+priv fn type_list(c: fallow.scope.Code, generics: Map<u64, str>, from: u64, to: u64, depth: u64) -> str {
     if fallow.scope.has_line_parts(c, from, to) { return "?" }
     let out = ""
     let start = from
     while start < to {
         let stop = fallow.scope.type_end(c, start, to)
         if start > from { out.push(",") }
-        out.push(argument(c, generics, start, stop))
+        out.push(argument(c, generics, start, stop, depth))
         start = stop + 1
     }
     out
 }
 
-priv fn argument(c: fallow.scope.Code, generics: Map<u64, str>, from: u64, to: u64) -> str {
-    let text = type_text(c, generics, from, to)
+priv fn argument(c: fallow.scope.Code, generics: Map<u64, str>, from: u64, to: u64, depth: u64) -> str {
+    let text = nested_type(c, generics, from, to, depth - 1)
     if text.is_empty() { "?" } else { text }
 }
 
@@ -135,6 +144,7 @@ priv fn binding(c: fallow.scope.Code, l: Locals, i: u64) -> Option<u64> {
     if l.lost.get_cloned(c.tokens[i].hash) is .Some(k) { return .Some(k) }
     let k = l.last.get_cloned(c.tokens[i].hash) ?? { return .None }
     while k != std.u64.MAX {
+        fallow.scope.spend(c, 1)
         if l.found[k].from <= i && i < l.found[k].to { return .Some(k) }
         k = l.before[k]
     }
@@ -406,6 +416,8 @@ priv fn value(c: fallow.scope.Code, l: Locals, hi: u64, inner: bool, depth: u64)
     let steps: Vec<str> = []
     let k = hi
     while k > c.start + 1 {
+        // `path` can take steps back, but no name has this many parts.
+        if steps.len() > MAX_PARTS { return .None }
         let j = k - 1
         let w = fallow.scope.sign(c, j)
         if c.tokens[j].inner != inner || fallow.syntax.is_after_string(c.source, c.tokens, k) { return .None }
@@ -502,7 +514,9 @@ priv fn chain_start(c: fallow.scope.Code, i: u64) -> u64 {
 priv fn is_plain(c: fallow.scope.Code, at: u64) -> bool {
     let i = at
     while i > c.start && c.tokens[i - 1].inner { i -= 1 }
+    fallow.scope.spend(c, at - i)
     while i < c.end && c.tokens[i].inner {
+        fallow.scope.spend(c, 1)
         if c.tokens[i].kind is .Punct {
             match fallow.scope.word(c, i) {
                 "." | "," | "(" | ")" | "[" | "]" | "?" | "??" | "+" | "-" | "*" | "/" | "%" | "<" | ">" | "==" | "!=" | "&&" | "||" | "!" | ".." => {}
@@ -516,16 +530,17 @@ priv fn is_plain(c: fallow.scope.Code, at: u64) -> bool {
 
 /// Describes the value before the dot at `dot`, or gives `""`.
 pub fn Locals.before(l: Locals, c: fallow.scope.Code, dot: u64) -> str {
-    if l.lost.contains(0) || (c.tokens[dot].inner && !is_plain(c, dot)) { return "" }
+    if fallow.scope.is_over(c) || l.lost.contains(0) || (c.tokens[dot].inner && !is_plain(c, dot)) { return "" }
     let .Some(v) = value(c, l, dot, c.tokens[dot].inner, MAX_DEPTH) else { return "" }
-    v.text.clone()
+    // Without the rest of the item, the value is not certain.
+    if fallow.scope.is_over(c) { "" } else { v.text.clone() }
 }
 
 /// Whether the dotted name at `from`, such as `Map.new`, is certain to name a definition. Its first word can also be a
 /// local or a type parameter. The description of such a name is `@` and the name. With `free`, no token in the item can
 /// declare a local with that name.
 pub fn Locals.is_path(l: Locals, c: fallow.scope.Code, from: u64, free: bool) -> bool {
-    if l.lost.contains(fallow.scope.QUOTED) { return false }
+    if l.lost.contains(fallow.scope.QUOTED) || fallow.scope.is_over(c) { return false }
     if !free && (l.lost.contains(0) || binding(c, l, from).is_some() || (c.tokens[from].inner && !is_plain(c, from))) { return false }
     !l.generics.contains(c.tokens[from].hash) && fallow.scope.sign(c, from) != .BigSelf
 }
@@ -539,6 +554,11 @@ priv fn path(l: Locals, c: fallow.scope.Code, from: u64, to: u64) -> str {
 /// the fields of a struct as `x:T|y:U|`, or the variants of an enum as `Some=|Some.0:T|Line=|Line.from:U|`. A result ends
 /// with `^` when the function can fail.
 pub fn Locals.shape(l: Locals, c: fallow.scope.Code, item: fallow.syntax.Item) -> str {
+    let text = shape_text(l, c, item)
+    if fallow.scope.is_over(c) { "" } else { text }
+}
+
+priv fn shape_text(l: Locals, c: fallow.scope.Code, item: fallow.syntax.Item) -> str {
     if !(item.kind is .Fn | .Struct | .Enum | .Const) { return "" }
     // The caller of a function gives its type parameters.
     if item.kind is .Fn { return forget(result(c, l.generics, item)) }

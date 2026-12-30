@@ -554,6 +554,14 @@ misplaced brackets can give no message and a wrong finding. For example, `f(x)` 
 Blood accepts a function in the braces of a `trait` or `service` that is not indented more than its owner. A bracket can
 be missing there, so the run keeps what the function can use and gives a message on stderr.
 
+More than 128 strings or 256 brackets in each other also give a `parse-error` finding. Blood refuses such code too. The
+hidden part then starts at the outermost string or bracket.
+
+Very large or damaged functions can need too many steps to read. The limit for a file is 20 million steps, plus 64 for
+each word or sign. One string with about 1,600 calls such as `${x.close()}` reaches it. Then the types of the values in
+that function are unknown, so the results can leave out findings, but they give no wrong ones. A message on stderr names
+the function and its file. Functions that come first in the file use the steps first.
+
 A byte that is not UTF-8 text also gives a `parse-error` finding, because Blood refuses such a file. A mistake in
 `package.blood` or `workspace.blood` stops the run with exit code 2.
 

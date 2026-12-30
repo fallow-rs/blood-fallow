@@ -1,5 +1,5 @@
 /// Splits Blood source into tokens. The lexer accepts all code that compiles, and it reports
-/// the first place that it cannot read. Then it goes on, except after a string without an end.
+/// the first place that it cannot read. Then it goes on, except after a string without an end and after `MAX_DEPTH`.
 namespace fallow.lex
 
 @derive(Copy, Eq, Show)
@@ -27,9 +27,10 @@ pub struct Token {
 @derive(Copy)
 pub struct Comment { pub line: u64, pub lo: u64, pub hi: u64 }
 
-/// Why the lexer cannot read a place: a string without an end, or a character that Blood does not accept in code.
+/// Why the lexer cannot read a place: a string without an end, a character that Blood does not accept in code, or too
+/// many brackets or strings in each other.
 @derive(Copy, Eq, Show)
-pub enum Cause { Open, Character }
+pub enum Cause { Open, Character, Deep }
 
 @derive(Copy, Eq, Show)
 pub struct Failure { pub line: u64, pub cause: Cause = .Open }
@@ -49,7 +50,20 @@ pub struct Lexed {
     /// The brackets that wait for a partner, outside strings and in the current string.
     waiting: Vec<u64> = []
     inside: Vec<u64> = []
+    /// The outermost bracket or string at a `Deep` failure. The lexer reads no token after that failure.
+    pub deep: Option<u64> = .None
+    /// The number of strings whose `${..}` holds the cursor.
+    strings: u64 = 0
+    /// Where the line ends that has no quote for the last open `'`. Each `'` before it has the same end.
+    quote_end: u64 = 0
+    /// No `*/` comes after the cursor.
+    no_note_end: bool = false
 }
+
+/// Blood reads at most 128 strings or 128 brackets of one kind in each other. A bracket of an expression can also hold
+/// the ones of a type, so the limit for brackets is higher. The analyses can use recursion for each level.
+priv const MAX_STRINGS: u64 = 128
+priv const MAX_DEPTH: u64 = 256
 
 priv const VERTICAL_TAB: u8 = 0x0b
 priv const FORM_FEED: u8 = 0x0c
@@ -97,6 +111,16 @@ priv fn fail_at(mut out: Lexed, line: u64, cause: Cause) {
     if out.failure.is_none() { out.failure = .Some(Failure { line, cause }) }
 }
 
+/// Ends the lexer at a place with too many levels.
+priv fn stop(s: [u8], mut out: Lexed, mut c: Cursor, line: u64) {
+    let at = out.tokens.len() - 1
+    while at > 0 && out.tokens[at].inner { at -= 1 }
+    out.deep = .Some(if out.waiting.is_empty() { at } else { out.waiting[0] })
+    fail_at(mut out, line, .Deep)
+    for i in c.at..s.len() { if s[i] == '\n' { c.line += 1 } }
+    c.at = s.len()
+}
+
 /// The end of the line. Blood also ends a line at a carriage return, but counts only line feeds.
 priv fn line_end(s: [u8], from: u64) -> u64 {
     let i = from
@@ -115,15 +139,22 @@ priv fn emit(s: [u8], mut out: Lexed, mut c: Cursor, kind: Kind, sign: fallow.si
     c.at = hi
     c.nl = false
     if !inner && !out.inside.is_empty() { out.inside.clear() }
-    if kind is .Punct { join(mut out, sign, inner) }
+    if kind is .Punct { join(s, mut out, mut c, sign, inner) }
 }
 
 /// Pairs the last token, when it is a bracket. The kind of the bracket does not matter, so that one mistake leaves the
 /// other pairs as they are.
-priv fn join(mut out: Lexed, sign: fallow.sign.Sign, inner: bool) {
+priv fn join(s: [u8], mut out: Lexed, mut c: Cursor, sign: fallow.sign.Sign, inner: bool) {
     let at = out.tokens.len() - 1
     if fallow.sign.is_open(sign) {
-        if inner { out.inside.push(at) } else { out.waiting.push(at) }
+        let depth = if inner {
+            out.inside.push(at)
+            out.inside.len()
+        } else {
+            out.waiting.push(at)
+            out.waiting.len()
+        }
+        if depth > MAX_DEPTH { stop(s, mut out, mut c, c.line) }
         return
     }
     if !fallow.sign.is_close(sign) { return }
@@ -168,7 +199,11 @@ priv fn text(s: [u8], mut out: Lexed, mut c: Cursor, quote: u64, hashes: u64, ra
             if next == '{' {
                 c.at = i + 2
                 c.nl = false
-                scan(s, mut out, mut c, true)
+                if out.strings == MAX_STRINGS { stop(s, mut out, mut c, c.line) } else {
+                    out.strings += 1
+                    scan(s, mut out, mut c, true)
+                    out.strings -= 1
+                }
                 i = c.at + 1
                 continue
             }
@@ -285,13 +320,15 @@ priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
         } else if b == '"' {
             text(s, mut out, mut c, c.at, 0, false, false, inner)
         } else if b == '\'' {
-            let end = char_end(s, c.at)
+            let end = if c.at < out.quote_end { out.quote_end } else { char_end(s, c.at) }
+            if s[end - 1] != '\'' || end == c.at + 1 { out.quote_end = end }
             if !is_char(s, c.at, end) { fail_at(mut out, c.line, .Character) }
             // Without a second quote on the line, the other characters are code.
             if s[end - 1] == '\'' && end > c.at + 1 { emit(s, mut out, mut c, .Char, .Other, end, inner) } else { c.at += 1 }
         } else if b == '/' && byte_at(s, c.at + 1) == '*' {
             fail_at(mut out, c.line, .Character)
-            let end = note_end(s, c.at)
+            let end = if out.no_note_end { c.at + 2 } else { note_end(s, c.at) }
+            if end == c.at + 2 { out.no_note_end = true }
             for i in c.at..end {
                 if s[i] != '\n' { continue }
                 c.line += 1

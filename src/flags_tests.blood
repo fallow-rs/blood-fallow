@@ -114,3 +114,12 @@ test "flags does not replace the configured baseline" {
         assert std.sys.Fs.read_text("/p/base.json")? == "{}"
     }
 }
+
+test "a long condition and many reads in one condition keep the answer of the search" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let terms = "n == 1 || ".repeat(300)
+        assert one("const FAST: bool = false\npub fn main() { if ($terms n == 2) && FAST { a() } }")?.toggle
+        let reads = one("pub fn main() { std.os.env(\"A\")\nif std.os.env(\"A\") == b && (std.os.env(\"A\") == c) && std.os.env(\"A\") is .Some(d) { std.os.env(\"A\") } }")?
+        assert [s.conditional for s in reads.sites] == [false, true, true, false, false]
+    }
+}

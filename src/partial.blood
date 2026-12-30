@@ -25,6 +25,7 @@ pub fn mistake(source: str, l: fallow.lex.Lexed) -> Option<Mistake> {
         let cause = match f.cause {
             .Open => "a string or an interpolation has no end"
             .Character => "Blood does not accept a character on this line"
+            .Deep => "too many brackets or strings are in each other"
         }
         return .Some(Mistake { line: f.line, cause })
     }
@@ -256,11 +257,18 @@ priv fn add(mut d: Doubt, source: str, lo: u64, hi: u64) {
     }
 }
 
+/// The first line break in `from..to`, or `to`. A search in the whole text would read it again for each short range.
+priv fn line_break(source: str, from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && source.byte(at) != '\n' { at += 1 }
+    at
+}
+
 /// Adds the words of `from..to`, where code can look like text. A comment on its own line has no uses.
 priv fn add_text(mut d: Doubt, source: str, from: u64, to: u64) {
     let at = from
     while at < to {
-        let end = std.num.min(source.find_from("\n", at) ?? to, to)
+        let end = line_break(source, at, to)
         let line = source[at..end]
         if !line.trim().starts_with("//") || line.contains("$$") { add_line(mut d, source, at, end) }
         at = end + 1
@@ -320,10 +328,14 @@ priv fn add_code(mut d: Doubt, source: str, tokens: [fallow.lex.Token], start: u
     }
 }
 
+priv const MAX_JOINED: u64 = 256
+
 /// Without its `(`, the call `f(x)` reads as `fx)`, and `f(g(x))` as `fg(x))`. Each word before the `)` can be two names.
 priv fn add_joined(mut d: Doubt, source: str, tokens: [fallow.lex.Token]) {
     for t in tokens {
         if !(t.kind is .Word) { continue }
+        // Two names together are not this long, and the work grows with the square of the length.
+        if t.hi - t.lo > MAX_JOINED { continue }
         for at in t.lo + 1..t.hi {
             d.names.insert(fallow.graph.hash_name(source[t.lo..at]))
             d.names.insert(fallow.graph.hash_name(source[at..t.hi]))
@@ -347,6 +359,8 @@ pub fn doubt(source: str, l: fallow.lex.Lexed, items: Vec<fallow.syntax.Item>, n
     let found = false
     // Also a wrong character can come from a missing quote, because a later quote ends the string.
     let string: Option<u64> = if l.failure.is_some() || torn(source, l).is_some() { first_swapped(source, l.tokens) } else { .None }
+    // The lexer did not read the code after too many levels.
+    if l.deep is .Some(at) { string = .Some(std.num.min(at, string ?? at)) }
     if string is .Some(at) {
         let lo = l.tokens[at].lo
         while lo > 0 && source.byte(lo - 1) != '\n' { lo -= 1 }
@@ -481,7 +495,7 @@ pub fn unreported(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Fac
 priv fn has_start(source: str, from: u64, to: u64) -> bool {
     let at = from
     while at < to {
-        let end = std.num.min(source.find_from("\n", at) ?? to, to)
+        let end = line_break(source, at, to)
         while at < end && (source.byte(at) == ' ' || source.byte(at) == '\t') { at += 1 }
         for w in STARTS { if source[at..end].starts_with(w) { return true } }
         at = end + 1
@@ -513,12 +527,17 @@ pub fn quoted(source: str, l: fallow.lex.Lexed) -> Set<u64> {
 
 priv const STARTS: [str; 9] = ["pub ", "priv ", "fn ", "test \"", "const ", "struct ", "enum ", "impl ", "trait "]
 
-/// The files that Blood can accept, but whose layout shows that a bracket can be missing. They have no finding.
+/// The files that Blood can accept, but whose layout shows that a bracket can be missing, and the items that need too
+/// many steps. They have no finding.
 pub fn hints(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<str> {
     let out: Vec<str> = []
     for f in 0..facts.len() {
         if facts[f].failure.is_none() && facts[f].outdented is .Some(o) {
             out.push("${sources[f].path}:${o.line}: this function is in the braces of a definition above it, but not indented; a bracket can be missing, so the results leave out what this code can use")
+        }
+        for n in facts[f].over {
+            let item: view fallow.syntax.Item = facts[f].items[n]
+            out.push("${sources[f].path}:${item.line}: `${item.path}` needs too many steps to read, so the types of its values are unknown and the results leave out what it can use")
         }
     }
     out
