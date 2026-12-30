@@ -94,7 +94,9 @@ pub fn unquote(source: str, t: fallow.lex.Token) -> str {
     while hi > lo && source.byte(hi - 1) != '"' { hi -= 1 }
     let width: u64 = if hi >= lo + 6 && source[lo..hi].starts_with("\"\"\"") { 3 } else { 1 }
     if hi < lo + 2 * width { return "" }
-    let body = source[lo + width..hi - width]
+    // A damaged block can end with fewer quotes, and the bytes before them can be a part of a character.
+    let closing: u64 = if source[lo..hi].ends_with("\"\"\"") { width } else { 1 }
+    let body = source[lo + width..hi - closing]
     let text = if raw { body.clone() } else { unescape(body) }
     // The line breaks and the indentation of a block are not part of a name.
     if width == 3 { text.trim().clone() } else { text }
@@ -114,6 +116,12 @@ priv fn unescape(s: str) -> str {
             continue
         }
         let e = s.byte(i + 1)
+        // Blood has no such escape. The character has more than one byte and stays in the text.
+        if e >= 0x80 {
+            out.push("\\")
+            i += 1
+            continue
+        }
         i += 2
         if e == 'u' && i < s.len() && s.byte(i) == '{' {
             let end = s.find_from("}", i) ?? s.len()
@@ -121,7 +129,7 @@ priv fn unescape(s: str) -> str {
             for k in i + 1..end { code = (code * 16 + hex_digit(s.byte(k))) % 0x110000 }
             std.text.push_scalar(mut out, code.to_u32())
             i = std.num.min(end + 1, s.len())
-        } else if e == 'x' && i + 2 <= s.len() {
+        } else if e == 'x' && i + 2 <= s.len() && s.byte(i) < 0x80 && s.byte(i + 1) < 0x80 {
             std.text.push_scalar(mut out, (hex_digit(s.byte(i)) * 16 + hex_digit(s.byte(i + 1))).to_u32())
             i += 2
         } else {

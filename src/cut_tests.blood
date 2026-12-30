@@ -45,3 +45,47 @@ test "a file can end after an at sign or an escaped name without a word" {
         assert fallow.syntax.attr_end(source, l.tokens, l.tokens.len() - 1) == l.tokens.len()
     }
 }
+
+test "`r#` without a name is a mistake and gives no empty token" {
+    for source in ["r#", "fn r# {}", "r##", "r#1", "r#é", "\"$${r#}\""] {
+        let l = fallow.lex.lex(source)
+        assert !l.tokens.any({ t => t.lo == t.hi })
+        assert l.failure == .Some(fallow.lex.Failure { line: 1, cause: .Character })
+    }
+    assert fallow.lex.lex("r#type").failure.is_none()
+}
+
+test "a damaged string keeps its characters" {
+    for (source, text) in [
+        ("\"\\é ()}\"", "\\é ()}"), ("\"\\x4é\"", "\\4é"), ("\"\\xé\"", "\\é"), ("\"\"\"Té\" }", "Té")
+        ("\"\\x41\\u{e9}\\n\"", "Aé\n"), ("\"\"\"\n  é\n\"\"\"", "é"), ("r\"\\é\"", "\\é")
+    ] { assert fallow.project.unquote(source, fallow.lex.lex(source).tokens[0]) == text }
+}
+
+/// The findings of one analysis on a project with the damaged file `main.blood` and a file with a secret.
+priv fn damaged(bytes: [u8], analysis: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\", caps: [] }")?
+    std.sys.write_text("/p/other.blood", "namespace app.other\npub const KEY: str = \"AKIAQ3EGR7WTZ5LN2XKB\"\n")?
+    std.sys.Fs.write("/p/main.blood", bytes.to_vec())?
+    let c = fallow.config.load("/p", "")?
+    c.duplication.near = true
+    let analyses: Vec<str> = [analysis.clone()]
+    let input = fallow.analysis.open("/p", c, analyses, false, [], [], false)?
+    ["${f.rule} ${f.place.path}" for f in fallow.analysis.evaluate(input, c, analyses.clone(), false, [], []).findings]
+}
+
+test "a file that ends with `r#` is a problem for near matches" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let source = "{()}impl{fn s{}}\nfn 2(n:w({}\nn l{k}\n4{n}}\n0(n:{r{a:2(n),b:0(n)}}\nn 1(n:4)>r#"
+        assert damaged(source, "duplication")? == ["parse-error main.blood"]
+    }
+}
+
+test "the security check reads a file that is not UTF-8 text" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for bytes in [b"fn\"\\\xff ()}\"", b"fn\"\"\"T\xff\" }"] {
+            assert damaged(bytes, "security")? == ["parse-error main.blood", "hardcoded-secret other.blood"]
+        }
+    }
+}

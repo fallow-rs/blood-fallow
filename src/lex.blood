@@ -215,13 +215,12 @@ priv fn word(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
                 text(s, mut out, mut c, quote, quote - end, true, true, inner)
                 return
             }
-            let from = c
-            c.at = end + 1
-            let stop = word_end(s, end + 1)
-            emit(s, mut out, mut c, .Word, .Other, stop, inner)
-            let last = out.tokens.len() - 1
-            out.tokens[last].nl = from.nl
-            return
+            // Without a name, `r` is a word and the `#` is a character that Blood does not accept. No token is empty.
+            if is_word_start(byte_at(s, end + 1)) {
+                c.at = end + 1
+                emit(s, mut out, mut c, .Word, .Other, word_end(s, end + 1), inner)
+                return
+            }
         }
     }
     emit(s, mut out, mut c, .Word, fallow.sign.of_word(s, c.at, end), end, inner)
