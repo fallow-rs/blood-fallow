@@ -266,9 +266,10 @@ priv fn dependency_sites(input: fallow.analysis.Input, name: str) -> Vec<Site> {
         let package: view fallow.project.Package = packages[s.package]
         if name != "std" && !package.deps.any({ d => d.name == name }) { continue }
         let refs: view fallow.graph.Names = input.refs[f]
+        let owners = fallow.graph.Owners {}
         for n in 0..input.facts[f].items.len() {
             let item = input.facts[f].items[n]
-            fallow.graph.names(input.graph, s.package, refs, n, item) { index, word, targets, unresolved, _ =>
+            fallow.graph.names(input.graph, s.package, refs, n, item, mut owners) { index, word, targets, unresolved, _ =>
                 let local = targets.any({ id =>
                     let owner = input.graph.defs[id].package
                     owner != s.package && package.deps.any({ d => d.name == name && d.package(packages) == .Some(owner) })
@@ -332,8 +333,9 @@ priv fn visit_references(input: fallow.analysis.Input, selected: Vec<bool>, visi
         }
         if relevant.is_empty() { continue }
         let refs: view fallow.graph.Names = input.refs[f]
+        let owners = fallow.graph.Owners {}
         for i in relevant {
-            fallow.graph.names(g, s.package, refs, i - first, items[i - first]) { index, _, targets, _, _ =>
+            fallow.graph.names(g, s.package, refs, i - first, items[i - first], mut owners) { index, _, targets, _, _ =>
                 let site = refs.sites[refs.first[i - first] + index]
                 for e in targets {
                     if site.at == items[i - first].name_at && fallow.graph.is_named(g.defs[i].kind) { continue }

@@ -257,6 +257,19 @@ test "a line break also separates the parts of a pattern or a variant" {
     }
 }
 
+test "equal code in two namespaces of one file can mean two types" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let line = "pub struct Line { pub n: u64 }\npub fn Line.size(l: Line) -> u64 { l.n }\npub fn Line.width(l: Line) -> u64 { l.n }\n"
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+        std.sys.write_text("/p/a.blood", "namespace app\n${line}pub fn main() -> u64 { let l: Line = Line { n: 1 }\n l.size() + other.run() }\nnamespace other\n${line}pub fn run() -> u64 { let l: Line = Line { n: 1 }\n l.width() }\n")?
+        let r = report("/p", fallow.config.load("/p", "")?, ["dead-code"], false, [], [])?
+        let names = [f.symbol.clone() for f in r.findings]
+        names.sort()
+        assert names == ["app.Line.width", "other.Line.size"]
+    }
+}
+
 test "a type that a mistake can hide or change is not certain" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         // The last bracket of `take` is absent, so `take` has the code after it.

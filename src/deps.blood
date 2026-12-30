@@ -1,17 +1,28 @@
 /// Compares the dependencies of each manifest with the names in the code.
 namespace fallow.deps
 
-priv fn uses(g: fallow.graph.Graph, package: u64, name: str, target: Option<u64>, in_test: bool) -> bool {
+/// For each package, whether its product code and its tests name a definition of each other package.
+struct Links { packages: u64, product: Vec<bool>, tests: Vec<bool> }
+
+priv fn links(g: fallow.graph.Graph, packages: u64) -> Links {
+    let out = Links { packages, product: Vec.filled<bool>(packages * packages, false), tests: Vec.filled<bool>(packages * packages, false) }
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        let row = d.package * packages
+        if d.in_test || d.kind is .Test {
+            for e in g.edges[id] { out.tests[row + g.defs[e].package] = true }
+        } else {
+            for e in g.edges[id] { out.product[row + g.defs[e].package] = true }
+        }
+    }
+    out
+}
+
+priv fn uses(g: fallow.graph.Graph, l: Links, package: u64, name: str, target: Option<u64>, in_test: bool) -> bool {
     let unknown = if in_test { g.unknown_test[package] } else { g.unknown[package] }
     if unknown.contains(fallow.graph.hash_name(name)) || unknown.contains(fallow.graph.hash_name(name.replace("-", "_"))) { return true }
     let .Some(t) = target else { return false }
-    for id in 0..g.defs.len() {
-        let d = g.defs[id]
-        let test_code = d.in_test || d.kind is .Test
-        if d.package != package || test_code != in_test { continue }
-        for e in g.edges[id] { if g.defs[e].package == t { return true } }
-    }
-    false
+    if in_test { l.tests[package * l.packages + t] } else { l.product[package * l.packages + t] }
 }
 
 pub fn declared(p: fallow.project.Project) -> u64 {
@@ -27,6 +38,7 @@ priv fn has_product(g: fallow.graph.Graph, package: u64) -> bool {
 
 pub fn check(g: fallow.graph.Graph, p: fallow.project.Project, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<fallow.finding.Finding> {
     let out: Vec<fallow.finding.Finding> = []
+    let links = links(g, p.packages.len())
     for i in 0..p.packages.len() {
         let k = p.packages[i]
         let path = fallow.project.join(k.dir, "package.blood")
@@ -34,9 +46,9 @@ pub fn check(g: fallow.graph.Graph, p: fallow.project.Project, sources: Vec<fall
             // The namespaces of a Git package can have any name, so its use is not decidable here.
             if d.git || d.name.is_empty() { continue }
             let target = d.package(p.packages)
-            let prod = uses(g, i, d.name, target, false)
+            let prod = uses(g, links, i, d.name, target, false)
             if prod { continue }
-            let tested = uses(g, i, d.name, target, true)
+            let tested = uses(g, links, i, d.name, target, true)
             if tested && (d.in_test || !has_product(g, i)) { continue }
             if fallow.partial.needs_dependency(g, sources, facts, i, d.name, target) { continue }
             let place = fallow.finding.Place { path: path.clone(), line: d.line, end_line: d.line }

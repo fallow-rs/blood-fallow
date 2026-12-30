@@ -64,41 +64,48 @@ struct Found { names: Vec<u64>, loose: Vec<u64> }
 @derive(Copy)
 struct Piece { name: u64, lo: u64 = 0, hi: u64 = 0, value: u64 = 0, end: u64 = 0 }
 
-/// The tokens of one item. `closes` has the partner of each opening bracket, from the start of the item.
-pub struct Code { pub source: view str, pub tokens: [fallow.lex.Token], pub start: u64, pub end: u64, pub closes: Vec<u64> }
+/// The tokens of one item.
+pub struct Code { pub source: view str, pub tokens: [fallow.lex.Token], pub start: u64, pub end: u64 }
 
 pub fn word(c: Code, i: u64) -> view str from { c } {
     if i < c.end { fallow.syntax.word_at(c.source, c.tokens, i) } else { c.source[0..0] }
 }
 
+/// The sign of the token at `i`, or `.Other` after the end of the item.
+pub fn sign(c: Code, i: u64) -> fallow.sign.Sign { if i < c.end { fallow.sign.at(c.tokens, i) } else { .Other } }
+
+/// Whether the token at `i` is a word of the item with a capital.
+pub fn is_upper(c: Code, i: u64) -> bool { i < c.end && fallow.syntax.is_upper_at(c.source, c.tokens, i) }
+
+/// The closing bracket for the opening one at `i`, or the end of the item when it has no partner there. For any other
+/// token it is `0`.
+priv fn close_of(c: Code, i: u64) -> u64 {
+    if fallow.syntax.bracket(c.tokens[i]) <= 0 { return 0 }
+    let span = c.tokens[i].span
+    if span == 0 { c.end } else { std.num.min(i + span, c.end) }
+}
+
+/// The opening bracket for the closing one at `i`, or `0` when it has no partner in the item.
+pub fn open_of(c: Code, i: u64) -> u64 {
+    let span = c.tokens[i].span
+    if span == 0 || !fallow.sign.is_close(c.tokens[i].sign) || i < c.start + span { 0 } else { i - span }
+}
+
 /// The index after the token at `i`, after the brackets that it opens, or after the string with its code.
 pub fn after(c: Code, i: u64) -> u64 {
     if i >= c.end { return c.end }
-    let close = c.closes[i - c.start]
+    let close = close_of(c, i)
     let next = if close == 0 { i + 1 } else { close + 1 }
     if c.tokens[i].kind is .Text && !c.tokens[i].inner { while next < c.end && c.tokens[next].inner { next += 1 } }
     std.num.min(next, c.end)
 }
 
-priv fn partners(source: str, tokens: [fallow.lex.Token], start: u64, end: u64) -> Vec<u64> {
-    let out = Vec.filled<u64>(end - start, 0)
-    let open: Vec<u64> = []
-    for i in start..end {
-        let step = fallow.syntax.bracket(source, tokens[i])
-        if step > 0 { open.push(i) }
-        if step < 0 { if (try open.pop()).ok() is .Some(from) { out[from - start] = i } }
-    }
-    // Without a partner, the bracket goes up to the end of the item.
-    for i in open { out[i - start] = end }
-    out
-}
-
 /// Whether the token is a word that can name a local.
 priv fn is_name(c: Code, i: u64) -> bool {
     if i >= c.end || c.tokens[i].inner || !(c.tokens[i].kind is .Word) { return false }
-    match word(c, i) {
-        "true" | "false" | "Self" | "self" | "fn" => false
-        w => !fallow.syntax.is_keyword(w)
+    match sign(c, i) {
+        .True | .False | .BigSelf | .SmallSelf | .Fn => false
+        w => !fallow.sign.is_keyword(w)
     }
 }
 
@@ -118,51 +125,51 @@ priv fn pattern(c: Code, from: u64, limit: u64, open: bool, mut out: Found) -> u
     let i = from
     loop {
         i = one_pattern(c, i, limit, open, mut out)
-        if i == 0 || i >= limit || word(c, i) != "|" { return i }
+        if i == 0 || i >= limit || sign(c, i) != .Bar { return i }
         i += 1
     }
 }
 
 priv fn one_pattern(c: Code, from: u64, limit: u64, open: bool, mut out: Found) -> u64 {
     if from >= limit || c.tokens[from].inner { return 0 }
-    let w = word(c, from)
-    if w == "(" { return parts(c, from, false, mut out) }
-    if w == "-" { return if from + 1 < limit && c.tokens[from + 1].kind is .Number { from + 2 } else { 0 } }
-    if c.tokens[from].kind is .Number | .Char || w == "_" || w == "true" || w == "false" { return from + 1 }
+    let w = sign(c, from)
+    if w == .Paren { return parts(c, from, false, mut out) }
+    if w == .Minus { return if from + 1 < limit && c.tokens[from + 1].kind is .Number { from + 2 } else { 0 } }
+    if c.tokens[from].kind is .Number | .Char || w == .Blank || w == .True || w == .False { return from + 1 }
     if c.tokens[from].kind is .Text {
         let i = from + 1
         while i < limit && c.tokens[i].inner { i += 1 }
         return i
     }
-    let i = if w == "." { from + 1 } else { from }
-    if i >= limit || !(is_name(c, i) || word(c, i) == "Self") { return 0 }
+    let i = if w == .Dot { from + 1 } else { from }
+    if i >= limit || !(is_name(c, i) || sign(c, i) == .BigSelf) { return 0 }
     i += 1
-    while i + 1 < limit && word(c, i) == "." && c.tokens[i].lo == c.tokens[i - 1].hi && c.tokens[i + 1].kind is .Word { i += 2 }
-    let next = word(c, if i < limit { i } else { c.end })
-    if next == "(" && !c.tokens[i].nl { return parts(c, i, false, mut out) }
-    if next == "{" && (!open || has_fields(c, i)) { return parts(c, i, true, mut out) }
-    if i == from + 1 { if fallow.syntax.is_upper(w) { out.loose.push(from) } else { out.names.push(from) } }
+    while i + 1 < limit && sign(c, i) == .Dot && c.tokens[i].lo == c.tokens[i - 1].hi && c.tokens[i + 1].kind is .Word { i += 2 }
+    let next = sign(c, if i < limit { i } else { c.end })
+    if next == .Paren && !c.tokens[i].nl { return parts(c, i, false, mut out) }
+    if next == .Brace && (!open || has_fields(c, i)) { return parts(c, i, true, mut out) }
+    if i == from + 1 { if is_upper(c, from) { out.loose.push(from) } else { out.names.push(from) } }
     i
 }
 
 /// Reads the patterns between the brackets that open at `open`. With `fields`, each can have a name.
 priv fn parts(c: Code, open: u64, fields: bool, mut out: Found) -> u64 {
     let close = after(c, open) - 1
-    if close >= c.end || c.closes[open - c.start] != close { return 0 }
+    if close >= c.end || close_of(c, open) != close { return 0 }
     let i = open + 1
     while i < close {
-        if fields && word(c, i) == ".." {
-            if i + 1 == close || (i + 2 == close && word(c, i + 1) == ",") { return close + 1 }
+        if fields && sign(c, i) == .Range {
+            if i + 1 == close || (i + 2 == close && sign(c, i + 1) == .Comma) { return close + 1 }
             return 0
         }
         if fields && !(c.tokens[i].kind is .Word) { return 0 }
-        if fields && word(c, i + 1) != ":" {
+        if fields && sign(c, i + 1) != .Colon {
             if !is_name(c, i) { return 0 }
-            if fallow.syntax.is_upper(word(c, i)) { out.loose.push(i) } else if word(c, i) != "_" { out.names.push(i) }
+            if is_upper(c, i) { out.loose.push(i) } else if sign(c, i) != .Blank { out.names.push(i) }
             i += 1
         } else { i = pattern(c, if fields { i + 2 } else { i }, close, false, mut out) }
         if i == 0 { return 0 }
-        if word(c, i) == "," { i += 1 } else if i < close && !c.tokens[i].nl { return 0 }
+        if sign(c, i) == .Comma { i += 1 } else if i < close && !c.tokens[i].nl { return 0 }
     }
     close + 1
 }
@@ -171,12 +178,12 @@ priv fn parts(c: Code, open: u64, fields: bool, mut out: Found) -> u64 {
 /// the rule `pat_fields_follow` of the Blood parser.
 priv fn has_fields(c: Code, open: u64) -> bool {
     let next = after(c, open)
-    let w = word(c, next)
-    if w == "&&" || w == "||" || (w == "{" && !c.tokens[next].nl) { return true }
+    let w = sign(c, next)
+    if w == .And || w == .Or || (w == .Brace && !c.tokens[next].nl) { return true }
     let i = open + 1
-    if word(c, i) == ".." { return word(c, i + 1) != "=" }
+    if sign(c, i) == .Range { return sign(c, i + 1) != .Equal }
     while is_name(c, i) {
-        if word(c, i + 1) == "," || word(c, i + 1) == ":" { return true }
+        if sign(c, i + 1) == .Comma || sign(c, i + 1) == .Colon { return true }
         i += 1
         if i < c.end && !c.tokens[i].nl { break }
     }
@@ -185,8 +192,8 @@ priv fn has_fields(c: Code, open: u64) -> bool {
 
 /// Whether the braces after `is Variant` can be fields or a block, for a reader without the whole parser.
 priv fn is_unclear(c: Code, open: u64) -> bool {
-    let w = word(c, after(c, open))
-    word(c, open) == "{" && !has_fields(c, open) && (w == "{" || w == "|" || w == "is")
+    let w = sign(c, after(c, open))
+    sign(c, open) == .Brace && !has_fields(c, open) && (w == .Brace || w == .Bar || w == .Is)
 }
 
 /// Binds the names of a pattern. The token that declares a name does not use a definition either.
@@ -207,7 +214,7 @@ priv fn blur(c: Code, found: Found, from: u64, to: u64, mut out: Vec<Binding>) {
 
 /// Whether a line break before the token at `i` ends a type or a value.
 priv fn is_break(c: Code, i: u64) -> bool {
-    c.tokens[i].nl && (is_value_end(c, i - 1) || word(c, i - 1) == ">") && !fallow.syntax.goes_on(c.source, c.tokens, i)
+    c.tokens[i].nl && (is_value_end(c, i - 1) || sign(c, i - 1) == .More) && !fallow.syntax.goes_on(c.source, c.tokens, i)
 }
 
 /// Whether a line break without a `,` separates two parts of a list in `from..to`. Blood allows this in most
@@ -216,7 +223,7 @@ pub fn has_line_parts(c: Code, from: u64, to: u64) -> bool {
     if from >= to { return false }
     let i = after(c, from)
     while i < to {
-        if c.tokens[i].nl && word(c, i - 1) != "," { return true }
+        if c.tokens[i].nl && sign(c, i - 1) != .Comma { return true }
         i = after(c, i)
     }
     false
@@ -228,15 +235,15 @@ priv fn pieces(c: Code, from: u64, to: u64, mut out: Vec<Binding>) -> Vec<Piece>
     let i = from
     while i < to {
         let start = i
-        while word(c, i) == "@" && i + 1 < to {
+        while sign(c, i) == .At && i + 1 < to {
             i = fallow.syntax.chain_end(c.source, c.tokens, i + 1)
-            if word(c, i) == "(" { i = after(c, i) }
+            if sign(c, i) == .Paren { i = after(c, i) }
         }
-        while i < to && (word(c, i) == "mut" || word(c, i) == "move" || word(c, i) == "view") { i += 1 }
+        while i < to && (sign(c, i) == .Mut || sign(c, i) == .Move || sign(c, i) == .View) { i += 1 }
         let p = Piece { name: i }
         let good = i < to && is_name(c, i)
         i += 1
-        if i < to && word(c, i) == ":" {
+        if i < to && sign(c, i) == .Colon {
             p.lo = i + 1
             p.hi = type_end(c, i + 1, to)
             for k in i + 2..p.hi { if k < p.hi && is_break(c, k) { p.hi = k } }
@@ -245,15 +252,15 @@ priv fn pieces(c: Code, from: u64, to: u64, mut out: Vec<Binding>) -> Vec<Piece>
         if i < to && is_equal(c, i) {
             p.value = i + 1
             i += 1
-            while i < to && word(c, i) != "," && !(i > p.value && is_break(c, i)) { i = after(c, i) }
+            while i < to && sign(c, i) != .Comma && !(i > p.value && is_break(c, i)) { i = after(c, i) }
             p.end = std.num.min(i, to)
         }
-        if i < to && word(c, i) != "," && !c.tokens[i].nl { good = false }
+        if i < to && sign(c, i) != .Comma && !c.tokens[i].nl { good = false }
         if good { list.push(p) } else {
-            while i < to && word(c, i) != "," { i = after(c, i) }
+            while i < to && sign(c, i) != .Comma { i = after(c, i) }
             lose(c, start, i, mut out)
         }
-        if word(c, i) == "," { i += 1 }
+        if sign(c, i) == .Comma { i += 1 }
     }
     list
 }
@@ -268,8 +275,8 @@ priv fn bind_pieces(c: Code, list: Vec<Piece>, from: u64, to: u64, mut out: Vec<
 }
 
 priv fn one(c: Code, name: u64) -> Found {
-    if word(c, name) == "_" { return Found { names: [], loose: [] } }
-    if fallow.syntax.is_upper(word(c, name)) { Found { names: [], loose: [name] } } else { Found { names: [name], loose: [] } }
+    if sign(c, name) == .Blank { return Found { names: [], loose: [] } }
+    if is_upper(c, name) { Found { names: [], loose: [name] } } else { Found { names: [name], loose: [] } }
 }
 
 /// Binds the parameters between the parentheses that open at `open`.
@@ -284,7 +291,7 @@ priv fn parameters(c: Code, open: u64, to: u64, mut out: Vec<Binding>) {
 }
 
 /// Whether the token at `i` is the `=` after a type. In `Vec<u8>= []`, the `>` of the type is a part of it.
-priv fn is_equal(c: Code, i: u64) -> bool { word(c, i) == "=" || word(c, i) == ">=" }
+priv fn is_equal(c: Code, i: u64) -> bool { sign(c, i) == .Equal || sign(c, i) == .MoreEqual }
 
 /// The end of the type that starts at `from`: a `,` or a `=` outside its brackets, or `limit`. Without the last
 /// `>` of `Vec<u8>= []`, the type is not complete, and `fallow.receiver` does not use it.
@@ -292,11 +299,11 @@ pub fn type_end(c: Code, from: u64, limit: u64) -> u64 {
     let depth: u64 = 0
     let i = from
     while i < limit {
-        match word(c, i) {
-            "<" => depth += 1
-            ">" => if depth > 0 { depth -= 1 }
-            "," => if depth == 0 { return i }
-            "=" | ">=" => return i
+        match sign(c, i) {
+            .Less => depth += 1
+            .More => if depth > 0 { depth -= 1 }
+            .Comma => if depth == 0 { return i }
+            .Equal | .MoreEqual => return i
             _ => {}
         }
         i = after(c, i)
@@ -307,25 +314,25 @@ pub fn type_end(c: Code, from: u64, limit: u64) -> u64 {
 /// The parentheses with the parameters of the function whose name is at `name`, or `0`.
 pub fn signature(c: Code, name: u64) -> u64 {
     let i = fallow.syntax.chain_end(c.source, c.tokens, name)
-    if word(c, i) == "<" {
+    if sign(c, i) == .Less {
         let depth: u64 = 0
         while i < c.end {
-            if word(c, i) == "<" { depth += 1 }
-            if word(c, i) == ">" { depth -= 1 }
+            if sign(c, i) == .Less { depth += 1 }
+            if sign(c, i) == .More { depth -= 1 }
             i = after(c, i)
             if depth == 0 { break }
         }
     }
-    if word(c, i) == "(" { i } else { 0 }
+    if sign(c, i) == .Paren { i } else { 0 }
 }
 
 /// The braces of the block after `from`, or `0`. A value with braces needs parentheses in a header.
 pub fn block(c: Code, from: u64, limit: u64) -> u64 {
     let i = from
     while i < limit {
-        match word(c, i) {
-            "{" => return i
-            "=>" | "," | ";" => return 0
+        match sign(c, i) {
+            .Brace => return i
+            .Case | .Comma | .Semicolon => return 0
             _ => i = after(c, i)
         }
     }
@@ -336,9 +343,9 @@ pub fn block(c: Code, from: u64, limit: u64) -> u64 {
 pub fn has_header(c: Code, from: u64, to: u64) -> bool {
     let i = from
     while i < to {
-        match word(c, i) {
-            "if" | "else" | "match" | "for" | "while" | "loop" | "try" | "catch" | "provide" | "quote" => return true
-            "scope" | "fork" | "all" | "race" | "race_ok" | "with_timeout" => if word(c, i + 1) == "{" || word(c, i + 1) == "(" { return true }
+        match sign(c, i) {
+            .If | .Else | .Match | .For | .While | .Loop | .Try | .Catch | .Provide | .Quote => return true
+            .Scope | .Fork | .All | .Race | .RaceOk | .Timeout => if sign(c, i + 1) == .Brace || sign(c, i + 1) == .Paren { return true }
             _ => {}
         }
         i = after(c, i)
@@ -349,7 +356,7 @@ pub fn has_header(c: Code, from: u64, to: u64) -> bool {
 /// The first token after `from` that can start another statement, or `limit`.
 priv fn line_end(c: Code, from: u64, limit: u64) -> u64 {
     let i = after(c, from)
-    while i < limit && !c.tokens[i].nl && word(c, i) != ";" { i = after(c, i) }
+    while i < limit && !c.tokens[i].nl && sign(c, i) != .Semicolon { i = after(c, i) }
     std.num.min(i, limit)
 }
 
@@ -358,14 +365,14 @@ priv fn line_end(c: Code, from: u64, limit: u64) -> u64 {
 priv fn next_statement(c: Code, from: u64, at: u64, limit: u64) -> u64 {
     let i = at
     while i < limit {
-        let w = word(c, i)
-        if w == ";" { return i }
+        let w = sign(c, i)
+        if w == .Semicolon { return i }
         if c.tokens[i].nl && !c.tokens[i].inner && is_value_end(c, i - 1) {
             if !(c.tokens[i].kind is .Punct) {
-                if !(w == "else" || w == "catch" || w == "is" || w == "in" || w == "as") { return i }
-            } else if w == "(" || w == "[" || w == "@" || w == "!" { return i } else if w == "{" {
+                if !(w == .Else || w == .Catch || w == .Is || w == .In || w == .As) { return i }
+            } else if w == .Paren || w == .Square || w == .At || w == .Not { return i } else if w == .Brace {
                 if !has_header(c, from, i) { return i }
-            } else if w == "." && fallow.syntax.is_upper(word(c, i + 1)) { return i }
+            } else if w == .Dot && is_upper(c, i + 1) { return i }
         }
         i = after(c, i)
     }
@@ -375,12 +382,12 @@ priv fn next_statement(c: Code, from: u64, at: u64, limit: u64) -> u64 {
 /// `let pattern = value`. The name is not in scope in its own value.
 priv fn let_names(c: Code, at: u64, f: Frame, member: bool, mut out: Vec<Binding>) {
     let from = at + 1
-    if word(c, from) == "assert" && word(c, from + 1) != "=" && word(c, from + 1) != ":" { from += 1 }
+    if sign(c, from) == .Assert && sign(c, from + 1) != .Equal && sign(c, from + 1) != .Colon { from += 1 }
     let equal = from
     while equal < f.close && !is_equal(c, equal) { equal = after(c, equal) }
     let found = Found { names: [], loose: [] }
     let i = pattern(c, from, f.close, false, mut found)
-    if i == 0 || equal >= f.close || !(word(c, i) == "=" || word(c, i) == ":") {
+    if i == 0 || equal >= f.close || !(sign(c, i) == .Equal || sign(c, i) == .Colon) {
         lose(c, from, equal, mut out)
         return
     }
@@ -388,8 +395,8 @@ priv fn let_names(c: Code, at: u64, f: Frame, member: bool, mut out: Vec<Binding
     let end = next_statement(c, equal + 1, first, f.close)
     let source = if i < equal { Source { origin: .Written, lo: i + 1, hi: equal, from, to: i } } else {
         let stop = i + 1
-        while stop < end && word(c, stop) != "else" { stop = after(c, stop) }
-        Source { origin: .Value, lo: i + 1, hi: if word(c, i + 1) == "if" { end } else { std.num.min(stop, end) }, from, to: i }
+        while stop < end && sign(c, stop) != .Else { stop = after(c, stop) }
+        Source { origin: .Value, lo: i + 1, hi: if sign(c, i + 1) == .If { end } else { std.num.min(stop, end) }, from, to: i }
     }
     // An operation of a layer can also use a later member.
     blur(c, found, if member { f.open + 1 } else { first }, end, mut out)
@@ -399,14 +406,14 @@ priv fn let_names(c: Code, at: u64, f: Frame, member: bool, mut out: Vec<Binding
 /// `for pattern in values { .. }`, or `[value for pattern in values if condition]`.
 priv fn for_names(c: Code, at: u64, f: Frame, mut out: Vec<Binding>) {
     let i = at + 1
-    while i < f.close && word(c, i) != "in" { i = after(c, i) }
+    while i < f.close && sign(c, i) != .In { i = after(c, i) }
     let found = Found { names: [], loose: [] }
     let end = pattern(c, at + 1, f.close, false, mut found)
-    if i >= f.close || end == 0 || !(end == i || word(c, end) == ":") {
+    if i >= f.close || end == 0 || !(end == i || sign(c, end) == .Colon) {
         lose(c, at + 1, i, mut out)
         return
     }
-    if word(c, f.open) != "[" {
+    if sign(c, f.open) != .Square {
         let body = block(c, i + 1, f.close)
         if body == 0 || has_header(c, i + 1, body) { blur(c, found, at, f.close, mut out) } else {
             bind(c, found, Source { origin: .Item, lo: i + 1, hi: body, from: at + 1, to: end }, body, after(c, body), mut out)
@@ -414,8 +421,8 @@ priv fn for_names(c: Code, at: u64, f: Frame, mut out: Vec<Binding>) {
         return
     }
     let filter = i + 1
-    while filter < f.close && word(c, filter) != "if" && word(c, filter) != "for" { filter = after(c, filter) }
-    if f.each > 0 || (filter < f.close && !(word(c, filter) == "if" && is_value_end(c, filter - 1))) || has_header(c, i + 1, filter) {
+    while filter < f.close && sign(c, filter) != .If && sign(c, filter) != .For { filter = after(c, filter) }
+    if f.each > 0 || (filter < f.close && !(sign(c, filter) == .If && is_value_end(c, filter - 1))) || has_header(c, i + 1, filter) {
         blur(c, found, f.open + 1, f.close, mut out)
         return
     }
@@ -436,14 +443,14 @@ priv fn is_names(c: Code, at: u64, stack: Vec<Frame>, mut out: Vec<Binding>) {
         return
     }
     let body = if f.condition > 0 { block(c, end, f.close) } else { 0 }
-    let next = word(c, end)
-    if body > 0 && (end == body || next == "&&") && !has_header(c, f.condition + 1, body) && !has_or(c, f.condition, body) {
+    let next = sign(c, end)
+    if body > 0 && (end == body || next == .And) && !has_header(c, f.condition + 1, body) && !has_or(c, f.condition, body) {
         bind(c, found, Source { origin: .Value, lo: 0, hi: at, from: at + 1, to: end }, end, after(c, body), mut out)
         return
     }
     // `[f for x in xs if x is .Some(f)]` uses the name before the pattern.
     let k = stack.len() - 1
-    while k > 0 && word(c, stack[k].open) != "{" {
+    while k > 0 && sign(c, stack[k].open) != .Brace {
         blur(c, found, stack[k].open + 1, c.end, mut out)
         k -= 1
     }
@@ -453,7 +460,7 @@ priv fn is_names(c: Code, at: u64, stack: Vec<Frame>, mut out: Vec<Binding>) {
 priv fn has_or(c: Code, from: u64, to: u64) -> bool {
     let i = from
     while i < to {
-        if word(c, i) == "||" { return true }
+        if sign(c, i) == .Or { return true }
         i = after(c, i)
     }
     false
@@ -462,13 +469,13 @@ priv fn has_or(c: Code, from: u64, to: u64) -> bool {
 /// `loop (name = value, ..) { .. }`.
 priv fn loop_names(c: Code, open: u64, mut out: Vec<Binding>) {
     let body = after(c, open)
-    if word(c, body) == "{" { bind_pieces(c, pieces(c, open + 1, body - 1, mut out), body, after(c, body), mut out) } else { lose(c, open, body, mut out) }
+    if sign(c, body) == .Brace { bind_pieces(c, pieces(c, open + 1, body - 1, mut out), body, after(c, body), mut out) } else { lose(c, open, body, mut out) }
 }
 
 /// The first `=>` in `from..to`, outside other brackets, or `to`.
 priv fn arrow(c: Code, from: u64, to: u64) -> u64 {
     let i = from
-    while i < to && word(c, i) != "=>" { i = after(c, i) }
+    while i < to && sign(c, i) != .Case { i = after(c, i) }
     std.num.min(i, to)
 }
 
@@ -477,8 +484,8 @@ priv fn arrow(c: Code, from: u64, to: u64) -> u64 {
 priv fn argument(c: Code, open: u64, name: u64, count: u64) -> Source {
     let at = open
     // `any({ x => .. })` or `any { x => .. }`.
-    if at > c.start && word(c, at - 1) == "(" { at -= 1 }
-    if at < c.start + 3 || c.tokens[at - 1].inner || word(c, at - 2) != "." { return NOTHING }
+    if at > c.start && sign(c, at - 1) == .Paren { at -= 1 }
+    if at < c.start + 3 || c.tokens[at - 1].inner || sign(c, at - 2) != .Dot { return NOTHING }
     let wanted: u64 = match word(c, at - 1) {
         "any" | "all" | "filter" | "find" | "find_index" | "count" | "map" | "retain" | "for_each" => 1
         "sort_by" | "sort_unstable_by" | "dedup_by" => 2
@@ -498,10 +505,10 @@ priv fn closure_names(c: Code, open: u64, close: u64, mut out: Vec<Binding>) {
     }
     let first = open + 1
     let last = body
-    if word(c, first) == "(" {
+    if sign(c, first) == .Paren {
         last = after(c, first) - 1
         first += 1
-        if last + 1 != body && word(c, last + 1) != "->" {
+        if last + 1 != body && sign(c, last + 1) != .Arrow {
             lose(c, open, body, mut out)
             return
         }
@@ -514,8 +521,8 @@ priv fn closure_names(c: Code, open: u64, close: u64, mut out: Vec<Binding>) {
 
 /// Whether the token at `i` can be the end of a value that an operator or an index can follow.
 pub fn is_value_end(c: Code, i: u64) -> bool {
-    let w = word(c, i)
-    w == ")" || w == "]" || w == "}" || w == "?" || (!(c.tokens[i].kind is .Punct) && !fallow.syntax.is_keyword(w))
+    let w = sign(c, i)
+    w == .ParenEnd || w == .SquareEnd || w == .BraceEnd || w == .Question || (!(c.tokens[i].kind is .Punct) && !fallow.sign.is_keyword(w))
 }
 
 /// The names of a closure in the older form `|a, mut b| ..`. The end of its body is not clear. `a | b | c`
@@ -523,10 +530,10 @@ pub fn is_value_end(c: Code, i: u64) -> bool {
 priv fn pipe_names(c: Code, open: u64, f: Frame, mut out: Vec<Binding>) {
     let i = open + 1
     while i < f.close {
-        let w = word(c, i)
-        if w == "|" || w == "{" || w == ";" || w == "=>" { break }
-        let next = word(c, i + 1)
-        if c.tokens[i].kind is .Word && (next == "," || next == ":" || next == "|") {
+        let w = sign(c, i)
+        if w == .Bar || w == .Brace || w == .Semicolon || w == .Case { break }
+        let next = sign(c, i + 1)
+        if c.tokens[i].kind is .Word && (next == .Comma || next == .Colon || next == .Bar) {
             out.push(Binding { name: c.tokens[i].hash, from: open, to: f.close, vague: true })
         }
         i = after(c, i)
@@ -536,7 +543,7 @@ priv fn pipe_names(c: Code, open: u64, f: Frame, mut out: Vec<Binding>) {
 /// Whether an arm starts at `at`: a pattern and a guard up to the `=>` at `to`.
 priv fn is_arm(c: Code, at: u64, to: u64) -> bool {
     let end = pattern(c, at, to, false, mut Found { names: [], loose: [] })
-    end == to || (end > 0 && word(c, end) == "if")
+    end == to || (end > 0 && sign(c, end) == .If)
 }
 
 /// Binds the names of the arms between the braces of a `match` or a `catch`.
@@ -552,16 +559,16 @@ priv fn arm_names(c: Code, open: u64, close: u64, subject: u64, mut out: Vec<Bin
         while end < close && i + 1 < next {
             i = after(c, i)
             if i >= next { break }
-            let last = word(c, i - 1)
-            let free = last == "," || last == "}" || last == ";" || (c.tokens[i].nl && (is_value_end(c, i - 1) || !(c.tokens[i - 1].kind is .Punct)))
-            if word(c, i) != "," && free && is_arm(c, i, next) {
+            let last = sign(c, i - 1)
+            let free = last == .Comma || last == .BraceEnd || last == .Semicolon || (c.tokens[i].nl && (is_value_end(c, i - 1) || !(c.tokens[i - 1].kind is .Punct)))
+            if sign(c, i) != .Comma && free && is_arm(c, i, next) {
                 count += 1
                 if end == 0 { end = i }
             }
         }
         let found = Found { names: [], loose: [] }
         let guard = pattern(c, at, to, false, mut found)
-        if guard == to || (guard > 0 && word(c, guard) == "if") {
+        if guard == to || (guard > 0 && sign(c, guard) == .If) {
             let source = if subject > 0 { Source { origin: .Value, lo: subject, hi: open, from: at, to: guard } } else { NOTHING }
             bind(c, found, source, guard, to, mut out)
             bind(c, found, source, to + 1, if end == 0 { to + 1 } else { end }, mut out)
@@ -582,21 +589,11 @@ priv fn signatures(c: Code, item: fallow.syntax.Item, mut out: Vec<Binding>) {
     if item.kind is .Test {
         let i = item.name_at + 1
         while i < c.end && c.tokens[i].inner { i += 1 }
-        if word(c, i) == "(" { parameters(c, i, c.end, mut out) }
+        if sign(c, i) == .Paren { parameters(c, i, c.end, mut out) }
     }
     for op in fallow.syntax.operations(c.source, c.tokens, item) {
         let open = signature(c, op.start + 1)
         if open > 0 { parameters(c, open, op.end, mut out) }
-    }
-}
-
-/// A fast test for the tokens that `bindings` looks at: brackets, `|`, and keywords of two to five letters.
-priv fn can_bind(source: str, t: fallow.lex.Token) -> bool {
-    let size = t.hi - t.lo
-    match source.byte(t.lo) {
-        '{' | '}' | '(' | ')' | '[' | ']' | '|' => size == 1 && t.kind is .Punct
-        'l' | 'f' | 'm' | 'c' | 'i' | 'w' | 'q' => size >= 2 && size <= 5 && t.kind is .Word
-        _ => false
     }
 }
 
@@ -607,17 +604,18 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
     let level: u64 = if item.kind is .Impl | .Layer | .Trait | .Service { 1 } else { 0 }
     let stack: Vec<Frame> = [Frame { open: c.start, close: c.end }]
     for i in c.start..c.end {
-        if c.tokens[i].inner || !can_bind(c.source, c.tokens[i]) { continue }
+        let w = c.tokens[i].sign
+        // Most tokens are names, and these bind nothing.
+        if w == .Other || c.tokens[i].inner { continue }
         let top = stack.len() - 1
-        let w = word(c, i)
-        let step = fallow.syntax.bracket(c.source, c.tokens[i])
+        let step = fallow.syntax.bracket(c.tokens[i])
         if step > 0 {
             let close = std.num.min(after(c, i) - 1, c.end)
-            if w == "{" {
+            if w == .Brace {
                 let f = stack[top]
                 stack[top].matching = false
                 stack[top].condition = 0
-                if !f.matching { closure_names(c, i, close, mut out) } else if f.subject > 0 && (has_header(c, f.subject, i) || word(c, close + 1) == "{") { lose_all(c, mut out) } else { arm_names(c, i, close, f.subject, mut out) }
+                if !f.matching { closure_names(c, i, close, mut out) } else if f.subject > 0 && (has_header(c, f.subject, i) || sign(c, close + 1) == .Brace) { lose_all(c, mut out) } else { arm_names(c, i, close, f.subject, mut out) }
             }
             stack.push(Frame { open: i, close })
             continue
@@ -626,30 +624,30 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
             if top > 0 { stack.truncate(top) }
             continue
         }
-        if w == "|" { pipe_names(c, i, stack[top], mut out) }
-        if i == c.start || !(c.tokens[i].kind is .Word) || word(c, i - 1) == "." { continue }
+        if w == .Bar { pipe_names(c, i, stack[top], mut out) }
+        if i == c.start || !(c.tokens[i].kind is .Word) || sign(c, i - 1) == .Dot { continue }
         match w {
-            "let" => let_names(c, i, stack[top], top == 1 && level == 1, mut out)
-            "for" => {
+            .Let => let_names(c, i, stack[top], top == 1 && level == 1, mut out)
+            .For => {
                 if top == 0 && item.kind is .Impl { continue }
                 for_names(c, i, stack[top], mut out)
                 if stack[top].each == 0 { stack[top].each = i }
             }
-            "loop" if word(c, i + 1) == "(" => loop_names(c, i + 1, mut out)
-            "match" => {
+            .Loop if sign(c, i + 1) == .Paren => loop_names(c, i + 1, mut out)
+            .Match => {
                 stack[top].matching = true
                 stack[top].subject = i + 1
             }
-            "catch" if word(c, i + 1) == "{" => {
+            .Catch if sign(c, i + 1) == .Brace => {
                 stack[top].matching = true
                 stack[top].subject = 0
             }
-            "if" | "while" => stack[top].condition = i
-            "is" => is_names(c, i, stack, mut out)
-            "const" if top > 0 => lose(c, i + 1, i + 2, mut out)
-            "quote" if word(c, i + 1) == "{" => lose_all(c, mut out)
+            .If | .While => stack[top].condition = i
+            .Is => is_names(c, i, stack, mut out)
+            .Const if top > 0 => lose(c, i + 1, i + 2, mut out)
+            .Quote if sign(c, i + 1) == .Brace => lose_all(c, mut out)
             // A function inside an item that is not one of its operations.
-            "fn" if top > level && i + 1 < c.end && c.tokens[i + 1].kind is .Word => lose_all(c, mut out)
+            .Fn if top > level && i + 1 < c.end && c.tokens[i + 1].kind is .Word => lose_all(c, mut out)
             _ => {}
         }
     }
@@ -657,7 +655,7 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
 }
 
 pub fn code(source: view str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> Code {
-    Code { source, tokens, start: item.start, end: item.end, closes: partners(source, tokens, item.start, item.end) }
+    Code { source, tokens, start: item.start, end: item.end }
 }
 
 /// The locals of the item, sorted by the start of their scopes. For one start, a vague scope is the last.
@@ -667,20 +665,27 @@ pub fn locals(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
     found
 }
 
+priv fn bit(hash: u64) -> u64 { 1u64 << (hash >> 58) }
+
 /// For each token of the item, whether a local with the name of the token is in scope.
 pub fn hidden(tokens: [fallow.lex.Token], item: fallow.syntax.Item, found: Vec<Binding>) -> Vec<bool> {
     let out = Vec.filled<bool>(item.end - item.start, false)
     if found.is_empty() { return out }
     // The last end of the scopes that started. A scope with an earlier end is inside of it, or is over.
     let ends: Map<u64, u64> = Map.new()
+    // One bit for a part of each hash. Most words have no bit here, and then need no search.
+    let bits: u64 = 0
     let next: u64 = 0
     for i in item.start..item.end {
         while next < found.len() && found[next].from <= i {
             let b = found[next]
-            if !b.vague { ends.insert(b.name, std.num.max(b.to, ends.get_cloned(b.name) ?? 0)) }
+            if !b.vague {
+                ends.insert(b.name, std.num.max(b.to, ends.get_cloned(b.name) ?? 0))
+                bits = bits | bit(b.name)
+            }
             next += 1
         }
-        if tokens[i].kind is .Word && (ends.get_cloned(tokens[i].hash) ?? 0) > i { out[i - item.start] = true }
+        if bits & bit(tokens[i].hash) != 0 && tokens[i].kind is .Word && (ends.get_cloned(tokens[i].hash) ?? 0) > i { out[i - item.start] = true }
     }
     out
 }

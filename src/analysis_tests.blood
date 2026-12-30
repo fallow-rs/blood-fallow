@@ -233,7 +233,11 @@ test "an item on the line of the item before it is a definition" {
 
 test "brackets without a partner are a parse error" {
     let cases: Vec<(str, Option<u64>)> = [("fn f() { (a[1]) }", .None), ("fn f() {\n}}\n", .Some(2)), ("fn f() {\n  if a {\n}\n", .Some(1)), ("fn f() {\n (a]\n}", .Some(2)), ("let s = \"}\"", .None)]
-    for (source, line) in cases { assert fallow.syntax.unbalanced(source, fallow.lex.lex(source).tokens) == line }
+    for (source, line) in cases {
+        let l = fallow.lex.lex(source)
+        let found: Option<u64> = if l.broken is .Some((_, _, at)) { .Some(l.tokens[at].line) } else { .None }
+        assert found == line
+    }
 }
 
 test "a comment above documentation and attributes hides the finding" {

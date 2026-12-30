@@ -193,23 +193,16 @@ pub fn load(root: str, c: fallow.config.Config) -> Input needs { std.sys.Fs, std
     input
 }
 
-/// Reads the next files. A file that the system refuses to read goes from `files` to `unread`, so `files` and
-/// `sources` keep the same order.
-priv fn read_batch(root: str, mut files: Vec<fallow.project.File>, mut unread: Vec<fallow.project.Unread>, mut sources: Vec<fallow.facts.Source>) needs { std.sys.Fs } {
-    let start = sources.len()
-    let bytes: u64 = 0
-    while sources.len() < std.num.min(start + 64, files.len()) {
-        let source = try { fallow.facts.source(root, files[sources.len()])? } catch {
-            u => {
-                unread.push(u)
-                let _ = (try files.remove(sources.len())).ok()
-                continue
-            }
-        }
-        bytes += source.text.len()
-        sources.push(source)
-        if bytes >= 4 * 1024 * 1024 { break }
-    }
+/// One file after `scan`. The text is empty when no later step needs it, so that only the files that the tasks read at
+/// this moment are in memory.
+struct Read { source: fallow.facts.Source, scan: Scan }
+
+priv fn read(root: str, f: fallow.project.File, c: fallow.config.Config, analyses: Vec<str>, detail: Detail) -> Read needs { std.sys.Fs } fails { fallow.project.Unread } {
+    let source = fallow.facts.source(root, f)?
+    let scan = scan(source, c, analyses, detail)
+    if !keeps_text(detail) { source.text = "" }
+    source.digest = scan.digest.clone()
+    Read { source, scan }
 }
 
 pub fn prepare(root: str, c: fallow.config.Config, analyses: Vec<str>, detail: Detail) -> Input needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
@@ -224,20 +217,22 @@ priv fn scan_all(root: str, c: fallow.config.Config, analyses: Vec<str>, detail:
     let rows: Vec<fallow.dupes.Row> = []
     let candidates: Vec<fallow.dupes.Candidate> = []
     let security: Vec<fallow.security.File> = []
-    // Bound the text in each batch by file count and bytes. A large file can fill a batch alone.
-    while sources.len() < project.files.len() {
-        let start = sources.len()
-        read_batch(root, mut project.files, mut project.unread, mut sources)
-        let batch = std.tasks.par_map_dynamic(sources[start..sources.len()], 4) { s => scan(s, c, analyses, detail) }
-        for result in move batch {
-            let at = facts.len()
-            if !keeps_text(detail) { sources[at].text = "" }
-            sources[at].digest = result.digest
-            facts.push(result.facts)
-            refs.push(result.names)
-            rows.push(result.row)
-            security.push(result.security)
-            for candidate in move result.candidates { candidates.push(candidate) }
+    let results = std.tasks.par_map_dynamic(project.files, 4) { f => try read(root, f, c, analyses, detail) }
+    // A file that the system refuses to read goes to `unread`, so `files` and `sources` keep the same order.
+    for result in move results {
+        match result {
+            .Ok(r) => {
+                sources.push(r.source)
+                facts.push(r.scan.facts)
+                refs.push(r.scan.names)
+                rows.push(r.scan.row)
+                security.push(r.scan.security)
+                for candidate in move r.scan.candidates { candidates.push(candidate) }
+            }
+            .Err(u) => {
+                project.unread.push(u)
+                let _ = (try project.files.remove(sources.len())).ok()
+            }
         }
     }
     fallow.partial.check_operations(sources, mut facts)
@@ -362,14 +357,4 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
     if plan is .Ok(edits) { mark(mut findings, edits) }
     let types: Option<fallow.type_aware.Status> = if input.types is .Some(t) { .Some(t.status.clone()) } else { .None }
     Report { findings, near_clone_groups, checks: analyses, counts, packages, health, code, view: .None, plan, types }
-}
-
-test "a file of four MiB fills a batch on its own" {
-    provide { std.sys.MemFs } {
-        std.sys.write_text("/big.blood", std.text.repeat(" ", 4 * 1024 * 1024))?
-        let files = [fallow.project.File { path: p.clone(), package: 0, in_test: false } for p in ["big.blood", "next.blood"]]
-        let sources: Vec<fallow.facts.Source> = []
-        read_batch("/", mut files, mut [], mut sources)
-        assert sources.len() == 1 && sources[0].path == "big.blood"
-    }
 }

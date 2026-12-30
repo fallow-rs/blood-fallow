@@ -56,7 +56,7 @@ priv fn body_braces(source: str, tokens: [fallow.lex.Token], from: u64, to: u64)
             i += 1
             continue
         }
-        let end = fallow.syntax.skip_brackets(source, tokens, i)
+        let end = fallow.syntax.skip_brackets(tokens, i)
         if w == "{" {
             let row = fallow.syntax.word_at(source, tokens, i - 1)
             last = if row == "needs" || row == "fails" || row == "from" || row == "ensures" { .None } else { .Some((i, end - 1)) }
@@ -71,7 +71,7 @@ priv fn has_result(source: str, tokens: [fallow.lex.Token], from: u64, open: u64
     while i < open {
         let w = fallow.syntax.word_at(source, tokens, i)
         if w == "->" { return true }
-        i = if w == "(" || w == "[" || w == "{" { fallow.syntax.skip_brackets(source, tokens, i) } else { i + 1 }
+        i = if w == "(" || w == "[" || w == "{" { fallow.syntax.skip_brackets(tokens, i) } else { i + 1 }
     }
     false
 }
@@ -156,7 +156,7 @@ priv fn angle_end(s: Site, i: u64) -> u64 {
             depth -= 1
             if depth == 0 { return if ends_type(s, i, k) { k + 1 } else { i } }
         } else if w == "[" || w == "(" {
-            k = fallow.syntax.skip_brackets(s.source, s.tokens, k)
+            k = fallow.syntax.skip_brackets(s.tokens, k)
             continue
         } else if !(s.tokens[k].kind is .Word | .Number) && w != "." && w != "," && w != "?" && w != "->" { break }
         k += 1
@@ -206,7 +206,7 @@ priv fn text_end(s: Site, from: u64, to: u64) -> u64 {
 /// The index after the token at `i`, or after the brackets that it opens.
 priv fn after(s: Site, i: u64) -> u64 {
     let w = word(s, i)
-    if w == "{" || w == "(" || w == "[" { fallow.syntax.skip_brackets(s.source, s.tokens, i) } else { i + 1 }
+    if w == "{" || w == "(" || w == "[" { fallow.syntax.skip_brackets(s.tokens, i) } else { i + 1 }
 }
 
 /// The word at `i`, or `""` for code in a string, which has no effect on the statement.
@@ -239,7 +239,7 @@ priv fn binds(s: Site, from: u64, to: u64) -> bool {
     }
     // `x is .Timeout { ms } {` has the braces of the pattern first.
     if !pattern || word(s, to) != "{" { return false }
-    let after = fallow.syntax.skip_brackets(s.source, s.tokens, to)
+    let after = fallow.syntax.skip_brackets(s.tokens, to)
     after < s.body.close && !s.tokens[after].nl && (word(s, after) == "{" || word(s, after) == "&&" || word(s, after) == "||")
 }
 
@@ -281,7 +281,7 @@ priv fn declaration(s: Site, i: u64) -> Option<u64> {
     while k > s.body.head {
         k -= 1
         if k > s.body.open {
-            depth += fallow.syntax.bracket(s.source, s.tokens[k])
+            depth += fallow.syntax.bracket(s.tokens[k])
             // Going back, a closing bracket opens a group that does not hold `i`.
             if depth < 0 { continue }
             if depth > 0 { depth = 0 }
@@ -315,11 +315,11 @@ priv fn is_tie(s: Site, at: u64) -> bool {
     if !is_whole(s, from, at) && !is_whole(s, at + 1, to) { return false }
     let left = fallow.syntax.chain_text(s.source, s.tokens, from, at)
     let right = fallow.syntax.chain_text(s.source, s.tokens, at + 1, to)
-    let end = fallow.syntax.skip_brackets(s.source, s.tokens, to)
+    let end = fallow.syntax.skip_brackets(s.tokens, to)
     let first = fallow.syntax.chain_text(s.source, s.tokens, to + 1, end - 1)
     if word(s, end) != "else" { return first == "$left=$right" || first == "$right=$left" }
     if word(s, end + 1) != "{" { return false }
-    let last = fallow.syntax.skip_brackets(s.source, s.tokens, end + 1)
+    let last = fallow.syntax.skip_brackets(s.tokens, end + 1)
     let second = fallow.syntax.chain_text(s.source, s.tokens, end + 2, last - 1)
     (first == left && second == right) || (first == right && second == left)
 }
@@ -438,11 +438,11 @@ priv fn chain(s: Site, from: u64) -> Chain {
         } else if starts {
             break
         } else if w == "(" {
-            c = Chain { end: fallow.syntax.skip_brackets(s.source, s.tokens, i), called: true, name: c.name }
+            c = Chain { end: fallow.syntax.skip_brackets(s.tokens, i), called: true, name: c.name }
         } else if w == "[" {
-            c = Chain { end: fallow.syntax.skip_brackets(s.source, s.tokens, i), called: false, name: c.name }
+            c = Chain { end: fallow.syntax.skip_brackets(s.tokens, i), called: false, name: c.name }
         } else if w == "{" && c.called {
-            c.end = fallow.syntax.skip_brackets(s.source, s.tokens, i)
+            c.end = fallow.syntax.skip_brackets(s.tokens, i)
         } else if w == "<" && !is_spaced(s, i) && angle_end(s, i) > i {
             c.end = angle_end(s, i)
         } else {
@@ -501,7 +501,7 @@ priv fn opens_block(w: str) -> bool {
 /// bracket around it.
 priv fn remove(mut s: Site, at: u64, blocks: Vec<u64>) {
     let block = blocks[blocks.len() - 1]
-    if word(s, block) != "{" || fallow.syntax.is_keyword(word(s, at)) { return }
+    if word(s, block) != "{" || fallow.sign.is_keyword(fallow.sign.at(s.tokens, at)) { return }
     let first = at == block + 1 || word(s, at - 1) == ";" || (s.tokens[at].nl && is_closed(s, at))
     if !first { return }
     let c = chain(s, at)
@@ -518,7 +518,7 @@ priv fn remove(mut s: Site, at: u64, blocks: Vec<u64>) {
     if !last && next != ";" && !(s.tokens[c.end].nl && !goes_on(s, c.end)) { return }
     if last && has_result_block(s, blocks, blocks.len() - 1) { return }
     // The removal also takes the calls in the arguments away.
-    let reason = if word(s, at) == "dbg" && fallow.syntax.skip_brackets(s.source, s.tokens, at + 1) == c.end && !has_call(s, at + 2, c.end) { "debug-output" } else if c.name > 0 && reserves(s, c.name) && !has_call(s, c.name + 2, c.end) { "capacity-hint" } else { "" }
+    let reason = if word(s, at) == "dbg" && fallow.syntax.skip_brackets(s.tokens, at + 1) == c.end && !has_call(s, at + 2, c.end) { "debug-output" } else if c.name > 0 && reserves(s, c.name) && !has_call(s, c.name + 2, c.end) { "capacity-hint" } else { "" }
     let hi = text_end(s, at, c.end)
     add(mut s, "removed-call", lo, hi, line, "", reason)
 }
@@ -539,7 +539,7 @@ priv fn visit(mut s: Site) {
             if w == "true" || w == "false" { literal(mut s, i, block) }
             remove(mut s, i, blocks)
         }
-        let step = fallow.syntax.bracket(s.source, t)
+        let step = fallow.syntax.bracket(t)
         if step > 0 { blocks.push(i) }
         if step < 0 && blocks.len() > 1 { let _ = blocks.pop() ?? 0 }
     }

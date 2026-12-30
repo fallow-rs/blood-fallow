@@ -8,6 +8,8 @@ pub enum Kind { Word, Number, Text, Char, Punct }
 @derive(Copy)
 pub struct Token {
     pub kind: Kind
+    /// Which word or sign it is, when that has a meaning in Blood.
+    pub sign: fallow.sign.Sign
     /// The token is code inside a string interpolation.
     pub inner: bool
     /// A line break comes before the token.
@@ -17,6 +19,9 @@ pub struct Token {
     pub hi: u64
     /// FNV-1a of the text of the token.
     pub hash: u64
+    /// How many tokens the other bracket of the pair is away, or `0`. A distance is also correct in a part of the tokens.
+    /// Code in a string pairs only with code in the same string.
+    pub span: u64 = 0
 }
 
 @derive(Copy)
@@ -36,6 +41,14 @@ pub struct Lexed {
     pub failure: Option<Failure>
     /// A string or an interpolation has no end, also when `failure` has an earlier place.
     pub open: bool
+    /// The first bracket without a partner, after the outermost and the last bracket that are open there. The mistake is
+    /// between them.
+    pub broken: Option<(u64, u64, u64)> = .None
+    /// The strings with a line break, in the order of the file.
+    pub blocks: Vec<u64> = []
+    /// The brackets that wait for a partner, outside strings and in the current string.
+    waiting: Vec<u64> = []
+    inside: Vec<u64> = []
 }
 
 priv const VERTICAL_TAB: u8 = 0x0b
@@ -97,10 +110,30 @@ priv fn is_punct(s: [u8], i: u64) -> bool {
     c > ' ' && c < 0x7f && c != '#' && c != '`' && c != '\\'
 }
 
-priv fn emit(s: [u8], mut out: Lexed, mut c: Cursor, kind: Kind, hi: u64, inner: bool) {
-    out.tokens.push(Token { kind, inner, nl: c.nl, line: c.line, lo: c.at, hi, hash: std.hash.fnv1a(s[c.at..hi]) })
+priv fn emit(s: [u8], mut out: Lexed, mut c: Cursor, kind: Kind, sign: fallow.sign.Sign, hi: u64, inner: bool) {
+    out.tokens.push(Token { kind, sign, inner, nl: c.nl, line: c.line, lo: c.at, hi, hash: std.hash.fnv1a(s[c.at..hi]) })
     c.at = hi
     c.nl = false
+    if !inner && !out.inside.is_empty() { out.inside.clear() }
+    if kind is .Punct { join(mut out, sign, inner) }
+}
+
+/// Pairs the last token, when it is a bracket. The kind of the bracket does not matter, so that one mistake leaves the
+/// other pairs as they are.
+priv fn join(mut out: Lexed, sign: fallow.sign.Sign, inner: bool) {
+    let at = out.tokens.len() - 1
+    if fallow.sign.is_open(sign) {
+        if inner { out.inside.push(at) } else { out.waiting.push(at) }
+        return
+    }
+    if !fallow.sign.is_close(sign) { return }
+    let .Some(from) = (if inner { try out.inside.pop() } else { try out.waiting.pop() }).ok() else {
+        if !inner && out.broken.is_none() { out.broken = .Some((at, at, at)) }
+        return
+    }
+    out.tokens[from].span = at - from
+    out.tokens[at].span = at - from
+    if !inner && out.broken.is_none() && !fallow.sign.is_pair(out.tokens[from].sign, sign) { out.broken = .Some((out.waiting.get_cloned(0) ?? from, from, at)) }
 }
 
 /// Reads a string whose first quote is at `quote`. A `raw` string has no escapes. Code in
@@ -110,7 +143,8 @@ priv fn text(s: [u8], mut out: Lexed, mut c: Cursor, quote: u64, hashes: u64, ra
     let block = hashes == 0 && byte_at(s, quote + 1) == '"' && byte_at(s, quote + 2) == '"'
     let width: u64 = if block { 3 } else { 1 }
     let slot = out.tokens.len()
-    out.tokens.push(Token { kind: .Text, inner, nl: c.nl, line: c.line, lo: c.at, hi: c.at, hash: 0 })
+    if !inner && !out.inside.is_empty() { out.inside.clear() }
+    out.tokens.push(Token { kind: .Text, sign: .Other, inner, nl: c.nl, line: c.line, lo: c.at, hi: c.at, hash: 0 })
     let i = quote + width
     loop {
         if i >= s.len() {
@@ -142,7 +176,7 @@ priv fn text(s: [u8], mut out: Lexed, mut c: Cursor, quote: u64, hashes: u64, ra
                 c.at = i + 1
                 c.nl = false
                 let end = word_end(s, i + 1)
-                emit(s, mut out, mut c, .Word, end, true)
+                emit(s, mut out, mut c, .Word, fallow.sign.of_word(s, c.at, end), end, true)
                 i = end
                 continue
             }
@@ -151,6 +185,7 @@ priv fn text(s: [u8], mut out: Lexed, mut c: Cursor, quote: u64, hashes: u64, ra
     }
     let hi = std.num.min(i + width + hashes, s.len())
     out.tokens[slot].hi = hi
+    if c.line > start.line { out.blocks.push(slot) }
     out.tokens[slot].hash = std.hash.fnv1a(s[start.at..hi])
     c.at = hi
     c.nl = false
@@ -182,13 +217,14 @@ priv fn word(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
             }
             let from = c
             c.at = end + 1
-            emit(s, mut out, mut c, .Word, word_end(s, end + 1), inner)
+            let stop = word_end(s, end + 1)
+            emit(s, mut out, mut c, .Word, fallow.sign.of_word(s, c.at, stop), stop, inner)
             let last = out.tokens.len() - 1
             out.tokens[last].nl = from.nl
             return
         }
     }
-    emit(s, mut out, mut c, .Word, end, inner)
+    emit(s, mut out, mut c, .Word, fallow.sign.of_word(s, c.at, end), end, inner)
 }
 
 priv fn char_end(s: [u8], from: u64) -> u64 {
@@ -232,7 +268,11 @@ priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
         } else if b == '\r' {
             c.nl = true
             c.at += 1
-        } else if b == ' ' || b == '\t' || b == VERTICAL_TAB || b == FORM_FEED {
+        } else if b == ' ' {
+            // The indent of a line has many spaces.
+            c.at += 1
+            while c.at < s.len() && s[c.at] == ' ' { c.at += 1 }
+        } else if b == '\t' || b == VERTICAL_TAB || b == FORM_FEED {
             c.at += 1
         } else if b == '/' && byte_at(s, c.at + 1) == '/' {
             let from = c.at
@@ -242,14 +282,14 @@ priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
             word(s, mut out, mut c, inner)
         } else if is_digit(b) {
             let field = c.at > 0 && s[c.at - 1] == '.' && !(c.at > 1 && s[c.at - 2] == '.')
-            emit(s, mut out, mut c, .Number, number_end(s, c.at, field), inner)
+            emit(s, mut out, mut c, .Number, .Other, number_end(s, c.at, field), inner)
         } else if b == '"' {
             text(s, mut out, mut c, c.at, 0, false, false, inner)
         } else if b == '\'' {
             let end = char_end(s, c.at)
             if !is_char(s, c.at, end) { fail_at(mut out, c.line, .Character) }
             // Without a second quote on the line, the other characters are code.
-            if s[end - 1] == '\'' && end > c.at + 1 { emit(s, mut out, mut c, .Char, end, inner) } else { c.at += 1 }
+            if s[end - 1] == '\'' && end > c.at + 1 { emit(s, mut out, mut c, .Char, .Other, end, inner) } else { c.at += 1 }
         } else if b == '/' && byte_at(s, c.at + 1) == '*' {
             fail_at(mut out, c.line, .Character)
             let end = note_end(s, c.at)
@@ -268,8 +308,8 @@ priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
                 if depth == 0 { return }
                 depth -= 1
             }
-            let hi = c.at + if is_pair(b, byte_at(s, c.at + 1)) { 2 } else { 1 }
-            emit(s, mut out, mut c, .Punct, hi, inner)
+            let next = byte_at(s, c.at + 1)
+            if is_pair(b, next) { emit(s, mut out, mut c, .Punct, fallow.sign.of_pair(b, next), c.at + 2, inner) } else { emit(s, mut out, mut c, .Punct, fallow.sign.of_pair(b, 0), c.at + 1, inner) }
         }
     }
 }
@@ -287,6 +327,7 @@ pub fn lex(s: [u8]) -> Lexed {
     let out = Lexed { tokens: Vec.with_capacity<Token>(s.len() / 4), comments: [], lines: 0, failure: .None, open: false }
     let c = Cursor { at: code_start(s), line: 1, nl: true }
     scan(s, mut out, mut c, false)
+    if out.broken.is_none() && !out.waiting.is_empty() { out.broken = .Some((out.waiting[0], out.waiting[0], out.waiting[0])) }
     out.lines = if s.len() > 0 && s[s.len() - 1] == '\n' { c.line - 1 } else { c.line }
     out
 }

@@ -169,10 +169,11 @@ priv fn is_written(name: str, path: str) -> bool {
 /// For each item of a file, the companions that only a method call by name reaches.
 priv fn guesses(g: fallow.graph.Graph, package: u64, facts: fallow.facts.Facts, refs: fallow.graph.Names, answered: Vec<bool>) -> Vec<Set<u64>> {
     let out: Vec<Set<u64>> = []
+    let owners = fallow.graph.Owners {}
     for n in 0..facts.items.len() {
         let maybe: Set<u64> = Set.new()
         let sure: Set<u64> = Set.new()
-        fallow.graph.names(g, package, refs, n, facts.items[n]) { _, name, targets, _, _ =>
+        fallow.graph.names(g, package, refs, n, facts.items[n], mut owners) { _, name, targets, _, _ =>
             let text = std.text.from_utf8_lossy(name)
             for id in targets {
                 if !answered[id] { continue }

@@ -16,7 +16,7 @@ pub struct Reach {
 priv fn is_companion(d: fallow.graph.Def) -> bool { fallow.graph.is_companion(d.path) && d.path != "${d.ns}.${fallow.graph.last_name(d.path)}" }
 
 pub fn is_main(d: fallow.graph.Def) -> bool {
-    d.kind is .Fn && !(d.visibility is .Priv) && !is_companion(d) && fallow.graph.last_name(d.path) == "main"
+    d.kind is .Fn && !(d.visibility is .Priv) && fallow.graph.last_name(d.path) == "main" && !is_companion(d)
 }
 
 priv fn is_program(d: fallow.graph.Def) -> bool {
@@ -43,7 +43,7 @@ pub fn api(g: fallow.graph.Graph, packages: Vec<fallow.project.Package>, interna
 
 /// Whether a manifest names the function. `entry: "start"` finds `app.start` too.
 pub fn is_entry(packages: Vec<fallow.project.Package>, d: fallow.graph.Def) -> bool {
-    d.kind is .Fn && packages.any({ p => !p.entry.is_empty() && (d.path == p.entry || d.path.ends_with(".${p.entry}")) })
+    d.kind is .Fn && packages.any({ p => !p.entry.is_empty() && d.path.ends_with(p.entry) && (d.path.len() == p.entry.len() || d.path.byte(d.path.len() - p.entry.len() - 1) == '.') })
 }
 
 /// The entry points for production code and tests.

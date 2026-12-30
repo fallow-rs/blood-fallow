@@ -99,7 +99,7 @@ priv fn item_lines(source: fallow.facts.Source, l: fallow.lex.Lexed, item: fallo
         }
         // A line in the item that starts at the column of the item can be a definition of its own after a missing bracket.
         if depth > 0 && !t.inner && t.nl && t.line > item.line && t.kind is .Word && t.lo - fallow.edit.line_start(source.text, t.lo) <= column { return .None }
-        depth += fallow.syntax.bracket(source.text, t)
+        depth += fallow.syntax.bracket(t)
     }
     let whole = fallow.edit.Span { lo: first.lo, hi: l.tokens[item.end - 1].hi }
     let .Some(lines) = fallow.edit.full_lines(source.text, l.comments, whole) else { return .None }
@@ -307,13 +307,17 @@ priv fn plan_sources(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.
     }
 }
 
-/// Mark the definitions of the selected findings.
-priv fn select(sources: Vec<fallow.facts.Source>, g: fallow.graph.Graph, at: Map<str, u64>, mut wanted: Vec<bool>) {
+/// Mark the definitions of the selected findings. `mine` has these findings, and only a definition on the line of one of
+/// them needs an id.
+priv fn select(sources: Vec<fallow.facts.Source>, g: fallow.graph.Graph, mine: Vec<fallow.finding.Finding>, at: Map<str, u64>, mut wanted: Vec<bool>) {
+    let files = [fallow.graph.hash_name(s.path) for s in sources]
+    let places: Set<u64> = Set.new()
+    for f in mine { places.insert(fallow.graph.hash_name(f.place.path) ^ f.place.line) }
     for id in 0..g.defs.len() {
         wanted[id] = false
         let d = g.defs[id]
         let path = sources[d.file].path
-        if at.is_empty() || !fallow.graph.is_named(d.kind) { continue }
+        if at.is_empty() || !fallow.graph.is_named(d.kind) || !places.contains(files[d.file] ^ d.line) { continue }
         for rule in ["dead-public", "dead-private"] {
             if at.contains("${fallow.finding.id_of(rule, "${d.path}@$path")}:${d.line}") { wanted[id] = true }
         }
@@ -425,7 +429,7 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         let size = g.defs.len()
         let wanted = Vec.filled<bool>(size, false)
         let doomed = Doomed { flags: Vec.filled<bool>(size, false), reasons: ["" for _ in 0..size] }
-        select(sources, g, at, mut wanted)
+        select(sources, g, mine, at, mut wanted)
         let files = restore(project, sources, g, wanted, mine)?
         if size > 0 { layouts(files, facts, g, wanted, mut doomed) }
         for id in 0..size { if wanted[id] && doomed.reasons[id].is_empty() && is_quoted(facts, fallow.graph.last_name(g.defs[id].path)) { doomed.reasons[id] = "named_in_text" } }

@@ -205,9 +205,9 @@ priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str>
     let out: Vec<str> = []
     let depth: i64 = 0
     for i in 0..tokens.len() {
-        depth += fallow.syntax.bracket(source, tokens[i])
+        depth += fallow.syntax.bracket(tokens[i])
         if depth != 1 || fallow.syntax.word_at(source, tokens, i) != field || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
-        let end = if fallow.syntax.word_at(source, tokens, i + 2) == "[" { fallow.syntax.skip_brackets(source, tokens, i + 2) } else { i + 3 }
+        let end = if fallow.syntax.word_at(source, tokens, i + 2) == "[" { fallow.syntax.skip_brackets(tokens, i + 2) } else { i + 3 }
         for k in i + 2..std.num.min(end, tokens.len()) {
             if tokens[k].kind is .Text { out.push(unquote(source, tokens[k])) }
         }
@@ -226,7 +226,7 @@ priv fn Package.batch_of(p: Package, path: str) -> Option<bool> {
     let tokens = fallow.lex.lex(p.source).tokens
     for i in 0..tokens.len() {
         if fallow.syntax.word_at(p.source, tokens, i) != "Batch" || fallow.syntax.word_at(p.source, tokens, i + 1) != "{" { continue }
-        let part = tokens[i + 1..fallow.syntax.skip_brackets(p.source, tokens, i + 1)]
+        let part = tokens[i + 1..fallow.syntax.skip_brackets(tokens, i + 1)]
         if !strings(p.source, part, "include").any({ g => has_path(g, path) }) || strings(p.source, part, "exclude").any({ g => has_path(g, path) }) { continue }
         for k in 0..part.len() { if fallow.syntax.word_at(p.source, part, k) == "." && fallow.syntax.word_at(p.source, part, k + 1) == "Test" { return .Some(true) } }
         return .Some(false)
@@ -237,7 +237,7 @@ priv fn Package.batch_of(p: Package, path: str) -> Option<bool> {
 priv fn has_field(source: str, tokens: [fallow.lex.Token], field: str) -> bool {
     let depth: i64 = 0
     for i in 0..tokens.len() {
-        depth += fallow.syntax.bracket(source, tokens[i])
+        depth += fallow.syntax.bracket(tokens[i])
         if depth == 1 && fallow.syntax.word_at(source, tokens, i) == field && fallow.syntax.word_at(source, tokens, i + 1) == ":" { return true }
     }
     false
@@ -252,21 +252,21 @@ priv fn folder(dir: str, path: str) -> str {
 priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: bool, dir: str, mut out: Vec<Dep>) {
     let depth: i64 = 0
     for i in 0..tokens.len() {
-        depth += fallow.syntax.bracket(source, tokens[i])
+        depth += fallow.syntax.bracket(tokens[i])
         if depth != 1 || fallow.syntax.word_at(source, tokens, i) != field || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
-        let end = fallow.syntax.skip_brackets(source, tokens, i + 2)
+        let end = fallow.syntax.skip_brackets(tokens, i + 2)
         let k = i + 2
         while k < end {
             if fallow.syntax.word_at(source, tokens, k) != "Dep" {
                 k += 1
                 continue
             }
-            let stop = fallow.syntax.skip_brackets(source, tokens, k + 1)
+            let stop = fallow.syntax.skip_brackets(tokens, k + 1)
             let dep = Dep { name: "", line: tokens[k].line, in_test: test_only, git: false, lo: tokens[k].lo, hi: tokens[stop - 1].hi, plain: true, dir: .None }
             let level: i64 = 0
             for j in k + 1..stop {
                 let w = fallow.syntax.word_at(source, tokens, j)
-                level += fallow.syntax.bracket(source, tokens[j])
+                level += fallow.syntax.bracket(tokens[j])
                 if level == 1 && fallow.syntax.word_at(source, tokens, j + 1) == ":" && w != "name" && w != "source" { dep.plain = false }
                 if w == "name" && dep.name.is_empty() && j + 2 < stop { dep.name = unquote(source, tokens[j + 2]) }
                 if w == "Git" { dep.git = true }

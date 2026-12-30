@@ -1,0 +1,114 @@
+/// The words and signs that have a meaning in Blood. The lexer finds the sign of each token once, so that the analyses
+/// compare a number and not the text.
+namespace fallow.sign
+
+/// `Other` is each text without a member here, and the place after the last token.
+@derive(Copy, Eq, Show)
+pub enum Sign {
+    Other
+    // Brackets, in pairs.
+    Paren, ParenEnd, Square, SquareEnd, Brace, BraceEnd
+    // Other signs.
+    Dot, Comma, Colon, Semicolon, At, Not, Question, Less, More, MoreEqual, Equal, Bar, Minus, Plus, Arrow, Case, And, Or, Fallback, Range
+    // Words that `is_keyword` accepts.
+    If, Else, For, In, While, Loop, Match, Catch, Try, Return, Break, Continue, Let, Fail, Is, Assert, Provide, Defer, Errdefer, Move, Mut, View
+    // Words that start a definition, or that come before one.
+    Fn, Const, Struct, Enum, Type, Trait, Impl, Service, Layer, Bundle, Test, Prop
+    Pub, Priv, Linear, Shareable, Extern, Namespace
+    // Words between a value or a signature and the code after it.
+    As, Where, From, Needs, Fails, Requires, Ensures, Default
+    // Values and words that take a block. `Blank` is `_`.
+    Blank, True, False, BigSelf, SmallSelf, Quote, Scope, Fork, All, Race, RaceOk, Timeout
+}
+
+/// The sign of the word in the bytes `from..to`. The first letter leaves at most seven words to compare.
+pub fn of_word(s: [u8], from: u64, to: u64) -> Sign {
+    let size = to - from
+    if size == 1 && s[from] == '_' { return .Blank }
+    if size < 2 || size > 12 { return .Other }
+    let w = s[from..to]
+    match s[from] {
+        'S' => if w == b"Self" { .BigSelf } else { .Other }
+        'a' => if w == b"assert" { .Assert } else if w == b"as" { .As } else if w == b"all" { .All } else { .Other }
+        'b' => if w == b"break" { .Break } else if w == b"bundle" { .Bundle } else { .Other }
+        'c' => if w == b"catch" { .Catch } else if w == b"continue" { .Continue } else if w == b"const" { .Const } else { .Other }
+        'd' => if w == b"defer" { .Defer } else if w == b"default" { .Default } else { .Other }
+        'e' => if w == b"else" { .Else } else if w == b"errdefer" { .Errdefer } else if w == b"enum" { .Enum } else if w == b"extern" { .Extern } else if w == b"ensures" { .Ensures } else { .Other }
+        'f' => if w == b"for" { .For } else if w == b"fail" { .Fail } else if w == b"fn" { .Fn } else if w == b"from" { .From } else if w == b"fails" { .Fails } else if w == b"false" { .False } else if w == b"fork" { .Fork } else { .Other }
+        'i' => if w == b"if" { .If } else if w == b"in" { .In } else if w == b"is" { .Is } else if w == b"impl" { .Impl } else { .Other }
+        'l' => if w == b"loop" { .Loop } else if w == b"let" { .Let } else if w == b"layer" { .Layer } else if w == b"linear" { .Linear } else { .Other }
+        'm' => if w == b"match" { .Match } else if w == b"move" { .Move } else if w == b"mut" { .Mut } else { .Other }
+        'n' => if w == b"namespace" { .Namespace } else if w == b"needs" { .Needs } else { .Other }
+        'p' => if w == b"provide" { .Provide } else if w == b"prop" { .Prop } else if w == b"pub" { .Pub } else if w == b"priv" { .Priv } else { .Other }
+        'q' => if w == b"quote" { .Quote } else { .Other }
+        'r' => if w == b"return" { .Return } else if w == b"requires" { .Requires } else if w == b"race" { .Race } else if w == b"race_ok" { .RaceOk } else { .Other }
+        's' => if w == b"struct" { .Struct } else if w == b"service" { .Service } else if w == b"shareable" { .Shareable } else if w == b"self" { .SmallSelf } else if w == b"scope" { .Scope } else { .Other }
+        't' => if w == b"try" { .Try } else if w == b"type" { .Type } else if w == b"trait" { .Trait } else if w == b"test" { .Test } else if w == b"true" { .True } else { .Other }
+        'v' => if w == b"view" { .View } else { .Other }
+        'w' => if w == b"while" { .While } else if w == b"where" { .Where } else if w == b"with_timeout" { .Timeout } else { .Other }
+        _ => .Other
+    }
+}
+
+/// The sign of one character, or of a pair when `b` is not `0`.
+pub fn of_pair(a: u8, b: u8) -> Sign {
+    if b == '=' { return if a == '>' { .MoreEqual } else { .Other } }
+    if b == '>' { return if a == '=' { .Case } else { .Arrow } }
+    if b != 0 {
+        return match a {
+            '&' => .And
+            '|' => .Or
+            '?' => .Fallback
+            _ => .Range
+        }
+    }
+    match a {
+        '(' => .Paren
+        ')' => .ParenEnd
+        '[' => .Square
+        ']' => .SquareEnd
+        '{' => .Brace
+        '}' => .BraceEnd
+        '.' => .Dot
+        ',' => .Comma
+        ':' => .Colon
+        ';' => .Semicolon
+        '@' => .At
+        '!' => .Not
+        '?' => .Question
+        '<' => .Less
+        '>' => .More
+        '=' => .Equal
+        '|' => .Bar
+        '-' => .Minus
+        '+' => .Plus
+        _ => .Other
+    }
+}
+
+/// The sign of the token at `i`.
+pub fn at(tokens: [fallow.lex.Token], i: u64) -> Sign { if i < tokens.len() { tokens[i].sign } else { .Other } }
+
+pub fn is_open(s: Sign) -> bool { s is .Paren | .Square | .Brace }
+
+pub fn is_close(s: Sign) -> bool { s is .ParenEnd | .SquareEnd | .BraceEnd }
+
+/// Whether the brackets are of one kind.
+pub fn is_pair(open: Sign, close: Sign) -> bool {
+    match open {
+        .Paren => close is .ParenEnd
+        .Square => close is .SquareEnd
+        _ => close is .BraceEnd
+    }
+}
+
+/// Words that start another kind of statement, also before a parenthesis.
+pub fn is_keyword(s: Sign) -> bool {
+    match s {
+        .If | .Else | .For | .In | .While | .Loop | .Match | .Catch | .Try | .Return | .Break | .Continue => true
+        .Let | .Fail | .Is | .Assert | .Provide | .Defer | .Errdefer | .Move | .Mut | .View => true
+        _ => false
+    }
+}
+
+pub fn is_modifier(s: Sign) -> bool { s is .Pub | .Priv | .Linear | .Shareable | .Extern }
