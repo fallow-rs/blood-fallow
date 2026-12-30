@@ -28,7 +28,8 @@ Run `hk install` once per clone to enable the Git hooks, and `npm ci` to install
 | Corpus regression | `measure --out` and `compare` in `docs/ledger.md` | none | `ledger.yml`, weekly and on each release commit |
 | Sanitizers | `blood test --asan`, `--tsan` and `--ubsan` | none | `ci.yml`, Linux |
 | Typos | `typos` | pre-commit | `ci.yml` |
-| Hidden Unicode | `python3 scripts/scan-hidden-unicode.py --mode committed` | pre-commit | `ci.yml` |
+| Hidden Unicode | `python3 scripts/scan-hidden-unicode.py --mode committed` and `--mode agent` | pre-commit | `ci.yml` |
+| Agent adapters | `npm run check:agent-adapters` | pre-commit | `ci.yml` |
 | Conflict markers | `sh scripts/check-conflict-markers.sh` | pre-commit | `ci.yml` |
 | Comment quality | `node scripts/check-comment-quality.mjs --all` | pre-commit | `ci.yml` |
 | JS lint and format | `npm run lint:js` and `npm run fmt:js:check` | pre-commit | `ci.yml` |
@@ -40,6 +41,7 @@ Run `hk install` once per clone to enable the Git hooks, and `npm ci` to install
 | Supply chain | OpenSSF Scorecard | none | `scorecard.yml`, main and weekly |
 | Commit messages | `commitlint` | commit-msg | `commitlint.yml` |
 | DCO sign-off | `node .github/scripts/check-dco.mjs` | commit-msg | `commitlint.yml` |
+| AI attribution | `node .github/scripts/check-commit-attribution.mjs` | commit-msg | `commitlint.yml` |
 
 Run `actionlint` by hand after a change to a workflow.
 

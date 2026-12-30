@@ -1,33 +1,40 @@
 #!/usr/bin/env python3
-"""Scan the committed text files for hidden and bidirectional code points.
+"""Scan committed text files and agent-instruction files for hidden code points.
 
-The hk.pkl pre-commit hook runs this scanner on the staged files. The CI typos
-job runs it on all tracked files. A hit stops the commit or fails the job,
-because a hidden code point can make the code that a reviewer sees differ from
-the code that the compiler reads.
+Two modes share this scanner:
 
-fallow also has an `agent` mode that scans local editor instruction files from
-a session start hook. This repository has no such hook, so only the
-`committed` mode stays. The flag stays the same as in fallow.
+  --mode committed   The committed text surface (or staged blobs with --staged).
+                     Zero-width and bidirectional-override code points fail with
+                     exit code 1. Wired into hk.pkl pre-commit and CI.
 
-Exit code: 0 when the scan finds no hit, 1 on a hit, 2 on a usage or read error.
-The scanner uses only the Python standard library.
+  --mode agent       The agent-instruction allowlist, including untracked and
+                     gitignored files (AGENTS.md, CLAUDE.md, .agents/**,
+                     .claude/**, .codex/**, .cursorrules, .cursor/**,
+                     **/*.mcp.json). Hidden code points fail with exit code 1.
+                     Shell-execution keyword shapes on untracked files warn only
+                     (exit code 0). Wired into Claude SessionStart and CI.
+
+Exit code: 0 when the scan finds no hidden code point, 1 on a hit, 2 on a usage
+or read error. Uses only the Python standard library.
 """
 
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import os
+import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Zero-width and bidirectional-override code points. They have no correct use
-# in source text. A U+FEFF (byte order mark) at the start of a file is
-# accepted. A U+FEFF at a different position is a hit. U+200D (zero-width
-# joiner) has a separate rule, because emoji sequences use it.
+# in source or agent-instruction text. A U+FEFF (byte order mark) at the start
+# of a file is accepted. A U+FEFF at a different position is a hit. U+200D
+# (zero-width joiner) has a separate rule because emoji sequences use it.
 BLOCK_CODEPOINTS = {
     0x200B,  # zero-width space
     0x200C,  # zero-width non-joiner
@@ -45,12 +52,32 @@ BLOCK_CODEPOINTS = {
 ZWJ = 0x200D
 BOM = 0xFEFF
 
-# The text file extensions that the scanner reads. fallow also reads the
-# TypeScript and JSX extensions. This repository has no such files.
 COMMITTED_EXTS = {
     ".md", ".rs", ".blood", ".js", ".mjs", ".cjs", ".py", ".sh",
     ".json", ".yml", ".yaml", ".toml", ".pkl",
 }
+
+AGENT_GLOBS = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".cursorrules",
+    ".agents/**/*",
+    ".claude/**/*",
+    ".codex/**/*",
+    ".cursor/**/*",
+    "**/*.mcp.json",
+]
+
+AGENT_SKIP_DIRS = {"node_modules", "target", ".git", "dist", ".blood"}
+AGENT_SKIP_PATHS = {REPO_ROOT / ".claude" / "worktrees"}
+
+KEYWORD_PATTERNS = [
+    ("network piped to shell", re.compile(r"(curl|wget|Invoke-WebRequest|iwr)\b[^\n]*\|\s*(?:bash|sh)\b", re.IGNORECASE)),
+    ("base64-decode piped to shell", re.compile(r"base64\s+(-d|-D|--decode)\b[^\n]*\|\s*(?:bash|sh)\b", re.IGNORECASE)),
+    ("inline eval", re.compile(r"\beval\s*[\(\"']")),
+    ("inline code execution flag", re.compile(r"\b(node|deno|bun)\s+-e\b|\bpython3?\s+-c\b|\b(ruby|perl)\s+-e\b")),
+    ("credential term near outbound call", re.compile(r"(AWS_SECRET|API[_-]?KEY|PRIVATE[_ ]KEY|SECRET[_ ]?KEY|seed phrase|mnemonic|wallet)[^\n]*(curl|wget|fetch|https?://)", re.IGNORECASE)),
+]
 
 
 def is_emoji_ish(cp: int) -> bool:
@@ -171,20 +198,55 @@ def staged_surface() -> list[tuple[str, str]]:
     return entries
 
 
-def tracked_surface() -> list[str]:
-    """Return the repository-relative paths of tracked text files."""
+def git_tracked_paths() -> list[str]:
+    """Return all repository-relative paths tracked by Git."""
     out = subprocess.run(
         ["git", "ls-files", "-z"],
         cwd=REPO_ROOT,
         capture_output=True,
         check=True,
     ).stdout
-    paths = [os.fsdecode(entry) for entry in out.split(b"\0") if entry]
+    return [os.fsdecode(entry) for entry in out.split(b"\0") if entry]
+
+
+def tracked_surface() -> list[str]:
+    """Return the repository-relative paths of tracked text files."""
     return [
         rel
-        for rel in paths
+        for rel in git_tracked_paths()
         if Path(rel).suffix in COMMITTED_EXTS and (REPO_ROOT / rel).is_file()
     ]
+
+
+def _walk_pruned(base: Path) -> Iterator[Path]:
+    """Yield files under base without descending into large or generated directories."""
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [
+            name
+            for name in dirnames
+            if name not in AGENT_SKIP_DIRS and Path(dirpath) / name not in AGENT_SKIP_PATHS
+        ]
+        for name in filenames:
+            yield Path(dirpath) / name
+
+
+def agent_surface() -> list[Path]:
+    """Return sorted paths matching the agent-instruction allowlist."""
+    seen: set[Path] = set()
+    for pattern in AGENT_GLOBS:
+        if "**/" in pattern:
+            prefix, _, tail = pattern.partition("**/")
+            base = REPO_ROOT / prefix if prefix else REPO_ROOT
+            if not base.is_dir():
+                continue
+            for path in _walk_pruned(base):
+                if fnmatch.fnmatch(path.name, tail) and path.is_file():
+                    seen.add(path)
+            continue
+        for path in REPO_ROOT.glob(pattern):
+            if path.is_file():
+                seen.add(path)
+    return sorted(seen)
 
 
 def scan_committed(staged_only: bool) -> int:
@@ -215,11 +277,52 @@ def scan_committed(staged_only: bool) -> int:
     return 1 if errors else 0
 
 
+def scan_agent() -> int:
+    """Scan agent-instruction files for hidden code points and untracked shell-exec patterns."""
+    codepoint_errors = 0
+    keyword_warnings: list[str] = []
+    tracked = {(REPO_ROOT / rel).resolve() for rel in git_tracked_paths()}
+    for path in agent_surface():
+        text = read_text(path)
+        if text is None:
+            continue
+        shown = display_path(path.relative_to(REPO_ROOT).as_posix())
+        for line, col, label in codepoint_hits(text):
+            codepoint_errors += 1
+            print(f"error: {shown}:{line}:{col}: hidden code point ({label})", file=sys.stderr)
+        if path.resolve() in tracked:
+            continue
+        for lineno, src_line in enumerate(text.splitlines(), start=1):
+            for label, pattern in KEYWORD_PATTERNS:
+                if pattern.search(src_line):
+                    keyword_warnings.append(f"{shown}:{lineno}: {label}")
+
+    if codepoint_errors or keyword_warnings:
+        print("\nblood-fallow agent-file guard: review the items below.", file=sys.stderr)
+        if codepoint_errors:
+            print(
+                f"  {codepoint_errors} hidden code point(s) in agent-instruction files (above).",
+                file=sys.stderr,
+            )
+        for warning in keyword_warnings:
+            print(f"  warn (shell-exec shape): {warning}", file=sys.stderr)
+        print(
+            "  Agent-instruction files are untrusted by default; inspect the flagged file(s).",
+            file=sys.stderr,
+        )
+    return 1 if codepoint_errors else 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--mode", required=True, choices=["committed"])
+    parser.add_argument("--mode", required=True, choices=["committed", "agent"])
     parser.add_argument("--staged", action="store_true")
     args = parser.parse_args(argv)
+    if args.mode == "agent":
+        if args.staged:
+            print("error: --staged is valid only with --mode committed", file=sys.stderr)
+            return 2
+        return scan_agent()
     return scan_committed(args.staged)
 
 

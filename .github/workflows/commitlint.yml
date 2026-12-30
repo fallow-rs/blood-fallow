@@ -74,6 +74,28 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: node .github/scripts/check-dco.mjs
 
+      - name: Check commit attribution
+        if: github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            printf '%s\n' "$PR_TITLE" | node .github/scripts/check-commit-attribution.mjs --stdin
+            from="$PR_BASE_SHA"
+            if git rev-parse -q --verify 'HEAD^2' >/dev/null; then
+              from='HEAD^1'
+            fi
+            node .github/scripts/check-commit-attribution.mjs --from "$from" --to HEAD
+          elif [ -z "${BEFORE_SHA:-}" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            node .github/scripts/check-commit-attribution.mjs --last
+          else
+            node .github/scripts/check-commit-attribution.mjs --from "$BEFORE_SHA" --to HEAD
+          fi
+
       - name: Lint commit messages
         if: github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'
         env:

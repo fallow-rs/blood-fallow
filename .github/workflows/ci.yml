@@ -90,6 +90,8 @@ jobs:
       - uses: crate-ci/typos@530a344fe896d73d3051f14d9985d10463c95fba # v1
       - name: Hidden unicode
         run: python3 scripts/scan-hidden-unicode.py --mode committed
+      - name: Hidden unicode (agent surface)
+        run: python3 scripts/scan-hidden-unicode.py --mode agent
       - name: Hidden-unicode scanner self-test
         run: bash scripts/test-scan-hidden-unicode.sh
       - name: Merge-conflict markers
@@ -120,6 +122,8 @@ jobs:
         run: npm run fmt:js:check
       - name: Comment quality guard
         run: node scripts/check-comment-quality.mjs --all
+      - name: Agent adapters
+        run: npm run check:agent-adapters
       - name: Script tests
         run: npm run test:scripts
       - name: Ledger and summary
