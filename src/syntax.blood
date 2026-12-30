@@ -123,8 +123,9 @@ pub fn chain_text(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -
     out
 }
 
-/// The index after the attribute whose `@` is at `i`.
+/// The index after the attribute whose `@` is at `i`. The file can end after the `@`.
 pub fn attr_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
+    if i + 1 >= tokens.len() { return tokens.len() }
     let k = chain_end(source, tokens, i + 1)
     if fallow.sign.at(tokens, k) != .Paren { return k }
     skip_brackets(tokens, k)

@@ -1,0 +1,47 @@
+/// Checks files that end at a place where the analyses look at the next tokens.
+namespace fallow.cut.tests
+
+/// Forms whose reader looks at the next tokens.
+priv const FORMS: [str; 6] = [
+    "@derive(Copy)\npub struct Line<T: Show> { pub from: u64, to: Vec<T>= [] }"
+    "@@ @a.b(c(d)) fn r#type() {} impl<T: Show> Show for Line<T> { fn show(x: Self) -> str needs {} { x.y } }"
+    "fn f(mut a: u64 = 1) -> (u64, str) { let (b, c): (u64, str) = g()?.0.h(); if a is .Some(d) && d > 1 { -1 } else { [x for x in b if x != 2][0] } }"
+    "fn f() { for x in y { match x { .A(b) | .B(b) if b > 0 => b, Line { n } => { n } _ => 'c' } } try { x()? } catch { E { m } => m } }"
+    "test \"a $$x $${f(y)}\" (a: u64) { xs.any({ (a: T) -> U => a }).z ?? html\"<b>$$a</b>\" + r#\"c\"# }"
+    "layer Mem(a: u64): Db { let m = Map.new()\n fn get(k: str) -> str { loop (i = 0) { break |a, b| a } } }"
+]
+
+/// Runs the analyses on a project with one file for each token of each form. The file ends after that token.
+priv fn run(mode: str) needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, fallow.project.Problem } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+    let count: u64 = 0
+    for form in FORMS {
+        for t in fallow.lex.lex(form).tokens {
+            std.sys.write_text("/p/f$count.blood", "namespace app\n${form[0..t.hi]}")?
+            count += 1
+        }
+    }
+    let c = fallow.config.load("/p", "")?
+    c.duplication.minTokens = 1
+    c.duplication.mode = mode.clone()
+    let analyses: Vec<str> = ["dead-code", "architecture", "duplication", "health", "security"]
+    let input = fallow.analysis.open("/p", c, analyses, false, [], [], false)?
+    assert input.sources.len() == count
+    let r = fallow.analysis.evaluate(input, c, analyses.clone(), false, [], [])
+    assert r.findings.any({ f => f.rule == "parse-error" })
+}
+
+test "a file can end after each token" { provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } { run("exact")? } }
+
+test "a file can end after each token when the duplication check reads its structure" { provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } { run("structural")? } }
+
+test "a file can end after an at sign or an escaped name without a word" {
+    for source in ["@", "@@", "@\n", "fn f() {}\n@", "@a.", "@a(", "fn r#", "fn a.r#", "r#"] {
+        let l = fallow.lex.lex(source)
+        let namespaces: Vec<str> = []
+        let items = fallow.syntax.items(source, l.tokens, mut namespaces)
+        let _ = fallow.partial.nested(source, l.tokens, items)
+        assert fallow.syntax.attr_end(source, l.tokens, l.tokens.len() - 1) == l.tokens.len()
+    }
+}
