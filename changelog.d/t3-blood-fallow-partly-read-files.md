@@ -12,7 +12,7 @@
 
 - A missing quote or bracket in one file no longer gives `dead-public`, `dead-private`, `test-only`, `unused-file` and
   dependency findings about code that a name in the hidden part of the file can use. Text in a string after a missing
-  quote no longer gives a `circular-dependency` finding.
+  quote no longer gives a `circular-dependency` finding. A method call gets no type from the hidden part.
 - A definition in a place where Blood accepts none, for example a test in the braces of a function, gives a
   `parse-error`, because a bracket is missing before it. Before, `fix` could delete such a definition.
 - `audit` does not report old code as new when a change corrects a missing quote or bracket, or a mistake in a manifest.

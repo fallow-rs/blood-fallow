@@ -150,8 +150,14 @@ priv fn mark(mut findings: Vec<fallow.finding.Finding>, plan: fallow.fix.Plan) {
     }
 }
 
+/// `Text` keeps the text and finds syntax errors, without the names and the graph.
 @derive(Copy)
-pub enum Detail { Report, Near, Sites, Sources }
+pub enum Detail { Report, Near, Sites, Sources, Text }
+
+/// Whether the caller needs no graph.
+priv fn is_flat(analyses: Vec<str>, detail: Detail) -> bool { detail is .Text || (analyses.len() == 1 && analyses[0] == "duplication") }
+
+priv fn keeps_text(detail: Detail) -> bool { detail is .Sources | .Text }
 
 struct Scan {
     facts: fallow.facts.Facts
@@ -166,22 +172,23 @@ struct Scan {
 priv fn scan(s: fallow.facts.Source, c: fallow.config.Config, analyses: Vec<str>, detail: Detail) -> Scan {
     let l = fallow.lex.lex(s.text)
     let facts = fallow.facts.read(s, l)
-    let names = if analyses.len() == 1 && analyses[0] == "duplication" {
+    let names = if is_flat(analyses, detail) {
         fallow.graph.Names {}
     } else {
-        fallow.graph.capture(s.text, l.tokens, facts.items, detail is .Sites)
+        fallow.graph.capture(s.text, l.tokens, facts.items, detail is .Sites, fallow.partial.unsure_from(facts))
     }
     let dupes = analyses.contains("duplication")
     let row = if dupes || analyses.contains("health") { fallow.dupes.row(s, l.tokens, facts, c.duplication) } else { fallow.dupes.Row {} }
     let candidates = if detail is .Near { fallow.dupes.candidates(s, l.tokens, facts, c) } else { [] }
-    let digest = if detail is .Sources { "" } else { fallow.edit.content_hash(s.text) }
+    let digest = if keeps_text(detail) { "" } else { fallow.edit.content_hash(s.text) }
     let security = if analyses.contains("security") { fallow.security.scan(s, l.tokens, facts.items) } else { fallow.security.File {} }
     Scan { facts, names, row, candidates, digest, security }
 }
 
-/// Reads the whole project for a caller that needs the text of each file. An unread part stops it.
-pub fn load(root: str, c: fallow.config.Config, analyses: Vec<str>) -> Input needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
-    let input = prepare(root, c, analyses, .Sources)?
+/// Reads the whole project for a caller that needs only the text and the syntax errors of each file. An unread
+/// part stops it.
+pub fn load(root: str, c: fallow.config.Config) -> Input needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let input = prepare(root, c, [], .Text)?
     for u in input.project.unread { fail fallow.project.Problem { message: u.failure() } }
     input
 }
@@ -224,7 +231,7 @@ priv fn scan_all(root: str, c: fallow.config.Config, analyses: Vec<str>, detail:
         let batch = std.tasks.par_map_dynamic(sources[start..sources.len()], 4) { s => scan(s, c, analyses, detail) }
         for result in move batch {
             let at = facts.len()
-            if !(detail is .Sources) { sources[at].text = "" }
+            if !keeps_text(detail) { sources[at].text = "" }
             sources[at].digest = result.digest
             facts.push(result.facts)
             refs.push(result.names)
@@ -235,7 +242,7 @@ priv fn scan_all(root: str, c: fallow.config.Config, analyses: Vec<str>, detail:
     }
     fallow.partial.check_operations(sources, mut facts)
     let clones = fallow.dupes.check(move rows, sources, c.duplication)
-    let graph = if analyses.len() == 1 && analyses[0] == "duplication" {
+    let graph = if is_flat(analyses, detail) {
         fallow.graph.Graph.empty()
     } else {
         let g = fallow.graph.build(sources, facts, refs, project.packages)

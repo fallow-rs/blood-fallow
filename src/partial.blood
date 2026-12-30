@@ -6,6 +6,8 @@ namespace fallow.partial
 pub struct Doubt {
     /// Hashes of the words that can be a use. The parts of the namespaces are here too, because code can leave them out.
     names: Set<u64>
+    /// Hashes of the last names of the definitions in the part.
+    defines: Set<u64>
     /// The part has a definition with the name `main`.
     main: bool
     /// The first line of the part. A function that ends after it has wrong numbers.
@@ -277,6 +279,7 @@ priv fn add_line(mut d: Doubt, source: str, from: u64, to: u64) {
         let w = source[i..end]
         if !(before is .Nothing) {
             if before is .Keyword && function && w == "main" { d.main = true }
+            d.defines.insert(fallow.graph.hash_name(w))
             before = .Name
         } else if declares(w) {
             before = .Keyword
@@ -302,6 +305,7 @@ priv fn add_code(mut d: Doubt, source: str, tokens: [fallow.lex.Token], start: u
         if declares(w) && !t.inner && i + 1 < tokens.len() && tokens[i + 1].kind is .Word {
             if w == "fn" && fallow.syntax.word_at(source, tokens, i + 1) == "main" { d.main = true }
             i = fallow.syntax.chain_end(source, tokens, i + 1)
+            d.defines.insert(fallow.graph.hash_name(fallow.syntax.text_of(source, tokens[i - 1])))
             continue
         }
         add(mut d, source, t.lo, t.hi)
@@ -332,7 +336,7 @@ priv fn first_swapped(source: str, tokens: [fallow.lex.Token]) -> Option<u64> {
 
 /// The part of the file that a mistake hides, or `.None` when the run found all definitions and uses.
 pub fn doubt(source: str, l: fallow.lex.Lexed, items: Vec<fallow.syntax.Item>, namespaces: Vec<str>) -> Option<Doubt> {
-    let out = Doubt { names: Set.new(), main: false, from: std.u64.MAX, swapped: false }
+    let out = Doubt { names: Set.new(), defines: Set.new(), main: false, from: std.u64.MAX, swapped: false }
     let found = false
     // Also a wrong character can come from a missing quote, because a later quote ends the string.
     let string: Option<u64> = if l.failure.is_some() || torn(source, l.tokens).is_some() { first_swapped(source, l.tokens) } else { .None }
@@ -431,6 +435,19 @@ pub fn forget(mut g: fallow.graph.Graph, facts: Vec<fallow.facts.Facts>) {
 
 /// Whether the line can be text of a string and not code.
 pub fn is_unclear(facts: fallow.facts.Facts, line: u64) -> bool { if facts.doubt is .Some(d) { d.swapped && line >= d.from } else { false } }
+
+/// The first line whose definitions can differ from what the run found, so that they give no types. The numbers of a
+/// function are wrong only from `Doubt.from`, but a wrong character can also be in a type.
+pub fn unsure_from(facts: fallow.facts.Facts) -> u64 {
+    std.num.min(facts.failure ?? std.u64.MAX, if facts.doubt is .Some(d) { d.from } else { std.u64.MAX })
+}
+
+/// The last names of all definitions that a mistake hides.
+pub fn veiled(facts: [fallow.facts.Facts]) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for f in facts { if f.doubt is .Some(d) { for h in d.defines.items_view() { out.insert(h) } } }
+    out
+}
 
 /// One message for each file with a mistake, for the commands that report no findings.
 pub fn messages(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<str> {

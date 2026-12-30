@@ -341,3 +341,51 @@ test "a benchmark without a modifier is an entry point" {
         assert f.len() == 1 && has(f, "dead-private", "`app.bench_two`")
     }
 }
+
+test "a package with only tests can have a normal dependency" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let files = [
+            ("package.blood", "Package {\n    name: \"suite\"\n    deps: [\n        Dep { name: \"toml\", source: .Blood }\n        Dep { name: \"yaml\", source: .Blood }\n    ]\n}")
+            ("tests/a_tests.blood", "namespace suite.tests\nfn read() { toml.parse(\"\") }\ntest \"t\" { read() }\n")
+        ]
+        let f = found(files)?
+        assert f.len() == 1 && has(f, "unused-dependency", "`yaml`")
+        // With other code, the dependency belongs in `test_deps`.
+        let g = found([("a.blood", "namespace suite\npub fn main() {}\n")])?
+        assert has(g, "test-only-dependency", "`toml`")
+    }
+}
+
+test "the name of a dependency can have more than three parts" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("package.blood", "Package {\n    name: \"app\"\n    entry: \"app.main\"\n    deps: [\n        Dep { name: \"w.x.y.z\", source: .Blood }\n        Dep { name: \"a.b.c.d.my-e\", source: .Blood }\n        Dep { name: \"w.x.y.other\", source: .Blood }\n    ]\n}")
+            ("a.blood", "namespace app\npub fn main() { w.x.y.z.run() a.b.c.d.my_e.Kind.make() }\n")
+        ])?
+        assert f.len() == 1 && has(f, "unused-dependency", "`w.x.y.other`")
+    }
+}
+
+test "a definition with an incomplete name has a readable label" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for (code, label) in [("pub fn .total() {}", "app.?.total"), ("pub fn .", "app.?"), ("pub fn File.() {}", "app.File.?"), ("pub fn (a: u64) {}", "app.?"), ("pub fn .\npub struct Box { n: u64 }", "app.?")] {
+            let f = found([("package.blood", APP), ("a.blood", "namespace app\npub fn main() {}\n$code\n")])?
+            assert has(f, "dead-public", "`$label`")
+            assert !f.any({ x => x.contains("..") })
+        }
+    }
+}
+
+test "a package uses std without a dependency" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = found([
+            ("workspace.blood", "Workspace { members: [\"std\", \"app\"] }")
+            ("blood-fallow.json", "{\"internalPackages\":[\"std\"]}")
+            ("std/package.blood", "Package { name: \"std\" }")
+            ("std/a.blood", "namespace std\npub struct List { n: u64 }\npub fn List.size(l: List) -> u64 { l.n }\npub fn List.last(l: List) -> u64 { l.n }\npub fn list() -> List { List { n: 1 } }\n")
+            ("app/package.blood", APP)
+            ("app/a.blood", "namespace app\npub fn main() -> u64 { std.list().size() }\n")
+        ])?
+        assert f.len() == 1 && has(f, "dead-public", "`std.List.last`")
+    }
+}

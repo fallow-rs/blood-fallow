@@ -1,0 +1,278 @@
+/// Checks which methods a call keeps alive. `blood lint --dead` gives the same result for each program where
+/// the type of the receiver is known.
+namespace fallow.receiver.tests
+
+priv fn report(root: str, c: fallow.config.Config, analyses: Vec<str>, only_set: bool, only: Vec<str>, skip: Vec<str>) -> fallow.analysis.Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let input = fallow.analysis.open(root, c, analyses, only_set, only, skip, false)?
+    fallow.analysis.evaluate(input, c, analyses.clone(), only_set, only, skip)
+}
+
+/// `File` and `Sock` have the same methods. `make` gives a `File`, and `same` hides the type.
+priv const TYPES: str = """
+    pub struct File { pub n: u64 }
+    pub struct Sock { pub n: u64 }
+    pub struct Pair { pub file: File, pub list: Vec<File>, pub sock: Sock }
+    pub enum Slot { Free, Used(File), Named { file: File } }
+    pub const LEVEL: File = File { n: 1 }
+    pub fn File.close(f: File) -> u64 { f.n }
+    pub fn Sock.close(s: Sock) -> u64 { s.n }
+    pub fn File.next(f: File) -> File { File { n: f.n } }
+    fn make() -> File { File { n: 1 } }
+    fn open() -> File fails { Bad } { if LEVEL.n == 0 { fail Bad {} }; File { n: 1 } }
+    fn maybe() -> Option<File> { .Some(make()) }
+    fn pair() -> Pair { Pair { file: make(), list: [make()], sock: Sock { n: 1 } } }
+    fn slot() -> Slot { .Used(make()) }
+    fn both() -> (Sock, File) { (Sock { n: 1 }, make()) }
+    fn same<T>(move x: T) -> T { x }
+    pub struct Bad {}
+
+    """
+
+/// The methods `close` that are dead when `code` is the only code that calls one.
+priv fn unused(code: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+    std.sys.write_text("/p/a.blood", "namespace app\n$TYPES\n$code")?
+    let r = report("/p", fallow.config.load("/p", "")?, ["dead-code"], false, [], [])?
+    let out = [f.message.split("`")[1].replace("app.", "") for f in r.findings if f.message.contains(".close`")]
+    out.sort()
+    std.text.join(out, " ")
+}
+
+/// Each of these statements calls `File.close` only.
+priv const KNOWN: [str; 26] = [
+    "let f: File = make()\n f.close()"
+    "let f = File { n: 1 }\n f.close()"
+    "let f = make()\n f.close()"
+    "let f = open() ?? make()\n f.close()"
+    "let f = app.make()\n f.close()"
+    "File { n: 1 }.close()"
+    "make().close()"
+    "make().next().next().close()"
+    "LEVEL.close()"
+    "pair().file.close()"
+    "let p = pair()\n p.file.next().close()"
+    "let p = pair()\n p.list[0].close()"
+    "let p = pair()\n let Pair { file, .. } = p\n file.close()"
+    "let n: u64 = 0\n for f in pair().list { n += f.close() }\n n"
+    "let fs: Vec<File> = []\n let n: u64 = 0\n for f in fs { n += f.close() }\n n"
+    "let fs: Vec<File> = []\n if fs.any({ f => f.close() > 0 }) { 1 } else { 0 }"
+    "let fs: [File; 1] = [make()]\n fs[0].close()"
+    "let (_, f) = both()\n f.close()"
+    "both().1.close()"
+    "if maybe() is .Some(f) { f.close() } else { 0 }"
+    "match maybe() { .Some(f) => f.close(), .None => 0 }"
+    "let .Some(f) = maybe() else { return 0 }\n f.close()"
+    "match slot() { .Used(f) => f.close(), .Named { file } => file.close(), .Free => 0 }"
+    "let f = Sock { n: 1 }\n let n = f.n\n let f = make()\n n + f.close()"
+    "let s = \"$${make().close()}\"\n s.len()"
+    "let f = if LEVEL.n > 0 { make() } else { File { n: 2 } }\n f.close()"
+]
+
+test "a call with a known receiver keeps only the method of its type alive" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for code in KNOWN { assert "$code: ${unused("pub fn main() -> u64 {\n $code\n}\n")?}" == "$code: Sock.close" }
+    }
+}
+
+test "the written type of a parameter or a field decides the method" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for head in ["f: File", "mut f: File", "move f: File", "f: Option<File>", "f: view File"] {
+            let call = if head.contains("Option") { "if f is .Some(g) { g.close() } else { 0 }" } else { "f.close()" }
+            let given = if head.contains("Option") { "maybe()" } else if head.starts_with("mut") { "mut f" } else if head.starts_with("move") { "move f" } else { "f" }
+            let code = "fn run($head) -> u64 { $call }\npub fn main() -> u64 {\n let f = make()\n run($given)\n}\n"
+            assert "$code: ${unused(code)?}" == "$code: Sock.close"
+        }
+        assert unused("fn run(p: Pair) -> u64 { p.sock.close() }\npub fn main() -> u64 { run(pair()) }\n")? == "File.close"
+    }
+}
+
+/// The source does not show these types, or a rule for them would need the whole compiler.
+priv const OPEN: [str; 4] = [
+    "same(make()).close()"
+    "let f = same(make())\n f.close()"
+    "let g = { f: File => f }\n g(make()).close()"
+    "missing().close()"
+]
+
+test "a call with an unknown receiver keeps each method with the name alive" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for code in OPEN { assert "$code: ${unused("pub fn main() -> u64 {\n $code\n}\n")?}" == "$code: " }
+        // The type parameter has the name of a type.
+        let generic = "fn run<File: Shut>(f: File) -> u64 { f.close() }\npub trait Shut { fn close(x: Self) -> u64 }\npub fn main() -> u64 { run(same(1)) }\n"
+        assert unused(generic)? == ""
+    }
+}
+
+test "a local decides the receiver only in its scope" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let inner = "pub fn main() -> u64 {\n let f = make()\n let n = { let f = Sock { n: 1 }\n f.n }\n n + f.close()\n}\n"
+        assert unused(inner)? == "Sock.close"
+        let two = "pub fn main() -> u64 {\n let f = make()\n let n = if f.n > 0 { let f = Sock { n: 1 }\n f.close() } else { 0 }\n n + f.close()\n}\n"
+        assert unused(two)? == ""
+    }
+}
+
+/// Code in a string that calls `Sock.close` on an `f`. The function has another local `f`, a `File`.
+priv const INSIDE: [str; 3] = [
+    "socks.any({ f => f.close() > 0 })"
+    "match socks.first() { .Some(f) => f.close(), .None => 0 }"
+    "if socks.first() is .Some(f) { f.close() } else { 0 }"
+]
+
+test "a name in the code of a string is not the local outside it" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for code in INSIDE {
+            let main = "pub fn main() -> u64 {\n let f = make()\n let socks: Vec<Sock> = [Sock { n: 1 }]\n let s = \"$${$code}\"\n f.n + s.len()\n}\n"
+            assert !unused(main)?.contains("Sock.close")
+        }
+    }
+}
+
+test "a type with the same name in another namespace has its own methods" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let more = "namespace app.other\npub struct File { pub n: u64 }\npub fn File.close(f: File) -> u64 { f.n }\npub fn make() -> File { File { n: 1 } }\n"
+        assert unused("pub fn main() -> u64 { make().close() }\n$more")? == "Sock.close other.File.close"
+        assert unused("pub fn main() -> u64 { app.other.make().close() }\n$more")? == "File.close Sock.close"
+        assert unused("pub fn main() -> u64 {\n let f = app.other.File { n: 1 }\n f.close()\n}\n$more")? == "File.close Sock.close"
+    }
+}
+
+test "a method of a trait stays alive for each type that has it" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let more = "pub trait Shut { fn shut(x: Self) -> u64 }\nimpl Shut for File { fn shut(x: File) -> u64 { x.close() } }\nimpl Shut for Sock { fn shut(x: Sock) -> u64 { x.n } }\nfn run<T: Shut>(x: T) -> u64 { x.shut() }\n"
+        assert unused("pub fn main() -> u64 { run(make()) }\n$more")? == "Sock.close"
+    }
+}
+
+/// Each program here calls `Sock.close`. Another part of it shows a `File` to a reader that takes the wrong
+/// name or the wrong end of a value.
+priv fn keeps_sock(codes: [str], more: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    for code in codes { assert "$code: ${unused("$HELPERS$more\npub fn main() -> u64 {\n let f = make()\n let n = f.n\n $code\n}\n")?.contains("Sock.close")}" == "$code: false" }
+}
+
+priv const HELPERS: str = """
+    fn sock() -> Sock { Sock { n: 1 } }
+    fn call(run: (Sock) -> u64) -> u64 { let s = sock(); run(s) }
+    fn call_two(run: (File, Sock) -> u64) -> u64 { let a = make(); let b = sock(); run(a, b) }
+    fn some() -> Option<Sock> { .Some(sock()) }
+    fn fails_sock() -> Sock fails { Bad } { if LEVEL.n == 0 { fail Bad {} }; sock() }
+    pub enum Way { A, B }
+
+    """
+
+test "a function of a trait after the name of an enum is not a variant" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        // `Way` has a method `close` too, so a wrong type for the call is visible.
+        let more = "pub fn Way.close(w: Way) -> u64 { 1 }\npub trait Open { fn open(w: Self) -> Sock\n fn first() -> Sock }\nimpl Open for Way { fn open(w: Way) -> Sock { sock() }\n fn first() -> Sock { sock() } }"
+        keeps_sock(["n + Way.open(Way.A).close()", "n + Way.first().close()", "let f = Way.open(Way.A)\n n + f.close()"], more)?
+    }
+}
+
+test "a closure parameter with a type hides a local with its name" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "n + call({ f: Sock => f.close() })"
+            "n + call { f: Sock => f.close() }"
+            "n + call_two({ g, f: Sock => g.n + f.close() })"
+            "n + call_two({ g: File, f => g.n + f.close() })"
+            "n + call(|f: Sock| f.close())"
+        ], "")?
+    }
+}
+
+test "the code after a block is a part of the value" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let more = "pub fn File.sock(f: File) -> Sock { Sock { n: f.n } }\npub fn Pair.close(p: Pair) -> u64 { p.sock.n }"
+        keeps_sock([
+            "let g = if n > 0 { pair() } else { pair() }.sock\n g.close()"
+            "let g = if n > 0 { make() } else { make() }.sock()\n g.close()"
+            "let g = if n > 0 { some() } else { some() } ?? sock()\n g.close()"
+            "let g = try { open()? } catch { Bad {} => make() }.sock()\n g.close()"
+        ], more)?
+    }
+}
+
+test "a value in a loop header hides a local with its name" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock(["n + loop (f = sock()) { break f.close() }", "n + loop (i = 0u64, f = sock()) { break f.close() + i }"], "")?
+    }
+}
+
+test "a name from a condition or a struct pattern hides a local with its name" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "let xs = [some()]\n n + [f.close() for x in xs if x is .Some(f)].len()"
+            "let k: u64 = 0\n for Pair { sock: f, .. } in [pair()] { k += f.close() }\n n + k"
+        ], "")?
+    }
+}
+
+test "a local can start with a capital" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "let LEVEL = sock()\n n + LEVEL.close()"
+            "let k: u64 = 0\n for LEVEL in [sock()] { k += LEVEL.close() }\n n + k"
+            "n + run(sock())"
+        ], "fn run(LEVEL: Sock) -> u64 { LEVEL.close() }")?
+    }
+}
+
+test "the braces and the lines after a header belong to its value" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let more = "pub fn Way.close(w: Way) -> u64 { 1 }"
+        keeps_sock(["n + match Way.A { .A => sock(), .B => sock() }.close()"], more)?
+        let code = "let g = sock()\n let f = sock()\n let f: File = if g.n > 0\n { File { n: f.close() } } else { make() }\n n + f.n"
+        keeps_sock([code], "")?
+    }
+}
+
+test "a line after a fallback value is another statement" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "let g = if n > 0 {\n maybe() ?? make()\n sock()\n } else { sock() }\n g.close()"
+            "let g = if n > 0 {\n open() ?? make()\n n += 1\n sock()\n } else { sock() }\n g.close()"
+            "let g = if n > 0 {\n maybe() ?? return 1\n sock()\n } else { sock() }\n g.close()"
+            "let g = try {\n maybe() ?? make()\n fails_sock()?\n } catch { Bad {} => sock() }\n g.close()"
+        ], "")?
+        assert unused("pub fn main() -> u64 {\n let f = maybe()\n ?? make()\n f.close()\n}\n")? == "Sock.close"
+    }
+}
+
+test "an equals sign right after a generic type starts the value" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "let f: Vec<File> = [make()]\n if f.len() > 0 {\n let f: Vec<Sock>= [sock()]\n n += f[0].close()\n let z: u64 = 1\n n += z\n }\n n"
+            "n + loop (i: Vec<u64>= [1], f: Sock = sock()) { break f.close() + i.len() }"
+        ], "")?
+    }
+}
+
+test "a line break also separates the parts of a pattern or a variant" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "let (a\n b, g) = (make(), make(), sock())\n n + a.n + b.n + g.close()"
+            "match Three.All(make(), sock(), make()) { .All(a, b, c) => a.n + b.close() + c.n }"
+        ], "pub enum Three { All(File\n Sock, File) }")?
+    }
+}
+
+test "a type that a mistake can hide or change is not certain" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        // The last bracket of `take` is absent, so `take` has the code after it.
+        let hidden = "pub fn take() -> u64 { if LEVEL.n > 0 { 1 } else { 2 }\n"
+        // `give` has a certain type only when its text is certain.
+        let give = "pub fn give() -> File { make() }\n"
+        let call = "pub fn main() -> u64 { give().close() }\n"
+        assert unused("$call$give")? == "Sock.close"
+        assert unused("$call$give$hidden")? == "Sock.close"
+        assert unused("$call$hidden$give")? == ""
+        // The hidden part can define the type that `Vec` or `File` means here.
+        let list = "pub fn main(v: Vec<File>) -> u64 { v[0].close() }\n"
+        assert unused("$list$hidden")? == "Sock.close"
+        assert unused("$list${hidden}pub struct Vec {}\n")? == ""
+        assert unused("$list${hidden}namespace app.other\npub struct File { pub n: u64 }\n")? == ""
+        // A call in the part itself can have another receiver.
+        assert unused("${hidden}pub fn main() -> u64 { make().close() }\n")? == ""
+    }
+}

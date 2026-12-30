@@ -3,6 +3,7 @@ namespace fallow.cli
 
 priv const TYPED_APP: str = "Package { name: \"app\", entry: \"app.main\" }\n"
 
+/// The source alone does not show the type of `f`, or of the receiver in the test.
 priv const TYPED_CODE: str = """
     namespace app
     pub struct File { pub n: u64 }
@@ -12,15 +13,16 @@ priv const TYPED_CODE: str = """
     priv fn only_sock(n: u64) -> u64 { n }
     pub fn File.peek(f: File) -> u64 { f.n }
     pub fn Sock.peek(s: Sock) -> u64 { s.n }
+    priv fn same<T>(move x: T) -> T { x }
     pub fn main() -> u8 {
-        let f = File { n: 1 }
+        let f = same(File { n: 1 })
         let s = Sock { n: 2 }
         if f.close() + s.n > 9 { 1 } else { 0 }
     }
 
     """
 
-priv const TYPED_TESTS: str = "namespace app\ntest \"t\" { assert Sock { n: 1 }.peek() == 1 }\n"
+priv const TYPED_TESTS: str = "namespace app\ntest \"t\" { assert same(Sock { n: 1 }).peek() == 1 }\n"
 
 /// The JSON report of `dead-code`, with the exit code 0.
 priv fn typed_json(dir: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
@@ -103,7 +105,8 @@ test "type-aware analysis keeps the code that a trait, a closure or a string cal
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir = temp.path()
         health_write(dir, [("package.blood", TYPED_APP), ("a.blood", TYPED_TRAITS)])?
-        assert typed_total(typed_json(dir, [])?) == 0
+        let names = typed_json(dir, [])?
+        assert typed_total(names) == 2 && typed_has(names, "dead-public", "app.Ghost.scaled") && typed_has(names, "dead-public", "app.Ghost.text")
         let types = typed_json(dir, ["--type-aware"])?
         assert types.contains("\"enabled\":true")
         assert typed_total(types) == 3
@@ -168,8 +171,8 @@ test "health does not give a method the test of another type" {
         let dir = temp.path()
         health_write(dir, [
             ("package.blood", TYPED_APP)
-            ("a.blood", "namespace app\npub struct A { pub n: u8 }\npub struct B { pub n: u8 }\npub fn A.size(a: A) -> u8 { a.n }\npub fn B.size(b: B) -> u8 { b.n }\npub fn main() -> u8 { B { n: 1 }.size() }\n")
-            ("a_tests.blood", "namespace app\ntest \"t\" { assert A { n: 7 }.size() == 7 }\n")
+            ("a.blood", "namespace app\npub struct A { pub n: u8 }\npub struct B { pub n: u8 }\npub fn A.size(a: A) -> u8 { a.n }\npub fn B.size(b: B) -> u8 { b.n }\npriv fn same<T>(move x: T) -> T { x }\npub fn main() -> u8 { same(B { n: 1 }).size() }\n")
+            ("a_tests.blood", "namespace app\ntest \"t\" { assert same(A { n: 7 }).size() == 7 }\n")
         ])?
         let (names, _) = run(parse(["health", "-r", dir.clone(), "--complexity", "--max-crap", "1", "--report-only"])?)?
         let (types, _) = run(parse(["health", "-r", dir.clone(), "--complexity", "--max-crap", "1", "--report-only", "--type-aware"])?)?

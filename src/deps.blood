@@ -20,6 +20,11 @@ pub fn declared(p: fallow.project.Project) -> u64 {
     n
 }
 
+/// Whether the package has code that is not a test. Without such code, `deps` and `test_deps` mean the same.
+priv fn has_product(g: fallow.graph.Graph, package: u64) -> bool {
+    g.defs.any({ d => d.package == package && !d.in_test && !(d.kind is .Test) })
+}
+
 pub fn check(g: fallow.graph.Graph, p: fallow.project.Project, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<fallow.finding.Finding> {
     let out: Vec<fallow.finding.Finding> = []
     for i in 0..p.packages.len() {
@@ -32,7 +37,7 @@ pub fn check(g: fallow.graph.Graph, p: fallow.project.Project, sources: Vec<fall
             let prod = uses(g, i, d.name, target, false)
             if prod { continue }
             let tested = uses(g, i, d.name, target, true)
-            if tested && d.in_test { continue }
+            if tested && (d.in_test || !has_product(g, i)) { continue }
             if fallow.partial.needs_dependency(g, sources, facts, i, d.name, target) { continue }
             let place = fallow.finding.Place { path: path.clone(), line: d.line, end_line: d.line }
             if tested {

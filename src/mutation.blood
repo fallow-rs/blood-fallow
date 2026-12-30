@@ -41,7 +41,8 @@ pub fn reason_text(reason: str) -> str {
 struct Body { name: str, targets: Vec<str>, line: u64, end_line: u64, head: u64, open: u64, close: u64, returns: bool, exact: bool }
 
 /// The function that gets mutants, and the mutants up to now.
-struct Site { path: str, source: str, tokens: Vec<fallow.lex.Token>, body: Body, out: Vec<Mutant> }
+/// `seen` counts the equal changes of a function, which need different ids.
+struct Site { path: str, source: str, tokens: Vec<fallow.lex.Token>, body: Body, out: Vec<Mutant>, seen: Map<str, u64> }
 
 priv fn word(s: Site, i: u64) -> view str from { s } { fallow.syntax.word_at(s.source, s.tokens, i) }
 
@@ -126,10 +127,9 @@ priv fn attributes_at(source: str, tokens: [fallow.lex.Token], from: u64, to: u6
 
 priv fn add(mut s: Site, operator: str, lo: u64, hi: u64, line: u64, replacement: str, skip_reason: str) {
     let original = s.source[lo..hi].clone()
-    let nth: u64 = 0
-    for m in s.out {
-        if m.function == s.body.name && m.operator == operator && m.original == original && m.replacement == replacement { nth += 1 }
-    }
+    let same = "${s.body.name}\0$operator\0$original\0$replacement"
+    let nth = s.seen.get_cloned(same) ?? 0
+    s.seen.insert(same, nth + 1)
     let id = fallow.finding.fingerprint([s.path.clone(), s.body.name.clone(), operator.clone(), original.clone(), replacement.clone(), "$nth"])
     let column = lo - fallow.edit.line_start(s.source, lo) + 1
     s.out.push(Mutant {
@@ -552,7 +552,7 @@ pub fn plan(path: str, source: str, wanted: (u64, u64) -> bool) -> (Vec<Mutant>,
     let namespaces: Vec<str> = []
     let items = fallow.syntax.items(source, lexed.tokens, mut namespaces)
     let none = Body { name: "", targets: [], line: 0, end_line: 0, head: 0, open: 0, close: 0, returns: false, exact: true }
-    let s = Site { path: path.clone(), source: source.clone(), tokens: lexed.tokens.clone(), body: none, out: [] }
+    let s = Site { path: path.clone(), source: source.clone(), tokens: lexed.tokens.clone(), body: none, out: [], seen: Map.new() }
     let functions: u64 = 0
     for item in items {
         for b in bodies(source, lexed.tokens, item, path) {
@@ -562,7 +562,7 @@ pub fn plan(path: str, source: str, wanted: (u64, u64) -> bool) -> (Vec<Mutant>,
             visit(mut s)
         }
     }
-    let out = s.out.clone()
+    let Site { out, .. } = move s
     out.sort_by { a, b => if a.lo != b.lo { a.lo.cmp(b.lo) } else if a.hi != b.hi { a.hi.cmp(b.hi) } else { a.operator.cmp(b.operator) } }
     (out, functions)
 }
@@ -573,7 +573,7 @@ pub fn Mutant.apply(m: Mutant, source: str) -> str { "${source[0..m.lo]}${m.repl
 /// The change as a unified diff without file names.
 pub fn Mutant.diff(m: Mutant, source: str) -> str {
     let out = ""
-    for h in fallow.edit.hunks(source, [fallow.edit.Edit { start: m.lo, end: m.hi, replacement: m.replacement.clone() }]) {
+    for h in fallow.edit.hunks_from(source, m.lo, m.line, [fallow.edit.Edit { start: m.lo, end: m.hi, replacement: m.replacement.clone() }]) {
         let (before, after) = (h.before.lines(), h.after.lines())
         out.push("@@ -${h.line},${before.len()} +${h.line},${after.len()} @@\n")
         for line in before { out.push("-$line\n") }
