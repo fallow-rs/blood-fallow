@@ -560,7 +560,7 @@ hidden part then starts at the outermost string or bracket.
 Very large or damaged functions can need too many steps to read. The limit for a file is 20 million steps, plus 64 for
 each word or sign. One string with about 1,600 calls such as `${x.close()}` reaches it. Then the types of the values in
 that function are unknown, so the results can leave out findings, but they give no wrong ones. A message on stderr names
-the function and its file.
+the function and its file. Functions that come first in the file use the steps first.
 
 A byte that is not UTF-8 text also gives a `parse-error` finding, because Blood refuses such a file. A mistake in
 `package.blood` or `workspace.blood` stops the run with exit code 2.

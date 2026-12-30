@@ -10,7 +10,7 @@
 
 ### Performance
 
-- Damaged code that repeats a short text, such as a quote or `let a: Vec<`, no longer takes a time that grows with the
-  square of its size in the default checks. A file of 200 kB could take more than 15 seconds.
+- Most damaged code that repeats a short text, such as a quote or `let a: Vec<`, no longer takes a time that grows with
+  the square of its size in the default checks. A file of 200 kB could take more than 15 seconds.
 - `duplication --mode structural` is much faster for a string with many equal `${..}` parts: 0.1 seconds instead of 8
   seconds for a file of 19 kB.
