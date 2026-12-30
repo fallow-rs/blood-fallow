@@ -2,6 +2,11 @@
 /// the type of the receiver is known.
 namespace fallow.receiver.tests
 
+priv fn report(root: str, c: fallow.config.Config, analyses: Vec<str>, only_set: bool, only: Vec<str>, skip: Vec<str>) -> fallow.analysis.Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let input = fallow.analysis.open(root, c, analyses, only_set, only, skip, false)?
+    fallow.analysis.evaluate(input, c, analyses.clone(), only_set, only, skip)
+}
+
 /// `File` and `Sock` have the same methods. `make` gives a `File`, and `same` hides the type.
 priv const TYPES: str = """
     pub struct File { pub n: u64 }
@@ -28,7 +33,7 @@ priv fn unused(code: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { s
     std.sys.Fs.make_dir_all("/p")?
     std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
     std.sys.write_text("/p/a.blood", "namespace app\n$TYPES\n$code")?
-    let r = fallow.analysis.run("/p", fallow.config.load("/p", "")?, ["dead-code"], false, [], [])?
+    let r = report("/p", fallow.config.load("/p", "")?, ["dead-code"], false, [], [])?
     let out = [f.message.split("`")[1].replace("app.", "") for f in r.findings if f.message.contains(".close`")]
     out.sort()
     std.text.join(out, " ")
@@ -249,5 +254,25 @@ test "a line break also separates the parts of a pattern or a variant" {
             "let (a\n b, g) = (make(), make(), sock())\n n + a.n + b.n + g.close()"
             "match Three.All(make(), sock(), make()) { .All(a, b, c) => a.n + b.close() + c.n }"
         ], "pub enum Three { All(File\n Sock, File) }")?
+    }
+}
+
+test "a type that a mistake can hide or change is not certain" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        // The last bracket of `take` is absent, so `take` has the code after it.
+        let hidden = "pub fn take() -> u64 { if LEVEL.n > 0 { 1 } else { 2 }\n"
+        // `give` has a certain type only when its text is certain.
+        let give = "pub fn give() -> File { make() }\n"
+        let call = "pub fn main() -> u64 { give().close() }\n"
+        assert unused("$call$give")? == "Sock.close"
+        assert unused("$call$give$hidden")? == "Sock.close"
+        assert unused("$call$hidden$give")? == ""
+        // The hidden part can define the type that `Vec` or `File` means here.
+        let list = "pub fn main(v: Vec<File>) -> u64 { v[0].close() }\n"
+        assert unused("$list$hidden")? == "Sock.close"
+        assert unused("$list${hidden}pub struct Vec {}\n")? == ""
+        assert unused("$list${hidden}namespace app.other\npub struct File { pub n: u64 }\n")? == ""
+        // A call in the part itself can have another receiver.
+        assert unused("${hidden}pub fn main() -> u64 { make().close() }\n")? == ""
     }
 }

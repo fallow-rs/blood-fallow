@@ -38,6 +38,8 @@ pub struct Graph {
     pub owners: Vec<Option<u64>>
     /// For each definition, the types that `fallow.receiver` read.
     pub shapes: Vec<str>
+    /// Hashes of the last names of the definitions in the hidden part of a file with a mistake. `fallow.partial` finds them.
+    veiled: Set<u64>
     paths: Index
     methods: Index
     /// `visible[a][b]`: package `a` is package `b`, or depends on it, also through others.
@@ -159,8 +161,9 @@ priv fn has_type(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) ->
     false
 }
 
-/// Save dotted names before the lexer releases its tokens. Later files can define any of them.
-pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>, sites: bool) -> Names {
+/// Save dotted names before the lexer releases its tokens. Later files can define any of them. An item that reaches the
+/// line `unsure` gives no types, because a mistake hides a part of the code from there on.
+pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>, sites: bool, unsure: u64) -> Names {
     let out = Names { data: Vec.with_capacity<u8>(tokens.len()) }
     let recent = Vec.filled<u64>(if sites { 0 } else { 256 }, 0)
     for item in items {
@@ -172,7 +175,8 @@ pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax
         let found = fallow.scope.locals(code, item)
         let locals = fallow.scope.hidden(tokens, item, found)
         let values = fallow.receiver.Locals.new(code, item, move found)
-        out.shapes.push(values.shape(code, item))
+        let certain = item.end_line < unsure
+        out.shapes.push(if certain { values.shape(code, item) } else { "" })
         let i = item.start
         while i < item.end {
             if !(tokens[i].kind is .Word) {
@@ -197,7 +201,7 @@ pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax
                 let start = out.data.len()
                 // A name with a capital is not a local.
                 let named = kind == CALL || (kind == LOCAL && fallow.syntax.is_upper(fallow.syntax.word_at(source, tokens, i)))
-                if named || kind == MEMBER || kind == HIDDEN_CALL {
+                if certain && (named || kind == MEMBER || kind == HIDDEN_CALL) {
                     let value = if named { values.path(code, i, end - 2) } else { values.before(code, if member && !dotted { i - 1 } else { end - 2 }) }
                     if !value.is_empty() {
                         out.data.push_str(value)
@@ -454,7 +458,7 @@ priv fn visibility(packages: Vec<fallow.project.Package>) -> Vec<Vec<bool>> {
 }
 
 pub fn Graph.empty() -> Graph {
-    Graph { defs: [], edges: [], sure: [], unknown: [], unknown_test: [], owners: [], shapes: [], paths: Index.new(), methods: Index.new(), visible: [], offsets: [] }
+    Graph { defs: [], edges: [], sure: [], unknown: [], unknown_test: [], owners: [], shapes: [], veiled: Set.new(), paths: Index.new(), methods: Index.new(), visible: [], offsets: [] }
 }
 
 /// The type before the last name. `fn foo.bar` does not get its namespace, because `foo` can also be
@@ -498,6 +502,7 @@ pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], refs: 
         if g.defs[id].kind is .Fn && (owner.is_some() || is_companion(g.defs[id].path)) { g.methods.add(hash_name(last_name(g.defs[id].path)), id) }
         g.owners.push(owner)
     }
+    g.veiled = fallow.partial.veiled(facts)
     for r in refs { for s in r.shapes { g.shapes.push(s.clone()) } }
     for _ in 0..packages.len() {
         g.unknown.push(Set.new())

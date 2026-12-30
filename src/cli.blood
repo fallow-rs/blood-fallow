@@ -647,12 +647,15 @@ priv fn warn_unread(paths: Vec<fallow.project.Unread>) needs { std.sys.Stdio } {
     for u in paths { complain("${u.failure()}; the results can be wrong without this code") }
 }
 
+priv fn warn_partial(messages: Vec<str>) needs { std.sys.Stdio } { for m in messages { complain(m) } }
+
 priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     let c = settings(o)?
     let checks = q.checks()
     let detail: fallow.analysis.Detail = if q is .Trace(_) | .Dependency(_) | .File(_) | .Symbol(_) { .Sites } else { .Report }
     let input = fallow.analysis.prepare(o.root, c, checks, detail)?
     warn_unread(input.project.unread)
+    warn_partial(fallow.partial.messages(input.sources, input.facts))
     let findings: Vec<fallow.finding.Finding> = if checks.is_empty() {
         []
     } else if q is .Clone(_) {
@@ -702,6 +705,7 @@ priv fn fix_plan(o: Options, c: fallow.config.Config) -> fallow.fix.Plan needs {
     let analyses: Vec<str> = [a.clone() for a in fallow.analysis.ANALYSES]
     let input = fallow.analysis.open(o.root, c, analyses, o.only_rules_set, o.only_rules, o.skip_rules, false)?
     warn_unread(input.project.unread)
+    warn_partial(fallow.partial.messages(input.sources, input.facts))
     let plan = match fallow.analysis.evaluate(input, c, analyses, o.only_rules_set, o.only_rules, o.skip_rules).plan {
         .Ok(edits) => edits
         .Err(e) => fail e
@@ -743,8 +747,7 @@ priv fn mutation(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, s
 }
 
 /// Asks the compiler for the calls. Without an answer, the run goes on by name and says why.
-priv fn resolve_types(o: Options, analyses: Vec<str>, mut input: fallow.analysis.Input) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
-    if !analyses.contains("dead-code") && !analyses.contains("health") { fail problem("`--type-aware` needs the analysis dead-code or health") }
+priv fn resolve_types(o: Options, mut input: fallow.analysis.Input) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let types = fallow.type_aware.resolve(o.root, input.sources, input.facts, input.refs, input.graph)
     if !types.status.enabled { fallow.text.say("blood-fallow: --type-aware has no effect: ${fallow.text.line(types.status.reason)}") }
     input.types = .Some(types)
@@ -781,6 +784,7 @@ priv fn flags(o: Options) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     let c = settings(o)?
     let found = fallow.flags.find(o.root, c)?
     warn_unread(found.unread)
+    warn_partial(found.partial)
     fallow.flags.render(found, o.format)?
 }
 
@@ -813,14 +817,17 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     }
     let selected = run_analyses(o)
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
+    if !standalone { fallow.options.check_selection(selected, o.flags)? }
     let c = settings(o)?
     let input = fallow.analysis.open(o.root, c, selected, o.only_rules_set, o.only_rules, skip, o.type_aware)?
     warn_unread(input.project.unread)
-    if o.type_aware { resolve_types(o, selected, mut input)? }
+    warn_partial(fallow.partial.hints(input.sources, input.facts))
+    if o.type_aware { resolve_types(o, mut input) }
     let r = fallow.analysis.evaluate(input, c, selected, o.only_rules_set, o.only_rules, skip)
     if audit {
-        if fallow.audit.base_report(o.root, o.changed_since, c, r.checks)? is .Some(base) {
-            subtract(mut r, fallow.unread.known([f.id.clone() for f in base.findings], input.project.unread), false)
+        if fallow.audit.base_report(o.root, o.changed_since, c, r.checks, r.findings)? is .Some(base) {
+            subtract(mut r, fallow.unread.known(base.known, input.project.unread), false)
+            if !base.note.is_empty() { complain(base.note) }
             r.near_clone_groups = fallow.dupes.introduced(r.near_clone_groups, base.near_clone_groups)
         }
     }
@@ -831,6 +838,7 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
         fallow.health.view.narrow(o.health, mut r.findings)
         r.view = .Some(fallow.health.view.build(o.root, o.health, r.code, r.findings, c.health)?)
     }
+    warn_partial(fallow.partial.unreported(input.sources, input.facts, r.findings))
     let policy = fallow.report.Policy { enforced: !o.report_only, fail_on_findings: o.fail_on_findings }
     fallow.report.live(r, o.format, o.files, o.command, policy, o.all)?
 }
@@ -845,6 +853,7 @@ priv fn full_command(o: Options) -> str {
 
 priv fn validate(o: Options) needs { std.sys.Fs } fails { fallow.project.Problem } {
     fallow.options.check(full_command(o), o.flags)?
+    if o.command == "health" { fallow.health.view.check(o.health)? }
     if o.command == "report" {
         if o.from_file.is_empty() || !o.operands.is_empty() { fail problem("use report --from FILE") }
     }
@@ -909,7 +918,12 @@ pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         if o.command == "setup" && o.operands == ["hooks", "run"] {
             fallow.options.check("setup hooks run", o.flags)?
             let roots: Vec<str> = []
-            for dir in fallow.hooks.git_writes(o.root) {
+            let dirs = fallow.hooks.git_writes(o.root) ?? {
+                // Exit code 2 would block each command. With code 1, the tool shows the message and goes on.
+                complain("the hook cannot read its event on stdin, so it did not check the project")
+                return 1
+            }
+            for dir in dirs {
                 let root = fallow.hooks.project_root(dir) ?? { continue }
                 if !roots.contains(root) { roots.push(root) }
             }

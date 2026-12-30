@@ -5,12 +5,23 @@ test "only identical uses in the same item can share a graph entry" {
     let l = fallow.lex.lex(source)
     let namespaces: Vec<str> = []
     let items = fallow.syntax.items(source, l.tokens, mut namespaces)
-    let graph = capture(source, l.tokens, items, false)
-    let query = capture(source, l.tokens, items, true)
+    let graph = capture(source, l.tokens, items, false, std.u64.MAX)
+    let query = capture(source, l.tokens, items, true, std.u64.MAX)
     // The two paths use the same slot. A call and a plain name have different flags. Before the name of a
     // call comes the value that has the method.
     assert graph.data.len() + "=a?a.read?".len() == query.data.len()
     assert graph.sites.is_empty()
     assert query.sites.len() == 9
     assert query.sites[2].at != query.sites[3].at
+}
+
+test "an item that reaches an uncertain line gives no types" {
+    let source = "fn one(f: File) -> File { f.read() }\nfn two(f: File) -> File { f.read() }"
+    let l = fallow.lex.lex(source)
+    let namespaces: Vec<str> = []
+    let items = fallow.syntax.items(source, l.tokens, mut namespaces)
+    let names = capture(source, l.tokens, items, false, 2)
+    assert names.shapes == ["File", ""]
+    // The call in `one` has type of `f` before it.
+    assert names.offsets[1] == names.offsets[2] - names.offsets[1] + ":File".len() + 1
 }

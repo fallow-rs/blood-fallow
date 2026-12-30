@@ -35,6 +35,8 @@ pub struct Report {
     /// Reads of an environment variable whose name is not a fixed string.
     pub dynamic_reads: u64
     pub unread: Vec<fallow.project.Unread>
+    /// The messages about files with a mistake.
+    pub partial: Vec<str>
 }
 
 /// One use, before the uses of the same flag come together.
@@ -221,7 +223,7 @@ pub fn find(root: str, c: fallow.config.Config) -> Report needs { std.sys.Fs, st
     let input = fallow.analysis.prepare(root, c, ["dead-code"], .Sources)?
     let g: view fallow.graph.Graph = input.graph
     let packages: view Vec<fallow.project.Package> = input.project.packages
-    let reach = fallow.unread.widen(fallow.dead.trace(g, .None, fallow.dead.api(g, packages, c.internalPackages), packages), g, input.project.unread)
+    let reach = fallow.unread.widen(fallow.dead.trace(g, .None, fallow.partial.api(g, input.project, input.sources, input.facts, c.internalPackages), packages), g, input.project.unread, input.sources, input.facts)
     let fixed = constants(input)
     let bases: Vec<u64> = []
     let size: u64 = 0
@@ -231,7 +233,7 @@ pub fn find(root: str, c: fallow.config.Config) -> Report needs { std.sys.Fs, st
     }
     let order = [i for i in 0..input.sources.len()]
     let found = std.tasks.par_map_dynamic(order, 8) { i => read_file(input.sources[i], input.facts[i].items, bases[i], fixed) }
-    let out = Report { flags: [], dynamic_reads: 0, unread: input.project.unread.clone() }
+    let out = Report { flags: [], dynamic_reads: 0, unread: input.project.unread.clone(), partial: fallow.partial.messages(input.sources, input.facts) }
     let index: Map<str, u64> = Map.new()
     for f in 0..found.len() {
         let path: view str = input.sources[f].path

@@ -4,6 +4,8 @@ pub const TARGETS: [str; 3] = ["git", "claude", "codex"]
 priv const PRE_COMMIT: str = "#!/bin/sh\nexec blood-fallow --format compact\n"
 priv const HANDLER: str = "blood-fallow setup hooks run"
 priv const EVENT: str = "PreToolUse"
+/// A command can write a large file from a heredoc.
+priv const EVENT_LIMIT: u64 = 16 * 1024 * 1024
 
 @derive(Copy)
 pub enum Action { Install, Status, Check, Remove }
@@ -294,11 +296,17 @@ pub fn update(root: str, target: str, action: Action) -> Vec<Status> needs { std
 }
 
 /// The folders in which the command of a shell event commits or pushes. The event supplies data only.
-/// Never run its command.
-pub fn git_writes(dir: str) -> Vec<str> needs { std.sys.Stdio } {
-    let bytes = std.sys.Stdio.read_all_bytes(1048576) ?? { return [] }
-    let input = std.json.Cursor.new(bytes.view_of()).field("tool_input") ?? { return [] }
-    fallow.shell.git_writes(input.str_or("command", "") ?? "", dir)
+/// Never run its command. `.None` means that the event is not readable. An event of another tool has no command.
+pub fn git_writes(dir: str) -> Option<Vec<str>> needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(EVENT_LIMIT) ?? { return .None }
+    let text = bytes.to_str() ?? { return .None }
+    let event = std.json.Value.parse(text[fallow.lex.text_start(text)..text.len()]) ?? { return .None }
+    let input = event.get("tool_input") ?? { return .None }
+    let command = input.get("command") ?? {
+        let tool = event.get("tool_name") ?? { return .None }
+        return if tool.as_str() == .Some("Bash") { .None } else { .Some([]) }
+    }
+    .Some(fallow.shell.git_writes(command.as_str() ?? { return .None }, dir))
 }
 
 /// Prefer an enclosing workspace. Stop at a Git boundary even inside a larger workspace. `.None` means that

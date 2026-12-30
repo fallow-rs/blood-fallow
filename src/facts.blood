@@ -10,6 +10,8 @@ pub struct Source {
     pub intact: bool
     /// A report can release the text and verify it again before a proposed edit.
     pub digest: str = ""
+    /// The line of the first byte that is not UTF-8.
+    pub malformed: Option<u64> = .None
 }
 
 pub struct Facts {
@@ -24,6 +26,14 @@ pub struct Facts {
     pub failure: Option<u64>
     /// Why it cannot read that line.
     pub cause: str = ""
+    /// The part of the file that the mistake hides.
+    pub doubt: Option<fallow.partial.Doubt> = .None
+    /// An operation whose place shows that a bracket can be missing before it.
+    pub outdented: Option<fallow.partial.Outdented> = .None
+    /// The traits, the services and their operations.
+    pub declared: Vec<str> = []
+    /// Words in raw strings that can be code.
+    pub quoted: Set<u64>
 }
 
 priv const WORD: u64 = 11
@@ -55,14 +65,25 @@ pub fn source(root: str, f: fallow.project.File) -> Source needs { std.sys.Fs } 
     let bytes = try { std.sys.Fs.read(path)? } catch {
         std.sys.IoError { kind, .. } => fail fallow.project.Unread { path: f.path.clone(), reason: "${kind.message()}", folder: false, package: .Some(f.package) }
     }
-    let intact = true
+    let malformed: Option<u64> = .None
     let text = try { std.text.from_utf8(bytes)? } catch {
         std.Malformed { .. } => {
-            intact = false
-            std.text.from_utf8_lossy(bytes)
+            let text = std.text.from_utf8_lossy(bytes)
+            malformed = .Some(first_replaced(bytes, text))
+            text
         }
     }
-    Source { path: f.path.clone(), text, package: f.package, in_test: f.in_test, intact }
+    Source { path: f.path.clone(), text, package: f.package, in_test: f.in_test, intact: malformed.is_none(), malformed }
+}
+
+/// The line of the first byte that differs in `text`.
+priv fn first_replaced(bytes: [u8], text: str) -> u64 {
+    let line: u64 = 1
+    for i in 0..bytes.len() {
+        if i >= text.len() || bytes[i] != text.byte(i) { break }
+        if bytes[i] == '\n' { line += 1 }
+    }
+    line
 }
 
 /// The line that a comment above `line` is about. Documentation, attributes and modifiers can come
@@ -80,17 +101,25 @@ pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
     let out = Facts {
         items, namespaces, functions: [], owners: []
         suppressions: fallow.syntax.suppressions(source.text, l.comments)
-        lines: l.lines, failure: .None
+        lines: l.lines, failure: .None, quoted: fallow.partial.quoted(source.text, l.tokens)
     }
-    if l.failure is .Some(f) {
-        out.failure = .Some(f.line)
-        out.cause = match f.cause {
-            .Open => "a string or an interpolation has no end"
-            .Character => "Blood does not accept a character on this line"
-        }
+    if fallow.partial.mistake(source.text, l) is .Some(m) {
+        out.failure = .Some(m.line)
+        out.cause = m.cause.clone()
+    } else if fallow.partial.nested(source.text, l.tokens, out.items) is .Some(inside) {
+        out.failure = .Some(inside.line)
+        out.cause = inside.cause.clone()
     } else {
-        out.failure = fallow.syntax.unbalanced(source.text, l.tokens)
-        out.cause = "a bracket has no partner"
+        out.outdented = fallow.partial.outdented(source.text, l.tokens, out.items)
+    }
+    out.declared = fallow.partial.declared(source.text, l.tokens, out.items)
+    if out.failure.is_some() || out.outdented.is_some() { out.doubt = fallow.partial.doubt(source.text, l, out.items, out.namespaces) }
+    let from = if out.doubt is .Some(d) { d.from } else { std.u64.MAX }
+    if source.malformed is .Some(line) {
+        if line <= (out.failure ?? line) {
+            out.failure = .Some(line)
+            out.cause = "the file is not UTF-8 text on this line"
+        }
     }
     for n in 0..out.suppressions.len() {
         if out.suppressions[n].target != 0 { out.suppressions[n].target = protected(l, out.items, out.suppressions[n].target) }
@@ -100,6 +129,7 @@ pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
         if item.kind is .Test { continue }
         let functions = fallow.syntax.functions(source.text, l.tokens, item)
         for f in move functions {
+            if f.end_line >= from { continue }
             out.functions.push(f)
             out.owners.push(n)
         }

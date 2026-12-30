@@ -82,6 +82,15 @@ priv fn sections(o: Options) -> Vec<str> {
     [s.clone() for s in SECTIONS if if o.asked.is_empty() { s != "coverage_gaps" } else { o.asked.contains(s) }]
 }
 
+/// Refuses an option that only sections outside the run use.
+pub fn check(o: Options) fails { fallow.project.Problem } {
+    let run = sections(o)
+    for flag in o.given {
+        if flag == "--sort" && !run.contains("complexity") { fail problem("`--sort` has no effect without `--complexity`") }
+        if (flag == "--since" || flag == "--min-commits") && !run.contains("hotspots") && !run.contains("targets") { fail problem("`$flag` has no effect without `--hotspots` or `--targets`") }
+    }
+}
+
 /// Removes the findings of a section that the run does not have. A parse error stays, because each
 /// section can miss data then.
 pub fn narrow(o: Options, mut findings: Vec<fallow.finding.Finding>) {

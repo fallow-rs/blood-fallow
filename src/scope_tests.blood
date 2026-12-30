@@ -1,11 +1,16 @@
 namespace fallow.scope.tests
 
+priv fn report(root: str, c: fallow.config.Config, analyses: Vec<str>, only_set: bool, only: Vec<str>, skip: Vec<str>) -> fallow.analysis.Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let input = fallow.analysis.open(root, c, analyses, only_set, only, skip, false)?
+    fallow.analysis.evaluate(input, c, analyses.clone(), only_set, only, skip)
+}
+
 /// The dead definitions of one file, without the namespace `app`. `main` is the entry point.
 priv fn dead(source: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
     std.sys.Fs.make_dir_all("/p")?
     std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
     std.sys.write_text("/p/a.blood", "namespace app\n$source")?
-    let r = fallow.analysis.run("/p", fallow.config.load("/p", "")?, ["dead-code"], false, [], [])?
+    let r = report("/p", fallow.config.load("/p", "")?, ["dead-code"], false, [], [])?
     let out = [f.message.split("`")[1].replace("app.", "") for f in r.findings if f.rule.starts_with("dead-")]
     out.sort()
     out
@@ -150,7 +155,7 @@ namespace store
 pub const width: u64 = 1
 pub fn load() { view.size() }
 "#)?
-        let r = fallow.analysis.run("/p", fallow.config.load("/p", "")?, ["architecture"], false, [], [])?
+        let r = report("/p", fallow.config.load("/p", "")?, ["architecture"], false, [], [])?
         assert !r.findings.any({ f => f.rule == "circular-dependency" })
     }
 }

@@ -158,7 +158,7 @@ priv fn shortest(edges: Vec<Vec<u64>>, starts: Vec<u64>, goal: u64) -> Vec<u64> 
 
 priv fn reachability(input: fallow.analysis.Input, c: fallow.config.Config, id: u64) -> (str, str) {
     let g: view fallow.graph.Graph = input.graph
-    let api = fallow.dead.api(g, input.project.packages, c.internalPackages)
+    let api = fallow.partial.api(g, input.project, input.sources, input.facts, c.internalPackages)
     let (roots, tests) = fallow.dead.roots(g, api, input.project.packages)
     let path = shortest(g.edges, roots, id)
     let status = "live"
@@ -167,7 +167,7 @@ priv fn reachability(input: fallow.analysis.Input, c: fallow.config.Config, id: 
         path = shortest(g.edges, tests, id)
     }
     if path.is_empty() {
-        let missing = if fallow.unread.reachable(g, input.project.unread)[id] { " Code that blood-fallow could not read can use it." } else { "" }
+        let missing = if fallow.unread.reachable(g, input.project.unread, input.sources, input.facts)[id] { " Code that blood-fallow could not read can use it." } else { "" }
         return ("dead", "No entry point, public API, external caller, or test reaches this definition.$missing")
     }
     let root = g.defs[path[0]]

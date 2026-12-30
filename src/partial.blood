@@ -1,0 +1,517 @@
+/// Keeps a run correct when a mistake in a file hides a part of its code. `fallow.unread` does the same for a file that
+/// the system refuses to read, but here the text shows which names the hidden part can use.
+namespace fallow.partial
+
+/// The part of a file that the run cannot read with certainty.
+pub struct Doubt {
+    /// Hashes of the words that can be a use. The parts of the namespaces are here too, because code can leave them out.
+    names: Set<u64>
+    /// Hashes of the last names of the definitions in the part.
+    defines: Set<u64>
+    /// The part has a definition with the name `main`.
+    main: bool
+    /// The first line of the part. A function that ends after it has wrong numbers.
+    pub from: u64
+    /// Text and code can have changed places in the part, so its findings can be about text.
+    pub swapped: bool
+}
+
+/// Where and why Blood refuses the file.
+pub struct Mistake { pub line: u64, pub cause: str }
+
+/// The first mistake of a file or a manifest that the lexer or the brackets show.
+pub fn mistake(source: str, l: fallow.lex.Lexed) -> Option<Mistake> {
+    if l.failure is .Some(f) {
+        let cause = match f.cause {
+            .Open => "a string or an interpolation has no end"
+            .Character => "Blood does not accept a character on this line"
+        }
+        return .Some(Mistake { line: f.line, cause })
+    }
+    if torn(source, l.tokens) is .Some(line) { return .Some(Mistake { line, cause: "a quote is missing before this line" }) }
+    let line = fallow.syntax.unbalanced(source, l.tokens) ?? { return .None }
+    .Some(Mistake { line, cause: "a bracket has no partner" })
+}
+
+/// Words that can come after a value on the same line. Another word there is a syntax error in Blood.
+priv fn is_infix(w: str) -> bool {
+    match w {
+        "is" | "as" | "in" | "if" | "else" | "for" | "catch" | "where" | "from" | "needs" | "fails" | "requires" | "ensures" | "default" => true
+        _ => false
+    }
+}
+
+/// A definition inside another one. `start` is the first token of the part with the mistake.
+pub struct Inside { pub start: u64, pub line: u64, pub cause: str }
+
+/// An operation that is not indented more than its owner. `contract` is the name of the trait or service that must
+/// declare it, or `""` when the owner itself is one.
+pub struct Outdented { pub start: u64, pub line: u64, pub name: str, pub contract: str, pub ns: str }
+
+/// Whether the token at `i` starts a definition for which Blood has no place inside another one. `fn`, `struct`, `enum`,
+/// `const`, `test` and `namespace` are reserved, but `fn(u64) -> u64` is a type. The other words are also ordinary
+/// names, and a name cannot have a second name after it.
+priv fn is_definition(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
+    let t = tokens[i]
+    if !(t.kind is .Word) || (t.lo > 0 && source.byte(t.lo - 1) == '#') { return false }
+    let w = fallow.syntax.text_of(source, t)
+    if w == "struct" || w == "enum" || w == "const" || w == "test" || w == "namespace" { return true }
+    if i + 1 >= tokens.len() || tokens[i + 1].nl || tokens[i + 1].inner { return false }
+    let next = tokens[i + 1]
+    let name = next.kind is .Word && !is_infix(fallow.syntax.text_of(source, next))
+    match w {
+        "fn" => next.kind is .Word
+        "prop" => next.kind is .Text && next.lo > t.hi
+        "type" | "trait" | "service" | "layer" | "bundle" => name
+        "impl" => name || is_generic(source, tokens, i + 1)
+        _ => false
+    }
+}
+
+/// Whether `<T: Show, U>` and then a name start at `i`. A comparison has no name after its second sign.
+priv fn is_generic(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
+    if fallow.syntax.word_at(source, tokens, i) != "<" { return false }
+    for k in i + 1..tokens.len() {
+        let w = fallow.syntax.word_at(source, tokens, k)
+        if w == ">" { return k + 1 < tokens.len() && !tokens[k + 1].nl && tokens[k + 1].kind is .Word && !is_infix(fallow.syntax.word_at(source, tokens, k + 1)) }
+        if !(tokens[k].kind is .Word) && w != "," && w != ":" && w != "+" && w != "." { return false }
+    }
+    false
+}
+
+/// The first definition inside another one, so a bracket is missing before it and another one later makes the numbers
+/// equal again. Only `trait`, `impl`, `service` and `layer` have functions in their own braces.
+pub fn nested(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>) -> Option<Inside> {
+    let covered: u64 = 0
+    for item in items {
+        // Only `namespace` lines are outside the items, and these have no brackets.
+        for i in covered..item.start { if fallow.syntax.bracket(source, tokens[i]) != 0 { return .Some(Inside { start: i, line: tokens[i].line, cause: NESTED }) } }
+        covered = item.end
+        if misplaced(source, tokens, item) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn misplaced(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> Option<Inside> {
+    // An attribute without its `)` goes on to a later `)`, and can hide a definition.
+    let k = item.start
+    while k < item.name_at {
+        if fallow.syntax.word_at(source, tokens, k) != "@" {
+            k += 1
+            continue
+        }
+        let end = fallow.syntax.attr_end(source, tokens, k)
+        for i in k + 1..end {
+            if tokens[i].nl && is_definition(source, tokens, i) && i + 1 < end && (tokens[i + 1].kind is .Word | .Text) { return .Some(Inside { start: k, line: tokens[i].line, cause: NESTED }) }
+        }
+        k = end
+    }
+    let owner = has_operations(item.kind)
+    let open: Vec<u8> = []
+    let i = item.name_at
+    while i < item.end {
+        let t = tokens[i]
+        if t.inner {
+            i += 1
+            continue
+        }
+        if fallow.syntax.word_at(source, tokens, i) == "@" {
+            i = fallow.syntax.attr_end(source, tokens, i)
+            continue
+        }
+        let step = fallow.syntax.bracket(source, t)
+        if step > 0 { open.push(source.byte(t.lo)) }
+        if step < 0 { let _ = (try open.pop()).ok() }
+        let named = i > 0 && fallow.syntax.word_at(source, tokens, i - 1) == "."
+        if !named && is_definition(source, tokens, i) {
+            let operation = owner && open.len() == 1 && fallow.syntax.text_of(source, t) == "fn"
+            // The name of an operation has one word.
+            if !operation || fallow.syntax.word_at(source, tokens, i + 2) == "." { return .Some(Inside { start: item.start, line: t.line, cause: NESTED }) }
+        }
+        if !named && fallow.syntax.word_at(source, tokens, i) == "let" && source.byte(t.lo - 1) != '#' && !open.is_empty() && open[open.len() - 1] != '{' {
+            return .Some(Inside { start: item.start, line: t.line, cause: "a statement starts inside `(` or `[`, so a bracket is missing before it" })
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_operations(k: fallow.syntax.ItemKind) -> bool { k is .Trait | .Impl | .Service | .Layer }
+
+/// The operations in the braces of a `trait`, `impl`, `service` or `layer`: the index of each name.
+priv fn operations(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let depth: i64 = 0
+    for i in item.name_at..item.end {
+        depth += fallow.syntax.bracket(source, tokens[i])
+        if depth == 1 && fallow.syntax.word_at(source, tokens, i) == "fn" && i + 1 < item.end && tokens[i + 1].kind is .Word { out.push(i + 1) }
+    }
+    out
+}
+
+/// The spaces before the first token of the line of `at`, or `.None` when another token is first.
+priv fn indent(source: str, at: u64) -> Option<u64> {
+    let lo = at
+    while lo > 0 && (source.byte(lo - 1) == ' ' || source.byte(lo - 1) == '\t') { lo -= 1 }
+    if lo == 0 || source.byte(lo - 1) == '\n' { .Some(at - lo) } else { .None }
+}
+
+/// The name of the trait of an `impl` or of the service of a `layer`, as it is written.
+priv fn contract(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> str {
+    let marker = if item.kind is .Impl { "impl" } else { ":" }
+    let depth: i64 = 0
+    for i in item.start..item.end {
+        let w = fallow.syntax.word_at(source, tokens, i)
+        if depth == 0 && w == marker {
+            if i + 1 == item.end || !(tokens[i + 1].kind is .Word) { return "" }
+            return fallow.syntax.chain_text(source, tokens, i + 1, std.num.min(fallow.syntax.chain_end(source, tokens, i + 1), item.end))
+        }
+        depth += fallow.syntax.bracket(source, tokens[i])
+    }
+    ""
+}
+
+/// The full names of the traits and services, and of their operations.
+pub fn declared(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !(item.kind is .Trait | .Service) { continue }
+        out.push(item.path.clone())
+        for at in operations(source, tokens, item) { out.push("${item.path}.${fallow.syntax.text_of(source, tokens[at])}") }
+    }
+    out
+}
+
+/// The first operation that is not indented more than its owner. Its place shows that a bracket can be missing before it,
+/// but such code can also be valid.
+pub fn outdented(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>) -> Option<Outdented> {
+    for item in items {
+        if !has_operations(item.kind) { continue }
+        let column = indent(source, tokens[item.start].lo) ?? { continue }
+        for at in operations(source, tokens, item) {
+            let first = at - 1
+            while first > item.start && !tokens[first].nl { first -= 1 }
+            // On the line of its owner, an operation needs no indent.
+            if first <= item.name_at { continue }
+            if (indent(source, tokens[first].lo) ?? column + 1) > column { continue }
+            let of = if item.kind is .Impl | .Layer { contract(source, tokens, item) } else { "" }
+            return .Some(Outdented { start: item.start, line: tokens[at].line, name: fallow.syntax.text_of(source, tokens[at]).to_owned(), contract: of, ns: item.ns.clone() })
+        }
+    }
+    .None
+}
+
+/// Reports an operation that its trait or service does not declare. Blood refuses it.
+pub fn check_operations(sources: Vec<fallow.facts.Source>, mut facts: Vec<fallow.facts.Facts>) {
+    if !facts.any({ f => f.outdented is .Some(o) && !o.contract.is_empty() }) { return }
+    let known: Set<str> = Set.new()
+    for f in 0..facts.len() { for name in facts[f].declared { known.insert("${sources[f].package}:$name") } }
+    for f in 0..facts.len() {
+        let .Some(o) = facts[f].outdented else { continue }
+        if facts[f].failure.is_some() || o.contract.is_empty() { continue }
+        // Blood has no imports. A name without a dot is from the same namespace or from `std`, and only the first one is
+        // sure here. A name with a dot can also start in the namespace, so it must have one meaning.
+        let near = if o.ns.is_empty() { o.contract } else { "${o.ns}.${o.contract}" }
+        let dotted = o.contract.contains(".")
+        if dotted && near != o.contract && known.contains("${sources[f].package}:$near") { continue }
+        let path = "${sources[f].package}:${if dotted { o.contract } else { near }}"
+        if !known.contains(path) || known.contains("$path.${o.name}") { continue }
+        facts[f].failure = .Some(o.line)
+        facts[f].cause = NESTED.clone()
+    }
+}
+
+priv const NESTED: str = "a definition starts inside another one, so a bracket is missing before it"
+
+/// The line where a string with a line break ends next to a value. A quote is missing before it, so text and code have
+/// changed places.
+priv fn torn(source: str, tokens: [fallow.lex.Token]) -> Option<u64> {
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if !(t.kind is .Text) || t.inner || source.byte(t.lo) != '"' || !source[t.lo..t.hi].contains("\n") { continue }
+        let k = i + 1
+        while k < tokens.len() && tokens[k].inner { k += 1 }
+        if k == tokens.len() || tokens[k].nl || tokens[k].kind is .Punct || is_infix(fallow.syntax.text_of(source, tokens[k])) { continue }
+        return .Some(tokens[k].line)
+    }
+    .None
+}
+
+/// Whether the word goes before the name of a definition. Such a name is not a use.
+priv fn declares(w: str) -> bool { w == "fn" || w == "const" || w == "struct" || w == "enum" || w == "trait" || w == "type" }
+
+/// Adds a word. The compiler calls more names for a string with a tag, such as `html"<b>$name</b>"`.
+priv fn add(mut d: Doubt, source: str, lo: u64, hi: u64) {
+    d.names.insert(fallow.graph.hash_name(source[lo..hi]))
+    if hi < source.len() && source.byte(hi) == '"' && hi > lo + 1 {
+        for name in ["begin", "lit", "val", "finish"] { d.names.insert(fallow.graph.hash_name(name)) }
+    }
+}
+
+/// Adds the words of `from..to`, where code can look like text. A comment on its own line has no uses.
+priv fn add_text(mut d: Doubt, source: str, from: u64, to: u64) {
+    let at = from
+    while at < to {
+        let end = std.num.min(source.find_from("\n", at) ?? to, to)
+        let line = source[at..end]
+        if !line.trim().starts_with("//") || line.contains("$$") { add_line(mut d, source, at, end) }
+        at = end + 1
+    }
+}
+
+/// What the words before the next word say about it: nothing, that it is the name of a definition, or that it is a later
+/// part of that name, as in `fn Line.total`.
+@derive(Copy)
+enum Before { Nothing, Keyword, Name }
+
+priv fn add_line(mut d: Doubt, source: str, from: u64, to: u64) {
+    let before: Before = .Nothing
+    let function = false
+    let i = from
+    while i < to {
+        let end = std.num.min(fallow.lex.word_end(source, i), to)
+        if end == i {
+            let c = source.byte(i)
+            if !(c == ' ' && before is .Keyword) && !(c == '.' && before is .Name) { before = .Nothing }
+            i += 1
+            continue
+        }
+        let w = source[i..end]
+        if !(before is .Nothing) {
+            if before is .Keyword && function && w == "main" { d.main = true }
+            d.defines.insert(fallow.graph.hash_name(w))
+            before = .Name
+        } else if declares(w) {
+            before = .Keyword
+            function = w == "fn"
+        } else {
+            add(mut d, source, i, end)
+        }
+        i = end
+    }
+}
+
+/// Adds the words of the tokens from `start`.
+priv fn add_code(mut d: Doubt, source: str, tokens: [fallow.lex.Token], start: u64) {
+    let i = start
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.kind is .Text && source[t.lo..t.hi].contains("\n") { add_text(mut d, source, t.lo, t.hi) }
+        if !(t.kind is .Word) {
+            i += 1
+            continue
+        }
+        let w = fallow.syntax.text_of(source, t)
+        if declares(w) && !t.inner && i + 1 < tokens.len() && tokens[i + 1].kind is .Word {
+            if w == "fn" && fallow.syntax.word_at(source, tokens, i + 1) == "main" { d.main = true }
+            i = fallow.syntax.chain_end(source, tokens, i + 1)
+            d.defines.insert(fallow.graph.hash_name(fallow.syntax.text_of(source, tokens[i - 1])))
+            continue
+        }
+        add(mut d, source, t.lo, t.hi)
+        i += 1
+    }
+}
+
+/// Without its `(`, the call `f(x)` reads as `fx)`, and `f(g(x))` as `fg(x))`. Each word before the `)` can be two names.
+priv fn add_joined(mut d: Doubt, source: str, tokens: [fallow.lex.Token]) {
+    for t in tokens {
+        if !(t.kind is .Word) { continue }
+        for at in t.lo + 1..t.hi {
+            d.names.insert(fallow.graph.hash_name(source[t.lo..at]))
+            d.names.insert(fallow.graph.hash_name(source[at..t.hi]))
+        }
+    }
+}
+
+/// The first string with a line break. A string without its last quote ends at the first quote of the next string, so
+/// from there on text and code can have changed places.
+priv fn first_swapped(source: str, tokens: [fallow.lex.Token]) -> Option<u64> {
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.kind is .Text && !t.inner && (t.hi >= source.len() || source[t.lo..t.hi].contains("\n")) { return .Some(i) }
+    }
+    .None
+}
+
+/// The part of the file that a mistake hides, or `.None` when the run found all definitions and uses.
+pub fn doubt(source: str, l: fallow.lex.Lexed, items: Vec<fallow.syntax.Item>, namespaces: Vec<str>) -> Option<Doubt> {
+    let out = Doubt { names: Set.new(), defines: Set.new(), main: false, from: std.u64.MAX, swapped: false }
+    let found = false
+    // Also a wrong character can come from a missing quote, because a later quote ends the string.
+    let string: Option<u64> = if l.failure.is_some() || torn(source, l.tokens).is_some() { first_swapped(source, l.tokens) } else { .None }
+    if string is .Some(at) {
+        let lo = l.tokens[at].lo
+        while lo > 0 && source.byte(lo - 1) != '\n' { lo -= 1 }
+        add_text(mut out, source, lo, source.len())
+        // The definition with the string goes on into the unclear part, so its own names count too.
+        for item in items { if item.start <= at && at < item.end { add_code(mut out, source, l.tokens[0..at], item.start) } }
+        out.from = l.tokens[at].line
+        out.swapped = true
+        found = true
+    }
+    let first: Option<u64> = if fallow.syntax.broken(source, l.tokens) is .Some((from, last, at)) {
+        add_joined(mut out, source, l.tokens[last..at])
+        .Some(from)
+    } else if nested(source, l.tokens, items) is .Some(inside) {
+        .Some(inside.start)
+    } else if outdented(source, l.tokens, items) is .Some(inside) {
+        .Some(inside.start)
+    } else { .None }
+    if first is .Some(at) {
+        // The definitions after the mistake are a part of the item with the mistake.
+        let start: u64 = 0
+        for item in items { if item.start <= at { start = item.start } }
+        add_code(mut out, source, l.tokens, start)
+        out.from = std.num.min(out.from, l.tokens[start].line)
+        found = true
+    }
+    if l.failure.is_some() {
+        for t in l.tokens {
+            if !(t.kind is .Char) || fallow.lex.is_char(source, t.lo, t.hi) { continue }
+            add_text(mut out, source, t.lo, t.hi)
+            found = true
+        }
+    }
+    if !found { return .None }
+    for ns in namespaces { for part in ns.split(".") { out.names.insert(fallow.graph.hash_name(part)) } }
+    .Some(out)
+}
+
+priv fn has_name(d: Doubt, path: str) -> bool { !path.split(".").any({ part => !d.names.contains(fallow.graph.hash_name(part)) }) }
+
+/// Whether the part can use the definition. A method call has only the last name.
+priv fn can_use(d: Doubt, g: fallow.graph.Graph, id: u64) -> bool {
+    let path = g.defs[id].path
+    if !d.names.contains(fallow.graph.hash_name(fallow.graph.last_name(path))) { return false }
+    fallow.graph.is_companion(path) || g.owners[id].is_some() || has_name(d, path)
+}
+
+/// Adds the definitions that a hidden part can use.
+pub fn uses(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, mut out: Vec<u64>) {
+    for f in 0..facts.len() {
+        let .Some(d) = facts[f].doubt else { continue }
+        for id in 0..g.defs.len() {
+            let def = g.defs[id]
+            if !fallow.graph.is_named(def.kind) || !g.visible[sources[f].package][def.package] { continue }
+            // Only its own file can name a private companion.
+            if def.file != f && def.visibility is .Priv && fallow.graph.is_companion(def.path) { continue }
+            if can_use(d, g, id) { out.push(id) }
+        }
+    }
+}
+
+/// Whether a hidden part of the package can use the dependency. `target` is its package in this project.
+pub fn needs_dependency(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, package: u64, name: str, target: Option<u64>) -> bool {
+    for f in 0..facts.len() {
+        let .Some(d) = facts[f].doubt else { continue }
+        if sources[f].package != package { continue }
+        if has_name(d, name) || has_name(d, name.replace("-", "_")) { return true }
+        let .Some(t) = target else { continue }
+        for id in 0..g.defs.len() { if g.defs[id].package == t && fallow.graph.is_named(g.defs[id].kind) && can_use(d, g, id) { return true } }
+    }
+    false
+}
+
+/// `fallow.dead.api`, but a package whose `main` is in a hidden part stays a program.
+pub fn api(g: fallow.graph.Graph, p: fallow.project.Project, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, internal: Vec<str>) -> Vec<bool> {
+    let out = fallow.dead.api(g, p.packages, internal)
+    for f in 0..facts.len() {
+        if facts[f].doubt is .Some(d) && d.main && !sources[f].in_test && !p.packages[sources[f].package].entry.is_empty() { out[sources[f].package] = false }
+    }
+    out
+}
+
+/// Removes the uses that can come from text. `uses` keeps their targets, and a dependency between namespaces must be sure.
+pub fn forget(mut g: fallow.graph.Graph, facts: Vec<fallow.facts.Facts>) {
+    if !facts.any({ f => f.doubt is .Some(d) && d.swapped }) { return }
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if !is_unclear(facts[d.file], d.end_line) { continue }
+        g.edges[id] = []
+        g.sure[id] = 0
+    }
+}
+
+/// Whether the line can be text of a string and not code.
+pub fn is_unclear(facts: fallow.facts.Facts, line: u64) -> bool { if facts.doubt is .Some(d) { d.swapped && line >= d.from } else { false } }
+
+/// The first line whose definitions can differ from what the run found, so that they give no types. The numbers of a
+/// function are wrong only from `Doubt.from`, but a wrong character can also be in a type.
+pub fn unsure_from(facts: fallow.facts.Facts) -> u64 {
+    std.num.min(facts.failure ?? std.u64.MAX, if facts.doubt is .Some(d) { d.from } else { std.u64.MAX })
+}
+
+/// The last names of all definitions that a mistake hides.
+pub fn veiled(facts: [fallow.facts.Facts]) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for f in facts { if f.doubt is .Some(d) { for h in d.defines.items_view() { out.insert(h) } } }
+    out
+}
+
+/// One message for each file with a mistake, for the commands that report no findings.
+pub fn messages(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in 0..facts.len() {
+        if facts[f].failure is .Some(line) { out.push("${sources[f].path}:$line: ${facts[f].cause}; the results can be wrong") }
+    }
+    for hint in hints(sources, facts) { out.push(hint.clone()) }
+    out
+}
+
+/// The messages for the files with a mistake that `findings` does not have, for example because a baseline has it too.
+pub fn unreported(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, findings: Vec<fallow.finding.Finding>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in 0..facts.len() {
+        let .Some(line) = facts[f].failure else { continue }
+        if facts[f].doubt.is_none() || findings.any({ x => x.rule == "parse-error" && x.place.path == sources[f].path }) { continue }
+        out.push("${sources[f].path}:$line: ${facts[f].cause}; the result leaves out findings that depend on this file")
+    }
+    out
+}
+
+/// Whether a line in `from..to` starts as a definition.
+priv fn has_start(source: str, from: u64, to: u64) -> bool {
+    let at = from
+    while at < to {
+        let end = std.num.min(source.find_from("\n", at) ?? to, to)
+        while at < end && (source.byte(at) == ' ' || source.byte(at) == '\t') { at += 1 }
+        for w in STARTS { if source[at..end].starts_with(w) { return true } }
+        at = end + 1
+    }
+    false
+}
+
+/// The words of the raw strings that can have a missing `#`. `r#"a"` then goes on to the next `"#` and has the code between
+/// them, so its first line has a second quote, and later lines start a definition and the next raw string. `fix` does not
+/// delete what it names.
+pub fn quoted(source: str, tokens: [fallow.lex.Token]) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for t in tokens {
+        if !(t.kind is .Text) || !source[t.lo..t.hi].starts_with("r#") { continue }
+        let first = source.find_from("\n", t.lo) ?? { continue }
+        let quotes: u64 = 0
+        for i in t.lo..first { if source.byte(i) == '"' { quotes += 1 } }
+        if first >= t.hi || quotes < 2 || (source.find_from("r#\"", first) ?? t.hi) >= t.hi || !has_start(source, first, t.hi) { continue }
+        let i = t.lo
+        while i < t.hi {
+            let end = fallow.lex.word_end(source, i)
+            if end > i { out.insert(fallow.graph.hash_name(source[i..end])) }
+            i = std.num.max(end, i + 1)
+        }
+    }
+    out
+}
+
+priv const STARTS: [str; 9] = ["pub ", "priv ", "fn ", "test \"", "const ", "struct ", "enum ", "impl ", "trait "]
+
+/// The files that Blood can accept, but whose layout shows that a bracket can be missing. They have no finding.
+pub fn hints(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in 0..facts.len() {
+        if facts[f].failure.is_none() && facts[f].outdented is .Some(o) {
+            out.push("${sources[f].path}:${o.line}: this function is in the braces of a definition above it, but not indented; a bracket can be missing, so the results leave out what this code can use")
+        }
+    }
+    out
+}

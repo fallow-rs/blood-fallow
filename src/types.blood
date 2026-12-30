@@ -25,8 +25,12 @@ priv fn end_of_name(text: str) -> u64 {
     i
 }
 
+/// Whether a part with a mistake can define the name. That definition can come before the one that the graph has.
+priv fn is_veiled(g: Graph, name: str) -> bool { !g.veiled.is_empty() && g.veiled.contains(hash_name(last_name(name))) }
+
 /// The definitions with the name in the namespace, or else from the root. Blood knows no other places.
 priv fn find(g: Graph, package: u64, ns: str, name: str) -> Vec<u64> {
+    if is_veiled(g, name) { return [] }
     let near = if ns.is_empty() { [] } else { g.at_path(package, "$ns.$name") }
     let far = g.at_path(package, name)
     if near.is_empty() { return far }
@@ -34,7 +38,7 @@ priv fn find(g: Graph, package: u64, ns: str, name: str) -> Vec<u64> {
 }
 
 priv fn is_known(g: Graph, package: u64, ns: str, name: str) -> bool {
-    !g.at_path(package, name).is_empty() || (!ns.is_empty() && !g.at_path(package, "$ns.$name").is_empty())
+    is_veiled(g, name) || !g.at_path(package, name).is_empty() || (!ns.is_empty() && !g.at_path(package, "$ns.$name").is_empty())
 }
 
 priv fn head(g: Graph, t: Type) -> Head {
@@ -131,6 +135,7 @@ priv fn part(g: Graph, t: Type, step: str) -> Option<Type> {
 }
 
 priv fn method(g: Graph, t: Type, name: str) -> Option<Type> {
+    if is_veiled(g, name) { return .None }
     match head(g, t) {
         .Known(ids) => {
             let path = g.defs[ids[0]].path
