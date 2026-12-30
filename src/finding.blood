@@ -53,7 +53,7 @@ pub fn rules() -> Vec<Rule> {
         }
         Rule {
             name: "test-only", check: "dead-code", severity: .Warn
-            meaning: "Only tests reach the definition, and it is not in a test file."
+            meaning: "No code outside tests reaches the definition, and it is not in a test file."
             fix: "Move the definition to a test file, or delete it with its tests."
         }
         Rule {

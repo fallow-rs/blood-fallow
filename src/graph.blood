@@ -203,7 +203,7 @@ priv fn remember(mut data: Vec<u8>, mut recent: Vec<u64>, base: u64, start: u64,
 
 /// Whether the token at `at` is a string that belongs to the name before it.
 priv fn is_tag(tokens: [fallow.lex.Token], at: u64) -> bool {
-    at < tokens.len() && tokens[at].kind is .Text && tokens[at].lo == tokens[at - 1].hi && !tokens[at - 1].inner
+    at < tokens.len() && tokens[at].kind is .Text && tokens[at].lo == tokens[at - 1].hi && tokens[at].inner == tokens[at - 1].inner
 }
 
 /// Whether the name in `from..to` has a part with a capital, such as `edit.Kind`. A `.None` on the next

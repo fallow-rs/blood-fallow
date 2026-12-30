@@ -22,7 +22,10 @@ import {
 describe("extractSymbol", () => {
   it("extracts backtick-quoted definition path", () => {
     assert.equal(extractSymbol("nothing uses function `app.foo`"), "app.foo");
-    assert.equal(extractSymbol("only tests use const `diff.BDIFF_INDEX`"), "diff.BDIFF_INDEX");
+    assert.equal(
+      extractSymbol("no code outside tests uses const `diff.BDIFF_INDEX`"),
+      "diff.BDIFF_INDEX",
+    );
     assert.equal(extractSymbol("nothing uses this file"), null);
   });
 });
@@ -189,13 +192,13 @@ describe("compareOracle", () => {
         // True positive test-only.
         {
           rule: "test-only",
-          message: "only tests use function `app.helper`",
+          message: "no code outside tests uses function `app.helper`",
           location: { path: "src/h.blood", line: 4 },
         },
         // False positive test-only (actually dead).
         {
           rule: "test-only",
-          message: "only tests use function `app.missed`",
+          message: "no code outside tests uses function `app.missed`",
           location: { path: "src/a.blood", line: 20 },
         },
       ],

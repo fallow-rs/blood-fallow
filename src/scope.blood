@@ -83,7 +83,7 @@ pub fn is_upper(c: Code, i: u64) -> bool { i < c.end && fallow.syntax.is_upper_a
 /// The closing bracket for the opening one at `i`, or the end of the item when it has no partner there. For any other
 /// token it is `0`.
 priv fn close_of(c: Code, i: u64) -> u64 {
-    if fallow.syntax.bracket(c.tokens[i]) <= 0 { return 0 }
+    if !fallow.sign.is_open(c.tokens[i].sign) { return 0 }
     let span = c.tokens[i].span
     if span == 0 { c.end } else { std.num.min(i + span, c.end) }
 }
@@ -99,7 +99,7 @@ pub fn after(c: Code, i: u64) -> u64 {
     if i >= c.end { return c.end }
     let close = close_of(c, i)
     let next = if close == 0 { i + 1 } else { close + 1 }
-    if c.tokens[i].kind is .Text && !c.tokens[i].inner { while next < c.end && c.tokens[next].inner { next += 1 } }
+    if c.tokens[i].kind is .Text { while next < c.end && c.tokens[next].lo < c.tokens[i].hi { next += 1 } }
     std.num.min(next, c.end)
 }
 
@@ -683,7 +683,8 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
                 stack[top].subject = 0
             }
             .If | .While => stack[top].condition = i
-            .Is => is_names(c, i, stack, mut out)
+            // `if is(x)` calls a function with the name `is`.
+            .Is if sign(c, i + 1) != .Paren || is_value_end(c, i - 1) || fallow.sign.is_name(sign(c, i - 1)) => is_names(c, i, stack, mut out)
             .Const if top > 0 => lose(c, i + 1, i + 2, mut out)
             .Quote if sign(c, i + 1) == .Brace => {
                 lose_all(c, mut out)

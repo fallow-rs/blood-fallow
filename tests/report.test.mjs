@@ -1096,7 +1096,7 @@ test("a source file can have a drop of blood as its extension", (t) => {
   write("a_tests.\u{1FA78}", 'namespace app\ntest "a" { lost() }\n');
   assert.equal(
     run(0, "-fcompact"),
-    "main.\u{1FA78}:3: test-only: only tests use function `app.lost`\n",
+    "main.\u{1FA78}:3: test-only: no code outside tests uses function `app.lost`\n",
   );
 });
 

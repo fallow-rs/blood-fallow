@@ -16,7 +16,9 @@ test "a token knows its word" {
 priv fn signs(source: str) -> str { std.text.join(["${t.sign}".replace("Sign.", "") for t in fallow.lex.lex(source).tokens], " ") }
 
 test "a token knows its sign" {
-    assert signs("Self self _ race_ok with_timeout r#fn") == "BigSelf SmallSelf Blank RaceOk Timeout Fn"
+    assert signs("Self self _ race_ok with_timeout") == "BigSelf SmallSelf Blank RaceOk Timeout"
+    // A raw name is never a keyword.
+    assert signs("r#fn r#view r#match") == "Other Other Other"
     assert signs("( ) [ ] { } . , : ; @ ! ?") == "Paren ParenEnd Square SquareEnd Brace BraceEnd Dot Comma Colon Semicolon At Not Question"
     assert signs("< > >= = | - + -> => && || ?? ..") == "Less More MoreEqual Equal Bar Minus Plus Arrow Case And Or Fallback Range"
 }

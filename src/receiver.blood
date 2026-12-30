@@ -185,6 +185,8 @@ priv fn source_text(c: fallow.scope.Code, l: Locals, from: u64, hi: u64, depth: 
     let lo = from
     while lo < hi && is_mode(fallow.scope.sign(c, lo)) { lo += 1 }
     if lo >= hi { return "" }
+    // `view(x)` can also call a function.
+    if lo > from && fallow.scope.sign(c, lo) == .Paren && fallow.sign.is_name(fallow.scope.sign(c, lo - 1)) { return "" }
     let w = fallow.scope.sign(c, lo)
     if w == .Try && fallow.scope.sign(c, lo + 1) != .Brace {
         let .Some(v) = value(c, l, hi, c.tokens[lo].inner, depth - 1) else { return "" }
@@ -388,6 +390,16 @@ priv fn finish(start: u64, base: str, steps: Vec<str>) -> Option<Value> {
     .Some(Value { start, text })
 }
 
+/// Whether the token is the first one of a `$name` or a `${..}` in a string. The token before it is from other code.
+priv fn is_edge(c: fallow.scope.Code, i: u64) -> bool {
+    if !c.tokens[i].inner { return false }
+    let at = fallow.syntax.blank_start(c.source, c.tokens[i])
+    at > 0 && (c.source.byte(at - 1) == '$' || (at > 1 && c.source.byte(at - 1) == '{' && c.source.byte(at - 2) == '$'))
+}
+
+/// Whether no token before the one at `i` is a part of the same value.
+priv fn is_first(c: fallow.scope.Code, i: u64) -> bool { c.tokens[i].nl || is_edge(c, i) }
+
 /// Reads the value that ends before the token `hi`, from its end to its start. `inner` tells whether the
 /// code is in a string. The code in `"$x".len()` is not a part of the value.
 priv fn value(c: fallow.scope.Code, l: Locals, hi: u64, inner: bool, depth: u64) -> Option<Value> {
@@ -396,7 +408,7 @@ priv fn value(c: fallow.scope.Code, l: Locals, hi: u64, inner: bool, depth: u64)
     while k > c.start + 1 {
         let j = k - 1
         let w = fallow.scope.sign(c, j)
-        if c.tokens[j].inner != inner { return .None }
+        if c.tokens[j].inner != inner || fallow.syntax.is_after_string(c.source, c.tokens, k) { return .None }
         if w == .Question {
             steps.push("?")
             k = j
@@ -405,7 +417,7 @@ priv fn value(c: fallow.scope.Code, l: Locals, hi: u64, inner: bool, depth: u64)
         if w == .SquareEnd {
             let open = fallow.scope.open_of(c, j)
             if open <= c.start { return .None }
-            if c.tokens[open].nl || !fallow.scope.is_value_end(c, open - 1) || fallow.scope.sign(c, open - 1) == .BraceEnd {
+            if is_first(c, open) || !fallow.scope.is_value_end(c, open - 1) || fallow.scope.sign(c, open - 1) == .BraceEnd {
                 // A list with a `for` is a `Vec`. Another one can be an array.
                 return if has_word(c, open, j, .For) { finish(open, ":Vec<?>", steps) } else { .None }
             }
@@ -426,7 +438,8 @@ priv fn value(c: fallow.scope.Code, l: Locals, hi: u64, inner: bool, depth: u64)
             if open <= c.start { return .None }
             let name = open - 1
             // `(x).close()` has a value of its own between the parentheses. A method can have the name of a word such as `view`.
-            let group = c.tokens[open].nl || (!fallow.scope.is_value_end(c, name) && fallow.scope.sign(c, name) != .More && fallow.scope.sign(c, name - 1) != .Dot)
+            let group = is_first(c, open) || (!fallow.scope.is_value_end(c, name) && fallow.scope.sign(c, name) != .More && fallow.scope.sign(c, name - 1) != .Dot)
+            if group && !is_first(c, open) && fallow.sign.is_name(fallow.scope.sign(c, name)) { return .None }
             if group { return finish(open, source_text(c, l, open + 1, j, depth), steps) }
             if fallow.scope.sign(c, name) == .More {
                 let angle = angle_start(c, name)
