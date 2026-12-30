@@ -205,7 +205,7 @@ priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str>
     let out: Vec<str> = []
     let depth: i64 = 0
     for i in 0..tokens.len() {
-        depth += fallow.syntax.bracket(source, tokens[i])
+        depth += fallow.syntax.bracket(tokens[i])
         if depth != 1 || fallow.syntax.word_at(source, tokens, i) != field || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
         let end = if fallow.syntax.word_at(source, tokens, i + 2) == "[" { fallow.syntax.skip_brackets(source, tokens, i + 2) } else { i + 3 }
         for k in i + 2..std.num.min(end, tokens.len()) {
@@ -237,7 +237,7 @@ priv fn Package.batch_of(p: Package, path: str) -> Option<bool> {
 priv fn has_field(source: str, tokens: [fallow.lex.Token], field: str) -> bool {
     let depth: i64 = 0
     for i in 0..tokens.len() {
-        depth += fallow.syntax.bracket(source, tokens[i])
+        depth += fallow.syntax.bracket(tokens[i])
         if depth == 1 && fallow.syntax.word_at(source, tokens, i) == field && fallow.syntax.word_at(source, tokens, i + 1) == ":" { return true }
     }
     false
@@ -252,7 +252,7 @@ priv fn folder(dir: str, path: str) -> str {
 priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: bool, dir: str, mut out: Vec<Dep>) {
     let depth: i64 = 0
     for i in 0..tokens.len() {
-        depth += fallow.syntax.bracket(source, tokens[i])
+        depth += fallow.syntax.bracket(tokens[i])
         if depth != 1 || fallow.syntax.word_at(source, tokens, i) != field || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
         let end = fallow.syntax.skip_brackets(source, tokens, i + 2)
         let k = i + 2
@@ -266,7 +266,7 @@ priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: boo
             let level: i64 = 0
             for j in k + 1..stop {
                 let w = fallow.syntax.word_at(source, tokens, j)
-                level += fallow.syntax.bracket(source, tokens[j])
+                level += fallow.syntax.bracket(tokens[j])
                 if level == 1 && fallow.syntax.word_at(source, tokens, j + 1) == ":" && w != "name" && w != "source" { dep.plain = false }
                 if w == "name" && dep.name.is_empty() && j + 2 < stop { dep.name = unquote(source, tokens[j + 2]) }
                 if w == "Git" { dep.git = true }

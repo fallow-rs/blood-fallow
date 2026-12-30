@@ -34,9 +34,9 @@ pub fn mistake(source: str, l: fallow.lex.Lexed) -> Option<Mistake> {
 }
 
 /// Words that can come after a value on the same line. Another word there is a syntax error in Blood.
-priv fn is_infix(w: str) -> bool {
+priv fn is_infix(w: fallow.sign.Sign) -> bool {
     match w {
-        "is" | "as" | "in" | "if" | "else" | "for" | "catch" | "where" | "from" | "needs" | "fails" | "requires" | "ensures" | "default" => true
+        .Is | .As | .In | .If | .Else | .For | .Catch | .Where | .From | .Needs | .Fails | .Requires | .Ensures | .Default => true
         _ => false
     }
 }
@@ -54,27 +54,27 @@ pub struct Outdented { pub start: u64, pub line: u64, pub name: str, pub contrac
 priv fn is_definition(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
     let t = tokens[i]
     if !(t.kind is .Word) || (t.lo > 0 && source.byte(t.lo - 1) == '#') { return false }
-    let w = fallow.syntax.text_of(source, t)
-    if w == "struct" || w == "enum" || w == "const" || w == "test" || w == "namespace" { return true }
+    let w = t.sign
+    if w == .Struct || w == .Enum || w == .Const || w == .Test || w == .Namespace { return true }
     if i + 1 >= tokens.len() || tokens[i + 1].nl || tokens[i + 1].inner { return false }
     let next = tokens[i + 1]
-    let name = next.kind is .Word && !is_infix(fallow.syntax.text_of(source, next))
+    let name = next.kind is .Word && !is_infix(next.sign)
     match w {
-        "fn" => next.kind is .Word
-        "prop" => next.kind is .Text && next.lo > t.hi
-        "type" | "trait" | "service" | "layer" | "bundle" => name
-        "impl" => name || is_generic(source, tokens, i + 1)
+        .Fn => next.kind is .Word
+        .Prop => next.kind is .Text && next.lo > t.hi
+        .Type | .Trait | .Service | .Layer | .Bundle => name
+        .Impl => name || is_generic(source, tokens, i + 1)
         _ => false
     }
 }
 
 /// Whether `<T: Show, U>` and then a name start at `i`. A comparison has no name after its second sign.
 priv fn is_generic(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
-    if fallow.syntax.word_at(source, tokens, i) != "<" { return false }
+    if fallow.sign.at(tokens, i) != .Less { return false }
     for k in i + 1..tokens.len() {
-        let w = fallow.syntax.word_at(source, tokens, k)
-        if w == ">" { return k + 1 < tokens.len() && !tokens[k + 1].nl && tokens[k + 1].kind is .Word && !is_infix(fallow.syntax.word_at(source, tokens, k + 1)) }
-        if !(tokens[k].kind is .Word) && w != "," && w != ":" && w != "+" && w != "." { return false }
+        let w = fallow.sign.at(tokens, k)
+        if w == .More { return k + 1 < tokens.len() && !tokens[k + 1].nl && tokens[k + 1].kind is .Word && !is_infix(tokens[k + 1].sign) }
+        if !(tokens[k].kind is .Word) && w != .Comma && w != .Colon && w != .Plus && w != .Dot { return false }
     }
     false
 }
@@ -96,7 +96,7 @@ pub fn nested(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.
 priv fn loose(source: str, tokens: [fallow.lex.Token], from: u64, to: u64, cause: str) -> Option<Inside> {
     for i in from..to {
         if in_attribute(source, tokens, i) is .Some(line) { return .Some(Inside { start: i, line, cause: NESTED }) }
-        if fallow.syntax.bracket(source, tokens[i]) != 0 { return .Some(Inside { start: i, line: tokens[i].line, cause: cause.clone() }) }
+        if fallow.syntax.bracket(tokens[i]) != 0 { return .Some(Inside { start: i, line: tokens[i].line, cause: cause.clone() }) }
     }
     .None
 }
@@ -104,9 +104,9 @@ priv fn loose(source: str, tokens: [fallow.lex.Token], from: u64, to: u64, cause
 /// The line of the first definition in the brackets of the attribute at `at`. An attribute without its `)` goes on to a
 /// later `)`. Blood has no attribute with a definition in it.
 priv fn in_attribute(source: str, tokens: [fallow.lex.Token], at: u64) -> Option<u64> {
-    if fallow.syntax.word_at(source, tokens, at) != "@" { return .None }
+    if fallow.sign.at(tokens, at) != .At { return .None }
     for i in at + 1..fallow.syntax.attr_end(source, tokens, at) {
-        if !tokens[i].inner && fallow.syntax.word_at(source, tokens, i - 1) != "." && is_definition(source, tokens, i) { return .Some(tokens[i].line) }
+        if !tokens[i].inner && fallow.sign.at(tokens, i - 1) != .Dot && is_definition(source, tokens, i) { return .Some(tokens[i].line) }
     }
     .None
 }
@@ -122,21 +122,21 @@ priv fn misplaced(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.I
             i += 1
             continue
         }
-        if fallow.syntax.word_at(source, tokens, i) == "@" {
+        if fallow.sign.at(tokens, i) == .At {
             if in_attribute(source, tokens, i) is .Some(line) { return .Some(Inside { start: item.start, line, cause: NESTED }) }
             i = fallow.syntax.attr_end(source, tokens, i)
             continue
         }
-        let step = fallow.syntax.bracket(source, t)
+        let step = fallow.syntax.bracket(t)
         if step > 0 { open.push(source.byte(t.lo)) }
         if step < 0 { let _ = (try open.pop()).ok() }
-        let named = i > 0 && fallow.syntax.word_at(source, tokens, i - 1) == "."
+        let named = i > 0 && fallow.sign.at(tokens, i - 1) == .Dot
         if !named && is_definition(source, tokens, i) {
-            let operation = owner && open.len() == 1 && fallow.syntax.text_of(source, t) == "fn"
+            let operation = owner && open.len() == 1 && t.sign == .Fn
             // The name of an operation has one word.
-            if !operation || fallow.syntax.word_at(source, tokens, i + 2) == "." { return .Some(Inside { start: item.start, line: t.line, cause: NESTED }) }
+            if !operation || fallow.sign.at(tokens, i + 2) == .Dot { return .Some(Inside { start: item.start, line: t.line, cause: NESTED }) }
         }
-        if !named && fallow.syntax.word_at(source, tokens, i) == "let" && source.byte(t.lo - 1) != '#' && !open.is_empty() && open[open.len() - 1] != '{' {
+        if !named && fallow.sign.at(tokens, i) == .Let && source.byte(t.lo - 1) != '#' && !open.is_empty() && open[open.len() - 1] != '{' {
             return .Some(Inside { start: item.start, line: t.line, cause: "a statement starts inside `(` or `[`, so a bracket is missing before it" })
         }
         i += 1
@@ -151,8 +151,8 @@ priv fn operations(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.
     let out: Vec<u64> = []
     let depth: i64 = 0
     for i in item.name_at..item.end {
-        depth += fallow.syntax.bracket(source, tokens[i])
-        if depth == 1 && fallow.syntax.word_at(source, tokens, i) == "fn" && i + 1 < item.end && tokens[i + 1].kind is .Word { out.push(i + 1) }
+        depth += fallow.syntax.bracket(tokens[i])
+        if depth == 1 && fallow.sign.at(tokens, i) == .Fn && i + 1 < item.end && tokens[i + 1].kind is .Word { out.push(i + 1) }
     }
     out
 }
@@ -166,15 +166,15 @@ priv fn indent(source: str, at: u64) -> Option<u64> {
 
 /// The name of the trait of an `impl` or of the service of a `layer`, as it is written.
 priv fn contract(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> str {
-    let marker = if item.kind is .Impl { "impl" } else { ":" }
+    let marker: fallow.sign.Sign = if item.kind is .Impl { .Impl } else { .Colon }
     let depth: i64 = 0
     for i in item.start..item.end {
-        let w = fallow.syntax.word_at(source, tokens, i)
+        let w = fallow.sign.at(tokens, i)
         if depth == 0 && w == marker {
             if i + 1 == item.end || !(tokens[i + 1].kind is .Word) { return "" }
             return fallow.syntax.chain_text(source, tokens, i + 1, std.num.min(fallow.syntax.chain_end(source, tokens, i + 1), item.end))
         }
-        depth += fallow.syntax.bracket(source, tokens[i])
+        depth += fallow.syntax.bracket(tokens[i])
     }
     ""
 }
@@ -239,14 +239,14 @@ priv fn torn(source: str, tokens: [fallow.lex.Token]) -> Option<u64> {
         if !(t.kind is .Text) || t.inner || source.byte(t.lo) != '"' || !source[t.lo..t.hi].contains("\n") { continue }
         let k = i + 1
         while k < tokens.len() && tokens[k].inner { k += 1 }
-        if k == tokens.len() || tokens[k].nl || tokens[k].kind is .Punct || is_infix(fallow.syntax.text_of(source, tokens[k])) { continue }
+        if k == tokens.len() || tokens[k].nl || tokens[k].kind is .Punct || is_infix(tokens[k].sign) { continue }
         return .Some(tokens[k].line)
     }
     .None
 }
 
 /// Whether the word goes before the name of a definition. Such a name is not a use.
-priv fn declares(w: str) -> bool { w == "fn" || w == "const" || w == "struct" || w == "enum" || w == "trait" || w == "type" }
+priv fn declares(w: fallow.sign.Sign) -> bool { w == .Fn || w == .Const || w == .Struct || w == .Enum || w == .Trait || w == .Type }
 
 /// Adds a word. The compiler calls more names for a string with a tag, such as `html"<b>$name</b>"`.
 priv fn add(mut d: Doubt, source: str, lo: u64, hi: u64) {
@@ -289,7 +289,7 @@ priv fn add_line(mut d: Doubt, source: str, from: u64, to: u64) {
             if before is .Keyword && function && w == "main" { d.main = true }
             d.defines.insert(fallow.graph.hash_name(w))
             before = .Name
-        } else if declares(w) {
+        } else if declares(fallow.sign.of_word(source, i, end)) {
             before = .Keyword
             function = w == "fn"
         } else {
@@ -309,9 +309,8 @@ priv fn add_code(mut d: Doubt, source: str, tokens: [fallow.lex.Token], start: u
             i += 1
             continue
         }
-        let w = fallow.syntax.text_of(source, t)
-        if declares(w) && !t.inner && i + 1 < tokens.len() && tokens[i + 1].kind is .Word {
-            if w == "fn" && fallow.syntax.word_at(source, tokens, i + 1) == "main" { d.main = true }
+        if declares(t.sign) && !t.inner && i + 1 < tokens.len() && tokens[i + 1].kind is .Word {
+            if t.sign == .Fn && fallow.syntax.word_at(source, tokens, i + 1) == "main" { d.main = true }
             i = fallow.syntax.chain_end(source, tokens, i + 1)
             d.defines.insert(fallow.graph.hash_name(fallow.syntax.text_of(source, tokens[i - 1])))
             continue

@@ -388,7 +388,7 @@ priv fn is_transport(v: Visit, i: u64) -> bool {
     let k = i
     while k > v.item.start && levels < 3 {
         k -= 1
-        depth += fallow.syntax.bracket(source, v.tokens[k])
+        depth += fallow.syntax.bracket(v.tokens[k])
         if depth != 1 { continue }
         if sends(source, v.tokens, k) { return true }
         depth = 0
@@ -405,7 +405,7 @@ priv fn command_of(v: Visit, i: u64) -> Option<str> {
     let k = i
     while k > v.item.start && depth != 1 {
         k -= 1
-        depth += fallow.syntax.bracket(source, v.tokens[k])
+        depth += fallow.syntax.bracket(v.tokens[k])
     }
     if depth != 1 || k < v.item.start + 5 { return .None }
     if at(source, v.tokens, k) == "[" {
@@ -505,12 +505,12 @@ struct Cap { word: str, line: u64 }
 priv fn field(source: str, tokens: [fallow.lex.Token], name: str) -> Option<fallow.syntax.Span> {
     let depth: i64 = 0
     for i in 0..tokens.len() {
-        depth += fallow.syntax.bracket(source, tokens[i])
+        depth += fallow.syntax.bracket(tokens[i])
         if depth != 1 || at(source, tokens, i) != name || at(source, tokens, i + 1) != ":" { continue }
         let from = i + 2
         let k = from
-        while k < tokens.len() && fallow.syntax.bracket(source, tokens[k]) == 0 && tokens[k].line == tokens[from].line { k += 1 }
-        let end = if k < tokens.len() && fallow.syntax.bracket(source, tokens[k]) == 1 { fallow.syntax.skip_brackets(source, tokens, k) } else { k }
+        while k < tokens.len() && fallow.syntax.bracket(tokens[k]) == 0 && tokens[k].line == tokens[from].line { k += 1 }
+        let end = if k < tokens.len() && fallow.syntax.bracket(tokens[k]) == 1 { fallow.syntax.skip_brackets(source, tokens, k) } else { k }
         return .Some(fallow.syntax.Span { start: from, end })
     }
     .None

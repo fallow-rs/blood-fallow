@@ -65,7 +65,7 @@ priv fn in_condition(source: str, tokens: [fallow.lex.Token], from: u64, i: u64)
         k -= 1
         let w = at(source, tokens, k)
         if w == "{" || w == "}" { return false }
-        depth += fallow.syntax.bracket(source, tokens[k])
+        depth += fallow.syntax.bracket(tokens[k])
         if tokens[k].kind is .Word && (w == "if" || w == "while") { return true }
     }
     false

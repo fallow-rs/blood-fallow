@@ -54,7 +54,7 @@ priv fn parameters(source: str, tokens: [fallow.lex.Token], start: u64, scope: S
     let stop = fallow.syntax.skip_brackets(source, tokens, start)
     let i = start + 1
     while i < stop {
-        if fallow.syntax.bracket(source, tokens[i]) > 0 {
+        if fallow.syntax.bracket(tokens[i]) > 0 {
             i = fallow.syntax.skip_brackets(source, tokens, i)
             continue
         }
@@ -70,7 +70,7 @@ priv fn arrow(source: str, tokens: [fallow.lex.Token], at: u64, mut names: Vec<S
         let depth: i64 = 1
         while i > 0 && depth > 0 {
             i -= 1
-            depth -= fallow.syntax.bracket(source, tokens[i])
+            depth -= fallow.syntax.bracket(tokens[i])
         }
         let scope: Scope = if fallow.syntax.word_at(source, tokens, at + 1) == "{" { .Body } else { .Here }
         pattern(source, tokens, i + 1, scope, mut names)

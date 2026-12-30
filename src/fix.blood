@@ -99,7 +99,7 @@ priv fn item_lines(source: fallow.facts.Source, l: fallow.lex.Lexed, item: fallo
         }
         // A line in the item that starts at the column of the item can be a definition of its own after a missing bracket.
         if depth > 0 && !t.inner && t.nl && t.line > item.line && t.kind is .Word && t.lo - fallow.edit.line_start(source.text, t.lo) <= column { return .None }
-        depth += fallow.syntax.bracket(source.text, t)
+        depth += fallow.syntax.bracket(t)
     }
     let whole = fallow.edit.Span { lo: first.lo, hi: l.tokens[item.end - 1].hi }
     let .Some(lines) = fallow.edit.full_lines(source.text, l.comments, whole) else { return .None }

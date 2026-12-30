@@ -281,7 +281,7 @@ priv fn declaration(s: Site, i: u64) -> Option<u64> {
     while k > s.body.head {
         k -= 1
         if k > s.body.open {
-            depth += fallow.syntax.bracket(s.source, s.tokens[k])
+            depth += fallow.syntax.bracket(s.tokens[k])
             // Going back, a closing bracket opens a group that does not hold `i`.
             if depth < 0 { continue }
             if depth > 0 { depth = 0 }
@@ -501,7 +501,7 @@ priv fn opens_block(w: str) -> bool {
 /// bracket around it.
 priv fn remove(mut s: Site, at: u64, blocks: Vec<u64>) {
     let block = blocks[blocks.len() - 1]
-    if word(s, block) != "{" || fallow.syntax.is_keyword(word(s, at)) { return }
+    if word(s, block) != "{" || fallow.sign.is_keyword(fallow.sign.at(s.tokens, at)) { return }
     let first = at == block + 1 || word(s, at - 1) == ";" || (s.tokens[at].nl && is_closed(s, at))
     if !first { return }
     let c = chain(s, at)
@@ -539,7 +539,7 @@ priv fn visit(mut s: Site) {
             if w == "true" || w == "false" { literal(mut s, i, block) }
             remove(mut s, i, blocks)
         }
-        let step = fallow.syntax.bracket(s.source, t)
+        let step = fallow.syntax.bracket(t)
         if step > 0 { blocks.push(i) }
         if step < 0 && blocks.len() > 1 { let _ = blocks.pop() ?? 0 }
     }
