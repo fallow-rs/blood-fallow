@@ -18,7 +18,7 @@ pub fn is_main(d: fallow.graph.Def) -> bool {
 
 priv fn is_program(d: fallow.graph.Def) -> bool {
     if is_main(d) { return true }
-    d.kind is .Fn && d.visibility is .Pub && d.bencher && !fallow.graph.is_companion(d.path) && fallow.graph.last_name(d.path).starts_with("bench_")
+    d.kind is .Fn && !(d.visibility is .Priv) && d.bencher && !fallow.graph.is_companion(d.path) && fallow.graph.last_name(d.path).starts_with("bench_")
 }
 
 /// Packages without a `main`. Other projects can use their public definitions.

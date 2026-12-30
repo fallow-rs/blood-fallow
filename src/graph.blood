@@ -79,9 +79,8 @@ pub fn last_name(path: str) -> str { path[last_dot(path)..path.len()] }
 pub fn is_companion(path: str) -> bool {
     let at = last_dot(path)
     if at < 2 { return false }
-    let owner = path[0..at - 1]
-    let c = owner.byte(last_dot(owner))
-    c >= 'A' && c <= 'Z'
+    // A name that is not complete, such as `pub fn .total`, has an empty owner.
+    fallow.syntax.is_upper(last_name(path[0..at - 1]))
 }
 
 /// The code below keeps only the words that can name definitions. Each name ends
@@ -90,6 +89,12 @@ priv const PLAIN: u8 = 0
 priv const CALL: u8 = 1
 priv const LOCAL: u8 = 2
 priv const MEMBER: u8 = 3
+/// A local variable has the name, so only a type can still have it.
+priv const HIDDEN: u8 = 4
+priv const HIDDEN_CALL: u8 = 5
+
+/// The compiler calls these methods for a string with a tag, such as `html"<b>$name</b>"`.
+priv const TAG_METHODS: [str; 3] = ["lit", "val", "finish"]
 
 @derive(Copy)
 pub struct Site { pub at: u64, pub line: u64 }
@@ -132,6 +137,21 @@ priv fn remember(mut data: Vec<u8>, mut recent: Vec<u64>, base: u64, start: u64,
     }
 }
 
+/// Whether the token at `at` is a string that belongs to the name before it.
+priv fn is_tag(tokens: [fallow.lex.Token], at: u64) -> bool {
+    at < tokens.len() && tokens[at].kind is .Text && tokens[at].lo == tokens[at - 1].hi && !tokens[at - 1].inner
+}
+
+/// Whether the name in `from..to` has a part with a capital, such as `edit.Kind`. A `.None` on the next
+/// line is the start of the next arm.
+priv fn has_type(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> bool {
+    for i in from..to {
+        if !fallow.syntax.is_upper(fallow.syntax.word_at(source, tokens, i)) { continue }
+        return i == from || !tokens[i - 1].nl
+    }
+    false
+}
+
 /// Save dotted names before the lexer releases its tokens. Later files can define any of them.
 pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>, sites: bool) -> Names {
     let out = Names { data: Vec.with_capacity<u8>(tokens.len()) }
@@ -141,6 +161,7 @@ pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax
         out.offsets.push(base)
         if sites { out.first.push(out.sites.len()) }
         let alone = names_alone(source, tokens, item)
+        let locals = fallow.scope.hidden(source, tokens, item)
         let i = item.start
         while i < item.end {
             if !(tokens[i].kind is .Word) {
@@ -152,17 +173,34 @@ pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax
             let dotted = end > i + 1
             let call = (dotted || member) && is_call(source, tokens, end)
             let label = !dotted && fallow.syntax.word_at(source, tokens, end) == ":"
+            let tag = is_tag(tokens, end)
             if !label && (!member || call) {
                 if sites { out.sites.push(Site { at: i, line: tokens[i].line }) }
-                let kind = if member { MEMBER } else if !call { PLAIN } else if alone.contains(tokens[i].hash) { LOCAL } else { CALL }
+                let kind = if member {
+                    MEMBER
+                } else if tag {
+                    PLAIN
+                } else if locals[i - item.start] && !has_type(source, tokens, i, end) {
+                    if call { HIDDEN_CALL } else { HIDDEN }
+                } else if !call { PLAIN } else if alone.contains(tokens[i].hash) { LOCAL } else { CALL }
                 let start = out.data.len()
                 let k = if member { end - 1 } else { i }
                 while k < end {
                     out.data.push_str(fallow.syntax.text_of(source, tokens[k]))
                     k += 1
                 }
+                if tag { out.data.push_str(".begin") }
                 out.data.push(kind)
                 if !sites { remember(mut out.data, mut recent, base, start, tokens[end - 1].hash % recent.len()) }
+            }
+            if tag {
+                for name in TAG_METHODS {
+                    if sites { out.sites.push(Site { at: i, line: tokens[i].line }) }
+                    let start = out.data.len()
+                    out.data.push_str(name)
+                    out.data.push(MEMBER)
+                    if !sites { remember(mut out.data, mut recent, base, start, hash_name(name) % recent.len()) }
+                }
             }
             i = end
         }
@@ -179,6 +217,8 @@ priv fn methods(g: Graph, package: u64, hash: u64, mut out: Vec<u64>) {
         id = g.methods.next[id]
     }
 }
+
+priv fn is_type(kind: fallow.syntax.ItemKind) -> bool { kind is .Struct | .Enum | .Type | .Trait | .Service }
 
 /// Resolve the longest prefix in the current namespace and at the root.
 /// A local variable can hide a namespace, so a call on a local also checks companions.
@@ -220,11 +260,13 @@ pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.It
             if best.0 != 0 { g.paths.collect(best.0, mut out) }
             if best.1 != 0 && best.1 != best.0 { g.paths.collect(best.1, mut out) }
         }
+        let local = kind == HIDDEN || kind == HIDDEN_CALL
+        if local { out.retain { id => full && is_type(g.defs[id].kind) } }
         let sure = if kind == LOCAL { 0 } else { out.len() }
-        if kind == MEMBER || kind == LOCAL || (kind == CALL && !full) {
+        if kind == MEMBER || kind == LOCAL || kind == HIDDEN_CALL || (kind == CALL && !full) {
             methods(g, package, std.hash.fnv1a(name[last..name.len()]), mut out)
         }
-        visit(index, name, out, !known && kind != MEMBER, sure)
+        visit(index, name, out, !known && kind != MEMBER && !local, sure)
         index += 1
         i += 1
     }
@@ -371,7 +413,7 @@ pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], refs: 
         }
     }
     let types: Map<str, u64> = Map.new()
-    for id in 0..g.defs.len() { if g.defs[id].kind is .Struct | .Enum | .Type | .Trait | .Service { types.insert(g.defs[id].path.clone(), id) } }
+    for id in 0..g.defs.len() { if is_type(g.defs[id].kind) { types.insert(g.defs[id].path.clone(), id) } }
     for id in 0..g.defs.len() {
         let owner = owner_of(types, g.defs[id])
         if g.defs[id].kind is .Fn && (owner.is_some() || is_companion(g.defs[id].path)) { g.methods.add(hash_name(last_name(g.defs[id].path)), id) }

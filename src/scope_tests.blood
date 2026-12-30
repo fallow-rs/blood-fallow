@@ -1,0 +1,185 @@
+namespace fallow.scope.tests
+
+/// The dead definitions of one file, without the namespace `app`. `main` is the entry point.
+priv fn dead(source: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+    std.sys.write_text("/p/a.blood", "namespace app\n$source")?
+    let r = fallow.analysis.run("/p", fallow.config.load("/p", "")?, ["dead-code"], false, [], [])?
+    let out = [f.message.split("`")[1].replace("app.", "") for f in r.findings if f.rule.starts_with("dead-")]
+    out.sort()
+    out
+}
+
+test "a parameter or a variable is not a use of the function with its name" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = dead(r#"
+pub fn main() {
+    let size: u64 = 3
+    let p = P { size }
+    let P { size: width } = p
+    let _ = "$size ${width + 1}"
+    let _ = apply(2, p.size)
+}
+struct P { size: u64 }
+fn apply(count: u64, on: u64) -> u64 { count + on }
+fn size() {}
+fn width() {}
+fn count() {}
+fn on() {}
+"#)?
+        assert f == ["count", "on", "size", "width"]
+    }
+}
+
+test "the names of closures, loops, arms and lists are locals" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = dead(r#"
+pub fn main() {
+    let xs: Vec<u64> = [1]
+    let o: Option<u64> = .Some(1)
+    let _ = xs.fold(0u64, { a, b => a + b })
+    let _ = go({ (c: u64) -> u64 => c })
+    for d in xs { let _ = d }
+    let _ = [e + 1 for e in xs if e > 0]
+    loop (g: u64 = 0) {
+        if g > 3 { break }
+        continue(g + 1)
+    }
+    if o is .Some(h) && h > 1 { let _ = h }
+    let _ = match o {
+        .Some(i) if i > 1 => i
+        .Some(j) => { j }
+        .None => 0
+    }
+}
+fn go(f: u64 -> u64) -> u64 { f(1) }
+fn a() {}
+fn b() {}
+fn c() {}
+fn d() {}
+fn e() {}
+fn f() {}
+fn g() {}
+fn h() {}
+fn i() {}
+fn j() {}
+"#)?
+        assert f == ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
+    }
+}
+
+test "a function stays in use before and after the scope of a local with its name" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = dead(r#"
+pub fn main() {
+    let a =
+        a()
+        + 1
+    if a > 1 { let b: u64 = 1; let _ = b } else { b() }
+    for c in 0..c() { let _ = c }
+    let o: Option<u64> = .Some(1)
+    if o is .Some(d) { let _ = d } else { d() }
+    let _ = match o {
+        .Some(e) => e
+            + 1
+        .None =>
+            e()
+    }
+    let _ = [g for g in 0..g()]
+    loop (h: u64 = h()) {
+        if h > 3 { break }
+        continue(h + 1)
+    }
+    let _ = o.map({ i => i + 1 }) ?? i()
+}
+fn a() -> u64 { 1 }
+fn b() {}
+fn c() -> u64 { 1 }
+fn d() {}
+fn e() -> u64 { 1 }
+fn g() -> u64 { 1 }
+fn h() -> u64 { 1 }
+fn i() -> u64 { 1 }
+"#)?
+        assert f.is_empty()
+    }
+}
+
+test "a local hides the values of a namespace, and not its types" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = dead(r#"
+pub fn main() {
+    let sub = P { run: 1 }
+    let _ = sub.run
+    sub.go()
+    let k: sub.Kind = pick()
+    let stat: stat = make()
+    let _ = (k, stat)
+}
+struct P { run: u64 }
+fn P.go(p: P) {}
+fn pick() -> app.sub.Kind { .A }
+fn make() -> app.stat { app.stat { n: 1 } }
+struct stat { n: u64 }
+namespace app.sub
+pub enum Kind { A, B }
+pub fn run() {}
+pub fn go() {}
+"#)?
+        assert f == ["sub.go", "sub.run"]
+    }
+}
+
+test "a local does not make a namespace depend on another one" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+        std.sys.write_text("/p/a.blood", r#"
+namespace data
+pub struct Row { pub width: u64 }
+namespace app
+pub fn main() {
+    store.load()
+    view.draw(data.Row { width: 1 })
+}
+namespace view
+pub fn draw(store: data.Row) { let _ = store.width }
+pub fn size() {}
+namespace store
+pub const width: u64 = 1
+pub fn load() { view.size() }
+"#)?
+        let r = fallow.analysis.run("/p", fallow.config.load("/p", "")?, ["architecture"], false, [], [])?
+        assert !r.findings.any({ f => f.rule == "circular-dependency" })
+    }
+}
+
+test "a string with a tag uses the methods that the compiler calls" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let f = dead(r#"
+pub fn main() {
+    let x: u64 = 3
+    let _ = app.tag"a $x b"
+}
+pub struct B { n: u64 }
+pub fn B.lit(mut b: B, s: str) { b.n += s.len() }
+pub fn B.val(mut b: B, x: u64) { b.n += add(x) }
+fn add(x: u64) -> u64 { x }
+pub fn B.other(b: B) -> u64 { b.n }
+pub fn B.finish(move b: B) -> u64 { b.n }
+namespace app.tag
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> app.B { app.B { n: holes + static_bytes } }
+"#)?
+        assert f == ["B.other"]
+    }
+}
+
+test "a file that is not complete gives a report" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for source in ["pub fn .total() {}", "pub fn .", "fn a.", "fn f(a: u64", "fn f() { let (a", "fn f() { match x { a", "fn f() { for x in [y for", "fn f() { if x is .A {", "fn f() { { a, b"] {
+            let _ = dead("pub fn main() {}\n$source")?
+        }
+    }
+}

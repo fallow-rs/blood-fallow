@@ -153,6 +153,46 @@ pub fn skip_brackets(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
     tokens.len()
 }
 
+/// Words that start another kind of statement, also before a parenthesis.
+pub fn is_keyword(w: str) -> bool {
+    match w {
+        "if" | "else" | "for" | "in" | "while" | "loop" | "match" | "catch" | "try" | "return" | "break" | "continue" => true
+        "let" | "fail" | "is" | "assert" | "provide" | "defer" | "errdefer" | "move" | "mut" | "view" => true
+        _ => false
+    }
+}
+
+pub fn is_upper(w: str) -> bool { !w.is_empty() && w.byte(0) >= 'A' && w.byte(0) <= 'Z' }
+
+/// Whether the token before `i` can end a statement.
+pub fn is_closed(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
+    if tokens[i - 1].inner { return true }
+    let w = word_at(source, tokens, i - 1)
+    if !(tokens[i - 1].kind is .Punct) { return !is_keyword(w) }
+    w == "}" || w == ")" || w == "]" || w == "?" || w == ";"
+}
+
+/// Whether the token at `i`, the first one of its line, goes on with the statement before it.
+pub fn goes_on(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
+    let w = word_at(source, tokens, i)
+    if w == "." { return !is_upper(word_at(source, tokens, i + 1)) }
+    if !(tokens[i].kind is .Punct) { return w == "else" || w == "catch" || w == "is" }
+    !(w == "{" || w == "(" || w == "[" || w == "@" || w == "!" || w == "}")
+}
+
+/// The end of the statement with a part at `from`, up to the end of its block or up to `limit`.
+pub fn statement_end(source: str, tokens: [fallow.lex.Token], from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit {
+        // Code in a string has no effect on the statement.
+        let w = word_at(source, tokens, if tokens[i].inner { tokens.len() } else { i })
+        if w == "}" || w == ")" || w == "]" || w == ";" { break }
+        if i > from && tokens[i].nl && is_closed(source, tokens, i) && !goes_on(source, tokens, i) { break }
+        i = if w == "{" || w == "(" || w == "[" { skip_brackets(source, tokens, i) } else { i + 1 }
+    }
+    std.num.min(i, limit)
+}
+
 struct Head { kind: Option<ItemKind>, visibility: Visibility, external: bool, name_at: u64 }
 
 /// Reads attributes and modifiers up to the item keyword.
@@ -287,23 +327,23 @@ priv fn is_absolute(name: str) -> bool { name.contains(".") && name.byte(0) >= '
 @derive(Copy, Eq)
 enum Brace { Plain, Branch, Arms }
 
-/// An open brace, and the header around it when the brace is a closure in that header.
+/// An open bracket, and the header around it. A closure in a header does not end the header.
 @derive(Copy)
-struct Frame { kind: Brace, pending: Brace, parens: u64 }
+struct Frame { kind: Brace, pending: Brace }
 
 /// Measures the function in `from..to`. `match` and `catch` count each arm after the first.
 priv fn measure(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> (u64, u64) {
     let (cyclomatic, cognitive, nesting) = (1u64, 0u64, 0u64)
-    let braces: Vec<Frame> = []
+    let open: Vec<Frame> = []
     let pending: Brace = .Plain
-    // The open `(` and `[` since the last branch keyword or brace.
-    let parens: u64 = 0
     let arms: Vec<u64> = []
     let last_logic = ""
     for i in from..to {
         let t = tokens[i]
         if t.inner { continue }
         let w = text_of(source, t)
+        // A chain of `&&` can go on after a line break. Another statement or value starts a new chain.
+        if w == "," || w == ";" || w == "=>" || (t.nl && i > from && is_closed(source, tokens, i) && !goes_on(source, tokens, i)) { last_logic = "" }
         if t.kind is .Word {
             let member = i > from && word_at(source, tokens, i - 1) == "."
             if member { continue }
@@ -312,51 +352,44 @@ priv fn measure(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> 
                 cyclomatic += 1
                 cognitive += if chained { 0 } else { 1 + nesting }
                 pending = .Branch
-                parens = 0
                 last_logic = ""
             } else if w == "else" {
                 cognitive += 1
                 if word_at(source, tokens, i + 1) != "if" { pending = .Branch }
-                parens = 0
             } else if w == "loop" {
                 cognitive += 1 + nesting
                 pending = .Branch
-                parens = 0
             } else if w == "match" || w == "catch" {
                 cognitive += 1 + nesting
                 pending = .Arms
-                parens = 0
             }
             continue
         }
         if !(t.kind is .Punct) { continue }
-        if w == "(" || w == "[" { parens += 1 }
-        if (w == ")" || w == "]") && parens > 0 { parens -= 1 }
-        if w == "{" {
-            let kind: Brace = if parens > 0 { .Plain } else { pending }
-            braces.push(if parens > 0 { Frame { kind, pending, parens } } else { Frame { kind, pending: .Plain, parens: 0 } })
+        if w == "{" || w == "(" || w == "[" {
+            let kind: Brace = if w == "{" { pending } else { .Plain }
+            // The braces are the end of their header. Parentheses are a part of it.
+            open.push(Frame { kind, pending: if w == "{" { .Plain } else { pending } })
             if kind is .Arms { arms.push(0) }
             if !(kind is .Plain) { nesting += 1 }
             pending = .Plain
-            parens = 0
-        } else if w == "}" {
-            let frame = braces.pop() ?? Frame { kind: .Plain, pending: .Plain, parens: 0 }
+        } else if w == "}" || w == ")" || w == "]" {
+            let frame = open.pop() ?? Frame { kind: .Plain, pending: .Plain }
             let closed = frame.kind
             pending = frame.pending
-            parens = frame.parens
             if !(closed is .Plain) && nesting > 0 { nesting -= 1 }
             if closed is .Arms {
                 let count = arms.pop() ?? 0
                 if count > 1 { cyclomatic += count - 1 }
             }
         } else if w == "=>" {
-            if braces.len() > 0 && braces[braces.len() - 1].kind is .Arms { arms[arms.len() - 1] += 1 }
+            if open.len() > 0 && open[open.len() - 1].kind is .Arms { arms[arms.len() - 1] += 1 }
         } else if w == "&&" || w == "||" {
             cyclomatic += 1
             if w != last_logic { cognitive += 1 }
             last_logic = w.to_owned()
         }
-        if t.nl || w == "{" || w == "}" { last_logic = "" }
+        if w == "{" || w == "}" { last_logic = "" }
     }
     (cyclomatic, cognitive)
 }

@@ -298,12 +298,15 @@ test "line breaks, small type names and shadowed namespaces keep code in use" {
             "pub fn main() { foo.bar.used() }\nnamespace foo\n    .bar\npub fn used() {}\n"
             "pub fn main() { let t = foo {}\n t.bar() }\npriv struct foo {}\npriv fn foo.bar(t: foo) {}\n"
             "pub fn main() { let t = _Foo {}\n t.bar() }\npriv struct _Foo {}\npriv fn _Foo.bar(t: _Foo) {}\n"
-            "pub fn main() { let t = Foo {}\n t.bar()\n t.bar() }\npriv struct Foo {}\npriv fn Foo.bar(t: Foo) {}\nnamespace t\npub fn bar() {}\n"
         ] {
             put([("package.blood", APP), ("a.blood", "namespace app\n$source")])?
             let (_, out) = cli(["--dry-run", "--format", "json"])?
             assert out.contains("\"fixes\":[]")
         }
+        // The local `t` hides the namespace `t`, so the call uses only the method.
+        let shadowed = "namespace app\npub fn main() { let t = Foo {}\n t.bar() }\npriv struct Foo {}\npriv fn Foo.bar(t: Foo) {}\n"
+        put([("a.blood", "${shadowed}namespace t\npub const N: u64 = 1\npub fn bar() {}\n")])?
+        assert preview_and_apply([])? == 0 && text("a.blood")?.starts_with(shadowed) && !text("a.blood")?.contains("pub fn bar")
         put([("a.blood", "namespace app\npub fn main() {}\n@derive\n (Copy)\npriv struct Old {}\n")])?
         assert preview_and_apply([])? == 0 && text("a.blood")? == "namespace app\npub fn main() {}\n"
     }
