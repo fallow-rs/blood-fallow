@@ -1,8 +1,9 @@
 /// Replaces guesses by name with the calls that the Blood compiler resolved.
 ///
-/// The graph of names lets `x.close()` reach each companion called `close`. Here the compiler gives the
-/// callers of each companion, so `x.close()` reaches only the `close` of the type of `x`. A name that is
-/// written in full, such as `File.close(f)`, stays an edge. All reachability rules stay in `fallow.dead`.
+/// The graph of names lets `x.close()` reach each companion called `close` when the code does not show the
+/// type of `x`. Here the compiler gives the callers of each companion, so `x.close()` reaches only the `close`
+/// of the type of `x`. A name that is written in full, such as `File.close(f)`, stays an edge. All
+/// reachability rules stay in `fallow.dead`.
 namespace fallow.type_aware
 
 /// The `type_aware` member of a report.
