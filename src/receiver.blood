@@ -11,10 +11,12 @@
 /// whose scope is not clear, gives no description. The call then counts for each method with its name.
 namespace fallow.receiver
 
-/// The locals of one item. `at` has the bindings of each name, sorted by the start of their scopes.
+/// The locals of one item. `last` has the last binding of each name, sorted by the start of their scopes, and `before` the
+/// one before each binding.
 pub struct Locals {
     found: Vec<fallow.scope.Binding>
-    at: Map<u64, Vec<u64>>
+    last: Map<u64, u64>
+    before: Vec<u64>
     /// The names without a certain type in the whole item, with their bindings. `0` stands for all names.
     lost: Map<u64, u64>
     /// The type parameters of the item and its operations.
@@ -51,18 +53,18 @@ priv fn generics(c: fallow.scope.Code, item: fallow.syntax.Item) -> Set<u64> {
 }
 
 pub fn Locals.new(c: fallow.scope.Code, item: fallow.syntax.Item, move found: Vec<fallow.scope.Binding>) -> Locals {
-    let at: Map<u64, Vec<u64>> = Map.new()
+    let last: Map<u64, u64> = Map.new()
+    let before = Vec.filled<u64>(found.len(), std.u64.MAX)
     let lost: Map<u64, u64> = Map.new()
     for i in 0..found.len() {
         if found[i].lost {
             lost.insert(found[i].name, i)
             continue
         }
-        let list = at.remove(found[i].name) ?? []
-        list.push(i)
-        at.insert(found[i].name, move list)
+        if last.get_cloned(found[i].name) is .Some(k) { before[i] = k }
+        last.insert(found[i].name, i)
     }
-    Locals { found, at, lost, generics: generics(c, item) }
+    Locals { found, last, before, lost, generics: generics(c, item) }
 }
 
 /// The type in the tokens `from..to` without spaces, or `""` when it is not a simple type. A type parameter
@@ -116,12 +118,10 @@ priv fn is_mode(w: fallow.sign.Sign) -> bool { w == .View || w == .Mut || w == .
 /// The innermost binding that has the name of the token `i` there, or `.None`.
 priv fn binding(c: fallow.scope.Code, l: Locals, i: u64) -> Option<u64> {
     if l.lost.get_cloned(c.tokens[i].hash) is .Some(k) { return .Some(k) }
-    let .Some(list) = l.at.get_view(c.tokens[i].hash) else { return .None }
-    let k = list.len()
-    while k > 0 {
-        k -= 1
-        let b = l.found[list[k]]
-        if b.from <= i && i < b.to { return .Some(list[k]) }
+    let k = l.last.get_cloned(c.tokens[i].hash) ?? { return .None }
+    while k != std.u64.MAX {
+        if l.found[k].from <= i && i < l.found[k].to { return .Some(k) }
+        k = l.before[k]
     }
     .None
 }

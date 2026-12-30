@@ -597,16 +597,6 @@ priv fn signatures(c: Code, item: fallow.syntax.Item, mut out: Vec<Binding>) {
     }
 }
 
-/// A fast test for the tokens that `bindings` looks at: brackets, `|`, and keywords of two to five letters.
-priv fn can_bind(source: str, t: fallow.lex.Token) -> bool {
-    let size = t.hi - t.lo
-    match source.byte(t.lo) {
-        '{' | '}' | '(' | ')' | '[' | ']' | '|' => size == 1 && t.kind is .Punct
-        'l' | 'f' | 'm' | 'c' | 'i' | 'w' | 'q' => size >= 2 && size <= 5 && t.kind is .Word
-        _ => false
-    }
-}
-
 priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
     let out: Vec<Binding> = []
     signatures(c, item, mut out)
@@ -614,9 +604,10 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
     let level: u64 = if item.kind is .Impl | .Layer | .Trait | .Service { 1 } else { 0 }
     let stack: Vec<Frame> = [Frame { open: c.start, close: c.end }]
     for i in c.start..c.end {
-        if c.tokens[i].inner || !can_bind(c.source, c.tokens[i]) { continue }
+        let w = c.tokens[i].sign
+        // Most tokens are names, and these bind nothing.
+        if w == .Other || c.tokens[i].inner { continue }
         let top = stack.len() - 1
-        let w = sign(c, i)
         let step = fallow.syntax.bracket(c.tokens[i])
         if step > 0 {
             let close = std.num.min(after(c, i) - 1, c.end)
@@ -674,20 +665,27 @@ pub fn locals(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
     found
 }
 
+priv fn bit(hash: u64) -> u64 { 1u64 << (hash >> 58) }
+
 /// For each token of the item, whether a local with the name of the token is in scope.
 pub fn hidden(tokens: [fallow.lex.Token], item: fallow.syntax.Item, found: Vec<Binding>) -> Vec<bool> {
     let out = Vec.filled<bool>(item.end - item.start, false)
     if found.is_empty() { return out }
     // The last end of the scopes that started. A scope with an earlier end is inside of it, or is over.
     let ends: Map<u64, u64> = Map.new()
+    // One bit for a part of each hash. Most words have no bit here, and then need no search.
+    let bits: u64 = 0
     let next: u64 = 0
     for i in item.start..item.end {
         while next < found.len() && found[next].from <= i {
             let b = found[next]
-            if !b.vague { ends.insert(b.name, std.num.max(b.to, ends.get_cloned(b.name) ?? 0)) }
+            if !b.vague {
+                ends.insert(b.name, std.num.max(b.to, ends.get_cloned(b.name) ?? 0))
+                bits = bits | bit(b.name)
+            }
             next += 1
         }
-        if tokens[i].kind is .Word && (ends.get_cloned(tokens[i].hash) ?? 0) > i { out[i - item.start] = true }
+        if bits & bit(tokens[i].hash) != 0 && tokens[i].kind is .Word && (ends.get_cloned(tokens[i].hash) ?? 0) > i { out[i - item.start] = true }
     }
     out
 }

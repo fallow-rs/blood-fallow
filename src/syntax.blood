@@ -231,7 +231,8 @@ priv fn starts(source: str, tokens: [fallow.lex.Token]) -> Vec<u64> {
     let out: Vec<u64> = []
     let depth: i64 = 0
     let attrs_to: u64 = 0
-    for i in 0..tokens.len() {
+    let i: u64 = 0
+    while i < tokens.len() {
         let t = tokens[i]
         // Blood also takes an item right after the `;` or the `}` of the item before it.
         let closed = i > 0 && !tokens[i - 1].inner && (fallow.sign.at(tokens, i - 1) == .Semicolon || fallow.sign.at(tokens, i - 1) == .BraceEnd)
@@ -244,7 +245,13 @@ priv fn starts(source: str, tokens: [fallow.lex.Token]) -> Vec<u64> {
             }
             attrs_to = k + 1
         }
+        // No item starts between two brackets.
+        if depth == 0 && t.pair > i && !t.inner {
+            i = t.pair + 1
+            continue
+        }
         depth += bracket(t)
+        i += 1
     }
     out
 }

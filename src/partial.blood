@@ -117,11 +117,11 @@ priv fn misplaced(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.I
     let i = item.name_at
     while i < item.end {
         let t = tokens[i]
-        if t.inner {
+        if t.sign == .Other || t.inner {
             i += 1
             continue
         }
-        if fallow.sign.at(tokens, i) == .At {
+        if t.sign == .At {
             if in_attribute(source, tokens, i) is .Some(line) { return .Some(Inside { start: item.start, line, cause: NESTED }) }
             i = fallow.syntax.attr_end(source, tokens, i)
             continue
@@ -135,7 +135,7 @@ priv fn misplaced(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.I
             // The name of an operation has one word.
             if !operation || fallow.sign.at(tokens, i + 2) == .Dot { return .Some(Inside { start: item.start, line: t.line, cause: NESTED }) }
         }
-        if !named && fallow.sign.at(tokens, i) == .Let && source.byte(t.lo - 1) != '#' && !open.is_empty() && open[open.len() - 1] != '{' {
+        if !named && t.sign == .Let && source.byte(t.lo - 1) != '#' && !open.is_empty() && open[open.len() - 1] != '{' {
             return .Some(Inside { start: item.start, line: t.line, cause: "a statement starts inside `(` or `[`, so a bracket is missing before it" })
         }
         i += 1
