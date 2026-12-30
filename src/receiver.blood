@@ -1,0 +1,487 @@
+/// Describes the value before a method call, as far as the code of one item shows it.
+///
+/// The description is a short text, because the lexer releases the tokens before the graph knows all
+/// types. It starts with `:T` for a value of the type `T`, `{T` for the literal `T { .. }`, `=f` for the
+/// result of the function `f`, or `@a` for the constant or the type `a`. Steps follow, each after a `|`: `.x`
+/// for a field, `(x` for a method, `[` for an index, `*` for an item of a loop, `#1` for a part of a tuple,
+/// `!.Some:0` for a part of a variant or a struct, and `?` or `~` for a value without its failure, from `x?`
+/// or `x ?? y`. `fallow.graph` finds the type. No description means that the type is not certain.
+namespace fallow.receiver
+
+/// The locals of one item. `at` has the bindings of each name, sorted by the start of their scopes.
+pub struct Locals {
+    found: Vec<fallow.scope.Binding>
+    at: Map<u64, Vec<u64>>
+    /// The type parameters of the item and its operations.
+    generics: Set<u64>
+    /// The opening bracket for each closing one, from the start of the item.
+    opens: Vec<u64>
+}
+
+/// The limits for values that depend on other values.
+priv const MAX_DEPTH: u64 = 8
+priv const MAX_STEPS: u64 = 12
+
+struct Value { start: u64, text: str }
+
+/// Adds the names between `<` and `>` at `i` that stand for a type.
+priv fn add_generics(c: fallow.scope.Code, i: u64, mut out: Set<u64>) {
+    if fallow.scope.word(c, i) != "<" { return }
+    let depth: u64 = 0
+    for k in i..c.end {
+        let w = fallow.scope.word(c, k)
+        if w == "<" { depth += 1 } else if w == ">" {
+            depth -= 1
+            if depth == 0 { return }
+        } else if depth == 1 && (fallow.scope.word(c, k - 1) == "<" || fallow.scope.word(c, k - 1) == ",") { let _ = out.insert(c.tokens[k].hash) }
+    }
+}
+
+priv fn generics(c: fallow.scope.Code, item: fallow.syntax.Item) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    add_generics(c, fallow.syntax.chain_end(c.source, c.tokens, item.name_at), mut out)
+    if item.kind is .Impl {
+        for k in item.start..item.name_at { if fallow.scope.word(c, k) == "impl" { add_generics(c, k + 1, mut out) } }
+    }
+    for op in fallow.syntax.operations(c.source, c.tokens, item) { add_generics(c, op.start + 2, mut out) }
+    out
+}
+
+pub fn Locals.new(c: fallow.scope.Code, item: fallow.syntax.Item, move found: Vec<fallow.scope.Binding>) -> Locals {
+    let at: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..found.len() {
+        let list = at.remove(found[i].name) ?? []
+        list.push(i)
+        at.insert(found[i].name, move list)
+    }
+    let opens = Vec.filled<u64>(c.end - c.start, 0)
+    for i in c.start..c.end { if fallow.syntax.bracket(c.source, c.tokens[i]) > 0 && fallow.scope.after(c, i) - 1 < c.end { opens[fallow.scope.after(c, i) - 1 - c.start] = i } }
+    // `Code` has no partners for the brackets of the code in a string.
+    let inner: Vec<u64> = []
+    for i in c.start..c.end {
+        if !c.tokens[i].inner {
+            inner.truncate(0)
+            continue
+        }
+        match fallow.scope.word(c, i) {
+            "(" | "[" | "{" => inner.push(i)
+            ")" | "]" | "}" => { if (try inner.pop()).ok() is .Some(open) { opens[i - c.start] = open } }
+            _ => {}
+        }
+    }
+    Locals { found, at, generics: generics(c, item), opens }
+}
+
+/// The type in the tokens `from..to` without spaces, or `""` when it is not a simple type. A type parameter
+/// becomes `?`, and so does an argument that is not a simple type, such as a function.
+priv fn type_text(c: fallow.scope.Code, generics: Set<u64>, from: u64, to: u64) -> str {
+    let i = from
+    while i < to && is_mode(fallow.scope.word(c, i)) { i += 1 }
+    if i >= to || c.tokens[i].inner { return "" }
+    if fallow.scope.word(c, i) == "(" {
+        if fallow.scope.after(c, i) != to { return "" }
+        let list = type_list(c, generics, i + 1, to - 1)
+        return "($list)"
+    }
+    if fallow.scope.word(c, i) == "[" {
+        if fallow.scope.after(c, i) != to { return "" }
+        let end = i + 1
+        while end + 1 < to && fallow.scope.word(c, end) != ";" { end = fallow.scope.after(c, end) }
+        let item = argument(c, generics, i + 1, end)
+        return if end + 1 < to { "[$item;?]" } else { "[$item]" }
+    }
+    let end = fallow.syntax.chain_end(c.source, c.tokens, i)
+    if !(c.tokens[i].kind is .Word) || end > to || fallow.scope.word(c, i) == "fn" { return "" }
+    let out = if fallow.scope.word(c, i) == "Self" || generics.contains(c.tokens[i].hash) { "?" } else { fallow.syntax.chain_text(c.source, c.tokens, i, end) }
+    if end == to { return out }
+    if fallow.scope.word(c, end) != "<" || fallow.scope.word(c, to - 1) != ">" { return "" }
+    let list = type_list(c, generics, end + 1, to - 1)
+    "$out<$list>"
+}
+
+/// The types between commas, without spaces.
+priv fn type_list(c: fallow.scope.Code, generics: Set<u64>, from: u64, to: u64) -> str {
+    let out = ""
+    let start = from
+    while start < to {
+        let stop = fallow.scope.type_end(c, start, to)
+        if start > from { out.push(",") }
+        out.push(argument(c, generics, start, stop))
+        start = stop + 1
+    }
+    out
+}
+
+priv fn argument(c: fallow.scope.Code, generics: Set<u64>, from: u64, to: u64) -> str {
+    let text = type_text(c, generics, from, to)
+    if text.is_empty() { "?" } else { text }
+}
+
+priv fn is_mode(w: str) -> bool { w == "view" || w == "mut" || w == "move" || w == "linear" }
+
+/// The innermost binding that has the name of the token `i` there, or `.None`.
+priv fn binding(c: fallow.scope.Code, l: Locals, i: u64) -> Option<u64> {
+    let .Some(list) = l.at.get_view(c.tokens[i].hash) else { return .None }
+    let k = list.len()
+    while k > 0 {
+        k -= 1
+        let b = l.found[list[k]]
+        if b.from <= i && i < b.to { return .Some(list[k]) }
+    }
+    .None
+}
+
+/// The value of a local. The text is empty when the code does not show the type.
+priv fn local_text(c: fallow.scope.Code, l: Locals, b: fallow.scope.Binding, depth: u64) -> str {
+    let s = b.source
+    if depth == 0 || s.origin is .Unknown { return "" }
+    let .Some(steps) = pattern_steps(c, s.from, s.to, b.at) else { return "" }
+    if s.origin is .Written {
+        let t = type_text(c, l.generics, s.lo, s.hi)
+        return if t.is_empty() { t } else { ":$t$steps" }
+    }
+    // `let (a, b) = (1, x)` takes the parts one by one.
+    let (lo, hi) = (s.lo, s.hi)
+    while lo > 0 && steps.starts_with("|#") && fallow.scope.word(c, lo) == "(" && fallow.scope.after(c, lo) == hi && s.origin is .Value {
+        let next = steps.find_from("|", 1) ?? steps.len()
+        let n = std.num.parse_u64(steps[2..next]) ?? { return "" }
+        hi -= 1
+        lo += 1
+        loop {
+            let end = lo
+            while end < hi && fallow.scope.word(c, end) != "," { end = fallow.scope.after(c, end) }
+            if n == 0 {
+                hi = end
+                break
+            }
+            if end >= hi { return "" }
+            n -= 1
+            lo = end + 1
+        }
+        steps = steps[next..steps.len()].clone()
+    }
+    let text = source_text(c, l, lo, hi, depth)
+    if text.is_empty() { text } else { "$text${if s.origin is .Item { "|*" } else { "" }}$steps" }
+}
+
+/// The value in the tokens `lo..hi`, or `""`. Without a clear start, `lo` is `0`.
+priv fn source_text(c: fallow.scope.Code, l: Locals, from: u64, hi: u64, depth: u64) -> str {
+    let lo = from
+    while lo > 0 && lo < hi && is_mode(fallow.scope.word(c, lo)) { lo += 1 }
+    if lo >= hi || depth == 0 { return "" }
+    if lo > 0 {
+        let w = fallow.scope.word(c, lo)
+        if w == "try" && fallow.scope.word(c, lo + 1) == "{" { return source_text(c, l, lo + 2, fallow.scope.after(c, lo + 1) - 1, depth - 1) }
+        if w == "if" {
+            // All branches have one type. A branch that leaves the function has no value.
+            let open = fallow.scope.block(c, lo + 1, hi)
+            if open == 0 { return "" }
+            let first = source_text(c, l, open + 1, fallow.scope.after(c, open) - 1, depth - 1)
+            if !first.is_empty() || fallow.scope.word(c, hi - 1) != "}" { return first }
+            let last = l.opens[hi - 1 - c.start]
+            return if last > open { source_text(c, l, last + 1, hi - 1, depth - 1) } else { "" }
+        }
+    }
+    if lo > 0 && is_string(c, lo, hi) { return ":str" }
+    // `a ?? b` and `a catch { .. }` have the type of `a` without its failure.
+    let end = if lo > 0 { lo } else { hi }
+    while end < hi && fallow.scope.word(c, end) != "??" && fallow.scope.word(c, end) != "catch" { end = fallow.scope.after(c, end) }
+    let .Some(v) = value(c, l, std.num.min(end, hi), c.tokens[if lo > 0 { lo } else { hi }].inner, depth - 1) else { return "" }
+    // Another start means that the value is a part of a larger expression.
+    if lo > 0 && v.start != lo { return "" }
+    "${v.text}${if end < hi { "|~" } else { "" }}"
+}
+
+/// Whether the tokens are one string, with the code in it.
+priv fn is_string(c: fallow.scope.Code, lo: u64, hi: u64) -> bool {
+    if !(c.tokens[lo].kind is .Text) || c.source.byte(c.tokens[lo].lo) != '"' || c.tokens[lo].inner { return false }
+    for i in lo + 1..hi { if !c.tokens[i].inner { return false } }
+    true
+}
+
+/// The steps from the value of the pattern `from..to` to the name at `at`, or `.None` for an unclear pattern.
+priv fn pattern_steps(c: fallow.scope.Code, from: u64, to: u64, at: u64) -> Option<str> {
+    let lo = from
+    while lo < to && is_mode(fallow.scope.word(c, lo)) { lo += 1 }
+    if lo == at && to == at + 1 { return .Some("") }
+    if lo >= to { return .None }
+    // The name of a type or a variant, such as `.Some` or `app.Line`.
+    let open = lo
+    while open < to && (fallow.scope.word(c, open) == "." || c.tokens[open].kind is .Word) { open += 1 }
+    if open >= to || fallow.scope.after(c, open) != to { return .None }
+    let name = fallow.syntax.chain_text(c.source, c.tokens, lo, open)
+    let braces = fallow.scope.word(c, open) == "{"
+    if !braces && fallow.scope.word(c, open) != "(" { return .None }
+    let n: u64 = 0
+    let i = open + 1
+    while i < to - 1 {
+        let end = i
+        while end < to - 1 && fallow.scope.word(c, end) != "," { end = fallow.scope.after(c, end) }
+        if i <= at && at < end {
+            if !braces {
+                let .Some(rest) = pattern_steps(c, i, end, at) else { return .None }
+                return .Some(if name.is_empty() { "|#$n$rest" } else { "|!$name:$n$rest" })
+            }
+            while is_mode(fallow.scope.word(c, i)) { i += 1 }
+            let field = fallow.scope.word(c, i)
+            if fallow.scope.word(c, i + 1) != ":" { return if i == at && end == at + 1 { .Some("|!$name:$field") } else { .None } }
+            let .Some(rest) = pattern_steps(c, i + 2, end, at) else { return .None }
+            return .Some("|!$name:$field$rest")
+        }
+        n += 1
+        i = end + 1
+    }
+    .None
+}
+
+/// The index of the `<` for the `>` at `i`, or `0`.
+priv fn angle_start(c: fallow.scope.Code, i: u64) -> u64 {
+    let depth: u64 = 0
+    let k = i
+    while k > c.start {
+        let w = fallow.scope.word(c, k)
+        if w == ">" { depth += 1 } else if w == "<" {
+            depth -= 1
+            if depth == 0 { return k }
+        } else if !(c.tokens[k].kind is .Word | .Number) && w != "." && w != "," && w != "[" && w != "]" { return 0 }
+        k -= 1
+    }
+    0
+}
+
+/// Whether the brackets hold the word outside of other brackets.
+priv fn has_word(c: fallow.scope.Code, open: u64, close: u64, text: str) -> bool {
+    let i = open + 1
+    while i < close {
+        if fallow.scope.word(c, i) == text { return true }
+        i = fallow.scope.after(c, i)
+    }
+    false
+}
+
+priv fn finish(start: u64, base: str, steps: Vec<str>) -> Option<Value> {
+    if base.is_empty() || steps.len() > MAX_STEPS { return .None }
+    let text = base.clone()
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        text.push("|")
+        text.push(steps[i])
+    }
+    .Some(Value { start, text })
+}
+
+/// Reads the value that ends before the token `hi`, from its end to its start. `inner` tells whether the
+/// code is in a string. The code in `"$x".len()` is not a part of the value.
+priv fn value(c: fallow.scope.Code, l: Locals, hi: u64, inner: bool, depth: u64) -> Option<Value> {
+    let steps: Vec<str> = []
+    let k = hi
+    while k > c.start + 1 {
+        let j = k - 1
+        let w = fallow.scope.word(c, j)
+        if c.tokens[j].inner != inner { return .None }
+        if w == "?" {
+            steps.push("?")
+            k = j
+            continue
+        }
+        if w == "]" {
+            let open = l.opens[j - c.start]
+            if open <= c.start { return .None }
+            if c.tokens[open].nl || !fallow.scope.is_value_end(c, open - 1) || fallow.scope.word(c, open - 1) == "}" {
+                // A list with a `for` is a `Vec`. Another one can be an array.
+                return if has_word(c, open, j, "for") { finish(open, ":Vec<?>", steps) } else { .None }
+            }
+            if has_word(c, open, j, "..") || has_word(c, open, j, "..=") { return .None }
+            steps.push("[")
+            k = open
+            continue
+        }
+        if w == "}" {
+            let open = l.opens[j - c.start]
+            if open <= c.start || !(c.tokens[open - 1].kind is .Word) { return .None }
+            let start = chain_start(c, open - 1)
+            if fallow.scope.word(c, start - 1) == "." || !fallow.syntax.is_upper(fallow.scope.word(c, open - 1)) { return .None }
+            return finish(start, "{${fallow.syntax.chain_text(c.source, c.tokens, start, open)}", steps)
+        }
+        if w == ")" {
+            let open = l.opens[j - c.start]
+            if open <= c.start || c.tokens[open].nl { return .None }
+            let name = open - 1
+            if fallow.scope.word(c, name) == ">" {
+                let angle = angle_start(c, name)
+                if angle <= c.start { return .None }
+                name = angle - 1
+            }
+            if !(c.tokens[name].kind is .Word) || fallow.syntax.is_keyword(fallow.scope.word(c, name)) { return .None }
+            let start = chain_start(c, name)
+            let method = fallow.scope.word(c, start - 1) == "." || (start < name && binding(c, l, start).is_some())
+            if !method {
+                if binding(c, l, start).is_some() { return .None }
+                return finish(start, "=${fallow.syntax.chain_text(c.source, c.tokens, start, name + 1)}", steps)
+            }
+            if is_variant(c, name) { return .None }
+            steps.push("(${fallow.scope.word(c, name)}")
+            k = name - 1
+            continue
+        }
+        if c.tokens[j].kind is .Text {
+            if j > c.start && c.tokens[j - 1].hi == c.tokens[j].lo && c.tokens[j - 1].kind is .Word { return .None }
+            return if c.source.byte(c.tokens[j].lo) == '"' { finish(j, ":str", steps) } else { .None }
+        }
+        if c.tokens[j].kind is .Number && fallow.scope.word(c, j - 1) == "." {
+            steps.push("#$w")
+            k = j - 1
+            continue
+        }
+        if !(c.tokens[j].kind is .Word) { return .None }
+        if fallow.scope.word(c, j - 1) == "." {
+            if is_variant(c, j) { return .None }
+            steps.push(".$w")
+            k = j - 1
+            continue
+        }
+        if binding(c, l, j) is .Some(b) { return finish(j, local_text(c, l, l.found[b], depth), steps) }
+        // No local has the name, so this is a dotted name such as `app.LIMITS`.
+        let end = k
+        while !steps.is_empty() && steps[steps.len() - 1].starts_with(".") && c.tokens[end + 1].kind is .Word {
+            steps.truncate(steps.len() - 1)
+            end += 2
+        }
+        return finish(j, l.path(c, j, end), steps)
+    }
+    .None
+}
+
+/// Whether the name after a `.` starts a value of its own, such as `.Ok(x)` at the start of a line.
+priv fn is_variant(c: fallow.scope.Code, name: u64) -> bool { c.tokens[name - 1].nl && fallow.syntax.is_upper(fallow.scope.word(c, name)) }
+
+/// The first word of the dotted name that ends with the word at `i`.
+priv fn chain_start(c: fallow.scope.Code, i: u64) -> u64 {
+    let k = i
+    while k > c.start + 2 && fallow.scope.word(c, k - 1) == "." && c.tokens[k - 2].kind is .Word && !c.tokens[k - 1].inner && !is_variant(c, k) { k -= 2 }
+    k
+}
+
+/// Whether the code in a string around the token `at` can give a name to a value, for example with a closure.
+/// `Locals` does not have these names, and a local outside the string can have the same name.
+priv fn has_own_names(c: fallow.scope.Code, at: u64) -> bool {
+    let i = at
+    while i > c.start && c.tokens[i - 1].inner { i -= 1 }
+    while i < c.end && c.tokens[i].inner {
+        match fallow.scope.word(c, i) {
+            "=>" | "let" | "for" | "is" | "|" | "catch" => return true
+            _ => i += 1
+        }
+    }
+    false
+}
+
+/// Describes the value before the dot at `dot`, or gives `""`.
+pub fn Locals.before(l: Locals, c: fallow.scope.Code, dot: u64) -> str {
+    if c.tokens[dot].inner && has_own_names(c, dot) { return "" }
+    let .Some(v) = value(c, l, dot, c.tokens[dot].inner, MAX_DEPTH) else { return "" }
+    v.text.clone()
+}
+
+/// Describes the start of a dotted name such as `Map.new`, whose words `from..to` name no local.
+pub fn Locals.path(l: Locals, c: fallow.scope.Code, from: u64, to: u64) -> str {
+    if l.generics.contains(c.tokens[from].hash) || fallow.scope.word(c, from) == "Self" { "" } else { "@${fallow.syntax.chain_text(c.source, c.tokens, from, to)}" }
+}
+
+/// What an item says about the types of other code: the result of a function, the type of a constant,
+/// the fields of a struct as `x:T|y:U|`, or the variants of an enum as `Some.0:T|Line.from:U|`. A result ends
+/// with `^` when the function can fail.
+pub fn shape(source: view str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> str {
+    if !(item.kind is .Fn | .Struct | .Enum | .Const) { return "" }
+    let c = fallow.scope.code(source, tokens, item)
+    let names = generics(c, item)
+    if item.kind is .Fn { return result(c, names, item) }
+    if item.kind is .Struct | .Enum { return members(c, names, item) }
+    let at = fallow.syntax.chain_end(source, tokens, item.name_at)
+    if fallow.scope.word(c, at) == ":" { type_text(c, names, at + 1, fallow.scope.type_end(c, at + 1, c.end)) } else { "" }
+}
+
+priv fn result(c: fallow.scope.Code, generics: Set<u64>, item: fallow.syntax.Item) -> str {
+    let open = fallow.scope.signature(c, item.name_at)
+    if open == 0 { return "" }
+    let from = fallow.scope.after(c, open)
+    if fallow.scope.word(c, from) != "->" { return "" }
+    from += 1
+    let to = from
+    while to < c.end {
+        match fallow.scope.word(c, to) {
+            "needs" | "fails" | "from" | "requires" | "ensures" | "where" | "{" | "=" | "@" => break
+            _ => to = fallow.scope.after(c, to)
+        }
+    }
+    let text = type_text(c, generics, from, to)
+    if text.is_empty() { return text }
+    // The braces after `needs` and `from` are not the body.
+    for k in to..c.end {
+        if c.tokens[k].inner { continue }
+        if fallow.scope.word(c, k) == "fails" { return "$text^" }
+        if fallow.scope.word(c, k) == "{" && fallow.scope.word(c, k - 1) != "needs" && fallow.scope.word(c, k - 1) != "from" { break }
+    }
+    text
+}
+
+priv fn members(c: fallow.scope.Code, generics: Set<u64>, item: fallow.syntax.Item) -> str {
+    let out = ""
+    let open = item.name_at
+    while open < c.end && fallow.scope.word(c, open) != "{" { open += 1 }
+    if open >= c.end { return out }
+    let close = fallow.scope.after(c, open) - 1
+    if item.kind is .Struct {
+        let _ = fields(c, generics, open, close, "", mut out)
+        return out
+    }
+    let i = open + 1
+    while i < close {
+        let name = fallow.scope.word(c, i)
+        let next = fallow.scope.word(c, i + 1)
+        if fallow.syntax.is_upper(name) && next == "(" {
+            let to = fallow.scope.after(c, i + 1) - 1
+            let n: u64 = 0
+            let start = i + 2
+            while start < to {
+                let stop = fallow.scope.type_end(c, start, to)
+                let text = type_text(c, generics, start, stop)
+                if !text.is_empty() { out.push("$name.$n:$text|") }
+                n += 1
+                start = stop + 1
+            }
+        }
+        if fallow.syntax.is_upper(name) && next == "{" {
+            let from = out.len()
+            let to = fallow.scope.after(c, i + 1) - 1
+            // `.Paid(at)` also matches the only field of `Paid { at: u64 }`.
+            if fields(c, generics, i + 1, to, "$name.", mut out) == 1 && out.len() > from {
+                let text = out[from..out.len()].clone()
+                out.push("$name.0${text[text.find(":") ?? 0..text.len()]}")
+            }
+        }
+        i = fallow.scope.after(c, i)
+    }
+    out
+}
+
+/// Adds the fields between the braces `open` and `close`, and gives their number.
+priv fn fields(c: fallow.scope.Code, generics: Set<u64>, open: u64, close: u64, prefix: str, mut out: str) -> u64 {
+    let count: u64 = 0
+    let i = open + 1
+    while i < close {
+        if !(c.tokens[i].kind is .Word) || fallow.scope.word(c, i + 1) != ":" {
+            i = fallow.scope.after(c, i)
+            continue
+        }
+        let to = fallow.scope.type_end(c, i + 2, close)
+        // A field can also end at a line break.
+        for k in i + 3..to { if k < to && c.tokens[k].nl && fallow.scope.word(c, k - 1) != "," && fallow.scope.word(c, k - 1) != "<" { to = k } }
+        let text = type_text(c, generics, i + 2, to)
+        if !text.is_empty() { out.push("$prefix${fallow.scope.word(c, i)}:$text|") }
+        count += 1
+        i = std.num.max(to, i + 2)
+    }
+    count
+}

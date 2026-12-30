@@ -7,8 +7,9 @@ test "only identical uses in the same item can share a graph entry" {
     let items = fallow.syntax.items(source, l.tokens, mut namespaces)
     let graph = capture(source, l.tokens, items, false)
     let query = capture(source, l.tokens, items, true)
-    // The two paths use the same slot. A call and a plain name have different flags.
-    assert graph.data.len() + "a.read".len() + 1 == query.data.len()
+    // The two paths use the same slot. A call and a plain name have different flags. Before the name of a
+    // call comes the value that has the method.
+    assert graph.data.len() + "=a?a.read?".len() == query.data.len()
     assert graph.sites.is_empty()
     assert query.sites.len() == 9
     assert query.sites[2].at != query.sites[3].at

@@ -149,15 +149,18 @@ pub fn settle(move edits: Vec<Edit>) -> Option<Vec<Edit>> {
 }
 
 /// Applies sorted edits that do not overlap. All offsets are in the original text.
-pub fn apply(text: str, edits: [Edit]) -> str {
+pub fn apply(text: str, edits: [Edit]) -> str { apply_in(text, 0, text.len(), edits) }
+
+/// The text in `lo..hi` with the edits, which are all in that range.
+priv fn apply_in(text: str, lo: u64, hi: u64, edits: [Edit]) -> str {
     let out = ""
-    let at: u64 = 0
+    let at = lo
     for e in edits {
         out.push(text[at..e.start])
         out.push(e.replacement)
         at = e.end
     }
-    out.push(text[at..text.len()])
+    out.push(text[at..hi])
     out
 }
 
@@ -165,9 +168,13 @@ pub fn apply(text: str, edits: [Edit]) -> str {
 pub struct Hunk { pub line: u64, pub before: str, pub after: str }
 
 /// Expands sorted edits to full lines.
-pub fn hunks(text: str, edits: [Edit]) -> Vec<Hunk> {
+pub fn hunks(text: str, edits: [Edit]) -> Vec<Hunk> { hunks_from(text, 0, 1, edits) }
+
+/// The same, when the byte `known` is in line `known_line` and no edit starts before it. A caller that knows the line
+/// of an edit does not need a count from the start of the file.
+pub fn hunks_from(text: str, known: u64, known_line: u64, edits: [Edit]) -> Vec<Hunk> {
     let out: Vec<Hunk> = []
-    let (i, line, at) = (0u64, 1u64, 0u64)
+    let (i, at, line) = (0u64, line_start(text, known), known_line)
     while i < edits.len() {
         let lo = line_start(text, edits[i].start)
         let hi = lo
@@ -180,9 +187,7 @@ pub fn hunks(text: str, edits: [Edit]) -> Vec<Hunk> {
         }
         for k in at..lo { if text.byte(k) == '\n' { line += 1 } }
         at = lo
-        let after = apply(text[0..hi], edits[first..i])
-        let skipped = apply(text[0..lo], edits[0..0]).len()
-        out.push(Hunk { line, before: text[lo..hi].clone(), after: after[skipped..after.len()].clone() })
+        out.push(Hunk { line, before: text[lo..hi].clone(), after: apply_in(text, lo, hi, edits[first..i]) })
     }
     out
 }

@@ -45,7 +45,8 @@ blood-fallow explain dead-public
 | `flags` | environment variables, fixed switches and flag checks (see [Flags](#flags)) |
 | `mutation` | small code changes that your tests do not detect (see [Mutation testing](#mutation-testing)) |
 
-Method calls match by name unless you add [`--type-aware`](#resolve-method-calls-with-the-compiler).
+A method call counts for the type of its value when the code shows that type, and for each method with the
+name otherwise. The compiler resolves all of them with [`--type-aware`](#resolve-method-calls-with-the-compiler).
 
 Filter analyses in bare or `audit` mode with `--only-analyses` and `--skip-analyses`. Filter rules
 with `--only-rules` and `--skip-rules` (including the v4 groups `unused-deps`, `misplaced-deps`,
@@ -243,8 +244,9 @@ blood-fallow dead-code --type-aware
 blood-fallow --type-aware -f json
 ```
 
-By default, blood-fallow compiles nothing. A call `x.close()` then keeps each `close` companion alive.
-With `--type-aware`, blood-fallow asks the Blood compiler which code calls each companion.
+By default, blood-fallow compiles nothing. It reads the type of `x` in `x.close()` from the code, for example
+from a parameter, a field, a literal or the result of a function. When the code does not show the type, the
+call keeps each `close` companion alive. With `--type-aware`, blood-fallow asks the Blood compiler which code calls each companion.
 A `close` that no code calls for its own type is then a finding, together with the code that only it uses.
 
 - The flag applies to bare runs, `dead-code`, `health` and `watch`. The other commands refuse it.
@@ -532,8 +534,9 @@ See [`benchmarks/ledger-summary.md`](benchmarks/ledger-summary.md) for the curre
 
 ## Limits
 
-- By default, blood-fallow resolves names, not types. A call `x.close()` keeps each `close` companion alive
-  that the package can see. Such definitions can be dead without a finding. Use `--type-aware` to find them.
+- By default, blood-fallow knows the type of `x` in `x.close()` only when the code shows it. For generic code,
+  most closures and some library functions, the call keeps each `close` companion alive that the package can
+  see. Such definitions can be dead without a finding. Use `--type-aware` to find them.
   Fan-in, fan-out, and test reach use the same names, so they can be too high.
 - `circular-dependency` and `boundary-violation` use only full names. They can miss a dependency that
   exists only through a call such as `x.close()`.

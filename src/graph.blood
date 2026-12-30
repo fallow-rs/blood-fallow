@@ -1,8 +1,9 @@
 /// The graph of definitions. An edge says that one item names another.
 ///
 /// The graph resolves names, not types. A dotted name finds the longest definition from the
-/// current namespace down, or from the root. A method call finds each companion function with that
-/// name. Thus the graph can have an edge too many, and a finding is then left out. A rule that reports
+/// current namespace down, or from the root. A method call finds the companion function of the type of its
+/// value, if the source shows that type. Otherwise it finds each companion function with that name. Thus the
+/// graph can have an edge too many, and a finding is then left out. A rule that reports
 /// an edge itself must use only `Graph.resolved`.
 namespace fallow.graph
 
@@ -35,6 +36,8 @@ pub struct Graph {
     pub unknown_test: Vec<Set<u64>>
     /// The type of each function such as `Line.total`.
     pub owners: Vec<Option<u64>>
+    /// For each definition, the types that `fallow.receiver.shape` read.
+    pub shapes: Vec<str>
     paths: Index
     methods: Index
     /// `visible[a][b]`: package `a` is package `b`, or depends on it, also through others.
@@ -92,6 +95,8 @@ priv const MEMBER: u8 = 3
 /// A local variable has the name, so only a type can still have it.
 priv const HIDDEN: u8 = 4
 priv const HIDDEN_CALL: u8 = 5
+/// Ends the value before a method call. The name of the method follows.
+priv const VALUE: u8 = 6
 
 /// The compiler calls these methods for a string with a tag, such as `html"<b>$name</b>"`.
 priv const TAG_METHODS: [str; 3] = ["lit", "val", "finish"]
@@ -106,6 +111,8 @@ pub struct Names {
     /// Only a query for source locations needs the original positions.
     pub sites: Vec<Site> = []
     pub first: Vec<u64> = []
+    /// What each item says about types, for `Graph.shapes`.
+    shapes: Vec<str> = []
 }
 
 priv fn is_call(source: str, tokens: [fallow.lex.Token], at: u64) -> bool {
@@ -161,7 +168,11 @@ pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax
         out.offsets.push(base)
         if sites { out.first.push(out.sites.len()) }
         let alone = names_alone(source, tokens, item)
-        let locals = fallow.scope.hidden(source, tokens, item)
+        let code = fallow.scope.code(source, tokens, item)
+        let found = fallow.scope.locals(code, item)
+        let locals = fallow.scope.hidden(tokens, item, found)
+        let values = fallow.receiver.Locals.new(code, item, move found)
+        out.shapes.push(fallow.receiver.shape(source, tokens, item))
         let i = item.start
         while i < item.end {
             if !(tokens[i].kind is .Word) {
@@ -184,6 +195,15 @@ pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax
                     if call { HIDDEN_CALL } else { HIDDEN }
                 } else if !call { PLAIN } else if alone.contains(tokens[i].hash) { LOCAL } else { CALL }
                 let start = out.data.len()
+                // A name with a capital is not a local.
+                let named = kind == CALL || (kind == LOCAL && fallow.syntax.is_upper(fallow.syntax.word_at(source, tokens, i)))
+                if named || kind == MEMBER || kind == HIDDEN_CALL {
+                    let value = if named { values.path(code, i, end - 2) } else { values.before(code, if member && !dotted { i - 1 } else { end - 2 }) }
+                    if !value.is_empty() {
+                        out.data.push_str(value)
+                        out.data.push(VALUE)
+                    }
+                }
                 let k = if member { end - 1 } else { i }
                 while k < end {
                     out.data.push_str(fallow.syntax.text_of(source, tokens[k]))
@@ -218,6 +238,49 @@ priv fn methods(g: Graph, package: u64, hash: u64, mut out: Vec<u64>) {
     }
 }
 
+/// Keeps the methods of the type of `value`, when the source shows that type. The first `from` stay.
+priv fn choose(g: Graph, package: u64, ns: str, value: str, from: u64, mut out: Vec<u64>) {
+    let .Some(found) = owner(g, package, ns, value) else { return }
+    let n: u64 = 0
+    out.retain { id =>
+        n += 1
+        n <= from || match found {
+            .Type(path) => g.is_method_of(id, path)
+            .Outside(name) => type_name(g.defs[id].path) == name
+        }
+    }
+}
+
+/// `File` for `app.File.close`.
+priv fn type_name(path: str) -> str {
+    let at = last_dot(path)
+    if at < 2 { "" } else { last_name(path[0..at - 1]) }
+}
+
+/// Whether the function `id` can be a method of the type `path`. A function whose type is not in the graph
+/// counts for each type with that name.
+pub fn Graph.is_method_of(g: Graph, id: u64, path: str) -> bool {
+    match g.owners[id] {
+        .Some(t) => g.defs[t].path == path
+        .None => type_name(g.defs[id].path) == last_name(path)
+    }
+}
+
+/// The functions `name` of all types that the package can reach.
+pub fn Graph.methods_named(g: Graph, package: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    methods(g, package, hash_name(name), mut out)
+    out
+}
+
+/// The definitions with exactly this path that the package can reach.
+pub fn Graph.at_path(g: Graph, package: u64, path: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    g.paths.collect(hash_name(path), mut out)
+    out.retain { id => g.visible[package][g.defs[id].package] && g.defs[id].path == path }
+    out
+}
+
 priv fn is_type(kind: fallow.syntax.ItemKind) -> bool { kind is .Struct | .Enum | .Type | .Trait | .Service }
 
 /// Resolve the longest prefix in the current namespace and at the root.
@@ -232,6 +295,13 @@ pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.It
     while i < refs.offsets[n + 1] {
         let start = i
         while refs.data[i] >= 32 { i += 1 }
+        let value = refs.data[start..i]
+        let typed = refs.data[i] == VALUE
+        if typed {
+            i += 1
+            start = i
+            while refs.data[i] >= 32 { i += 1 }
+        }
         let kind = refs.data[i]
         let name = refs.data[start..i]
         let last: u64 = 0
@@ -264,7 +334,9 @@ pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.It
         if local { out.retain { id => full && is_type(g.defs[id].kind) } }
         let sure = if kind == LOCAL { 0 } else { out.len() }
         if kind == MEMBER || kind == LOCAL || kind == HIDDEN_CALL || (kind == CALL && !full) {
+            let from = out.len()
             methods(g, package, std.hash.fnv1a(name[last..name.len()]), mut out)
+            if typed && out.len() > from { choose(g, package, item.ns, std.text.from_utf8_lossy(value), from, mut out) }
         }
         visit(index, name, out, !known && kind != MEMBER && !local, sure)
         index += 1
@@ -282,16 +354,16 @@ priv fn has(list: Vec<u64>, count: u64, id: u64) -> bool {
     lo < count && list[lo] == id
 }
 
-/// Keep only prefixes that can match a declared dependency.
+/// Keep only prefixes that can match a declared dependency. The name of a dependency can have any number of parts.
 priv fn prefixes(name: [u8], declared: Set<u64>, mut out: Vec<u64>) {
     if declared.is_empty() { return }
-    let count: u64 = 0
+    let from: u64 = 0
+    let h = std.hash.fnv1a(name[0..0])
     for k in 0..=name.len() {
         if k != name.len() && name[k] != '.' { continue }
-        let h = std.hash.fnv1a(name[0..k])
+        h = std.hash.fnv1a_from(h, name[from..k])
         if declared.contains(h) { out.push(h) }
-        count += 1
-        if count == 3 { return }
+        from = k
     }
 }
 
@@ -361,6 +433,13 @@ priv fn visibility(packages: Vec<fallow.project.Package>) -> Vec<Vec<bool>> {
         let seen = Vec.filled<bool>(packages.len(), false)
         seen[i] = true
         let open: Vec<u64> = [i]
+        // Each package can use the standard library without a dependency in its manifest.
+        for k in 0..packages.len() {
+            if packages[k].name == "std" && !seen[k] {
+                seen[k] = true
+                open.push(k)
+            }
+        }
         while (try open.pop()).ok() is .Some(at) {
             for d in packages[at].deps {
                 let to = d.package(packages) ?? at
@@ -375,7 +454,7 @@ priv fn visibility(packages: Vec<fallow.project.Package>) -> Vec<Vec<bool>> {
 }
 
 pub fn Graph.empty() -> Graph {
-    Graph { defs: [], edges: [], sure: [], unknown: [], unknown_test: [], owners: [], paths: Index.new(), methods: Index.new(), visible: [], offsets: [] }
+    Graph { defs: [], edges: [], sure: [], unknown: [], unknown_test: [], owners: [], shapes: [], paths: Index.new(), methods: Index.new(), visible: [], offsets: [] }
 }
 
 /// The type before the last name. `fn foo.bar` does not get its namespace, because `foo` can also be
@@ -419,6 +498,7 @@ pub fn build(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], refs: 
         if g.defs[id].kind is .Fn && (owner.is_some() || is_companion(g.defs[id].path)) { g.methods.add(hash_name(last_name(g.defs[id].path)), id) }
         g.owners.push(owner)
     }
+    for r in refs { for s in r.shapes { g.shapes.push(s.clone()) } }
     for _ in 0..packages.len() {
         g.unknown.push(Set.new())
         g.unknown_test.push(Set.new())

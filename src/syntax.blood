@@ -309,7 +309,7 @@ pub fn items(source: str, tokens: [fallow.lex.Token], mut namespaces: Vec<str>) 
         if h.name_at >= end { continue }
         let at = if kind is .Impl { impl_target(source, tokens, h.name_at, end) } else { h.name_at }
         if at >= end { continue }
-        let name = if kind is .Test { text_of(source, tokens[at]).to_owned() } else { chain_text(source, tokens, at, chain_end(source, tokens, at)) }
+        let name = if kind is .Test { text_of(source, tokens[at]).to_owned() } else if kind is .Impl { chain_text(source, tokens, at, chain_end(source, tokens, at)) } else { name_text(source, tokens, at, end) }
         let path = if ns.is_empty() || is_absolute(name) { name } else { "$ns.$name" }
         let bencher = kind is .Fn && takes_bencher(source, tokens, at, end)
         out.push(Item {
@@ -318,6 +318,18 @@ pub fn items(source: str, tokens: [fallow.lex.Token], mut namespaces: Vec<str>) 
         })
     }
     out
+}
+
+/// The name of a definition at `at`. While a person types, a part can be absent, as in `fn File.` or
+/// `fn .size`. A `?` stands for that part.
+priv fn name_text(source: str, tokens: [fallow.lex.Token], at: u64, end: u64) -> str {
+    if !(tokens[at].kind is .Word) {
+        let more = word_at(source, tokens, at) == "." && at + 1 < end && tokens[at + 1].kind is .Word && !tokens[at + 1].nl
+        return if more { "?.${chain_text(source, tokens, at + 1, chain_end(source, tokens, at + 1))}" } else { "?" }
+    }
+    let last = chain_end(source, tokens, at)
+    let name = chain_text(source, tokens, at, last)
+    if last < end && word_at(source, tokens, last) == "." { "$name.?" } else { name }
 }
 
 /// `fn git.internal.read` gives its full path, also in `namespace git.index`. The first word of a

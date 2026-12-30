@@ -81,43 +81,52 @@ priv fn check(o: Options, r: Request) fails { fallow.project.Problem } {
 }
 
 priv fn plan(r: Request, c: fallow.config.Config) -> Plan needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
-    let input = fallow.analysis.load(r.root, c, [])?
+    let input = fallow.analysis.load(r.root, c)?
     // The copy for the tests needs each file of the project.
     for u in input.project.unread { fail problem("cannot list ${u.path}: ${u.reason}") }
     let full = std.sys.Fs.resolve(r.root) ?? { fail problem("cannot resolve `${r.root}`") }
     let base = fallow.mutation.run.workspace(full)
     let prefix = if full == base { "" } else { std.path.relative(base, full) }
-    let known = [s.path.clone() for s in input.sources if !s.in_test && !input.project.packages[s.package].is_test_batch(fallow.project.join(prefix, s.path)) && !c.ignore.any({ g => fallow.project.glob(g, s.path) })]
+    let known: Vec<str> = [s.path.clone() for s in input.sources if !s.in_test && !input.project.packages[s.package].is_test_batch(fallow.project.join(prefix, s.path)) && !c.ignore.any({ g => fallow.project.glob(g, s.path) })]
     let scope = fallow.mutation.scope.read(r.root, r.base, r.all, r.paths, known)?
+    let wanted: Set<str> = Set.new()
+    for path in known { let _ = wanted.insert(path.clone()) }
     let out = Plan { scope, functions: 0, mutants: [], skipped: [], sources: Map.new() }
-    for i in 0..input.sources.len() {
-        let s = input.sources[i]
-        if !known.contains(s.path) || !out.scope.has_file(s.path) { continue }
+    let failures = [f.failure for f in input.facts]
+    let i: u64 = 0
+    for s in move input.sources {
+        let failure = failures[i]
+        i += 1
+        if !wanted.contains(s.path) || !out.scope.has_file(s.path) { continue }
         if !s.intact { fail problem("${s.path} is not UTF-8 text") }
-        if input.facts[i].failure is .Some(line) { fail problem("cannot read ${s.path}:$line; run `blood check` and correct the syntax error") }
+        if failure is .Some(line) { fail problem("cannot read ${s.path}:$line; run `blood check` and correct the syntax error") }
         let (list, functions) = fallow.mutation.plan(s.path, s.text, { first, last => out.scope.selects(s.path, first, last) })
         out.functions += functions
-        for m in list { if m.skip_reason.is_empty() { out.mutants.push(m.clone()) } else { out.skipped.push(m.clone()) } }
-        out.sources.insert(s.path.clone(), s.text.clone())
+        for m in move list { if m.skip_reason.is_empty() { out.mutants.push(m) } else { out.skipped.push(m) } }
+        out.sources.insert(s.path, s.text)
     }
     out
 }
 
-priv fn diff(p: Plan, m: fallow.mutation.Mutant) -> str { m.diff(p.sources.get_cloned(m.path) ?? "") }
+priv fn diff(sources: Map<str, str>, m: fallow.mutation.Mutant) -> str { if sources.get_view(m.path) is .Some(source) { m.diff(source) } else { "" } }
 
-/// `more` has other members, each with a comma before it.
-priv fn mutant_json(p: Plan, m: fallow.mutation.Mutant, more: str) -> str {
+/// Writes to one text, because the plan of a large project has a million mutants. `more` has other members,
+/// each with a comma before it.
+priv fn push_mutant(mut out: str, sources: Map<str, str>, m: fallow.mutation.Mutant, more: str) {
     let text = std.json.encode(MutantJson {
         mutant_id: m.id.clone(), file: m.path.clone(), line: m.line, column: m.column, span: [m.lo, m.hi], operator: m.operator.clone(), function: m.function.clone()
-        original: m.original.clone(), replacement: m.replacement.clone(), diff: diff(p, m)
+        original: m.original.clone(), replacement: m.replacement.clone(), diff: diff(sources, m)
     })
-    "${text[0..text.len() - 1]}$more}"
+    out.push(text[0..text.len() - 1])
+    out.push(more)
+    out.push("}")
 }
 
-priv fn envelope(p: Plan, kind: str, code: u8, fields: str) -> str {
+/// The start of the report. The caller adds the other members and `}`.
+priv fn envelope(p: Plan, kind: str, code: u8) -> str {
     let s = p.scope
     let scope = std.json.encode(ScopeJson { mode: s.mode.clone(), base: s.base.clone(), commit: s.commit.clone(), paths: s.paths.clone(), functions: p.functions })
-    "{${fallow.report.HEADER},\"kind\":\"$kind\",\"exit_code\":$code,\"scope\":$scope,$fields}\n"
+    "{${fallow.report.HEADER},\"kind\":\"$kind\",\"exit_code\":$code,\"scope\":$scope,"
 }
 
 priv fn by_reason(p: Plan) -> Map<str, u64> {
@@ -130,14 +139,30 @@ priv fn by_reason(p: Plan) -> Map<str, u64> {
     out
 }
 
-priv fn plan_json(p: Plan, o: Options) -> str {
+/// Drops each mutant after its text, so the memory does not hold all of them two times.
+priv fn plan_json(move p: Plan, o: Options) -> str {
     let count = std.num.min(o.max_mutants, p.mutants.len())
     let counts = Planned { total: p.mutants.len(), planned: count, pending: p.mutants.len() - count, skipped: p.skipped.len(), skipped_by_reason: by_reason(p) }
-    let list: Vec<str> = []
-    for i in 0..p.mutants.len() { list.push(mutant_json(p, p.mutants[i], ",\"disposition\":\"${if i < count { "planned" } else { "pending" }}\"")) }
-    let skipped = [mutant_json(p, m, ",\"reason\":\"${m.skip_reason}\"") for m in p.skipped]
-    let more = if o.skipped { ",\"skipped\":[${std.text.join(skipped, ",")}]" } else { "" }
-    envelope(p, "mutation-plan", 0, "\"counts\":${std.json.encode(counts)},\"mutants\":[${std.text.join(list, ",")}]$more")
+    let out = envelope(p, "mutation-plan", 0)
+    out.push("\"counts\":${std.json.encode(counts)},\"mutants\":[")
+    let Plan { mutants, skipped, sources, .. } = move p
+    let i: u64 = 0
+    for m in move mutants {
+        if i > 0 { out.push(",") }
+        push_mutant(mut out, sources, m, ",\"disposition\":\"${if i < count { "planned" } else { "pending" }}\"")
+        i += 1
+    }
+    out.push("]")
+    if o.skipped {
+        out.push(",\"skipped\":[")
+        for i in 0..skipped.len() {
+            if i > 0 { out.push(",") }
+            push_mutant(mut out, sources, skipped[i], ",\"reason\":\"${skipped[i].skip_reason}\"")
+        }
+        out.push("]")
+    }
+    out.push("}\n")
+    out
 }
 
 priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
@@ -155,27 +180,30 @@ priv fn title(p: Plan) -> str {
 priv fn row(m: fallow.mutation.Mutant) -> str { "  ${fallow.text.line(m.path)}:${m.line}:${m.column}  ${m.operator} in ${m.function}" }
 
 /// The lines of the change, without the position.
-priv fn change(p: Plan, m: fallow.mutation.Mutant) -> str {
+priv fn change(sources: Map<str, str>, m: fallow.mutation.Mutant) -> str {
     let out = ""
-    for line in diff(p, m).lines() { if !line.starts_with("@@ ") { out.push("    ${fallow.text.line(line)}\n") } }
+    for line in diff(sources, m).lines() { if !line.starts_with("@@ ") { out.push("    ${fallow.text.line(line)}\n") } }
     out
 }
 
-priv fn plan_human(p: Plan, o: Options) -> str {
+priv fn plan_human(move p: Plan, o: Options) -> str {
     let out = "blood-fallow mutation plan, no tests ran\n${title(p)}\n"
     let count = std.num.min(o.max_mutants, p.mutants.len())
-    if count > 0 { out.push("\nplanned ($count)\n") }
-    for i in 0..count { out.push("${row(p.mutants[i])}\n${change(p, p.mutants[i])}") }
-    if count < p.mutants.len() { out.push("\n${plural(p.mutants.len() - count, "mutant")} over the limit of --max-mutants\n") }
-    if p.skipped.is_empty() { return out }
-    out.push("\nskipped (${p.skipped.len()})\n")
+    let rest = p.mutants.len() - count
     let counts = by_reason(p)
+    let Plan { mutants, skipped, sources, .. } = move p
+    if count > 0 { out.push("\nplanned ($count)\n") }
+    mutants.truncate(count)
+    for m in move mutants { out.push("${row(m)}\n${change(sources, m)}") }
+    if rest > 0 { out.push("\n${plural(rest, "mutant")} over the limit of --max-mutants\n") }
+    if skipped.is_empty() { return out }
+    out.push("\nskipped (${skipped.len()})\n")
     for reason in fallow.mutation.REASONS {
         let n = counts.get_cloned(reason) ?? 0
         if n == 0 { continue }
         out.push("  $reason ($n): ${fallow.mutation.reason_text(reason)}\n")
         if !o.skipped { continue }
-        for m in p.skipped { if m.skip_reason == reason { out.push("  ${row(m)}\n${change(p, m)}") } }
+        for m in skipped { if m.skip_reason == reason { out.push("  ${row(m)}\n${change(sources, m)}") } }
     }
     if !o.skipped { out.push("  use --skipped to show them\n") }
     out
@@ -206,17 +234,20 @@ priv fn summarize(results: Vec<fallow.mutation.run.Outcome>) -> Summary {
 }
 
 priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary, enforced: bool, code: u8) -> str {
-    let list: Vec<str> = []
+    let completion = if s.counts.pending == 0 { "complete" } else { "partial" }
+    let out = envelope(p, "mutation", code)
+    out.push("\"completion\":\"$completion\",\"summary\":${std.json.encode(s)},\"mutants\":[")
     for i in 0..results.len() {
         let r = results[i]
+        if i > 0 { out.push(",") }
         let key = match r.status { "killed" | "timeout" => "killed_by", _ => "reason" }
         let detail = if r.detail.is_empty() { "" } else { ",\"$key\":${std.json.encode(r.detail)}" }
-        list.push(mutant_json(p, p.mutants[i], ",\"status\":\"${r.status}\",\"tests\":${r.tests}$detail"))
+        push_mutant(mut out, p.sources, p.mutants[i], ",\"status\":\"${r.status}\",\"tests\":${r.tests}$detail")
     }
     let n = s.counts.survived
     let gate = "{\"mutation-survivors\":{\"status\":\"${if n == 0 { "pass" } else { "fail" }}\",\"enforced\":$enforced,\"observed\":$n,\"threshold\":0}}"
-    let completion = if s.counts.pending == 0 { "complete" } else { "partial" }
-    envelope(p, "mutation", code, "\"completion\":\"$completion\",\"summary\":${std.json.encode(s)},\"mutants\":[${std.text.join(list, ",")}],\"gate_outcomes\":$gate")
+    out.push("],\"gate_outcomes\":$gate}\n")
+    out
 }
 
 priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary) -> str {
@@ -235,7 +266,7 @@ priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary
             if first { out.push("\n$text\n") }
             first = false
             let detail = if r.detail.is_empty() { "" } else { ": ${fallow.text.line(r.detail)}" }
-            out.push("${row(p.mutants[i])}$detail\n${if status == "survived" { change(p, p.mutants[i]) } else { "" }}")
+            out.push("${row(p.mutants[i])}$detail\n${if status == "survived" { change(p.sources, p.mutants[i]) } else { "" }}")
         }
     }
     let c = s.counts
@@ -252,7 +283,7 @@ pub fn command(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
     check(o, r)?
     if o.plan {
         let p = plan(r, c)?
-        return (if r.json { plan_json(p, o) } else { plan_human(p, o) }, 0)
+        return (if r.json { plan_json(move p, o) } else { plan_human(move p, o) }, 0)
     }
     provide { std.sys.Signals.Live } { tested(o, r, c)? }
 }
