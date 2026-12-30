@@ -34,6 +34,8 @@ pub struct Lexed {
     pub comments: Vec<Comment>
     pub lines: u64
     pub failure: Option<Failure>
+    /// A string or an interpolation has no end, also when `failure` has an earlier place.
+    pub open: bool
 }
 
 priv const VERTICAL_TAB: u8 = 0x0b
@@ -51,7 +53,7 @@ priv fn is_word_byte(c: u8) -> bool { is_word_start(c) || is_digit(c) }
 
 priv fn byte_at(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
 
-priv fn word_end(s: [u8], from: u64) -> u64 {
+pub fn word_end(s: [u8], from: u64) -> u64 {
     let i = from
     while i < s.len() && is_word_byte(s[i]) { i += 1 }
     i
@@ -78,6 +80,7 @@ priv fn is_pair(a: u8, b: u8) -> bool {
 
 /// Keeps the first failure. The lexer goes on after it, so that the code after a wrong character still counts.
 priv fn fail_at(mut out: Lexed, line: u64, cause: Cause) {
+    if cause is .Open { out.open = true }
     if out.failure.is_none() { out.failure = .Some(Failure { line, cause }) }
 }
 
@@ -88,10 +91,10 @@ priv fn line_end(s: [u8], from: u64) -> u64 {
     i
 }
 
-/// Whether Blood accepts the character at `i` outside strings, comments, names and numbers. It has no block comments.
+/// Whether Blood accepts the character at `i` outside strings, comments, names and numbers.
 priv fn is_punct(s: [u8], i: u64) -> bool {
     let c = s[i]
-    c > ' ' && c < 0x7f && c != '#' && c != '`' && c != '\\' && !(c == '/' && byte_at(s, i + 1) == '*')
+    c > ' ' && c < 0x7f && c != '#' && c != '`' && c != '\\'
 }
 
 priv fn emit(s: [u8], mut out: Lexed, mut c: Cursor, kind: Kind, hi: u64, inner: bool) {
@@ -194,6 +197,28 @@ priv fn char_end(s: [u8], from: u64) -> u64 {
     std.num.min(if byte_at(s, i) == '\'' { i + 1 } else { i }, s.len())
 }
 
+/// Whether `from..to` is a character: one character or an escape between single quotes.
+pub fn is_char(s: [u8], from: u64, to: u64) -> bool {
+    if to < from + 3 || s[to - 1] != '\'' { return false }
+    let escape = s[from + 1] == '\\'
+    let long = escape && (s[from + 2] == 'u' || s[from + 2] == 'x')
+    if escape && to < from + 4 { return false }
+    for i in from + (if escape { 3 } else { 2 })..to - 1 {
+        let b = s[i]
+        // The later bytes of a UTF-8 character start with the bits 10.
+        let more = !escape && b >= 0x80 && b < 0xc0
+        let digit = long && (b == '{' || b == '}' || is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F'))
+        if !more && !digit { return false }
+    }
+    true
+}
+
+/// The index after a `/* */` comment. Blood has none, but the text in it is not code. Without its end, only the start goes.
+priv fn note_end(s: [u8], from: u64) -> u64 {
+    for i in from + 2..s.len() { if s[i] == '*' && byte_at(s, i + 1) == '/' { return i + 2 } }
+    from + 2
+}
+
 /// Reads tokens up to the end. With `inner`, it stops at the `}` that ends an interpolation and
 /// leaves the cursor there.
 priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
@@ -222,8 +247,18 @@ priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
             text(s, mut out, mut c, c.at, 0, false, false, inner)
         } else if b == '\'' {
             let end = char_end(s, c.at)
-            if s[end - 1] != '\'' || end < c.at + 3 { fail_at(mut out, c.line, .Character) }
-            emit(s, mut out, mut c, .Char, end, inner)
+            if !is_char(s, c.at, end) { fail_at(mut out, c.line, .Character) }
+            // Without a second quote on the line, the other characters are code.
+            if s[end - 1] == '\'' && end > c.at + 1 { emit(s, mut out, mut c, .Char, end, inner) } else { c.at += 1 }
+        } else if b == '/' && byte_at(s, c.at + 1) == '*' {
+            fail_at(mut out, c.line, .Character)
+            let end = note_end(s, c.at)
+            for i in c.at..end {
+                if s[i] != '\n' { continue }
+                c.line += 1
+                c.nl = true
+            }
+            c.at = end
         } else if !is_punct(s, c.at) {
             fail_at(mut out, c.line, .Character)
             c.at += 1
@@ -249,7 +284,7 @@ priv fn code_start(s: [u8]) -> u64 {
 }
 
 pub fn lex(s: [u8]) -> Lexed {
-    let out = Lexed { tokens: Vec.with_capacity<Token>(s.len() / 4), comments: [], lines: 0, failure: .None }
+    let out = Lexed { tokens: Vec.with_capacity<Token>(s.len() / 4), comments: [], lines: 0, failure: .None, open: false }
     let c = Cursor { at: code_start(s), line: 1, nl: true }
     scan(s, mut out, mut c, false)
     out.lines = if s.len() > 0 && s[s.len() - 1] == '\n' { c.line - 1 } else { c.line }

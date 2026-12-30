@@ -1,0 +1,223 @@
+/// Keeps a run correct when a mistake in a file hides a part of its code. `fallow.unread` does the same for a file that
+/// the system refuses to read, but here the text shows which names the hidden part can use.
+namespace fallow.partial
+
+/// The part of a file that the run cannot read with certainty.
+pub struct Doubt {
+    /// Hashes of the words that can be a use. The parts of the namespaces are here too, because code can leave them out.
+    names: Set<u64>
+    /// The part has a definition with the name `main`.
+    main: bool
+    /// The first line of the part. A function that ends after it has wrong numbers.
+    pub from: u64
+    /// Text and code can have changed places in the part, so its findings can be about text.
+    pub swapped: bool
+}
+
+/// Where and why Blood refuses the file.
+pub struct Mistake { pub line: u64, pub cause: str }
+
+/// The first mistake of a file or a manifest that the lexer or the brackets show.
+pub fn mistake(source: str, l: fallow.lex.Lexed) -> Option<Mistake> {
+    if l.failure is .Some(f) {
+        let cause = match f.cause {
+            .Open => "a string or an interpolation has no end"
+            .Character => "Blood does not accept a character on this line"
+        }
+        return .Some(Mistake { line: f.line, cause })
+    }
+    let line = fallow.syntax.unbalanced(source, l.tokens) ?? { return .None }
+    .Some(Mistake { line, cause: "a bracket has no partner" })
+}
+
+/// The first definition inside another one. Blood has no local functions, so a bracket is missing before it and
+/// another one later makes the numbers equal again.
+pub fn nested(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>) -> Option<(u64, u64)> {
+    for n in 0..items.len() {
+        if !(items[n].kind is .Fn | .Test | .Const) { continue }
+        for i in items[n].name_at + 1..items[n].end {
+            if !tokens[i].nl || tokens[i].inner || !(tokens[i].kind is .Word) { continue }
+            let w = fallow.syntax.text_of(source, tokens[i])
+            if w != "pub" && w != "priv" && w != "fn" { continue }
+            // `pub` is also an ordinary name, and `fn(u64) -> u64` is a type.
+            let next = fallow.syntax.word_at(source, tokens, i + 1)
+            if i + 1 >= tokens.len() || tokens[i + 1].nl || !(tokens[i + 1].kind is .Word) { continue }
+            if w == "fn" || declares(next) || next == "impl" || next == "service" || next == "layer" || next == "bundle" { return .Some((n, tokens[i].line)) }
+        }
+    }
+    .None
+}
+
+/// Whether the word goes before the name of a definition. Such a name is not a use.
+priv fn declares(w: str) -> bool { w == "fn" || w == "const" || w == "struct" || w == "enum" || w == "trait" || w == "type" }
+
+/// Adds a word. The compiler calls more names for a string with a tag, such as `html"<b>$name</b>"`.
+priv fn add(mut d: Doubt, source: str, lo: u64, hi: u64) {
+    d.names.insert(fallow.graph.hash_name(source[lo..hi]))
+    if hi < source.len() && source.byte(hi) == '"' && hi > lo + 1 {
+        for name in ["begin", "lit", "val", "finish"] { d.names.insert(fallow.graph.hash_name(name)) }
+    }
+}
+
+/// Adds the words of `from..to`, where code can look like text. A comment on its own line has no uses.
+priv fn add_text(mut d: Doubt, source: str, from: u64, to: u64) {
+    let at = from
+    while at < to {
+        let end = std.num.min(source.find_from("\n", at) ?? to, to)
+        let line = source[at..end]
+        if !line.trim().starts_with("//") || line.contains("$$") { add_line(mut d, source, at, end) }
+        at = end + 1
+    }
+}
+
+/// What the words before the next word say about it: nothing, that it is the name of a definition, or that it is a later
+/// part of that name, as in `fn Line.total`.
+@derive(Copy)
+enum Before { Nothing, Keyword, Name }
+
+priv fn add_line(mut d: Doubt, source: str, from: u64, to: u64) {
+    let before: Before = .Nothing
+    let function = false
+    let i = from
+    while i < to {
+        let end = std.num.min(fallow.lex.word_end(source, i), to)
+        if end == i {
+            let c = source.byte(i)
+            if !(c == ' ' && before is .Keyword) && !(c == '.' && before is .Name) { before = .Nothing }
+            i += 1
+            continue
+        }
+        let w = source[i..end]
+        if !(before is .Nothing) {
+            if before is .Keyword && function && w == "main" { d.main = true }
+            before = .Name
+        } else if declares(w) {
+            before = .Keyword
+            function = w == "fn"
+        } else {
+            add(mut d, source, i, end)
+        }
+        i = end
+    }
+}
+
+/// Adds the words of the tokens from `start`.
+priv fn add_code(mut d: Doubt, source: str, tokens: [fallow.lex.Token], start: u64) {
+    let i = start
+    while i < tokens.len() {
+        let t = tokens[i]
+        if t.kind is .Text && source[t.lo..t.hi].contains("\n") { add_text(mut d, source, t.lo, t.hi) }
+        if !(t.kind is .Word) {
+            i += 1
+            continue
+        }
+        let w = fallow.syntax.text_of(source, t)
+        if declares(w) && !t.inner && i + 1 < tokens.len() && tokens[i + 1].kind is .Word {
+            if w == "fn" && fallow.syntax.word_at(source, tokens, i + 1) == "main" { d.main = true }
+            i = fallow.syntax.chain_end(source, tokens, i + 1)
+            continue
+        }
+        add(mut d, source, t.lo, t.hi)
+        i += 1
+    }
+}
+
+/// The start of the line of the first string with a line break. A string without its last quote ends at the first quote
+/// of the next string, so from there on text and code can have changed places.
+priv fn swapped_from(source: str, tokens: [fallow.lex.Token]) -> (u64, u64) {
+    for t in tokens {
+        if !(t.kind is .Text) || t.inner || (t.hi < source.len() && !source[t.lo..t.hi].contains("\n")) { continue }
+        let lo = t.lo
+        while lo > 0 && source.byte(lo - 1) != '\n' { lo -= 1 }
+        return (lo, t.line)
+    }
+    (0, 1)
+}
+
+/// The part of the file that a mistake hides, or `.None` when the run found all definitions and uses.
+pub fn doubt(source: str, l: fallow.lex.Lexed, items: Vec<fallow.syntax.Item>, namespaces: Vec<str>) -> Option<Doubt> {
+    let out = Doubt { names: Set.new(), main: false, from: std.u64.MAX, swapped: false }
+    let found = false
+    if l.open {
+        let (lo, line) = swapped_from(source, l.tokens)
+        add_text(mut out, source, lo, source.len())
+        out.from = line
+        out.swapped = true
+        found = true
+    }
+    let first: Option<u64> = if fallow.syntax.broken(source, l.tokens) is .Some((from, _)) { .Some(from) } else if nested(source, l.tokens, items) is .Some((n, _)) { .Some(items[n].start) } else { .None }
+    if first is .Some(at) {
+        // The definitions after the mistake are a part of the item with the mistake.
+        let start: u64 = 0
+        for item in items { if item.start <= at { start = item.start } }
+        add_code(mut out, source, l.tokens, start)
+        out.from = std.num.min(out.from, l.tokens[start].line)
+        found = true
+    }
+    if l.failure.is_some() {
+        for t in l.tokens {
+            if !(t.kind is .Char) || fallow.lex.is_char(source, t.lo, t.hi) { continue }
+            add_text(mut out, source, t.lo, t.hi)
+            found = true
+        }
+    }
+    if !found { return .None }
+    for ns in namespaces { for part in ns.split(".") { out.names.insert(fallow.graph.hash_name(part)) } }
+    .Some(out)
+}
+
+priv fn has_name(d: Doubt, path: str) -> bool { !path.split(".").any({ part => !d.names.contains(fallow.graph.hash_name(part)) }) }
+
+/// Whether the part can use the definition. A method call has only the last name.
+priv fn can_use(d: Doubt, g: fallow.graph.Graph, id: u64) -> bool {
+    let path = g.defs[id].path
+    if !d.names.contains(fallow.graph.hash_name(fallow.graph.last_name(path))) { return false }
+    fallow.graph.is_companion(path) || g.owners[id].is_some() || has_name(d, path)
+}
+
+/// Adds the definitions that a hidden part can use.
+pub fn uses(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, mut out: Vec<u64>) {
+    for f in 0..facts.len() {
+        let .Some(d) = facts[f].doubt else { continue }
+        for id in 0..g.defs.len() {
+            let def = g.defs[id]
+            if !fallow.graph.is_named(def.kind) || !g.visible[sources[f].package][def.package] { continue }
+            // Only its own file can name a private companion.
+            if def.file != f && def.visibility is .Priv && fallow.graph.is_companion(def.path) { continue }
+            if can_use(d, g, id) { out.push(id) }
+        }
+    }
+}
+
+/// Whether a hidden part of the package can use the dependency. `target` is its package in this project.
+pub fn needs_dependency(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, package: u64, name: str, target: Option<u64>) -> bool {
+    for f in 0..facts.len() {
+        let .Some(d) = facts[f].doubt else { continue }
+        if sources[f].package != package { continue }
+        if has_name(d, name) || has_name(d, name.replace("-", "_")) { return true }
+        let .Some(t) = target else { continue }
+        for id in 0..g.defs.len() { if g.defs[id].package == t && fallow.graph.is_named(g.defs[id].kind) && can_use(d, g, id) { return true } }
+    }
+    false
+}
+
+/// `fallow.dead.api`, but a package whose `main` is in a hidden part stays a program.
+pub fn api(g: fallow.graph.Graph, p: fallow.project.Project, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, internal: Vec<str>) -> Vec<bool> {
+    let out = fallow.dead.api(g, p.packages, internal)
+    for f in 0..facts.len() {
+        if facts[f].doubt is .Some(d) && d.main && !sources[f].in_test && !p.packages[sources[f].package].entry.is_empty() { out[sources[f].package] = false }
+    }
+    out
+}
+
+/// Whether the line can be text of a string and not code.
+pub fn is_unclear(facts: fallow.facts.Facts, line: u64) -> bool { if facts.doubt is .Some(d) { d.swapped && line >= d.from } else { false } }
+
+/// One message for each file with a mistake, for the commands that report no findings.
+pub fn messages(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in 0..facts.len() {
+        if facts[f].failure is .Some(line) { out.push("${sources[f].path}:$line: ${facts[f].cause}; the results can be wrong") }
+    }
+    out
+}

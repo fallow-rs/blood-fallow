@@ -111,16 +111,21 @@ pub fn bracket(source: str, t: fallow.lex.Token) -> i64 {
 
 /// The line of the first bracket without a partner. The items after it have no clear start.
 pub fn unbalanced(source: str, tokens: [fallow.lex.Token]) -> Option<u64> {
+    if broken(source, tokens) is .Some((_, at)) { .Some(tokens[at].line) } else { .None }
+}
+
+/// The first bracket without a partner, after the outermost bracket that is open there. The mistake is between them.
+pub fn broken(source: str, tokens: [fallow.lex.Token]) -> Option<(u64, u64)> {
     let open: Vec<u64> = []
     for i in 0..tokens.len() {
         let step = bracket(source, tokens[i])
         if step > 0 { open.push(i) }
         if step >= 0 { continue }
-        let .Some(from) = (try open.pop()).ok() else { return .Some(tokens[i].line) }
+        let .Some(from) = (try open.pop()).ok() else { return .Some((i, i)) }
         let pair = "${source[tokens[from].lo..tokens[from].lo + 1]}${source[tokens[i].lo..tokens[i].lo + 1]}"
-        if pair != "()" && pair != "[]" && pair != "{}" { return .Some(tokens[i].line) }
+        if pair != "()" && pair != "[]" && pair != "{}" { return .Some((open.get_cloned(0) ?? from, i)) }
     }
-    if open.is_empty() { .None } else { .Some(tokens[open[0]].line) }
+    if open.is_empty() { .None } else { .Some((open[0], open[0])) }
 }
 
 /// The end of a dotted name at `i`: the index after its last word. A line break can come before a dot.

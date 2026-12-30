@@ -151,7 +151,7 @@ pub fn read(root: str, window: Window) -> History needs { std.sys.Process } {
     // a small number without a time zone as a calendar date.
     let filtered = args.clone()
     filtered.push("--since-as-filter=@$cutoff +0000")
-    for a in ["--", ":(glob)**/*.blood"] {
+    for a in ["--", ":(glob)**/*.blood", ":(glob)**/*.\u{1FA78}"] {
         args.push(a.clone())
         filtered.push(a.clone())
     }

@@ -12,13 +12,16 @@ pub struct Reach {
     pub direct: Vec<bool>
 }
 
+/// Whether the function is a companion of a type. A namespace can also start with a capital, as in `App.main`.
+priv fn is_companion(d: fallow.graph.Def) -> bool { fallow.graph.is_companion(d.path) && d.path != "${d.ns}.${fallow.graph.last_name(d.path)}" }
+
 pub fn is_main(d: fallow.graph.Def) -> bool {
-    d.kind is .Fn && !(d.visibility is .Priv) && !fallow.graph.is_companion(d.path) && fallow.graph.last_name(d.path) == "main"
+    d.kind is .Fn && !(d.visibility is .Priv) && !is_companion(d) && fallow.graph.last_name(d.path) == "main"
 }
 
 priv fn is_program(d: fallow.graph.Def) -> bool {
     if is_main(d) { return true }
-    d.kind is .Fn && !(d.visibility is .Priv) && d.bencher && !fallow.graph.is_companion(d.path) && fallow.graph.last_name(d.path).starts_with("bench_")
+    d.kind is .Fn && !(d.visibility is .Priv) && d.bencher && !is_companion(d) && fallow.graph.last_name(d.path).starts_with("bench_")
 }
 
 /// Packages without a `main`. Other projects can use their public definitions.
@@ -81,14 +84,15 @@ pub fn trace(g: fallow.graph.Graph, types: Option<fallow.type_aware.Resolved>, a
     Reach { live, tested, by_tests, direct }
 }
 
-pub fn check(g: fallow.graph.Graph, r: Reach, sources: Vec<fallow.facts.Source>) -> Vec<fallow.finding.Finding> {
+pub fn check(g: fallow.graph.Graph, r: Reach, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<fallow.finding.Finding> {
     let out: Vec<fallow.finding.Finding> = []
     let total = Vec.filled<u64>(sources.len(), 0)
     let dead = Vec.filled<u64>(sources.len(), 0)
     for id in 0..g.defs.len() {
         let f = g.defs[id].file
         total[f] += 1
-        if !r.tested[id] { dead[f] += 1 }
+        // A hidden definition of the file can be in use.
+        if !r.tested[id] && facts[f].doubt.is_none() { dead[f] += 1 }
     }
     for f in 0..sources.len() {
         if total[f] == 0 || dead[f] != total[f] { continue }
@@ -97,7 +101,7 @@ pub fn check(g: fallow.graph.Graph, r: Reach, sources: Vec<fallow.facts.Source>)
     }
     for id in 0..g.defs.len() {
         let d = g.defs[id]
-        if !fallow.graph.is_named(d.kind) || dead[d.file] == total[d.file] { continue }
+        if !fallow.graph.is_named(d.kind) || dead[d.file] == total[d.file] || fallow.partial.is_unclear(facts[d.file], d.line) { continue }
         let test_only = r.tested[id]
         if r.live[id] || (test_only && d.in_test) { continue }
         let rule = if test_only { "test-only" } else if d.visibility is .Priv { "dead-private" } else { "dead-public" }

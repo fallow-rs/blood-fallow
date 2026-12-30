@@ -34,7 +34,7 @@ pub fn check_files(files: Vec<str>, inputs: Vec<str>) needs { std.sys.Fs } fails
         if (try std.sys.Fs.lstat(path)).ok() is .Some(stat) && !(stat.kind is .File) {
             fail fallow.project.Problem { message: "expected a regular output file ($path)" }
         }
-        if std.text.ascii_lower_str(path).ends_with(".blood") {
+        if fallow.project.stem(std.text.ascii_lower_str(path)).is_some() {
             fail fallow.project.Problem { message: "cannot write a report to a Blood source file ($path)" }
         }
         let parent = std.path.parent(path) ?? "."

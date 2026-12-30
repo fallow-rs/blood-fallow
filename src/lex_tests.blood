@@ -45,8 +45,11 @@ test "a character that Blood does not accept is a failure and does not hide the 
         assert failure("// $c\na") == (0, "Cause.Open", ["a"])
         if c != "\\" { assert fallow.lex.lex("\"$c\" b").failure.is_none() }
     }
-    assert failure("a /* b */").0 == 1
-    assert failure("let c = 'a\nb") == (1, "Cause.Character", ["let", "c", "=", "'a", "b"])
+    assert failure("a\n/* b\n \" */ c\nd") == (2, "Cause.Character", ["a", "c", "d"])
+    assert failure("/* b") == (1, "Cause.Character", ["b"])
+    assert failure("let c = 'a\nb") == (1, "Cause.Character", ["let", "c", "=", "a", "b"])
+    assert failure("f('a, b, 'c')\nd") == (1, "Cause.Character", ["f", "(", "'a, b, '", "c", ")", "d"])
+    for c in ["'a'", "'é'", "'\u{1FA78}'", "'\"'", "'\\''", "'\\\\'", "'\\n'", "'\\x41'", "'\\u{1F600}'"] { assert failure("$c b") == (0, "Cause.Open", [c.clone(), "b"]) }
     assert failure("a = b / 2").0 == 0
 }
 

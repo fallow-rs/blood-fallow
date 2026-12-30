@@ -6,11 +6,10 @@ priv fn is_in(u: fallow.project.Unread, package: u64) -> bool { u.package.is_non
 
 pub fn touches(unread: Vec<fallow.project.Unread>, package: u64) -> bool { unread.any({ u => is_in(u, package) }) }
 
-/// The definitions that code in an unread part can use, directly or through other code. Its namespace is not known, so
+/// The definitions that code in an unread part, or in the hidden part of a file with a mistake, can use, directly or through other code. Its namespace is not known, so
 /// it can use each definition of its package, except the private companions, which only their own file can name.
-pub fn reachable(g: fallow.graph.Graph, unread: Vec<fallow.project.Unread>) -> Vec<bool> {
+pub fn reachable(g: fallow.graph.Graph, unread: Vec<fallow.project.Unread>, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<bool> {
     let out = Vec.filled<bool>(g.defs.len(), false)
-    if unread.is_empty() { return out }
     let sees = [false for _ in 0..g.visible.len()]
     for from in 0..g.visible.len() {
         if !touches(unread, from) { continue }
@@ -21,13 +20,14 @@ pub fn reachable(g: fallow.graph.Graph, unread: Vec<fallow.project.Unread>) -> V
         let d = g.defs[id]
         if sees[d.package] && !(d.visibility is .Priv && fallow.graph.is_companion(d.path)) { starts.push(id) }
     }
+    fallow.partial.uses(g, sources, facts, mut starts)
     fallow.graph.follow(g.edges, starts, mut out)
     out
 }
 
 /// Adds the definitions that an unread part can use. Such a part can also have a test, so they count as tested too.
-pub fn widen(move r: fallow.dead.Reach, g: fallow.graph.Graph, unread: Vec<fallow.project.Unread>) -> fallow.dead.Reach {
-    let more = reachable(g, unread)
+pub fn widen(move r: fallow.dead.Reach, g: fallow.graph.Graph, unread: Vec<fallow.project.Unread>, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> fallow.dead.Reach {
+    let more = reachable(g, unread, sources, facts)
     for id in 0..more.len() {
         if !more[id] { continue }
         r.live[id] = true

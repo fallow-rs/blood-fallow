@@ -954,3 +954,195 @@ test("duplication counts the definitions of the project", (t) => {
   const { run } = project(t);
   assert.match(run(0, "duplication"), /2 definitions/);
 });
+
+test("code after a mistake in a file keeps the definitions that it can use", (t) => {
+  const { run, write } = project(t);
+  write(
+    "package.blood",
+    'Package { name: "app", entry: "app.main", deps: [Dep { name: "extra", source: .Path("extra") }] }',
+  );
+  const helper =
+    "namespace app\npub fn help() -> u64 { 1 }\npub fn alone() {}\n" +
+    "pub struct Box { value: u64 }\npub fn Box.open(b: Box) -> u64 { b.value }\n";
+  const uses =
+    "pub fn later(b: Box) -> u64 { help() + b.open() + extra.count() }\n" +
+    "pub fn main() { let n = later(Box { value: 1 }) }\n";
+  const row = (cause) => [`main.blood:2: parse-error: ${cause}`];
+  write("helper.blood", helper);
+  for (const [mistake, cause] of [
+    ['const A: str = "a', "a string or an interpolation has no end"],
+    ['const A: str = "a${b"', "a string or an interpolation has no end"],
+    ["const A: u64 = (1", "a bracket has no partner"],
+    ["const A: [char; 1] = ['ab]", "Blood does not accept a character on this line"],
+    ["priv fn a() { if true { }", "a bracket has no partner"],
+  ]) {
+    write("main.blood", "namespace app\n" + mistake + "\n" + uses);
+    const rows = run(1, "-fcompact").trimEnd().split("\n");
+    assert.deepEqual(
+      rows.filter((r) => r.startsWith("main.blood:2: parse-error")),
+      row(cause),
+      mistake,
+    );
+    // The mistake hides no finding about code that no word after it can use.
+    assert.deepEqual(
+      rows.filter((r) => !r.startsWith("main.blood")),
+      ["helper.blood:3: dead-public: nothing uses function `app.alone`"],
+      mistake,
+    );
+    const plan = JSON.parse(run(0, "fix", "--dry-run", "-fjson"));
+    assert.ok(!JSON.stringify(plan).includes("app.help"), mistake);
+    assert.deepEqual(plan.plan.files, [], mistake);
+  }
+});
+
+test("a definition inside another one tells that a bracket is missing", (t) => {
+  const { run, write } = project(t);
+  write("main.blood", "namespace app\npriv fn a() {\npub fn main() { a() }\n}\n");
+  assert.match(
+    run(1, "-fcompact"),
+    /^main\.blood:3: parse-error: a definition starts inside another one, so a bracket is missing before it$/m,
+  );
+});
+
+test("the commands without findings tell about a file with a mistake", (t) => {
+  const { spawned, write } = project(t);
+  write("main.blood", problem + 'const A: str = "a\n');
+  for (const args of [["trace", "app.main"], ["flags"], ["fix", "--dry-run"]])
+    assert.match(
+      spawned(0, args).stderr,
+      /^blood-fallow: main\.blood:4: a string or an interpolation has no end; the results can be wrong$/m,
+    );
+});
+
+test("a block comment hides no definition", (t) => {
+  const { run, write } = project(t);
+  for (const comment of ["/* note */", '/* a "\n } */']) {
+    write("main.blood", clean + comment + "\npriv fn lost() {}\n");
+    const rows = run(1, "-fcompact");
+    assert.match(rows, /^main\.blood:3: parse-error: Blood does not accept a character/m);
+    assert.match(rows, /dead-private: nothing uses function `app\.lost`/);
+  }
+});
+
+test("a file that is not UTF-8 text is a problem, also in a comment or a string", (t) => {
+  const { run, write } = project(t);
+  for (const text of ["// \xe9\n", 'pub const A: str = "\xe9"\n', "priv fn \xe9() {}\n"]) {
+    write("main.blood", Buffer.from(clean + text, "latin1"));
+    assert.match(
+      run(1, "-fcompact"),
+      /^main\.blood:3: parse-error: the file is not UTF-8 text on this line$/m,
+    );
+  }
+});
+
+test("a selection of analyses refuses the options that only other analyses use", (t) => {
+  const { run } = project(t);
+  const message = (...args) => JSON.parse(run(2, ...args, "-fjson")).message;
+  for (const [analysis, option, need] of [
+    ["architecture", "--coverage=x", "`health`"],
+    ["dead-code", "--max-crap=9", "`health`"],
+    ["health", "--near", "`duplication`"],
+    ["duplication", "--type-aware", "`dead-code` or `health`"],
+    ["architecture", "--save-baseline=x", "`dead-code`"],
+  ])
+    assert.equal(
+      message("--only-analyses", analysis, option),
+      `\`${option.split("=")[0]}\` has no effect without the analysis ${need}; add it to \`--only-analyses\``,
+    );
+  assert.equal(
+    message("--skip-analyses", "duplication", "--near"),
+    "`--near` has no effect without the analysis `duplication`; remove it from `--skip-analyses`",
+  );
+  run(1, "--only-analyses", "duplication,dead-code", "--mode", "loose");
+  for (const [args, need] of [
+    [["--score", "--sort", "lines"], "`--sort` has no effect without `--complexity`"],
+    [["--score", "--since", "6m"], "`--since` has no effect without `--hotspots` or `--targets`"],
+    [["--score", "--top", "3"], "`--top` has no effect with only `--score`"],
+  ])
+    assert.equal(message("health", ...args), need);
+});
+
+test("the shell hook reads an event with a byte order mark and tells about one it cannot read", (t) => {
+  const { spawned } = project(t);
+  const hook = (status, input) => spawned(status, ["setup", "hooks", "run"], { input }).stderr;
+  const event = (command, tool_name = "Bash") =>
+    JSON.stringify({ tool_name, tool_input: { command } });
+  hook(2, event("git commit -m a"));
+  hook(2, "\ufeff" + event("git commit -m a"));
+  hook(2, event(`cat <<'E' > a\n${"a".repeat(2 ** 21)}\nE\ngit commit -m a`));
+  assert.equal(hook(0, event("git status")), "");
+  assert.equal(hook(0, event(undefined, "Read")), "");
+  for (const input of ["", '{"tool_input":', "[]", event(undefined), event(1)])
+    assert.equal(
+      hook(1, input),
+      "blood-fallow: the hook cannot read its event on stdin, so it did not check the project\n",
+      input,
+    );
+});
+
+test("a manifest with a mistake stops the run", (t) => {
+  const { run, write } = project(t);
+  const message = () => JSON.parse(run(2, "-fjson")).message;
+  write("package.blood", 'Package {\n  name: "app",\n  entry: "app.main\n}');
+  assert.match(message(), /package\.blood:3: a string or an interpolation has no end, so Blood/);
+  write("package.blood", 'Package {\n  name: "app", deps: [\n}');
+  assert.match(message(), /package\.blood:\d: a bracket has no partner, so Blood/);
+  write("package.blood", 'package { name: "app" }');
+  assert.match(message(), /package\.blood must start with `Package \{`$/);
+});
+
+test("a source file can have a drop of blood as its extension", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "main.blood"));
+  write("main.\u{1FA78}", problem);
+  write("a_tests.\u{1FA78}", 'namespace app\ntest "a" { lost() }\n');
+  assert.equal(
+    run(0, "-fcompact"),
+    "main.\u{1FA78}:3: test-only: only tests use function `app.lost`\n",
+  );
+});
+
+test("the path patterns of a manifest select the same files as in Blood", (t) => {
+  const { cwd, run, write } = project(t);
+  const manifest = (rest) =>
+    write("package.blood", `Package { name: "app", entry: "app.main", ${rest} }`);
+  write("main.blood", clean);
+  for (const dir of ["gen", "a", "a/gen"]) mkdirSync(join(cwd, dir));
+  write("gen/x.blood", problem.replace("main", "one"));
+  write("a/gen/x.blood", problem.replace("main", "two"));
+  for (const pattern of ["**/gen/**", "**/gen/*.blood", "./**/gen/**"]) {
+    manifest(`unloaded: ["${pattern}"]`);
+    assert.equal(run(0, "-fcompact"), "", pattern);
+  }
+});
+
+test("a workspace has the members of a star and not another workspace in a folder", (t) => {
+  const { cwd, run, write } = project(t);
+  const dead = (file) => `${file}:3: dead-private: nothing uses function \`app.lost\`\n`;
+  for (const dir of ["one", "one/deep", "sub"]) mkdirSync(join(cwd, dir));
+  rmSync(join(cwd, "main.blood"));
+  rmSync(join(cwd, "package.blood"));
+  for (const dir of ["one", "one/deep"]) {
+    write(dir + "/package.blood", 'Package { name: "app", entry: "app.main" }');
+    write(dir + "/main.blood", problem);
+  }
+  write("workspace.blood", 'Workspace { members: ["*"] }');
+  assert.equal(run(1, "-fcompact"), dead("one/main.blood"));
+  rmSync(join(cwd, "workspace.blood"));
+  write("package.blood", 'Package { name: "app", entry: "app.main" }');
+  write("main.blood", clean);
+  write("sub/x.blood", problem.replace("main", "one"));
+  write("sub/workspace.blood", "Workspace { members: [] }");
+  assert.equal(run(0, "-fcompact"), "");
+  // With other text, the file is a source file.
+  write("sub/workspace.blood", "namespace app\npriv fn gone() {}\n");
+  assert.match(run(1, "-fcompact"), /^sub\/workspace\.blood:/m);
+});
+
+test("the main function can be in a namespace with a capital letter", (t) => {
+  const { run, write } = project(t);
+  write("package.blood", 'Package { name: "app", entry: "App.Core.main" }');
+  write("main.blood", "namespace App.Core\npub fn main() {}\npub fn alone() {}\n");
+  // Without a main function, the package is a library and `alone` is its interface.
+  assert.match(run(1, "-fcompact"), /dead-public: nothing uses function `App\.Core\.alone`/);
+});

@@ -20,7 +20,7 @@ pub fn declared(p: fallow.project.Project) -> u64 {
     n
 }
 
-pub fn check(g: fallow.graph.Graph, p: fallow.project.Project) -> Vec<fallow.finding.Finding> {
+pub fn check(g: fallow.graph.Graph, p: fallow.project.Project, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>) -> Vec<fallow.finding.Finding> {
     let out: Vec<fallow.finding.Finding> = []
     for i in 0..p.packages.len() {
         let k = p.packages[i]
@@ -33,6 +33,7 @@ pub fn check(g: fallow.graph.Graph, p: fallow.project.Project) -> Vec<fallow.fin
             if prod { continue }
             let tested = uses(g, i, d.name, target, true)
             if tested && d.in_test { continue }
+            if fallow.partial.needs_dependency(g, sources, facts, i, d.name, target) { continue }
             let place = fallow.finding.Place { path: path.clone(), line: d.line, end_line: d.line }
             if tested {
                 out.push(fallow.finding.make("test-only-dependency", "${k.name}:${d.name}", "only tests of `${k.name}` use `${d.name}`", place))

@@ -144,9 +144,40 @@ pub fn glob(pattern: str, text: str) -> bool {
     true
 }
 
+/// Whether a pattern of `unloaded` or `batches` has the path. Here `**/` at the start of a folder name also matches no
+/// folder, and a pattern can end with `/`.
+priv fn has_path(pattern: str, path: str) -> bool {
+    let p = std.path.normalize(pattern)
+    if !p.starts_with("**/") && !p.contains("/**/") { return glob(p, path) }
+    // Whether the pattern up to here can match the first `i` bytes of the path.
+    let at = [i == 0 for i in 0..=path.len()]
+    let k: u64 = 0
+    while k < p.len() {
+        let folders = (k == 0 || p.byte(k - 1) == '/') && p[k..p.len()].starts_with("**/")
+        let seen = false
+        let next = Vec.filled<bool>(at.len(), false)
+        for i in 0..at.len() {
+            if folders { next[i] = at[i] || (seen && path.byte(i - 1) == '/') }
+            if at[i] { seen = true }
+            if folders { continue }
+            next[i] = if p.byte(k) == '*' { seen } else { i > 0 && at[i - 1] && path.byte(i - 1) == p.byte(k) }
+        }
+        at = next
+        k += if folders { 3 } else { 1 }
+    }
+    at[path.len()]
+}
+
+/// The name without the extension of a source file. Blood also accepts a drop of blood as the extension.
+pub fn stem(path: str) -> Option<str> {
+    for end in [".blood", ".\u{1FA78}"] { if path.ends_with(end) { return .Some(path[0..path.len() - end.len()].clone()) } }
+    .None
+}
+
 priv fn is_member(patterns: Vec<str>, dir: str) -> bool {
     for raw in patterns {
         let p = std.path.normalize(raw)
+        if (p == "**" && !dir.is_empty()) || (p == "*" && !dir.is_empty() && !dir.contains("/")) { return true }
         if p == dir || (p == "." && dir.is_empty()) { return true }
         if p.ends_with("/**") && dir.starts_with(p[0..p.len() - 2]) { return true }
         if p.ends_with("/*") && dir.starts_with(p[0..p.len() - 1]) && !dir[p.len() - 1..dir.len()].contains("/") { return true }
@@ -186,7 +217,7 @@ priv fn Package.batch_of(p: Package, path: str) -> Option<bool> {
     for i in 0..tokens.len() {
         if fallow.syntax.word_at(p.source, tokens, i) != "Batch" || fallow.syntax.word_at(p.source, tokens, i + 1) != "{" { continue }
         let part = tokens[i + 1..fallow.syntax.skip_brackets(p.source, tokens, i + 1)]
-        if !strings(p.source, part, "include").any({ g => glob(g, path) }) || strings(p.source, part, "exclude").any({ g => glob(g, path) }) { continue }
+        if !strings(p.source, part, "include").any({ g => has_path(g, path) }) || strings(p.source, part, "exclude").any({ g => has_path(g, path) }) { continue }
         for k in 0..part.len() { if fallow.syntax.word_at(p.source, part, k) == "." && fallow.syntax.word_at(p.source, part, k + 1) == "Test" { return .Some(true) } }
         return .Some(false)
     }
@@ -255,8 +286,9 @@ pub fn Package.parse(source: str, dir: str) -> Package {
 priv fn is_file(path: str, name: str) -> bool { path == name || path.ends_with("/$name") }
 
 priv fn is_test_file(path: str) -> bool {
-    path == "tests.blood" || path.ends_with("/tests.blood") || path.ends_with("_tests.blood") || path.ends_with("_test.blood")
-        || path.ends_with("_spec.blood") || path.starts_with("tests/") || path.contains("/tests/")
+    let name = stem(path) ?? path.clone()
+    name == "tests" || name.ends_with("/tests") || name.ends_with("_tests") || name.ends_with("_test") || name.ends_with("_spec")
+        || path.starts_with("tests/") || path.contains("/tests/")
 }
 
 priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
@@ -266,13 +298,28 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     }
 }
 
+/// Reads a manifest. With a mistake in it, the packages, their dependencies and thus all findings can be wrong.
+priv fn read_manifest(path: str, kind: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let source = read(path)?
+    let l = fallow.lex.lex(source)
+    if fallow.partial.mistake(source, l) is .Some(m) { fail Problem { message: "$path:${m.line}: ${m.cause}, so Blood does not accept this manifest" } }
+    if fallow.syntax.word_at(source, l.tokens, 0) != kind || fallow.syntax.word_at(source, l.tokens, 1) != "{" { fail Problem { message: "$path must start with `$kind {`" } }
+    source
+}
+
+/// Whether a file with the name `workspace.blood` in a folder is a manifest. With other text, it is a source file.
+priv fn is_workspace(path: str) -> bool needs { std.sys.Fs } {
+    let source = std.sys.Fs.read_text(path) ?? { return false }
+    fallow.syntax.word_at(source, fallow.lex.lex(source).tokens, 0) == "Workspace"
+}
+
 priv fn links_folder(path: str) -> bool needs { std.sys.Fs } {
     let target = std.sys.Fs.resolve(path) ?? { return false }
     let stat = std.sys.Fs.stat(target) ?? { return false }
     stat.kind is .Dir
 }
 
-/// All `.blood` files below `root`, sorted. Hidden folders are left out, as in Blood. A folder that the system
+/// All source files and manifests below `root`, sorted. Hidden folders are left out, as in Blood. A folder that the system
 /// refuses to list goes to `unread`, but `root` itself must be readable. Blood refuses a project with links or with
 /// source names that are not UTF-8, so these go to `unread` too.
 pub fn walk(root: str, mut unread: Vec<Unread>) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
@@ -289,16 +336,16 @@ pub fn walk(root: str, mut unread: Vec<Unread>) -> Vec<str> needs { std.sys.Fs }
         }
         for raw in listing.invalid {
             let name = std.text.from_utf8_lossy(raw)
-            if !name.starts_with(".") && name.ends_with(".blood") { unread.push(Unread { path: join(dir, name), reason: "its name is not UTF-8 text", folder: false }) }
+            if !name.starts_with(".") && stem(name).is_some() { unread.push(Unread { path: join(dir, name), reason: "its name is not UTF-8 text", folder: false }) }
         }
         for e in listing.entries {
             if e.name.starts_with(".") { continue }
             let path = join(dir, e.name)
             if e.kind is .Symlink {
                 let folder = links_folder(join(root, path))
-                if folder || e.name.ends_with(".blood") { unread.push(Unread { path: path.clone(), reason: "it is a symbolic link, which Blood does not load", folder }) }
+                if folder || stem(e.name).is_some() { unread.push(Unread { path: path.clone(), reason: "it is a symbolic link, which Blood does not load", folder }) }
             }
-            if e.kind is .Dir { open.push(path) } else if e.kind is .File && e.name.ends_with(".blood") { out.push(path) }
+            if e.kind is .Dir { open.push(path) } else if e.kind is .File && stem(e.name).is_some() { out.push(path) }
         }
     }
     out.sort()
@@ -329,7 +376,7 @@ priv fn can_have_member(patterns: Vec<str>, dir: str) -> bool {
 priv fn Package.loads_from(p: Package, dir: str) -> bool {
     let src = join(p.dir, p.src)
     if !src.is_empty() && !"$dir/".starts_with("$src/") && !src.starts_with("$dir/") { return false }
-    !p.unloaded.any({ g => glob(g, dir) || glob(g, "$dir/") })
+    !p.unloaded.any({ g => has_path(g, dir) || has_path(g, "$dir/") })
 }
 
 /// `message`, with the folders that can be the cause.
@@ -344,7 +391,7 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     let members: Option<Vec<str>> = .None
     let granted: Vec<str> = []
     if paths.contains("workspace.blood") {
-        let source = read(join(root, "workspace.blood"))?
+        let source = read_manifest(join(root, "workspace.blood"), "Workspace")?
         let tokens = fallow.lex.lex(source).tokens
         members = .Some(strings(source, tokens, "members"))
         granted = strings(source, tokens, "grants")
@@ -356,20 +403,28 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         if !is_file(path, "package.blood") { continue }
         let dir = if path == "package.blood" { "" } else { path[0..path.len() - "/package.blood".len()].clone() }
         let part = match members { .None => dir.is_empty(), .Some(m) => is_member(m, dir) }
-        if part { packages.push(Package.parse(read(join(root, path))?, dir)) } else { outside.push("$dir/") }
+        if part { packages.push(Package.parse(read_manifest(join(root, path), "Package")?, dir)) } else { outside.push("$dir/") }
+    }
+    // Blood also leaves out another workspace in a folder. A member in it is a package with a deeper folder.
+    let nested: Vec<str> = []
+    for path in paths {
+        if !path.ends_with("/workspace.blood") || !is_workspace(join(root, path)) { continue }
+        nested.push(path.clone())
+        let dir = path[0..path.len() - "/workspace.blood".len()]
+        if !packages.any({ p => p.dir == dir }) { outside.push("$dir/") }
     }
     if packages.is_empty() && paths.contains("workspace.blood") { fail nothing_found("the workspace in $root has no package; add the folder of one or more packages to `members` in workspace.blood", unread) }
     if packages.is_empty() { fail nothing_found("there is no package.blood or workspace.blood in $root", unread) }
     let files: Vec<File> = []
     for path in paths {
-        if is_file(path, "package.blood") || path == "workspace.blood" { continue }
+        if is_file(path, "package.blood") || path == "workspace.blood" || nested.contains(path) { continue }
         let .Some(package) = owner(packages, path) else { continue }
         let p = packages[package].dir.len()
         if outside.any({ o => o.len() > p + 1 && path.starts_with(o) }) { continue }
         let src = join(packages[package].dir, packages[package].src)
         if !src.is_empty() && !path.starts_with("$src/") { continue }
         // These globs start at the root of the workspace, also in the manifest of a member.
-        if packages[package].unloaded.any({ g => glob(g, path) }) { continue }
+        if packages[package].unloaded.any({ g => has_path(g, path) }) { continue }
         // Explicit batches replace the rule about file names, as in Blood.
         let in_test = packages[package].batch_of(path) ?? is_test_file(path)
         files.push(File { in_test, path: path.clone(), package })
