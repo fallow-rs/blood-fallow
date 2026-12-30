@@ -122,6 +122,8 @@ priv fn renew(lab: Lab) needs { std.sys.Fs, std.sys.Process } fails { std.sys.Io
         let _ = discard("${lab.dir}/old-$n")
     }
     std.sys.Fs.make_dir_all(lab.tmp)?
+    // It ends the search of Blood for a workspace, so a file in the temporary folder of the system has no effect.
+    std.sys.write_text("${lab.dir}/workspace.blood", "Workspace { members: [] }\n")?
     let open: Vec<str> = [""]
     while (try open.pop()).ok() is .Some(dir) {
         std.sys.Fs.make_dir_all(fallow.project.join(lab.tree, dir))?
@@ -145,8 +147,6 @@ priv fn create(base: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.En
         let dir = fallow.project.join(temp, "blood-fallow-mutation-${std.sys.Process.pid()}-$n")
         try {
             std.sys.Fs.create_dir_mode(dir, 448)?
-            // It ends the search of Blood for a workspace, so a file in the temporary folder has no effect.
-            std.sys.write_text("$dir/workspace.blood", "Workspace { members: [] }\n")?
             return dir
         } catch {
             std.sys.IoError { kind, .. } => {

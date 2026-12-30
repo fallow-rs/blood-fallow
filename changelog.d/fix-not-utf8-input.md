@@ -27,8 +27,13 @@
   Before, only one of the two was used without a message.
 - A manifest now stops the run when a field that the analyses read has a value that Blood refuses, for example
   `entry: app.main` without its quotes or with a wrong escape. Before, `fix` could propose to delete the entry point.
-  The same applies to a wrong package name, a path outside the package or a grant with fewer than two names. It also
+  The same applies to a wrong package name, a path outside the package or a grant with fewer than two names. In a
+  member of a workspace, it applies to a pattern that does not start with the folder of the member. It also
   applies to a dependency, member or package that occurs twice, and to a member without a `package.blood`.
+- An explicit member of a workspace in a hidden folder, for example `.lib`, and a hidden `src` folder are now part of
+  the project. Before, `fix` could propose to delete code that only they use.
+- `security` now also reads `caps: [Fs]` and an `ffi` value in parentheses.
+- A project whose manifest leaves out all its files no longer gives exit code 2.
 - A manifest now also works with parentheses around a value or a name before `{`, for example `entry: ("app.main")` or
   `(Dep) { name: "lib" }`.
 - A pattern such as `r#"""a.blood"#` now keeps its quotes. A block string in a manifest keeps the indentation that its

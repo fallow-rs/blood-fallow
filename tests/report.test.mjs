@@ -804,6 +804,18 @@ test(
   },
 );
 
+test("mutation does not read a workspace in the folder for temporary files", (t) => {
+  const { cwd, spawned, write } = project(t);
+  write("app/package.blood", 'Package { name: "app", entry: "app.main" }');
+  const code = "pub fn f(a: u64) -> bool { a > 1 }\n";
+  write("app/main.blood", clean + code + 'test "f" { assert f(5) }\n');
+  write("temporary/workspace.blood", Buffer.from([0xff]));
+  const env = { ...process.env, TMPDIR: join(cwd, "temporary") };
+  const args = ["mutation", "--all", "--max-mutants=1", "--root=app"];
+  const { stdout } = spawned(1, args, { env, timeout: 60000 });
+  assert.match(stdout, /1 survived/);
+});
+
 test("mutation stops for a damaged file that gets no mutants", (t) => {
   const { spawned, write } = project(t);
   for (const main of [clean, clean + "pub fn f(a: u64) -> bool { a > 1 }\n"]) {
@@ -1127,6 +1139,17 @@ test("audit reads a source file with the name workspace.blood in both versions",
   for (const root of ["ws", "ws/app"]) run(1, "audit", "--base=HEAD", `--root=${root}`);
 });
 
+test("audit accepts a folder with the name workspace.blood above the project", (t) => {
+  const { cwd, run, write } = project(t);
+  write("app/package.blood", 'Package { name: "app", entry: "app.main" }');
+  write("app/main.blood", clean);
+  write("workspace.blood/README", "plain");
+  git(cwd, "init", "-q", "-b", "main");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "one");
+  run(0, "audit", "--base=HEAD", "--root=app");
+});
+
 test("audit does not read a workspace in the folder for temporary files", (t) => {
   const { cwd, spawned, write } = project(t);
   write("app/package.blood", 'Package { name: "app", entry: "app.main" }');
@@ -1228,6 +1251,9 @@ test("only the members that Blood finds use the workspace", (t) => {
   for (const path of ["pkg/app//", "pkg//app", "pkg//*", "pkg/*/", "x/../pkg/app", "/pkg/app", "*"])
     doctor(0, path);
   mkdirSync(join(cwd, "ws/empty"));
+  mkdirSync(join(cwd, "ws/folder/package.blood"), { recursive: true });
+  mkdirSync(join(cwd, "ws/linked"));
+  symlinkSync(join(cwd, "ws/lib/package.blood"), join(cwd, "ws/linked/package.blood"));
   write("ws/file", "");
   // A member that does not exist is a mistake in the workspace itself.
   write("ws/lib/lib.blood", "namespace lib\n");
@@ -1242,10 +1268,100 @@ test("only the members that Blood finds use the workspace", (t) => {
     [2, "file"],
     [2, "../*"],
     [2, "lib\\0/*"],
+    [2, "folder"],
+    [2, "linked"],
+    [2, "lib///*"],
+    [0, "lib//*"],
     [0, "none/*"],
   ]) {
     write("ws/workspace.blood", `Workspace { members: ["lib", "${path}"] }`);
     run(status, "doctor", "--root=ws");
+  }
+});
+
+test("a pattern of a member must start with the folder of the member", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("workspace.blood", 'Workspace { members: ["app"] }');
+  write("app/main.blood", "namespace app\npub fn main() { helper() }\npriv fn used() {}\n");
+  write("app/helper.blood", "namespace app\npub fn helper() { used() }\n");
+  write("app/ahelper.blood", "namespace app\n");
+  const all = 'include: ["app/*"]';
+  for (const [status, field] of [
+    [2, 'unloaded: ["a*helper.blood"]'],
+    [2, 'unloaded: ["ahelper.blood"]'],
+    [2, `batches: [Batch { name: "a", ${all}, exclude: ["*/ahelper.blood"] }]`],
+    [2, 'batches: [Batch { name: "a", include: ["app*"] }]'],
+    [0, 'unloaded: ["app/a*helper.blood"]'],
+    [0, 'unloaded: ["./app/ahelper.blood"]'],
+    [0, `batches: [Batch { name: "a", ${all}, exclude: ["app/ahelper.blood"] }]`],
+  ]) {
+    write("app/package.blood", `Package { name: "app", entry: "app.main", ${field} }`);
+    for (const root of ["app", "."])
+      assert.doesNotMatch(run(status, "fix", "--dry-run", `--root=${root}`), /app\.used/);
+  }
+  // Blood accepts a package without a file that it loads.
+  write("app/package.blood", 'Package { name: "app", unloaded: ["app/*"] }');
+  run(0, "dead-code", "--root=app");
+  run(0, "doctor", "--root=app");
+});
+
+test("a hidden folder that a manifest names is part of the project", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("app/package.blood", 'Package { name: "app", entry: "app.main" }');
+  write("app/main.blood", clean + "pub fn used() {}\n");
+  const damaged = Buffer.from("namespace lib\n// \xff\n", "latin1");
+  for (const [path, dir] of [
+    [".lib", ".lib"],
+    [".tools/*", ".tools/lib"],
+    ["lib", "lib/.src"],
+  ]) {
+    write("workspace.blood", `Workspace { members: ["app", "${path}"] }`);
+    const src = dir === "lib/.src" ? ', src: ".src"' : "";
+    const root = src ? "lib" : dir;
+    write(
+      `${root}/package.blood`,
+      `Package { name: "lib", entry: "lib.main", deps: [Dep { name: "app" }]${src} }`,
+    );
+    write(`${dir}/lib.blood`, "namespace lib\npub fn main() { app.used() }\n");
+    assert.doesNotMatch(run(0, "fix", "--dry-run"), /app\.used/, path);
+    run(0, "doctor", "--root=app");
+    // Blood does not search the other hidden folders.
+    write(`${dir}/.other/bad.blood`, damaged);
+    run(0, "doctor", "--root=app");
+    write(`${dir}/bad.blood`, damaged);
+    run(2, "doctor", "--root=app");
+    run(2, "mutation", "--plan", "--all", "--root=app");
+    rmSync(join(cwd, dir), { recursive: true });
+  }
+  write("workspace.blood", 'Workspace { members: ["*"] }');
+  write(".lib/package.blood", 'Package { name: "lib" }');
+  write(".lib/lib.blood", damaged);
+  rmSync(join(cwd, "lib"), { recursive: true });
+  run(0, "doctor");
+});
+
+test("security reads each form of a capability and a C symbol", (t) => {
+  const { run, write } = project(t);
+  write("main.blood", clean);
+  const args = ["security", "--candidates", "--fail-on-findings"];
+  for (const [status, field] of [
+    [1, "caps: [.Fs]"],
+    [1, "caps: [Fs]"],
+    [1, "caps: ([(.Fs)])"],
+    [2, 'caps: ["Fs"]'],
+    [2, "caps: .Fs"],
+    [1, 'caps: [], ffi: Ffi { symbols: ["abc"] }'],
+    [1, 'caps: [], ffi: (Ffi { symbols: ["abc"] })'],
+    [1, 'caps: [], ffi: (Ffi) { symbols: [("abc")] }'],
+    [2, "caps: [], ffi: Ffi { symbols: [123] }"],
+    [2, "caps: [], ffi: Ffi"],
+  ]) {
+    write("package.blood", `Package { name: "app", ${field} }`);
+    run(status, ...args);
   }
 });
 
@@ -1385,6 +1501,13 @@ test("a manifest field with the wrong shape stops the run", (t) => {
     ["grants: [Grant { via: 1 }]", "`via` must be a list of strings"],
     ["grants: [Grant { via: [] }]", "`via` must have two or more different names"],
     ['grants: [Grant { via: ["a", "a"] }]', "`via` must have two or more different names"],
+    [
+      'version: "1.2.3" entry: app.gone',
+      "a comma or a line break must be before the field `entry`",
+    ],
+    ["trust: 1", "the field `trust` must be a mark"],
+    ["version: 1", "the field `version` must be a string"],
+    ['deps: [Dep { name: "a", allow_ffi: 1 }]', "`allow_ffi` must be `true` or `false`"],
     ['src: "a/.."', "`src` must be a folder in the package"],
     ['unloaded: ["../a.blood"]', "`unloaded` has a path that is not in the package"],
     ['deps: [Dep { name: "a" }, Dep { name: "a" }]', "the dependency `a` occurs twice"],

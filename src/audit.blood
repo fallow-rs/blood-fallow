@@ -61,7 +61,8 @@ priv fn extract(root: str, commit: str, dir: str) -> str needs { std.sys.Fs, std
     for _ in 0..up {
         step.push("../")
         let file = "${step}workspace.blood"
-        if run_git(root, ["ls-files", "--", file.clone()], .Some(env.clone()))?.is_empty() { continue }
+        // Git also lists the files in a folder with this name.
+        if run_git(root, ["ls-files", "--", file.clone()], .Some(env.clone()))?.trim() != file { continue }
         let _ = run_git(root, ["-c", "core.splitIndex=false", "checkout-index", "--prefix=$tree/", "--", file], .Some(env.clone()))?
     }
     fallow.project.join(tree, inner)
