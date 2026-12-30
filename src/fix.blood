@@ -307,13 +307,17 @@ priv fn plan_sources(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.
     }
 }
 
-/// Mark the definitions of the selected findings.
-priv fn select(sources: Vec<fallow.facts.Source>, g: fallow.graph.Graph, at: Map<str, u64>, mut wanted: Vec<bool>) {
+/// Mark the definitions of the selected findings. `mine` has these findings, and only a definition on the line of one of
+/// them needs an id.
+priv fn select(sources: Vec<fallow.facts.Source>, g: fallow.graph.Graph, mine: Vec<fallow.finding.Finding>, at: Map<str, u64>, mut wanted: Vec<bool>) {
+    let files = [fallow.graph.hash_name(s.path) for s in sources]
+    let places: Set<u64> = Set.new()
+    for f in mine { places.insert(fallow.graph.hash_name(f.place.path) ^ f.place.line) }
     for id in 0..g.defs.len() {
         wanted[id] = false
         let d = g.defs[id]
         let path = sources[d.file].path
-        if at.is_empty() || !fallow.graph.is_named(d.kind) { continue }
+        if at.is_empty() || !fallow.graph.is_named(d.kind) || !places.contains(files[d.file] ^ d.line) { continue }
         for rule in ["dead-public", "dead-private"] {
             if at.contains("${fallow.finding.id_of(rule, "${d.path}@$path")}:${d.line}") { wanted[id] = true }
         }
@@ -425,7 +429,7 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         let size = g.defs.len()
         let wanted = Vec.filled<bool>(size, false)
         let doomed = Doomed { flags: Vec.filled<bool>(size, false), reasons: ["" for _ in 0..size] }
-        select(sources, g, at, mut wanted)
+        select(sources, g, mine, at, mut wanted)
         let files = restore(project, sources, g, wanted, mine)?
         if size > 0 { layouts(files, facts, g, wanted, mut doomed) }
         for id in 0..size { if wanted[id] && doomed.reasons[id].is_empty() && is_quoted(facts, fallow.graph.last_name(g.defs[id].path)) { doomed.reasons[id] = "named_in_text" } }
