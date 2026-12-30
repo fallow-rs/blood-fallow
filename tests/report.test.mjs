@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -39,13 +40,14 @@ function project(t) {
   const read = (file) => readFileSync(join(cwd, file), "utf8");
   write("package.blood", 'Package { name: "app", entry: "app.main" }');
   write("main.blood", problem);
-  function run(status, ...args) {
-    const result = spawnSync(binary, args, { cwd, encoding: "utf8", timeout: 5000 });
+  function spawned(status, args, options) {
+    const result = spawnSync(binary, args, { cwd, encoding: "utf8", timeout: 5000, ...options });
     assert.ifError(result.error);
     assert.equal(result.status, status, args.join(" ") + "\n" + result.stderr);
-    return result.stdout;
+    return result;
   }
-  return { cwd, write, read, run };
+  const run = (status, ...args) => spawned(status, args).stdout;
+  return { cwd, write, read, run, spawned };
 }
 
 for (const format of formats) {
@@ -474,4 +476,205 @@ test("a baseline with another schema version stops the run", (t) => {
   const { run, write } = project(t);
   write("base.json", '{"schema_version":2,"ids":[]}');
   assert.match(JSON.parse(run(2, "--baseline", "base.json", "-fjson")).message, /schema version 2/);
+});
+
+test("a selection without a name stops the run", (t) => {
+  const { run } = project(t);
+  for (const args of [
+    ["dead-code", "--only-rules", ""],
+    ["dead-code", "--only-rules="],
+    ["dead-code", "--only-rules", " , "],
+    ["fix", "--dry-run", "--only-rules="],
+    ["--only-analyses="],
+    ["--only-analyses", ","],
+  ])
+    assert.match(JSON.parse(run(2, ...args, "-fjson")).message, /has no names/);
+  // An empty list skips nothing.
+  run(1, "dead-code", "--skip-rules", "");
+});
+
+test(
+  "a folder without read permission fails the gate, but the other files get their checks",
+  { skip: process.getuid?.() === 0 && "root can read each folder" },
+  (t) => {
+    const { cwd, run, read, write, spawned } = project(t);
+    const folder = join(cwd, "data");
+    mkdirSync(folder);
+    write("data/x.blood", "namespace app.x\npub fn go() { app.lost() }\n");
+    chmodSync(folder, 0);
+    try {
+      const { stdout, stderr } = spawned(1, ["-fjson"]);
+      assert.match(stderr, /cannot list the folder data: Permission denied/);
+      assert.deepEqual(
+        JSON.parse(stdout).findings.map((f) => [f.rule, f.location.path]),
+        [
+          ["parse-error", "data/"],
+          ["dead-private", "main.blood"],
+        ],
+      );
+      run(1, "dead-code", "--only-rules", "test-only");
+      run(0, "--report-only");
+      run(2, "mutation", "--all", "--plan");
+      run(2, "doctor");
+      // The folder can have a use of `lost`.
+      write("plan.json", run(0, "fix", "--dry-run", "-fjson"));
+      assert.equal(JSON.parse(read("plan.json")).fixes[0].skip_reason, "incomplete_analysis");
+      assert.match(spawned(0, ["trace", "app.lost"]).stderr, /cannot list the folder data/);
+      write("blood-fallow.json", '{"ignore":["data/*"]}');
+      run(0, "dead-code", "--only-rules", "test-only");
+      write("blood-fallow.json", "{}");
+      // The package does not load files from this folder.
+      mkdirSync(join(cwd, "src"));
+      write("package.blood", 'Package { name: "app", entry: "app.main", src: "src" }');
+      write("src/main.blood", clean);
+      assert.equal(spawned(0, []).stderr, "");
+    } finally {
+      chmodSync(folder, 0o700);
+    }
+  },
+);
+
+test("mutation tells how to correct a shallow clone", (t) => {
+  const { cwd, run, write } = project(t);
+  git(cwd, "init", "-q", "-b", "main");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "one");
+  git(cwd, "checkout", "-q", "-b", "work");
+  write("main.blood", clean);
+  git(cwd, "commit", "-q", "-am", "two");
+  git(cwd, "checkout", "-q", "main");
+  git(cwd, "commit", "-q", "--allow-empty", "-m", "three");
+  git(cwd, "clone", "-q", "--depth=1", "--no-single-branch", "file://" + cwd, "copy");
+  git(join(cwd, "copy"), "checkout", "-q", "work");
+  const args = ["mutation", "--plan", "-fjson", "-r", "copy"];
+  assert.match(JSON.parse(run(2, ...args)).message, /no common commit.*git fetch --unshallow/);
+  assert.match(
+    JSON.parse(run(2, ...args, "--base", "nothing")).message,
+    /does not know the commit `nothing`; fetch it/,
+  );
+});
+
+test("audit reads the files that git archive leaves out", (t) => {
+  const { cwd, run, write } = project(t);
+  mkdirSync(join(cwd, "sub"));
+  write("sub/package.blood", 'Package { name: "app", entry: "app.main" }');
+  write("sub/main.blood", problem);
+  write(".gitattributes", "main.blood export-ignore\n");
+  git(cwd, "init", "-q", "-b", "main");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "one");
+  const total = (status, ...args) =>
+    JSON.parse(run(status, "audit", "--base", "main", "-fjson", ...args)).total_issues;
+  assert.equal(total(0), 0);
+  assert.equal(total(0, "-r", "sub"), 0);
+  write("sub/main.blood", problem + "priv fn gone() {}\n");
+  assert.equal(total(1, "-r", "sub"), 1);
+  // A folder that the base does not have.
+  mkdirSync(join(cwd, "new"));
+  write("new/package.blood", 'Package { name: "app", entry: "app.main" }');
+  write("new/main.blood", problem);
+  assert.equal(total(1, "-r", "new"), 1);
+});
+
+test("a server tells why it ends the session", (t) => {
+  const { spawned } = project(t);
+  const large = "a".repeat(64 * 1024 * 1024 + 1);
+  for (const [server, input, cause] of [
+    ["mcp", large, /mcp: a message is larger than 64 MiB/],
+    ["lsp", large, /lsp: a message is larger than 64 MiB/],
+    ["lsp", "Content-Length: 99999999\r\n\r\n{", /lsp: a message is larger than 64 MiB/],
+    ["lsp", "nothing\r\n\r\n", /lsp: a message does not start with a valid Content-Length/],
+    ["lsp", "Content-Length: 9\r\n\r\n{", /lsp: the input ended inside a message/],
+  ])
+    assert.match(spawned(1, [server], { input }).stderr, cause);
+});
+
+test("a file name cannot make a row or a CI command", (t) => {
+  const { cwd, run, write, spawned } = project(t);
+  const names = ["a\n::error::b.blood", "::error::c.blood", "d##[error]\u001b[31m\r.blood"];
+  const source =
+    'namespace app.z\npriv fn gone(a: u64) { if a == 1 { std.sys.Env.var("::x\\n::y") } }\n';
+  for (const name of names) write(name, source);
+  git(cwd, "init", "-q");
+  const bad = /^\s*::(?!error file=)|##\[error\](?!.*::)|\r/m;
+  for (const args of [
+    ["--all"],
+    ["-fcompact"],
+    ["-fgithub-annotations"],
+    ["-fmarkdown"],
+    ["-fgithub-summary"],
+    ["health", "--coverage-gaps", "--file-scores", "--targets", "--all"],
+    ["flags"],
+    ["trace", "app.z.gone"],
+    ["trace", "--dependency", "std"],
+    ["fix", "--dry-run"],
+    ["mutation", "--all", "--plan"],
+    ...names.map((name) => ["inspect", "--file", name]),
+    ["guard", ...names],
+    ["inspect", "--file", "no\n::error::file"],
+  ]) {
+    const { stdout, stderr } = spawnSync(binary, args, { cwd, encoding: "utf8" });
+    assert.doesNotMatch(stdout + stderr, bad, args.join(" "));
+  }
+  const rows = run(1, "-fcompact").trim().split("\n");
+  assert.deepEqual(
+    rows.map((row) => row.replace(/: .*/, "")),
+    [
+      "\\x3a:error::c.blood:1",
+      "a\\n::error::b.blood:1",
+      "d#\\x23[error]\\x1b[31m\\r.blood:1",
+      "main.blood:3",
+    ],
+  );
+  assert.equal(run(1, "-fgithub-annotations").trim().split("\n").length, 4);
+  assert.match(spawned(2, ["inspect", "--file", "x\ny"]).stderr, /`x\\ny`\n$/);
+});
+
+test("explain refuses the options that have no effect on it", (t) => {
+  const { run } = project(t);
+  for (const flag of [
+    "--all",
+    "--report-only",
+    "--fail-on-findings",
+    "--only-rules=dead-public",
+    "-cx",
+  ])
+    assert.match(
+      JSON.parse(run(2, "explain", "dead-private", "-fjson", flag)).message,
+      /does not apply to `explain`/,
+    );
+  run(2, "explain", "dead-private", "-fsarif");
+  run(0, "explain", "dead-private", "-r.", "--quiet", "-o", "text");
+});
+
+test("the hook commands tell that blood-fallow is not on PATH", (t) => {
+  const { cwd, spawned } = project(t);
+  git(cwd, "init", "-q");
+  const bin = join(cwd, "bin");
+  mkdirSync(bin);
+  const env = { ...process.env, PATH: "/usr/bin:/bin" };
+  const missing = /no blood-fallow on PATH/;
+  assert.match(spawned(0, ["init", "--hooks"], { env }).stderr, missing);
+  assert.match(spawned(0, ["setup", "hooks"], { env }).stderr, missing);
+  const report = (options) => {
+    const result = spawnSync(binary, ["doctor", "-fjson"], { cwd, encoding: "utf8", ...options });
+    return JSON.parse(result.stdout).checks.find((c) => c.name === "blood-fallow");
+  };
+  assert.equal(report({ env }).status, "info");
+  symlinkSync(binary, join(bin, "blood-fallow"));
+  env.PATH += ":" + bin;
+  assert.equal(spawned(0, ["setup", "hooks"], { env }).stderr, "");
+  assert.equal(report({ env }).status, "ok");
+});
+
+test("a new workspace without members gets a message about its members", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  write("workspace.blood", "Workspace {\n    members: []\n}\n");
+  assert.match(JSON.parse(run(2, "-fjson")).message, /has no package; .* `members`/);
+});
+
+test("duplication counts the definitions of the project", (t) => {
+  const { run } = project(t);
+  assert.match(run(0, "duplication"), /2 definitions/);
 });

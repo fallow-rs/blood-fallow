@@ -34,6 +34,7 @@ pub struct Report {
     pub flags: Vec<Flag>
     /// Reads of an environment variable whose name is not a fixed string.
     pub dynamic_reads: u64
+    pub unread: Vec<fallow.project.Unread>
 }
 
 /// One use, before the uses of the same flag come together.
@@ -230,7 +231,7 @@ pub fn find(root: str, c: fallow.config.Config) -> Report needs { std.sys.Fs, st
     }
     let order = [i for i in 0..input.sources.len()]
     let found = std.tasks.par_map_dynamic(order, 8) { i => read_file(input.sources[i], input.facts[i].items, bases[i], fixed) }
-    let out = Report { flags: [], dynamic_reads: 0 }
+    let out = Report { flags: [], dynamic_reads: 0, unread: [fallow.project.Unread { path: u.path.clone(), reason: u.reason.clone() } for u in input.project.unread] }
     let index: Map<str, u64> = Map.new()
     for f in 0..found.len() {
         let path: view str = input.sources[f].path
@@ -281,11 +282,11 @@ priv fn human(r: Report) -> str {
             })
         }
         let mark = if f.toggle { ", switch" } else { "" }
-        out.push("  ${f.name}  ${f.status}$mark\n")
+        out.push("  ${fallow.text.line(f.name)}  ${f.status}$mark\n")
         for s in f.sites {
             let state = if s.reachability == "live" { "" } else { " (${s.reachability})" }
             let branch = if s.dead_branch is .Some(b) { ", lines ${b.line}-${b.end_line} never run" } else { "" }
-            out.push("    ${s.path}:${s.line}  ${s.symbol}$state$branch\n")
+            out.push("    ${fallow.text.line(s.path)}:${s.line}  ${s.symbol}$state$branch\n")
         }
     }
     if r.flags.is_empty() { out.push("\nNo flags.\n") }

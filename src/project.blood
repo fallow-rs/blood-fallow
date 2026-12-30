@@ -38,12 +38,17 @@ pub struct File {
     pub in_test: bool
 }
 
+/// A folder that the run could not list.
+pub struct Unread { pub path: str, pub reason: str }
+
 pub struct Project {
     pub root: str
     pub packages: Vec<Package>
     pub files: Vec<File>
     /// The names in the `grants` field of `workspace.blood`.
     pub granted: Vec<str>
+    /// The folders that can have source files of the project and that the run could not list.
+    pub unread: Vec<Unread>
 }
 
 /// The package that `d` names. A path wins, because the entry can give the package another name.
@@ -249,14 +254,19 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     }
 }
 
-/// All `.blood` files below `root`, sorted. Hidden folders are left out, as in Blood.
-pub fn walk(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+/// All `.blood` files below `root`, sorted. Hidden folders are left out, as in Blood. A folder that the system
+/// refuses to list goes to `unread`, but `root` itself must be readable.
+pub fn walk(root: str, mut unread: Vec<Unread>) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let out: Vec<str> = []
     let open: Vec<str> = [""]
     while (try open.pop()).ok() is .Some(dir) {
         let full = join(root, dir)
         let entries = try { std.sys.Fs.list(if full.is_empty() { "." } else { full.clone() })? } catch {
-            std.sys.IoError { kind, .. } => fail Problem { message: "cannot list $full: ${kind.message()}" }
+            std.sys.IoError { kind, .. } => {
+                if dir.is_empty() { fail Problem { message: "cannot list $root: ${kind.message()}" } }
+                unread.push(Unread { path: dir, reason: "${kind.message()}" })
+                continue
+            }
         }
         for e in entries {
             if e.name.starts_with(".") { continue }
@@ -283,8 +293,27 @@ priv fn owner(packages: Vec<Package>, path: str) -> Option<u64> {
     best
 }
 
+/// Whether a member of the workspace can be in `dir` or below it.
+priv fn can_have_member(patterns: Vec<str>, dir: str) -> bool {
+    is_member(patterns, dir) || patterns.any({ p => std.path.normalize(p).starts_with("$dir/") })
+}
+
+/// Whether the package loads source files from `dir`, a folder that is not in another package.
+priv fn Package.loads_from(p: Package, dir: str) -> bool {
+    let src = join(p.dir, p.src)
+    if !src.is_empty() && !"$dir/".starts_with("$src/") && !src.starts_with("$dir/") { return false }
+    !p.unloaded.any({ g => glob(g, dir) || glob(g, "$dir/") })
+}
+
+/// `message`, with the folders that can be the cause.
+priv fn nothing_found(message: str, unread: Vec<Unread>) -> Problem {
+    let causes = ["; cannot list ${u.path}: ${u.reason}" for u in unread]
+    Problem { message: "$message${std.text.join(causes, "")}" }
+}
+
 pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem } {
-    let paths = walk(root)?
+    let unread: Vec<Unread> = []
+    let paths = walk(root, mut unread)?
     let members: Option<Vec<str>> = .None
     let granted: Vec<str> = []
     if paths.contains("workspace.blood") {
@@ -302,7 +331,8 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         let part = match members { .None => dir.is_empty(), .Some(m) => is_member(m, dir) }
         if part { packages.push(Package.parse(read(join(root, path))?, dir)) } else { outside.push("$dir/") }
     }
-    if packages.is_empty() { fail Problem { message: "there is no package.blood or workspace.blood in $root" } }
+    if packages.is_empty() && paths.contains("workspace.blood") { fail nothing_found("the workspace in $root has no package; add the folder of one or more packages to `members` in workspace.blood", unread) }
+    if packages.is_empty() { fail nothing_found("there is no package.blood or workspace.blood in $root", unread) }
     let files: Vec<File> = []
     for path in paths {
         if is_file(path, "package.blood") || path == "workspace.blood" { continue }
@@ -317,6 +347,11 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         let in_test = packages[package].batch_of(path) ?? is_test_file(path)
         files.push(File { in_test, path: path.clone(), package })
     }
-    if files.is_empty() { fail Problem { message: "no package in $root has a source file" } }
-    Project { root: root.clone(), packages, files, granted }
+    if files.is_empty() { fail nothing_found("no package in $root has a source file", unread) }
+    unread.retain { u =>
+        if members is .Some(m) && can_have_member(m, u.path) { return true }
+        if outside.any({ o => o.len() > 1 && "${u.path}/".starts_with(o) }) { return false }
+        if owner(packages, "${u.path}/") is .Some(i) { packages[i].loads_from(u.path) } else { false }
+    }
+    Project { root: root.clone(), packages, files, granted, unread }
 }

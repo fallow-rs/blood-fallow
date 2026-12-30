@@ -33,8 +33,8 @@ pub fn rules() -> Vec<Rule> {
     [
         Rule {
             name: "parse-error", check: "parse", severity: .Error
-            meaning: "blood-fallow cannot read the file, so the report can miss its findings."
-            fix: "Run `blood check` and correct the syntax error."
+            meaning: "blood-fallow cannot read the file or the folder, so the report can miss its findings."
+            fix: "Run `blood check` and correct the syntax error. For a folder, change its permissions or add it to `ignore`."
         }
         Rule {
             name: "unused-file", check: "dead-code", severity: .Error

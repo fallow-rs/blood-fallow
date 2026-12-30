@@ -35,6 +35,19 @@ test "the folder follows cd, subshells and the -C option" {
     for command in ["cd a 2>/dev/null && git commit", "cd a >/dev/null 2>&1; git push", "cd -- a && git commit", "cd -P a && git push", "cd a <&0 && git push"] {
         assert "$command: ${std.text.join(writes(command), " ")}" == "$command: /p/a"
     }
+    for command in [
+        "git --work-tree=a commit", "git --work-tree a push", "git --git-dir=a/.git commit", "git --git-dir a/.git/ commit"
+        "git --git-dir=/store/x.git --work-tree=a commit", "git --work-tree=a -C /p commit", "git --work-tree=/p/a --git-dir=b/.git commit"
+        "pushd a && git commit", "pushd -- a >/dev/null; git push", "pushd a; pushd /q; popd; git commit", "pushd a; pushd /q; pushd; git commit"
+    ] {
+        assert "$command: ${std.text.join(writes(command), " ")}" == "$command: /p/a"
+    }
+    for command in [
+        "pushd a; make; popd && git commit", "(pushd a; pushd b); popd; git commit", "pushd +1; git commit", "pushd -n a; git commit", "popd; git commit"
+        "git --git-dir=.git commit", "git --git-dir=/store/x.git commit", "git --work-tree=$$HOME commit"
+    ] {
+        assert "$command: ${std.text.join(writes(command), " ")}" == "$command: /p"
+    }
     assert writes("cd 2 && git commit 2>log") == ["/p/2"]
     assert writes("cd '2'>log && git commit") == ["/p/2"]
 }

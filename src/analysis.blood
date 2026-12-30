@@ -256,6 +256,11 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
             }))
         }
     }
+    for u in p.unread {
+        // The `/` at the end shows that the path is a folder, and patterns such as `data/*` then match it.
+        let path = "${u.path}/"
+        all.push(fallow.finding.make("parse-error", path.clone(), "cannot read this folder (${u.reason}), so its files are not in the report and other findings can be wrong", fallow.finding.Place { path, line: 1, end_line: 1 }))
+    }
     let definitions: u64 = 0
     let want_dead = analyses.contains("dead-code") || want_health
     let want_arch = analyses.contains("architecture") || want_health
@@ -308,8 +313,11 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
         }
         for f in d.findings { all.push(f.clone()) }
     }
-    if analyses.contains("security") {
+    // Without a graph, the count comes from the files.
+    if !want_dead && !want_arch {
         for i in 0..facts.len() { if !sources[i].in_test { for item in facts[i].items { if fallow.graph.is_named(item.kind) { definitions += 1 } } } }
+    }
+    if analyses.contains("security") {
         for f in fallow.security.check(p, input.security, facts) { all.push(f.clone()) }
     }
     let findings = settle(move all, facts, sources, c, analyses, only_rules_set, only_rules, skip_rules)

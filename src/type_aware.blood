@@ -283,5 +283,5 @@ pub fn Status.line(s: Status) -> str {
     if s.version is .Some(v) {
         let rest = if s.unresolved is .Some(n) { ", but $n of the definitions still match by name" } else { "" }
         "Types: resolved by Blood $v$rest\n"
-    } else if s.reason.is_empty() { "" } else { "Types: not resolved (${s.reason}); method calls match by name\n" }
+    } else if s.reason.is_empty() { "" } else { "Types: not resolved (${fallow.text.line(s.reason)}); method calls match by name\n" }
 }

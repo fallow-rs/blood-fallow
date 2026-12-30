@@ -8,6 +8,8 @@ line, so the answers are the same.
 
 Put `blood-fallow` on `PATH` first. The servers accept `--root`, `--config` and `--quiet`.
 They read saved files, so save a file to update its findings.
+A message larger than 64 MiB, or input that does not follow the protocol, ends the session with exit code 1. The
+server writes the cause to stderr, which most clients show in their log.
 
 ## Language server
 
@@ -146,7 +148,8 @@ zed::register_extension!(Fallow);
 ## MCP server
 
 The server has the tools in the table above. It never changes project files. A failed tool gives
-`isError: true` and the message of the command line.
+`isError: true` and the message of the command line. It accepts a batch only in protocol version 2025-03-26, because
+the other versions do not have batches.
 
 VS Code reads `.vscode/mcp.json`:
 

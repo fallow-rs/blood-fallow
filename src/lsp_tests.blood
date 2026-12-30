@@ -137,6 +137,15 @@ test "the server follows the order of a session and reports bad messages" {
     }
 }
 
+test "only a file URI of this machine gives a path" {
+    for (uri, path) in [("file:///p/a%20b", "/p/a b"), ("file://localhost/p", "/p"), ("File://LocalHost/p", "/p")] {
+        assert fallow.rpc.file_path(uri) == .Some(path.clone())
+    }
+    for uri in ["file://server/p", "file://localhost", "file://", "file:p", "http://localhost/p", "aaaaaa\u{e9}/b", "", "/p"] {
+        assert fallow.rpc.file_path(uri).is_none()
+    }
+}
+
 test "the root on the command line has priority" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         fixture()?
@@ -144,7 +153,7 @@ test "the root on the command line has priority" {
         let other = full("").replace(frame(START), frame(start))
         assert text(session(["-r/p"], other, 0)?[1], "params.uri") == "file:///p/a%20b.blood"
         assert text(session([], other, 0)?[1], "method") == "window/logMessage"
-        for fields in ["\"rootUri\":null,\"rootPath\":\"/p\"", "\"rootUri\":\"file:///other\",\"workspaceFolders\":[{\"uri\":\"file:///p\",\"name\":\"p\"}]"] {
+        for fields in ["\"rootUri\":\"file://localhost/p\"", "\"rootUri\":\"FILE://LOCALHOST/p\"", "\"rootUri\":null,\"rootPath\":\"/p\"", "\"rootUri\":\"file:///other\",\"workspaceFolders\":[{\"uri\":\"file:///p\",\"name\":\"p\"}]"] {
             let input = full("").replace(frame(START), frame(START.replace("\"rootUri\":\"file:///p\"", fields)))
             assert text(session([], input, 0)?[1], "params.uri") == "file:///p/a%20b.blood"
         }

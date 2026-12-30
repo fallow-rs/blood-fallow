@@ -14,8 +14,10 @@ struct Reader {
     /// The end words of the heredocs that start on this line, and whether tabs before them do not count.
     heredocs: Vec<(str, bool)>
     dir: str
-    /// The folders around the open subshells.
-    outer: Vec<str>
+    /// The folders that `pushd` keeps for `popd`.
+    stack: Vec<str>
+    /// The folder and the stack around the open subshells.
+    outer: Vec<(str, Vec<str>)>
     writes: Vec<str>
 }
 
@@ -68,6 +70,26 @@ priv fn end_word(mut r: Reader, text: str) {
     r.skip = .Nothing
 }
 
+/// Follows `pushd` and `popd`. The forms with `-n` or a number do not count, because they need the folders of the shell.
+priv fn change_stack(mut r: Reader, name: str, operands: [str]) {
+    if operands.len() > 1 || (operands.len() == 1 && (name == "popd" || operands[0].starts_with("+") || operands[0].starts_with("-"))) { return }
+    let before = r.dir.clone()
+    if operands.len() == 1 {
+        r.dir = enter(r.dir, operands[0])
+    } else {
+        r.dir = r.stack.pop() ?? { return }
+        if name == "popd" { return }
+    }
+    r.stack.push(before)
+}
+
+/// The folder whose files a Git command uses. `--git-dir=app/.git` names a repository, and its files are in `app`.
+priv fn work_folder(dir: str, work_tree: str, git_dir: str) -> str {
+    if !work_tree.is_empty() { return enter(dir, work_tree) }
+    let path = if git_dir.ends_with("/") { git_dir[0..git_dir.len() - 1].clone() } else { git_dir.clone() }
+    if path.ends_with("/.git") { enter(dir, path[0..path.len() - 5].clone()) } else { dir.clone() }
+}
+
 priv fn end_command(mut r: Reader) {
     let words = std.mem.take(mut r.words)
     r.skip = .Nothing
@@ -80,16 +102,34 @@ priv fn end_command(mut r: Reader) {
         if words.len() == at + 1 { r.dir = enter(r.dir, words[at]) }
         return
     }
+    if words[at] == "pushd" || words[at] == "popd" {
+        let first = if at + 1 < words.len() && words[at + 1] == "--" { at + 2 } else { at + 1 }
+        change_stack(mut r, words[at], words[first..words.len()])
+        return
+    }
     if words[at] != "git" && !words[at].ends_with("/git") { return }
     let dir = r.dir.clone()
+    let work_tree = ""
+    let git_dir = ""
     at += 1
     while at < words.len() && words[at].starts_with("-") {
-        if words[at] == "-C" && at + 1 < words.len() { dir = enter(dir, words[at + 1]) }
+        let next = if at + 1 < words.len() { words[at + 1].clone() } else { "" }
+        match words[at] {
+            "-C" => dir = enter(dir, next)
+            "--work-tree" => work_tree = next
+            "--git-dir" => git_dir = next
+            _ => {
+                if words[at].starts_with("--work-tree=") { work_tree = words[at][12..words[at].len()].clone() }
+                if words[at].starts_with("--git-dir=") { git_dir = words[at][10..words[at].len()].clone() }
+            }
+        }
         at += match words[at] {
             "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => 2
             _ => 1
         }
     }
+    // Git applies these paths after each `-C`.
+    dir = work_folder(dir, work_tree, git_dir)
     if at < words.len() && (words[at] == "commit" || words[at] == "push") && !r.writes.contains(dir) { r.writes.push(dir) }
 }
 
@@ -119,7 +159,7 @@ priv fn after_heredocs(mut r: Reader, text: str, from: u64) -> u64 {
 /// The folders in which `command` runs `git commit` or `git push`, when a shell starts it in `dir`. A folder
 /// that only the shell knows, such as `$$HOME`, does not change the current one.
 pub fn git_writes(command: str, dir: str) -> Vec<str> {
-    let r = Reader { words: [], word: "", open: false, skip: .Nothing, heredocs: [], dir: dir.clone(), outer: [], writes: [] }
+    let r = Reader { words: [], word: "", open: false, skip: .Nothing, heredocs: [], dir: dir.clone(), stack: [], outer: [], writes: [] }
     let quote: u8 = 0
     // The start of the text that is not in the word yet.
     let from: u64 = 0
@@ -157,8 +197,11 @@ pub fn git_writes(command: str, dir: str) -> Vec<str> {
         } else if b == ';' || b == '&' || b == '|' || b == '(' || b == ')' || b == '\n' {
             end_word(mut r, command[from..i])
             end_command(mut r)
-            if b == '(' { r.outer.push(r.dir.clone()) }
-            if b == ')' { if (try r.outer.pop()).ok() is .Some(before) { r.dir = before } }
+            if b == '(' { r.outer.push((r.dir.clone(), r.stack.clone())) }
+            if b == ')' { if (try r.outer.pop()).ok() is .Some((before, stack)) {
+                r.dir = before
+                r.stack = stack
+            } }
             i = if b == '\n' { after_heredocs(mut r, command, i + 1) } else { i + 1 }
         } else if b == '<' || b == '>' {
             // In `cd a 2>/dev/null`, the 2 belongs to the redirection.

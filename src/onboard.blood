@@ -49,16 +49,18 @@ priv fn starter(root: str, file: str, body: str) -> str needs { std.sys.Fs } fai
     }
 }
 
-priv fn init(root: str, flags: Vec<str>, json: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { fallow.project.Problem } {
+priv fn init(root: str, flags: Vec<str>, json: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
     let config = "${std.json.encode_pretty(fallow.config.Config {})}\n"
     let files: Vec<str> = [starter(root, fallow.config.FILE, config)?]
     if flags.contains("--guide") || flags.contains("--agents") {
         files.push(starter(root, "AGENTS.md", GUIDE)?)
     }
     if flags.contains("--hooks") {
-        for h in fallow.hooks.update(root, "git", .Install)? { files.push("${h.status} ${h.path}") }
+        let hooks = fallow.hooks.update(root, "git", .Install)?
+        for h in hooks { files.push(if h.installed { "installed ${h.path}" } else { "not installed ${h.path} (${h.status})" }) }
+        warn_program(hooks)
     }
-    if json { envelope("init", "\"files\":${std.json.encode(files)}", 0) } else { "${std.text.join(files, "\n")}\n" }
+    if json { envelope("init", "\"files\":${std.json.encode(files)}", 0) } else { "${std.text.join([fallow.text.line(file) for file in files], "\n")}\n" }
 }
 
 @derive(std.Json)
@@ -75,6 +77,7 @@ priv fn discovery(root: str) -> Check needs { std.sys.Fs } {
     for pkg in p.packages {
         if pkg.name.is_empty() { return check("project", "error", "${fallow.project.join(pkg.dir, "package.blood")} needs a package name") }
     }
+    for u in p.unread { return check("project", "error", "cannot list ${u.path}: ${u.reason}") }
     let file = if std.sys.Fs.exists(fallow.project.join(root, "workspace.blood")) ?? false { "workspace.blood" } else { "package.blood" }
     check("project", "ok", "$file, packages: ${p.packages.len()}, source files: ${p.files.len()}")
 }
@@ -88,16 +91,32 @@ priv fn configuration(root: str, config: str) -> Check needs { std.sys.Fs } {
 }
 
 /// Resolve links on PATH without starting the compiler or its installer.
-priv fn toolchain() -> Check needs { std.sys.Env, std.sys.Fs } {
+priv fn program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("PATH") is .Some(path) {
         for dir in path.split(":") {
-            let bin = fallow.project.join(dir, "blood")
+            let bin = fallow.project.join(dir, name)
             let full = std.sys.Fs.resolve(bin) ?? { continue }
             let stat = std.sys.Fs.stat(full) ?? { continue }
-            if fallow.hooks.executable(stat) { return check("blood", "ok", bin.clone()) }
+            if fallow.hooks.executable(stat) { return .Some(bin) }
         }
     }
-    check("blood", "error", "no executable blood on PATH")
+    .None
+}
+
+priv fn toolchain() -> Check needs { std.sys.Env, std.sys.Fs } {
+    if program("blood") is .Some(bin) { check("blood", "ok", bin) } else { check("blood", "error", "no executable blood on PATH") }
+}
+
+/// The hooks and the editors start blood-fallow by its name.
+priv fn own_program() -> Check needs { std.sys.Env, std.sys.Fs } {
+    if program("blood-fallow") is .Some(bin) { return check("blood-fallow", "ok", bin) }
+    check("blood-fallow", "info", "no executable blood-fallow on PATH, so hooks and editors cannot start it")
+}
+
+/// An installed hook without the program blocks each commit, or does nothing in a coding tool.
+priv fn warn_program(hooks: Vec<fallow.hooks.Status>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !hooks.any({ h => h.installed }) || program("blood-fallow").is_some() { return }
+    std.sys.Stdio.eprintln("blood-fallow: there is no blood-fallow on PATH, so the hooks cannot start it; put the binary in a folder on PATH")
 }
 
 priv fn ci(root: str) -> Check needs { std.sys.Fs } {
@@ -134,10 +153,11 @@ priv fn doctor(root: str, config: str, json: bool) -> (str, u8) needs { std.sys.
         checks.push(check("root", "error", "cannot read directory $root"))
     }
     checks.push(toolchain())
+    checks.push(own_program())
     let code: u8 = if checks.any({ c => c.status == "error" }) { 2 } else { 0 }
     if json { return (envelope("doctor", "\"checks\":${std.json.encode(checks)}", code), code) }
     let out = ""
-    for c in checks { out.push("[${c.status}] ${c.name}: ${c.message}\n") }
+    for c in checks { out.push("[${c.status}] ${c.name}: ${fallow.text.line(c.message)}\n") }
     (out, code)
 }
 
@@ -170,18 +190,19 @@ priv fn request(args: Vec<str>, flags: Vec<str>, selection: str) -> (str, fallow
     (if target.is_empty() { "all" } else { target }, actions.get_cloned(0) ?? fallow.hooks.Action.Install)
 }
 
-priv fn setup(args: Vec<str>, flags: Vec<str>, selection: str, root: str, json: bool) -> (str, u8) needs { std.sys.Process, std.sys.Fs } fails { fallow.project.Problem } {
+priv fn setup(args: Vec<str>, flags: Vec<str>, selection: str, root: str, json: bool) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
     let (target, action) = request(args, flags, selection)?
     let _ = std.sys.Fs.list(root) ?? { fail problem("cannot read directory $root") }
     let hooks = fallow.hooks.update(root, target, action)?
+    if action is .Install { warn_program(hooks) }
     let code: u8 = if (action is .Check || action is .Install) && hooks.any({ h => !h.installed }) { 1 } else { 0 }
     if json { return (envelope("hooks", "\"hooks\":${std.json.encode(hooks)}", code), code) }
     let out = ""
-    for h in hooks { out.push("${h.target}: ${h.status} (${h.path})\n") }
+    for h in hooks { out.push("${h.target}: ${fallow.text.line(h.status)} (${fallow.text.line(h.path)})\n") }
     (out, code)
 }
 
-pub fn run(command: str, args: Vec<str>, flags: Vec<str>, target: str, root: str, config: str, format: fallow.report.Format) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { fallow.project.Problem } {
+pub fn run(command: str, args: Vec<str>, flags: Vec<str>, target: str, root: str, config: str, format: fallow.report.Format) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
     for flag in flags {
         if !accepts(command, flag) { fail problem("$command does not accept $flag") }
     }
