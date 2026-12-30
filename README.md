@@ -370,7 +370,7 @@ blood-fallow health --coverage coverage.lcov --max-crap 40
   `12m`, counted back from the last commit. `--min-commits` is 3 by default. Outside a Git repository,
   the section says that the hotspots are not measured, and the exit code does not change. A shallow
   clone gives a note, because its older commits are missing.
-- `--sort`, `--since`, `--min-commits` and `--top` stop the run when no selected section uses them.
+- `--sort`, `--since` and `--min-commits` stop the run when no selected section uses them.
 - `--top` cuts the functions, files, hotspots, and targets. `--sort` orders the functions in each rule. Neither
   flag changes the totals, the gates, or the exit code.
 - The CRAP score of a function combines its cyclomatic complexity and its test coverage. A score at or
@@ -535,12 +535,18 @@ See [`benchmarks/ledger-summary.md`](benchmarks/ledger-summary.md) for the curre
 
 ## Files with a mistake
 
-A string without an end or a bracket without a partner hides a part of the file. The run gives a `parse-error`
-finding for the file and goes on:
+A missing quote or bracket hides a part of the file. The run gives a `parse-error` finding for the file and goes on.
+It also finds a missing bracket when a later one makes the numbers equal, because a definition then starts in a place
+where Blood accepts none.
 
 - A definition or a dependency that a word in the hidden part can use gets no finding. Other findings stay.
 - `fix` changes no files, and `mutation` stops, until you correct the mistake.
 - `trace`, `inspect`, `flags` and `fix` name the file and the line on stderr.
+- `audit` leaves out a finding that the base version can also have when a mistake there hides it. A message on stderr
+  gives the number of such findings. This also applies to a mistake in a manifest of the base version.
+
+Blood accepts a function in the braces of a `trait` or `service` that is not indented more than its owner. A bracket can
+be missing there, so the run keeps what the function can use and gives a message on stderr.
 
 A byte that is not UTF-8 text also gives a `parse-error` finding, because Blood refuses such a file. A mistake in
 `package.blood` or `workspace.blood` stops the run with exit code 2.
@@ -555,8 +561,8 @@ A byte that is not UTF-8 text also gives a `parse-error` finding, because Blood 
 - `dead-code` does not report unused dependencies from other Git repositories.
 - `fix` does not delete files, so an `unused-file` finding needs a person.
 - A file that no batch of the manifest includes still counts as a user of other code, although Blood does not load it.
-- blood-fallow reads names and brackets, not the full grammar. Other syntax errors, such as `const A =` without a
-  value, give no message. Use `blood check` to find them.
+- blood-fallow reads names and brackets, not the full grammar, so many other syntax errors give no message. Use
+  `blood check` to find them. Two missing quotes can make code look like the text of a string.
 - `mutation` reads tokens, not types, so some mutants do not compile. They do not count in the score.
 
 ## Contribute

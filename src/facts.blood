@@ -28,6 +28,10 @@ pub struct Facts {
     pub cause: str = ""
     /// The part of the file that the mistake hides.
     pub doubt: Option<fallow.partial.Doubt> = .None
+    /// An operation whose place shows that a bracket can be missing before it.
+    pub outdented: Option<fallow.partial.Inside> = .None
+    /// The operations of the traits and services.
+    pub declared: Vec<str> = []
 }
 
 priv const WORD: u64 = 11
@@ -100,11 +104,14 @@ pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
     if fallow.partial.mistake(source.text, l) is .Some(m) {
         out.failure = .Some(m.line)
         out.cause = m.cause.clone()
-    } else if fallow.partial.nested(source.text, l.tokens, out.items) is .Some((_, line)) {
-        out.failure = .Some(line)
-        out.cause = "a definition starts inside another one, so a bracket is missing before it"
+    } else if fallow.partial.nested(source.text, l.tokens, out.items) is .Some(inside) {
+        out.failure = .Some(inside.line)
+        out.cause = inside.cause.clone()
+    } else {
+        out.outdented = fallow.partial.outdented(source.text, l.tokens, out.items)
     }
-    if out.failure.is_some() { out.doubt = fallow.partial.doubt(source.text, l, out.items, out.namespaces) }
+    out.declared = fallow.partial.declared(source.text, l.tokens, out.items)
+    if out.failure.is_some() || out.outdented.is_some() { out.doubt = fallow.partial.doubt(source.text, l, out.items, out.namespaces) }
     let from = if out.doubt is .Some(d) { d.from } else { std.u64.MAX }
     if source.malformed is .Some(line) {
         if line <= (out.failure ?? line) {

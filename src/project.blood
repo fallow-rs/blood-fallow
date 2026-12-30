@@ -74,7 +74,11 @@ pub fn Dep.package(d: Dep, packages: Vec<Package>) -> Option<u64> {
 }
 
 @derive(Eq, Show)
-pub struct Problem { pub message: str }
+pub struct Problem {
+    pub message: str
+    /// A mistake in a manifest is the cause.
+    pub manifest: bool = false
+}
 
 pub fn join(a: str, b: str) -> str {
     if b.is_empty() || b == "." { return if a == "." { "" } else { a.clone() } }
@@ -145,9 +149,15 @@ pub fn glob(pattern: str, text: str) -> bool {
 }
 
 /// Whether a pattern of `unloaded` or `batches` has the path. Here `**/` at the start of a folder name also matches no
-/// folder, and a pattern can end with `/`.
+/// folder. Blood removes only the `./` and `/` at the start of `./src`, so `src/./a` matches nothing.
 priv fn has_path(pattern: str, path: str) -> bool {
-    let p = std.path.normalize(pattern)
+    let from: u64 = 0
+    while pattern[from..pattern.len()].starts_with("./") || (from > 0 && pattern[from..pattern.len()].starts_with("/")) { from += if pattern.byte(from) == '/' { 1 } else { 2 } }
+    let p = pattern[from..pattern.len()]
+    if !p.contains("*") {
+        let folder = if p.ends_with("/") { p[0..p.len() - 1] } else { p }
+        return path == folder || path.starts_with("$folder/")
+    }
     if !p.starts_with("**/") && !p.contains("/**/") { return glob(p, path) }
     // Whether the pattern up to here can match the first `i` bytes of the path.
     let at = [i == 0 for i in 0..=path.len()]
@@ -302,8 +312,8 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
 priv fn read_manifest(path: str, kind: str) -> str needs { std.sys.Fs } fails { Problem } {
     let source = read(path)?
     let l = fallow.lex.lex(source)
-    if fallow.partial.mistake(source, l) is .Some(m) { fail Problem { message: "$path:${m.line}: ${m.cause}, so Blood does not accept this manifest" } }
-    if fallow.syntax.word_at(source, l.tokens, 0) != kind || fallow.syntax.word_at(source, l.tokens, 1) != "{" { fail Problem { message: "$path must start with `$kind {`" } }
+    if fallow.partial.mistake(source, l) is .Some(m) { fail Problem { message: "$path:${m.line}: ${m.cause}, so Blood does not accept this manifest", manifest: true } }
+    if fallow.syntax.word_at(source, l.tokens, 0) != kind || fallow.syntax.word_at(source, l.tokens, 1) != "{" { fail Problem { message: "$path must start with `$kind {`", manifest: true } }
     source
 }
 

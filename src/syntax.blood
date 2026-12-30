@@ -111,21 +111,22 @@ pub fn bracket(source: str, t: fallow.lex.Token) -> i64 {
 
 /// The line of the first bracket without a partner. The items after it have no clear start.
 pub fn unbalanced(source: str, tokens: [fallow.lex.Token]) -> Option<u64> {
-    if broken(source, tokens) is .Some((_, at)) { .Some(tokens[at].line) } else { .None }
+    if broken(source, tokens) is .Some((_, _, at)) { .Some(tokens[at].line) } else { .None }
 }
 
-/// The first bracket without a partner, after the outermost bracket that is open there. The mistake is between them.
-pub fn broken(source: str, tokens: [fallow.lex.Token]) -> Option<(u64, u64)> {
+/// The first bracket without a partner, after the outermost and the last bracket that are open there. The mistake is
+/// between them.
+pub fn broken(source: str, tokens: [fallow.lex.Token]) -> Option<(u64, u64, u64)> {
     let open: Vec<u64> = []
     for i in 0..tokens.len() {
         let step = bracket(source, tokens[i])
         if step > 0 { open.push(i) }
         if step >= 0 { continue }
-        let .Some(from) = (try open.pop()).ok() else { return .Some((i, i)) }
+        let .Some(from) = (try open.pop()).ok() else { return .Some((i, i, i)) }
         let pair = "${source[tokens[from].lo..tokens[from].lo + 1]}${source[tokens[i].lo..tokens[i].lo + 1]}"
-        if pair != "()" && pair != "[]" && pair != "{}" { return .Some((open.get_cloned(0) ?? from, i)) }
+        if pair != "()" && pair != "[]" && pair != "{}" { return .Some((open.get_cloned(0) ?? from, from, i)) }
     }
-    if open.is_empty() { .None } else { .Some((open[0], open[0])) }
+    if open.is_empty() { .None } else { .Some((open[0], open[0], open[0])) }
 }
 
 /// The end of a dotted name at `i`: the index after its last word. A line break can come before a dot.
@@ -142,7 +143,7 @@ pub fn chain_text(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -
 }
 
 /// The index after the attribute whose `@` is at `i`.
-priv fn attr_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
+pub fn attr_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
     let k = chain_end(source, tokens, i + 1)
     if word_at(source, tokens, k) != "(" { return k }
     skip_brackets(source, tokens, k)

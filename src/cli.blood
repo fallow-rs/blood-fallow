@@ -817,15 +817,17 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     }
     let selected = run_analyses(o)
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
-    if !standalone { fallow.options.check_selection(o.command, selected, o.flags)? }
+    if !standalone { fallow.options.check_selection(selected, o.flags)? }
     let c = settings(o)?
     let input = fallow.analysis.open(o.root, c, selected, o.only_rules_set, o.only_rules, skip, o.type_aware)?
     warn_unread(input.project.unread)
+    warn_partial(fallow.partial.hints(input.sources, input.facts))
     if o.type_aware { resolve_types(o, mut input) }
     let r = fallow.analysis.evaluate(input, c, selected, o.only_rules_set, o.only_rules, skip)
     if audit {
-        if fallow.audit.base_report(o.root, o.changed_since, c, r.checks)? is .Some(base) {
-            subtract(mut r, fallow.unread.known([f.id.clone() for f in base.findings], input.project.unread), false)
+        if fallow.audit.base_report(o.root, o.changed_since, c, r.checks, r.findings)? is .Some(base) {
+            subtract(mut r, fallow.unread.known(base.known, input.project.unread), false)
+            if !base.note.is_empty() { complain(base.note) }
             r.near_clone_groups = fallow.dupes.introduced(r.near_clone_groups, base.near_clone_groups)
         }
     }

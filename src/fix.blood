@@ -96,6 +96,8 @@ priv fn item_lines(source: fallow.facts.Source, l: fallow.lex.Lexed, item: fallo
             let before = fallow.syntax.word_at(source.text, l.tokens, i - 1)
             if outside || ((before == "}" || before == ";") && fallow.syntax.starts_item(source.text, l.tokens, i)) { return .None }
         }
+        // A line in the item that starts at the column of the item can be a definition of its own after a missing bracket.
+        if depth > 0 && !t.inner && t.nl && t.line > item.line && t.kind is .Word && t.lo - fallow.edit.line_start(source.text, t.lo) <= column { return .None }
         depth += fallow.syntax.bracket(source.text, t)
     }
     let whole = fallow.edit.Span { lo: first.lo, hi: l.tokens[item.end - 1].hi }

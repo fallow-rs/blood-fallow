@@ -88,7 +88,6 @@ pub fn check(o: Options) fails { fallow.project.Problem } {
     for flag in o.given {
         if flag == "--sort" && !run.contains("complexity") { fail problem("`--sort` has no effect without `--complexity`") }
         if (flag == "--since" || flag == "--min-commits") && !run.contains("hotspots") && !run.contains("targets") { fail problem("`$flag` has no effect without `--hotspots` or `--targets`") }
-        if flag == "--top" && run == ["score"] { fail problem("`--top` has no effect with only `--score`") }
     }
 }
 

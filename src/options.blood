@@ -81,16 +81,15 @@ pub fn check(command: str, given: Vec<str>) fails { fallow.project.Problem } {
     }
 }
 
-/// Refuses the first option that only analyses outside `selected` use, for `--only-analyses` and `--skip-analyses`.
-pub fn check_selection(command: str, selected: Vec<str>, given: Vec<str>) fails { fallow.project.Problem } {
+/// Refuses the first option that only analyses outside `selected` use, for `--only-analyses` and `--skip-analyses`. The
+/// run reads or writes a baseline for each selection, so its options always have an effect.
+pub fn check_selection(selected: Vec<str>, given: Vec<str>) fails { fallow.project.Problem } {
     for flag in given {
         for row in table() {
             if !row.flags.split(", ").contains(flag) { continue }
             let commands = row.commands.split(", ")
-            // Without a command of its own, a baseline has only the findings of `dead-code`.
-            let baseline = flag.ends_with("baseline") && command != "audit"
-            let users = [a.clone() for a in fallow.analysis.ANALYSES if if baseline { a == "dead-code" } else { commands.contains(a) }]
-            if users.is_empty() || users.any({ a => selected.contains(a) }) { continue }
+            let users = [a.clone() for a in fallow.analysis.ANALYSES if commands.contains(a)]
+            if flag.ends_with("baseline") || users.is_empty() || users.any({ a => selected.contains(a) }) { continue }
             let names = std.text.join(["`$a`" for a in users], " or ")
             let advice = if given.contains("--only-analyses") { "add it to `--only-analyses`" } else { "remove it from `--skip-analyses`" }
             fail fallow.project.Problem { message: "`$flag` has no effect without the analysis $names; $advice" }

@@ -18,7 +18,7 @@ priv fn mutation_problem(dir: str, args: [str]) -> str needs { std.sys.Fs, std.s
         let _ = mutation_run(dir, args)?
         ""
     } catch {
-        fallow.project.Problem { message } => message.clone()
+        fallow.project.Problem { message, .. } => message.clone()
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
     }
 }

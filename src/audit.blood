@@ -55,8 +55,93 @@ priv fn has_project(tree: str) -> bool needs { std.sys.Fs } fails { fallow.proje
     manifest && paths.any({ path => path != "workspace.blood" && path != "package.blood" && !path.ends_with("/package.blood") })
 }
 
-/// The report at the merge base of HEAD and `base`, or `.None` when that version has no project.
-pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<str>) -> Option<fallow.analysis.Report> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
+/// The base version of the project.
+pub struct Base {
+    /// The identities of its findings, and of the findings in `current` that it can also have.
+    pub known: Vec<str>
+    pub near_clone_groups: Option<Vec<fallow.dupes.NearGroup>>
+    /// Why the number of new findings is not certain, or `""`.
+    pub note: str
+}
+
+/// The findings of `current` that the base version can also have. A mistake in the base version hides them there, so the
+/// correction of the mistake does not add them. `input` is `.None` when a manifest has the mistake.
+priv fn undecided(root: str, input: Option<fallow.analysis.Input>, current: Vec<fallow.finding.Finding>) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Set<str> = Set.new()
+    let files: Set<str> = Set.new()
+    let hidden: Set<str> = Set.new()
+    let folders: Vec<str> = []
+    if input is .Some(i) {
+        if i.project.unread.is_empty() && !i.facts.any({ f => f.doubt.is_some() }) { return [] }
+        for f in 0..i.facts.len() { if i.facts[f].doubt.is_some() { hidden.insert(i.sources[f].path.clone()) } }
+        for u in i.project.unread { if u.folder { folders.push("${u.path}/") } else { hidden.insert(u.path.clone()) } }
+        let reached = fallow.unread.reachable(i.graph, i.project.unread, i.sources, i.facts)
+        for id in 0..reached.len() {
+            if !reached[id] { continue }
+            paths.insert(i.graph.defs[id].path.clone())
+            files.insert(i.sources[i.graph.defs[id].file].path.clone())
+        }
+    }
+    let out: Vec<str> = []
+    for f in current {
+        if f.rule == "parse-error" { continue }
+        let path = f.place.path
+        let open = input.is_none() || hidden.contains(path) || folders.any({ d => path.starts_with(d) })
+            || f.related.any({ r => hidden.contains(r.path) })
+        // These rules read the whole project.
+        let global = f.rule == "circular-dependency" || f.rule == "boundary-violation" || f.rule == "stale-suppression" || f.rule.ends_with("-dependency")
+        if !open && !global && !paths.contains(f.symbol) && !(f.symbol.is_empty() && files.contains(path)) { continue }
+        // A name that the base version of the file does not have is new.
+        let text = std.sys.Fs.read_text(fallow.project.join(root, path)) ?? {
+            if folders.any({ d => path.starts_with(d) }) || hidden.contains(path) { out.push(f.id.clone()) }
+            continue
+        }
+        if f.symbol.is_empty() || has_word(text, fallow.graph.last_name(f.symbol)) { out.push(f.id.clone()) }
+    }
+    out
+}
+
+priv fn has_word(text: str, word: str) -> bool {
+    let at: u64 = 0
+    loop {
+        let i = text.find_from(word, at) ?? { return false }
+        if (i == 0 || fallow.lex.word_end(text, i - 1) < i) && fallow.lex.word_end(text, i) == i + word.len() { return true }
+        at = i + 1
+    }
+}
+
+priv fn inspect_base(root: str, c: fallow.config.Config, analyses: Vec<str>, current: Vec<fallow.finding.Finding>) -> Base needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let input = try { fallow.analysis.open(root, c, analyses, false, [], [], false)? } catch {
+        fallow.project.Problem { message, manifest } => {
+            if !manifest { fail fallow.project.Problem { message } }
+            let known = undecided(root, .None, current)
+            return Base { note: note(message.replace("$root/", ""), known.len()), known, near_clone_groups: .None }
+        }
+    }
+    let report = fallow.analysis.evaluate(input, c, analyses.clone(), false, [], [])
+    let known = [f.id.clone() for f in report.findings]
+    let causes = fallow.partial.messages(input.sources, input.facts)
+    for u in input.project.unread { causes.push(u.failure()) }
+    let near = report.near_clone_groups.clone()
+    let more: Vec<str> = []
+    let left: Map<str, u64> = Map.new()
+    for id in known { left.insert(id.clone(), (left.get_cloned(id) ?? 0) + 1) }
+    for id in undecided(root, .Some(move input), current) {
+        let n = left.get_cloned(id) ?? 0
+        if n > 0 { left.insert(id.clone(), n - 1) } else { more.push(id.clone()) }
+    }
+    let text = if causes.is_empty() { "" } else { note(causes[0].replace("; the results can be wrong", ""), more.len()) }
+    for id in more { known.push(id.clone()) }
+    Base { known, near_clone_groups: near, note: text }
+}
+
+priv fn note(cause: str, n: u64) -> str {
+    if n == 0 { return "" }
+    "the base version has a mistake ($cause), so `audit` cannot tell if $n ${if n == 1 { "finding is" } else { "findings are" }} new and leaves ${if n == 1 { "it" } else { "them" }} out; run `blood-fallow` to see all findings"
+}
+
+/// The project at the merge base of HEAD and `base`, or `.None` when that version has no project.
+pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<str>, current: Vec<fallow.finding.Finding>) -> Option<Base> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
     let commit = merge_base(root, base)?
     let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let dir = fallow.project.join(temp, "blood-fallow-${std.sys.Process.pid()}")
@@ -70,7 +155,7 @@ pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<
         // Git runs in `root`, so a relative TMPDIR would give another folder.
         let place = std.sys.Fs.resolve(dir)?
         let base_root = extract(root, commit, place)?
-        let r: Option<fallow.analysis.Report> = if std.sys.Fs.exists(base_root)? && has_project(base_root)? { .Some(fallow.analysis.run(base_root, c, analyses.clone(), false, [], [])?) } else { .None }
+        let r: Option<Base> = if std.sys.Fs.exists(base_root)? && has_project(base_root)? { .Some(inspect_base(base_root, c, analyses, current)?) } else { .None }
         std.sys.Fs.remove_tree(dir)?
         r
     } catch {
@@ -78,7 +163,7 @@ pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<
             let _ = (try std.sys.Fs.remove_tree(dir)).ok()
             fail fallow.project.Problem { message: "cannot prepare the base version in $path: ${kind.message()}" }
         }
-        fallow.project.Problem { message } => {
+        fallow.project.Problem { message, .. } => {
             let _ = (try std.sys.Fs.remove_tree(dir)).ok()
             fail fallow.project.Problem { message: "base $base: $message" }
         }
