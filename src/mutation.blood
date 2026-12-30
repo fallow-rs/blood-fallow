@@ -410,44 +410,11 @@ priv fn literal(mut s: Site, at: u64, call: u64) {
     add(mut s, "numeric-literal", t.lo, t.hi, t.line, n, if hint { "capacity-hint" } else { "" })
 }
 
-/// Words that start another kind of statement, also before a parenthesis.
-priv fn is_keyword(w: str) -> bool {
-    match w {
-        "if" | "else" | "for" | "in" | "while" | "loop" | "match" | "catch" | "try" | "return" | "break" | "continue" => true
-        "let" | "fail" | "is" | "assert" | "provide" | "defer" | "errdefer" | "move" | "mut" | "view" => true
-        _ => false
-    }
-}
+priv fn is_closed(s: Site, i: u64) -> bool { fallow.syntax.is_closed(s.source, s.tokens, i) }
 
-/// Whether the token before `i` can end a statement.
-priv fn is_closed(s: Site, i: u64) -> bool {
-    if s.tokens[i - 1].inner { return true }
-    if !(s.tokens[i - 1].kind is .Punct) { return !is_keyword(word(s, i - 1)) }
-    let w = word(s, i - 1)
-    w == "}" || w == ")" || w == "]" || w == "?" || w == ";"
-}
+priv fn goes_on(s: Site, i: u64) -> bool { fallow.syntax.goes_on(s.source, s.tokens, i) }
 
-/// Whether the token at `i`, the first one of its line, goes on with the statement before it.
-priv fn goes_on(s: Site, i: u64) -> bool {
-    let w = word(s, i)
-    if w == "." { return !is_upper(word(s, i + 1)) }
-    if !(s.tokens[i].kind is .Punct) { return w == "else" || w == "catch" || w == "is" }
-    !(w == "{" || w == "(" || w == "[" || w == "@" || w == "!" || w == "}")
-}
-
-priv fn is_upper(w: str) -> bool { !w.is_empty() && w.byte(0) >= 'A' && w.byte(0) <= 'Z' }
-
-/// The end of the statement with a part at `from`, up to the end of its block.
-priv fn statement_end(s: Site, from: u64) -> u64 {
-    let i = from
-    while i < s.body.close {
-        let w = outer_word(s, i)
-        if w == "}" || w == ")" || w == "]" || w == ";" { break }
-        if i > from && s.tokens[i].nl && is_closed(s, i) && !goes_on(s, i) { break }
-        i = after(s, i)
-    }
-    i
-}
+priv fn statement_end(s: Site, from: u64) -> u64 { fallow.syntax.statement_end(s.source, s.tokens, from, s.body.close) }
 
 @derive(Copy)
 struct Chain {
@@ -464,7 +431,7 @@ priv fn chain(s: Site, from: u64) -> Chain {
         let i = c.end
         let w = word(s, i)
         let starts = s.tokens[i].nl
-        if w == "." && !(starts && is_upper(word(s, i + 1))) {
+        if w == "." && !(starts && fallow.syntax.is_upper(word(s, i + 1))) {
             c = Chain { end: i + 2, called: false, name: i + 1 }
         } else if w == "?" && c.called {
             c.end = i + 1
@@ -534,7 +501,7 @@ priv fn opens_block(w: str) -> bool {
 /// bracket around it.
 priv fn remove(mut s: Site, at: u64, blocks: Vec<u64>) {
     let block = blocks[blocks.len() - 1]
-    if word(s, block) != "{" || is_keyword(word(s, at)) { return }
+    if word(s, block) != "{" || fallow.syntax.is_keyword(word(s, at)) { return }
     let first = at == block + 1 || word(s, at - 1) == ";" || (s.tokens[at].nl && is_closed(s, at))
     if !first { return }
     let c = chain(s, at)

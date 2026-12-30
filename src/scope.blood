@@ -1,0 +1,300 @@
+/// Finds the words of an item that name a local variable or a parameter.
+///
+/// In Blood a local hides a definition or a namespace with the same name, but only for values. A type
+/// such as `edit.Kind` still finds the namespace `edit`. When the end of a scope is not clear, this file
+/// takes the shorter scope. Then a use can count for the hidden definition, and a finding is left out.
+namespace fallow.scope
+
+/// The name has its local value in the tokens `from..to`.
+@derive(Copy)
+struct Binding { name: u64, from: u64, to: u64 }
+
+/// An open bracket, or the item itself.
+@derive(Copy)
+struct Frame {
+    open: u64
+    close: u64
+    /// The braces hold the arms of a `match` or a `catch`, and `arm` is the first token of the next arm.
+    arms: bool
+    arm: u64
+    /// A `match` or a `catch` waits for its braces.
+    matching: bool
+    /// An `if` or a `while` waits for its block.
+    condition: bool
+    /// The index of the first `for` between the brackets, or `0`.
+    each: u64
+}
+
+/// The tokens of one item. `closes` has the partner of each opening bracket, from the start of the item.
+struct Code { source: view str, tokens: [fallow.lex.Token], start: u64, end: u64, closes: Vec<u64> }
+
+priv fn word(c: Code, i: u64) -> view str from { c } {
+    if i < c.end { fallow.syntax.word_at(c.source, c.tokens, i) } else { c.source[0..0] }
+}
+
+/// The index after the token at `i`, or after the brackets that it opens.
+priv fn after(c: Code, i: u64) -> u64 {
+    let close = c.closes[i - c.start]
+    std.num.min(if close == 0 { i + 1 } else { close + 1 }, c.end)
+}
+
+priv fn partners(source: str, tokens: [fallow.lex.Token], start: u64, end: u64) -> Vec<u64> {
+    let out = Vec.filled<u64>(end - start, 0)
+    let open: Vec<u64> = []
+    for i in start..end {
+        let step = fallow.syntax.bracket(source, tokens[i])
+        if step > 0 { open.push(i) }
+        if step < 0 { if (try open.pop()).ok() is .Some(from) { out[from - start] = i } }
+    }
+    // Without a partner, the bracket goes up to the end of the item.
+    for i in open { out[i - start] = end }
+    out
+}
+
+/// A local starts with a small letter or `_`. A constructor or a constant in a pattern has a capital.
+priv fn is_local(c: Code, i: u64) -> bool {
+    if i >= c.end || c.tokens[i].inner || !(c.tokens[i].kind is .Word) { return false }
+    let first = c.source.byte(c.tokens[i].lo)
+    if !((first >= 'a' && first <= 'z') || first == '_') { return false }
+    match word(c, i) {
+        "_" | "mut" | "move" | "view" | "true" | "false" | "is" | "in" | "if" => false
+        _ => true
+    }
+}
+
+/// The tokens in `from..to` that the pattern gives a value, or none when the tokens are not a pattern.
+priv fn pattern(c: Code, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..to {
+        let t = c.tokens[i]
+        if t.inner { continue }
+        if t.kind is .Punct {
+            match word(c, i) {
+                "." | ".." | "," | "|" | ":" | "(" | ")" | "{" | "}" | "-" => continue
+                _ => return []
+            }
+        }
+        let next = word(c, if i + 1 < to { i + 1 } else { c.end })
+        if is_local(c, i) && word(c, i - 1) != "." && next != "." && next != ":" && next != "(" && next != "{" { out.push(i) }
+    }
+    out
+}
+
+/// `names` has the tokens that declare the locals. Such a token does not use a definition either.
+priv fn bind(c: Code, names: Vec<u64>, from: u64, to: u64, mut out: Vec<Binding>) {
+    for i in names {
+        out.push(Binding { name: c.tokens[i].hash, from: i, to: i + 1 })
+        if from < to { out.push(Binding { name: c.tokens[i].hash, from, to }) }
+    }
+}
+
+/// The names before a `:` between the parentheses that open at `open`.
+priv fn parameters(c: Code, open: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let close = after(c, open) - 1
+    let i = open + 1
+    while i < close {
+        if word(c, i + 1) == ":" && is_local(c, i) { out.push(i) }
+        i = after(c, i)
+    }
+    out
+}
+
+/// The parentheses with the parameters of the function whose name is at `name`, or `0`.
+priv fn signature(c: Code, name: u64) -> u64 {
+    let i = fallow.syntax.chain_end(c.source, c.tokens, name)
+    if word(c, i) == "<" {
+        let depth: u64 = 0
+        while i < c.end {
+            if word(c, i) == "<" { depth += 1 }
+            if word(c, i) == ">" { depth -= 1 }
+            i = after(c, i)
+            if depth == 0 { break }
+        }
+    }
+    if word(c, i) == "(" { i } else { 0 }
+}
+
+/// The braces of the block after `from`, or `0`. A value with braces needs parentheses in a header.
+priv fn block(c: Code, from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit {
+        match word(c, i) {
+            "{" => return i
+            "=>" | "," | ";" => return 0
+            _ => i = after(c, i)
+        }
+    }
+    0
+}
+
+/// `let pattern = value`. The name is not in scope in its own value.
+priv fn let_names(c: Code, at: u64, f: Frame, mut out: Vec<Binding>) {
+    let i = at + 1
+    while i < f.close && word(c, i) != "=" && word(c, i) != ":" { i = after(c, i) }
+    let end = fallow.syntax.statement_end(c.source, c.tokens, at + 1, f.close)
+    bind(c, pattern(c, at + 1, i), end, f.close, mut out)
+}
+
+/// `for pattern in values { .. }`, or `[value for pattern in values if condition]`.
+priv fn for_names(c: Code, at: u64, f: Frame, mut out: Vec<Binding>) {
+    let i = at + 1
+    while i < f.close && word(c, i) != "in" && word(c, i) != "{" { i = after(c, i) }
+    if word(c, i) != "in" { return }
+    let names = pattern(c, at + 1, i)
+    if word(c, f.open) != "[" {
+        let body = block(c, i + 1, f.close)
+        if body > 0 { bind(c, names, body, after(c, body), mut out) }
+        return
+    }
+    bind(c, names, f.open + 1, if f.each > 0 { f.each } else { at }, mut out)
+    if block(c, i + 1, f.close) > 0 { return }
+    let filter = i + 1
+    while filter < f.close && word(c, filter) != "if" && word(c, filter) != "for" { filter = after(c, filter) }
+    if word(c, filter) == "if" { bind(c, names, filter, f.close, mut out) }
+}
+
+/// The end of the pattern after `is`. In `x is .Timeout { ms } {`, the first braces are a part of it.
+priv fn is_end(c: Code, from: u64, limit: u64) -> u64 {
+    let i = from
+    while i < limit {
+        let w = word(c, i)
+        if w == "{" {
+            let next = after(c, i)
+            let more = word(c, next)
+            if next >= limit || c.tokens[next].nl || !(more == "{" || more == "&&" || more == "|") { return i }
+        } else if c.tokens[i].kind is .Punct && w != "." && w != "(" && w != "|" && w != "-" { return i }
+        i = after(c, i)
+    }
+    limit
+}
+
+/// The names of a closure such as `{ a, b => .. }` or `{ (a: T) => .. }`.
+priv fn closure_names(c: Code, open: u64, close: u64, mut out: Vec<Binding>) {
+    let i = open + 1
+    let names: Vec<u64> = []
+    if word(c, i) == "(" {
+        names = parameters(c, i)
+        for name in pattern(c, i, after(c, i)) { names.push(name) }
+        i = after(c, i)
+        if word(c, i) == "->" { while i < close && word(c, i) != "=>" && !c.tokens[i].nl { i = after(c, i) } }
+    } else {
+        while i < close && (c.tokens[i].kind is .Word || word(c, i) == ",") {
+            if is_local(c, i) { names.push(i) }
+            i += 1
+        }
+    }
+    if word(c, i) == "=>" { bind(c, names, i + 1, close, mut out) }
+}
+
+/// Binds the names of the arm with its arrow at `at`, and gives the start of the next arm.
+priv fn arm_names(c: Code, at: u64, f: Frame, mut out: Vec<Binding>) -> u64 {
+    let guard = f.arm
+    while guard < at && word(c, guard) != "if" { guard = after(c, guard) }
+    let end = if word(c, at + 1) == "{" { after(c, at + 1) } else { fallow.syntax.statement_end(c.source, c.tokens, at + 1, f.close) }
+    let stop = at + 1
+    while stop < end && word(c, stop) != "," { stop = after(c, stop) }
+    let names = pattern(c, f.arm, guard)
+    bind(c, names, guard, at, mut out)
+    bind(c, names, at + 1, stop, mut out)
+    if word(c, stop) == "," || word(c, stop) == ";" { stop + 1 } else { stop }
+}
+
+/// The parameters of the item and of its operations.
+priv fn signatures(c: Code, item: fallow.syntax.Item, mut out: Vec<Binding>) {
+    if item.kind is .Fn | .Layer {
+        let open = signature(c, item.name_at)
+        if open > 0 { bind(c, parameters(c, open), after(c, open), c.end, mut out) }
+    }
+    // A test has a title. Each `$name` in it is a token too.
+    if item.kind is .Test {
+        let i = item.name_at + 1
+        while i < c.end && c.tokens[i].inner { i += 1 }
+        if word(c, i) == "(" { bind(c, parameters(c, i), after(c, i), c.end, mut out) }
+    }
+    for op in fallow.syntax.operations(c.source, c.tokens, item) {
+        let open = signature(c, op.start + 1)
+        if open > 0 { bind(c, parameters(c, open), after(c, open), op.end, mut out) }
+    }
+}
+
+priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    signatures(c, item, mut out)
+    let whole = Frame { open: c.start, close: c.end, arms: false, arm: 0, matching: false, condition: false, each: 0 }
+    let stack: Vec<Frame> = [whole]
+    for i in c.start..c.end {
+        if c.tokens[i].inner { continue }
+        let top = stack.len() - 1
+        // All keywords below have two to five letters.
+        let size = c.tokens[i].hi - c.tokens[i].lo
+        if c.tokens[i].kind is .Word && (size < 2 || size > 5) { continue }
+        let w = word(c, i)
+        let step = fallow.syntax.bracket(c.source, c.tokens[i])
+        if step > 0 {
+            let close = std.num.min(after(c, i) - 1, c.end)
+            let arms = w == "{" && stack[top].matching
+            if w == "{" {
+                stack[top].matching = false
+                stack[top].condition = false
+                if !arms { closure_names(c, i, close, mut out) }
+            }
+            stack.push(Frame { open: i, close, arms, arm: i + 1, matching: false, condition: false, each: 0 })
+            continue
+        }
+        if step < 0 {
+            if top > 0 { stack.truncate(top) }
+            continue
+        }
+        if w == "=>" && stack[top].arms && i >= stack[top].arm {
+            stack[top].arm = arm_names(c, i, stack[top], mut out)
+            continue
+        }
+        if i == c.start || !(c.tokens[i].kind is .Word) || word(c, i - 1) == "." { continue }
+        match w {
+            "let" => let_names(c, i, stack[top], mut out)
+            "for" => {
+                for_names(c, i, stack[top], mut out)
+                if stack[top].each == 0 { stack[top].each = i }
+            }
+            "loop" if word(c, i + 1) == "(" => {
+                let body = after(c, i + 1)
+                if word(c, body) == "{" { bind(c, parameters(c, i + 1), body, after(c, body), mut out) }
+            }
+            "match" | "catch" => stack[top].matching = true
+            "if" | "while" => stack[top].condition = true
+            "is" if stack[top].condition => {
+                let end = is_end(c, i + 1, stack[top].close)
+                let body = block(c, end, stack[top].close)
+                if body > 0 { bind(c, pattern(c, i + 1, end), end, after(c, body), mut out) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether the item can have a function body. The fields of a type have no locals.
+priv fn has_code(kind: fallow.syntax.ItemKind) -> bool { !(kind is .Struct | .Enum | .Type | .Bundle) }
+
+/// For each token of the item, whether a local with the name of the token is in scope.
+pub fn hidden(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> Vec<bool> {
+    let out = Vec.filled<bool>(item.end - item.start, false)
+    if !has_code(item.kind) { return out }
+    let c = Code { source, tokens, start: item.start, end: item.end, closes: partners(source, tokens, item.start, item.end) }
+    let found = bindings(c, item)
+    if found.is_empty() { return out }
+    found.sort_by { a, b => a.from.cmp(b.from) }
+    // The last end of the scopes that started. A scope with an earlier end is inside of it, or is over.
+    let ends: Map<u64, u64> = Map.new()
+    let next: u64 = 0
+    for i in item.start..item.end {
+        while next < found.len() && found[next].from <= i {
+            let b = found[next]
+            ends.insert(b.name, std.num.max(b.to, ends.get_cloned(b.name) ?? 0))
+            next += 1
+        }
+        if tokens[i].kind is .Word && (ends.get_cloned(tokens[i].hash) ?? 0) > i { out[i - item.start] = true }
+    }
+    out
+}
