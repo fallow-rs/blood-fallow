@@ -25,9 +25,31 @@ priv fn extract(archive: str, to: str) needs { std.sys.Process } fails { fallow.
     if !(out.status is .Code(0)) { fail fallow.project.Problem { message: "tar failed: ${out.stderr.trim()}" } }
 }
 
-/// The report at the merge base of HEAD and `base`.
-pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<str>) -> fallow.analysis.Report needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
-    let commit = git(root, ["merge-base", "HEAD", base.clone()])?
+/// The last common commit of HEAD and `base`. The usual failures have a cause that Git does not name.
+priv fn merge_base(root: str, base: str) -> str needs { std.sys.Process } fails { fallow.project.Problem } {
+    try { git(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$base^{commit}"])? } catch {
+        fallow.project.Problem { .. } => {
+            let _ = git(root, ["rev-parse", "--git-dir"])?
+            fail fallow.project.Problem { message: "Git does not know the commit `$base`; fetch it, or select another base with `--base REF`" }
+        }
+    }
+    try { git(root, ["merge-base", "HEAD", base.clone()])? } catch {
+        fallow.project.Problem { .. } => fail fallow.project.Problem {
+            message: "HEAD and `$base` have no common commit in this clone; if the clone is shallow, get the full history with `git fetch --unshallow`, or with `fetch-depth: 0` in actions/checkout"
+        }
+    }
+}
+
+/// Whether `tree` has a project. A change can add the first project of a folder.
+priv fn has_project(tree: str) -> bool needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let paths = fallow.project.walk(tree)?
+    let manifest = paths.contains("package.blood") || paths.contains("workspace.blood")
+    manifest && paths.any({ path => path != "workspace.blood" && path != "package.blood" && !path.ends_with("/package.blood") })
+}
+
+/// The report at the merge base of HEAD and `base`, or `.None` when that version has no project.
+pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<str>) -> Option<fallow.analysis.Report> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let commit = merge_base(root, base)?
     let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let dir = fallow.project.join(temp, "blood-fallow-${std.sys.Process.pid()}")
     let tree = "$dir/tree"
@@ -40,7 +62,7 @@ pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<
         // In a subfolder, `git archive` writes only that folder, with paths relative to it.
         let _ = git(root, ["archive", "--format=tar", "-o", "$dir/base.tar", commit])?
         extract("$dir/base.tar", tree)?
-        let r = fallow.analysis.run(tree, c, analyses.clone(), false, [], [])?
+        let r: Option<fallow.analysis.Report> = if has_project(tree)? { .Some(fallow.analysis.run(tree, c, analyses.clone(), false, [], [])?) } else { .None }
         std.sys.Fs.remove_tree(dir)?
         r
     } catch {

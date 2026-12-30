@@ -4,7 +4,8 @@ set -euo pipefail
 
 dir=$(mktemp -d "$RUNNER_TEMP/blood-fallow-report.XXXXXX")
 workspace=$(pwd -P)
-project=$(CDPATH='' cd -- "$PROJECT_ROOT" && pwd -P)
+# Exit code 1 means that a gate failed, so another code tells that the check did not run.
+project=$(CDPATH='' cd -- "$PROJECT_ROOT" && pwd -P) || { echo "::error::The folder in the root option does not exist"; exit 2; }
 case "$project" in
   "$workspace") prefix=. ;;
   "$workspace"/*) prefix=${project#"$workspace"/} ;;

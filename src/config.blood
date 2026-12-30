@@ -66,6 +66,32 @@ pub fn validate(c: Config, source: str) fails { fallow.project.Problem } {
     if c.duplication.minLines < 1 { fail fallow.project.Problem { message: "$source: `minLines` must be 1 or more" } }
 }
 
+/// Fails on a member of `value` that `known` does not have. A setting with a spelling error would have no effect.
+priv fn check_names(value: std.json.Value, known: std.json.Value, source: str) fails { fallow.project.Problem } {
+    let .Object { keys, .. } = value else { return }
+    let .Object { keys: names, .. } = known else { return }
+    for i in 0..keys.len() {
+        if known.get_view(keys[i]).is_some() || keys[i] == "$$schema" { continue }
+        let list = [names[k].clone() for k in 0..names.len()]
+        fail fallow.project.Problem { message: "$source: there is no setting `${keys[i]}`; use ${std.text.join(list, ", ")}" }
+    }
+}
+
+priv fn check_settings(text: str, source: str) fails { fallow.project.Problem, std.json.Bad } {
+    let doc = std.json.Value.parse(text)?
+    let known = std.json.Value.parse(std.json.encode(Config {}))?
+    check_names(doc, known, source)?
+    for section in ["health", "duplication"] {
+        if doc.get_view(section) is .Some(part) && known.get_view(section) is .Some(names) {
+            check_names(part.to_owned(), names.to_owned(), "$source: $section")?
+        }
+    }
+    let layer = std.json.Value.parse(std.json.encode(Layer { from: "", deny: [] }))?
+    if doc.get_view("boundaries") is .Some(rules) {
+        for i in 0..rules.len() { if rules.at_view(i) is .Some(rule) { check_names(rule.to_owned(), layer, "$source: boundaries")? } }
+    }
+}
+
 pub fn load(root: str, explicit_path: str) -> Config needs { std.sys.Fs } fails { fallow.project.Problem } {
     let explicit = !explicit_path.is_empty()
     let path = if explicit { explicit_path.clone() } else { fallow.project.join(root, FILE) }
@@ -80,7 +106,17 @@ pub fn load(root: str, explicit_path: str) -> Config needs { std.sys.Fs } fails 
     if (try std.json.Cursor.new(text).field("duplicates")).ok().is_some() {
         fail fallow.project.Problem { message: "$path: `duplicates` was renamed; use `duplication`" }
     }
-    let c = try { std.json.decode<Config>(text)? } catch { e => fail fallow.project.Problem { message: "$path: $e" } }
+    let c = try {
+        let decoded = std.json.decode<Config>(text)?
+        check_settings(text, path)?
+        decoded
+    } catch {
+        std.json.Bad { at, field, expected, .. } => {
+            let place = if field is .Some(name) { " for `$name`" } else { "" }
+            fail fallow.project.Problem { message: "$path: expected $expected$place at byte $at" }
+        }
+        _ => ?
+    }
     validate(c, path)?
     c
 }

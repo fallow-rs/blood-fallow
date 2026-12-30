@@ -32,4 +32,9 @@ test "the folder follows cd, subshells and the -C option" {
     assert writes("(cd a && make); git commit") == ["/p"]
     assert writes("cd $$HOME && git commit") == ["/p"]
     assert writes("cd 'my app' && git commit; cd /q && git push") == ["/p/my app", "/q"]
+    for command in ["cd a 2>/dev/null && git commit", "cd a >/dev/null 2>&1; git push", "cd -- a && git commit", "cd -P a && git push", "cd a <&0 && git push"] {
+        assert "$command: ${std.text.join(writes(command), " ")}" == "$command: /p/a"
+    }
+    assert writes("cd 2 && git commit 2>log") == ["/p/2"]
+    assert writes("cd '2'>log && git commit") == ["/p/2"]
 }
