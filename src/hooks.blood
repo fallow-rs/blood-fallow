@@ -177,12 +177,17 @@ priv fn settings_file(path: str, target: str, action: Action) -> (str, Edit) nee
     }
 }
 
-priv fn prepare(root: str, target: str, action: Action) -> Change needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
-    let rel = match target {
+/// The file of a hook target, from the project root.
+pub fn file_of(target: str) -> str {
+    match target {
         "git" => ".git/hooks/pre-commit"
         "claude" => ".claude/settings.json"
         _ => ".codex/hooks.json"
     }
+}
+
+priv fn prepare(root: str, target: str, action: Action) -> Change needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
+    let rel = file_of(target)
     let path = fallow.project.join(root, rel)
     let result = Status { target: target.clone(), path: path.clone(), status: "", installed: false }
     let parts = rel.split("/")

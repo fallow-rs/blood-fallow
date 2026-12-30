@@ -66,7 +66,8 @@ Use `-f` or `--format` to select an analysis report.
 ```
 
 - `-o` or `--output-file` sends the primary output to a file. Use separate paths for each file.
-  The CLI refuses to write a report to a `.blood` file.
+  The CLI refuses to write a report or a baseline to a `.blood` file, a link, the configuration or the
+  coverage report. A report also cannot replace the baseline. The folder of the file must exist.
 - `--report-path-prefix DIR` adds the project folder to paths in CI formats, including SARIF.
   Both CI integrations set it for projects inside a repository. The JSON report preserves the prefix for replay.
   With `report --from`, a new prefix replaces the one in the saved report.
@@ -83,8 +84,12 @@ Use `-f` or `--format` to select an analysis report.
 
 Exit code 0 means success. Exit code 1 means that an enforced gate failed.
 Exit code 2 means invalid input or an execution error.
+The exit code stays the same when a program such as `head` stops reading the output.
 Errors fail a gate by default. Use `--report-only` to keep exit code 0 for findings.
 Use `--fail-on-findings` to fail on warnings too. `--ci` also selects SARIF and quiet mode.
+
+`audit` compares with the last common commit of `HEAD` and the base, so a CI job needs the Git history
+(`fetch-depth: 0` in `actions/checkout`). When that commit has no Blood project in the folder, each finding is new.
 
 ## CI and release binaries
 
@@ -443,6 +448,10 @@ gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=`
   }
 }
 ```
+
+A setting with an unknown name stops the run with exit code 2. The key `$schema` is permitted.
+`baseline` names a file from `--save-baseline`. Its path and the path in `health.coverage` start at the
+project root, unless they are absolute.
 
 A package without a `main` is a library, and its public definitions are an API. To report unused
 ones, add the package to `internalPackages`.

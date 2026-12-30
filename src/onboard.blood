@@ -18,6 +18,13 @@ pub fn owner(flag: str) -> Option<str> {
     .None
 }
 
+/// The files that `init` and `setup hooks` can write, from the project root.
+pub fn files() -> Vec<str> {
+    let out: Vec<str> = [fallow.config.FILE.clone(), "AGENTS.md"]
+    for target in fallow.hooks.TARGETS { out.push(fallow.hooks.file_of(target)) }
+    out
+}
+
 priv fn accepts(command: str, flag: str) -> bool {
     match flag {
         "--ci" => command == "schema"

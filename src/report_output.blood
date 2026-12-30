@@ -16,27 +16,36 @@ priv fn destination(path: str) -> str needs { std.sys.Fs } {
     std.path.normalize(std.path.join(parent, std.path.file_name(path) ?? path.clone()))
 }
 
-pub fn Output.validate(o: Output, inputs: Vec<str>) needs { std.sys.Fs } fails { fallow.project.Problem } {
+/// Checks the output files before a command does its work. No path in `files` can be one of the `inputs`, and
+/// all paths must be different.
+pub fn check_files(files: Vec<str>, inputs: Vec<str>) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let reserved: Set<str> = Set.new()
     let used: Set<str> = Set.new()
-    if o.primary.is_empty() && o.json.is_empty() && o.sarif.is_empty() { return }
     for input in inputs {
-        if !input.is_empty() { let _ = used.insert(destination(input)) }
+        if !input.is_empty() { let _ = reserved.insert(destination(input)) }
     }
-    for path in [o.primary.clone(), o.json.clone(), o.sarif.clone()] {
+    for path in files {
         if path.is_empty() { continue }
-        if !used.insert(destination(path)) {
-            fail fallow.project.Problem { message: "use separate paths for the report input and each output ($path)" }
+        let full = destination(path)
+        if reserved.contains(full) {
+            fail fallow.project.Problem { message: "cannot write to $path, because blood-fallow uses this file for another purpose; select another path" }
         }
+        if !used.insert(full) { fail fallow.project.Problem { message: "use a separate path for each output ($path)" } }
         if (try std.sys.Fs.lstat(path)).ok() is .Some(stat) && !(stat.kind is .File) {
             fail fallow.project.Problem { message: "expected a regular output file ($path)" }
         }
         if std.text.ascii_lower_str(path).ends_with(".blood") {
             fail fallow.project.Problem { message: "cannot write a report to a Blood source file ($path)" }
         }
+        let parent = std.path.parent(path) ?? "."
+        let dir = if parent.is_empty() { "." } else { parent }
+        if !((try std.sys.Fs.stat(dir)).ok() is .Some(stat) && stat.kind is .Dir) {
+            fail fallow.project.Problem { message: "cannot write $path: there is no folder $dir" }
+        }
     }
 }
 
-priv fn write(path: str, text: str) needs { std.sys.Fs } fails { fallow.project.Problem } {
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { fallow.project.Problem } {
     try { std.sys.Fs.write_atomic(path, text)? } catch {
         std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot write $path: ${kind.message()}" }
     }

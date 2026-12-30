@@ -513,11 +513,14 @@ priv fn explain(rules_arg: Vec<str>, format: fallow.report.Format) -> str fails 
 priv fn read_baseline(path: str) -> Vec<str> needs { std.sys.Fs } fails { fallow.project.Problem } {
     try {
         let text = std.sys.Fs.read_text(path)?
-        std.json.decode<Baseline>(text)?.ids
+        let saved = std.json.decode<Baseline>(text)?
+        if saved.schema_version != 1 { fail problem("$path has schema version ${saved.schema_version}, and this version of blood-fallow reads only 1; save the baseline again with `--save-baseline`") }
+        saved.ids
     } catch {
         std.sys.IoError { kind, .. } => fail problem("cannot read $path: ${kind.message()}")
         std.Malformed { .. } => fail problem("$path is not UTF-8 text")
         std.json.Bad { .. } => fail problem("$path is not a baseline")
+        _ => ?
     }
 }
 
@@ -533,7 +536,7 @@ priv fn save_baseline(path: str, findings: Vec<fallow.finding.Finding>, dead_cod
     let ids = [f.id.clone() for f in findings if !dead_code_only || is_dead_code_rule(f.rule)]
     ids.sort()
     let text = std.json.encode_pretty(Baseline { schema_version: 1, ids })
-    try { std.sys.write_text(path, "$text\n")? } catch { std.sys.IoError { kind, .. } => fail problem("cannot write $path: ${kind.message()}") }
+    fallow.report.write(path, "$text\n")?
 }
 
 /// Removes each finding whose id is in `known`. An id counts one time for each entry.
@@ -612,7 +615,7 @@ priv fn settings(o: Options) -> fallow.config.Config needs { std.sys.Fs } fails 
 
 priv fn apply_baseline(o: Options, c: fallow.config.Config, mut r: fallow.analysis.Report) needs { std.sys.Fs } fails { fallow.project.Problem } {
     if o.no_baseline { return }
-    let path = if !o.baseline_set && !c.baseline.is_empty() { fallow.project.join(o.root, c.baseline) } else { o.baseline.clone() }
+    let path = if o.baseline_set { o.baseline.clone() } else { from_root(o.root, c.baseline) }
     if !path.is_empty() { subtract(mut r, read_baseline(path)?, o.command == "combined" || o.command == "inspect") }
 }
 
@@ -641,8 +644,12 @@ priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, st
 /// `audit` uses estimates on both sides.
 priv fn coverage_path(o: Options, c: fallow.config.Config) -> str {
     if o.command == "audit" { return "" }
-    let path = if o.health.coverage.is_empty() { c.health.coverage.clone() } else { o.health.coverage.clone() }
-    if path.is_empty() || path.starts_with("/") { path } else { fallow.project.join(o.root, path) }
+    from_root(o.root, if o.health.coverage.is_empty() { c.health.coverage } else { o.health.coverage })
+}
+
+/// A path from the configuration starts at the project root, unless it is absolute.
+priv fn from_root(root: str, path: str) -> str {
+    if path.is_empty() || path.starts_with("/") { path.clone() } else { fallow.project.join(root, path) }
 }
 
 priv fn check_fix_options(o: Options) fails { fallow.project.Problem } {
@@ -727,11 +734,28 @@ priv fn resolve_types(o: Options, analyses: Vec<str>, mut input: fallow.analysis
     input.types = .Some(types)
 }
 
-/// Refuses an output file that is an input from the configuration.
-priv fn protect_inputs(o: Options, c: fallow.config.Config) needs { std.sys.Fs } fails { fallow.project.Problem } {
-    if c.baseline.is_empty() && c.health.coverage.is_empty() { return }
-    let baseline = if c.baseline.is_empty() { "" } else { fallow.project.join(o.root, c.baseline) }
-    o.files.validate([baseline, c.health.coverage.clone()])?
+/// Refuses an output file that is an input of the run or a file that the command itself writes.
+priv fn protect_inputs(o: Options) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let outputs: Vec<str> = [o.files.primary.clone(), o.files.json.clone(), o.files.sarif.clone()]
+    if o.save_baseline.is_empty() && !outputs.any({ path => !path.is_empty() }) { return }
+    let inputs: Vec<str> = [o.from_file.clone(), o.plan.clone()]
+    let baselines: Vec<str> = [o.baseline.clone()]
+    if o.command != "report" {
+        // The command itself reports an invalid configuration.
+        let c = fallow.config.load(o.root, o.config) ?? fallow.config.Config {}
+        inputs.push(config_path(o))
+        inputs.push(from_root(o.root, c.health.coverage))
+        inputs.push(from_root(o.root, o.health.coverage))
+        baselines.push(from_root(o.root, c.baseline))
+    }
+    if o.command == "init" || o.command == "setup" {
+        for path in fallow.onboard.files() { inputs.push(fallow.project.join(o.root, path)) }
+    }
+    // A run can write a new version of the baseline that it uses.
+    fallow.report.check_files([o.save_baseline.clone()], inputs)?
+    for path in baselines { inputs.push(path.clone()) }
+    inputs.push(o.save_baseline.clone())
+    fallow.report.check_files(outputs, inputs)?
 }
 
 /// Runs `flags`. It has no gate, so only the options about input and output apply.
@@ -746,7 +770,6 @@ priv fn flags(o: Options) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { f
     if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
     if !(o.format is .Human | .Json) { fail problem("`flags` supports only the formats human and json") }
     let c = settings(o)?
-    protect_inputs(o, c)?
     fallow.flags.render(fallow.flags.find(o.root, c)?, o.format)?
 }
 
@@ -805,14 +828,14 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     let selected = run_analyses(o)
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
     let c = settings(o)?
-    protect_inputs(o, c)?
     let input = fallow.analysis.open(o.root, c, selected, o.only_rules_set, o.only_rules, skip, o.type_aware)?
     if o.type_aware { resolve_types(o, selected, mut input)? }
     let r = fallow.analysis.evaluate(input, c, selected, o.only_rules_set, o.only_rules, skip)
     if audit {
-        let base = fallow.audit.base_report(o.root, o.changed_since, c, r.checks)?
-        subtract(mut r, [f.id.clone() for f in base.findings], false)
-        r.near_clone_groups = fallow.dupes.introduced(r.near_clone_groups, base.near_clone_groups)
+        if fallow.audit.base_report(o.root, o.changed_since, c, r.checks)? is .Some(base) {
+            subtract(mut r, [f.id.clone() for f in base.findings], false)
+            r.near_clone_groups = fallow.dupes.introduced(r.near_clone_groups, base.near_clone_groups)
+        }
     }
     let dead_only_baseline = o.command == "combined"
     if o.save_baseline_set { save_baseline(o.save_baseline, r.findings, dead_only_baseline)? }
@@ -847,12 +870,7 @@ priv fn validate_output(o: Options) needs { std.sys.Fs } fails { fallow.project.
     if o.files.pretty && !(o.format is .Json) && o.files.json.is_empty() && o.command != "schema" {
         fail problem("--pretty needs --format json or --json-file")
     }
-    let inputs: Vec<str> = [o.from_file.clone(), o.plan.clone(), o.baseline.clone(), o.save_baseline.clone()]
-    if o.command != "report" {
-        inputs.push(config_path(o))
-        if !o.health.coverage.is_empty() { inputs.push(coverage_path(o, fallow.config.Config {})) }
-    }
-    o.files.validate(inputs)?
+    protect_inputs(o)?
 }
 
 priv fn wants_json(args: Vec<str>) -> bool {
@@ -939,7 +957,11 @@ pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
             if !o.flags.contains("--once") { return watch(o)? }
         }
         let (text, code) = run(o)?
-        o.files.send(move text, o.format is .Json || o.command == "schema")?
+        try { o.files.send(move text, o.format is .Json || o.command == "schema")? } catch {
+            // A reader such as `head` can stop early. The gate result stays the same.
+            std.sys.IoError { kind, .. } if kind is .BrokenPipe => return code
+            _ => ?
+        }
         code
     } catch {
         fallow.project.Problem { message } => {
@@ -948,6 +970,10 @@ pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
             let _ = (try std.sys.Stdio.write_out(fallow.report.failure(format, message))).ok()
             2
         }
-        std.sys.IoError { kind, .. } => if kind is .BrokenPipe { 0 } else { 2 }
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe { return 0 }
+            std.sys.Stdio.eprintln("blood-fallow: cannot read the input or write the output: ${kind.message()}")
+            2
+        }
     }
 }

@@ -79,6 +79,15 @@ cp "$binary" "$work/bin/blood-fallow"
 expect "path uses the binary on the PATH" 0 "Using $work/bin/blood-fallow" install INSTALL=path
 expect "path gives the binary" 0 "binary=$work/bin/blood-fallow" cat "$work/output"
 
+# shellcheck disable=SC2329 # expect calls it
+check() {
+  (cd "$work" && env RUNNER_TEMP="$work" GITHUB_OUTPUT="$work/output" GITHUB_STEP_SUMMARY="$work/summary" \
+    BLOOD_FALLOW="$binary" REPORT_ONLY=false FAIL_ON_FINDINGS=false PROJECT_ROOT=. "$@" bash "$root/action/run.sh")
+}
+check PROJECT_ROOT=.
+expect "the action checks a project" 0 "--report-path-prefix=. --format github-annotations" cat "$work/calls"
+expect "a missing project folder is not a failed gate" 2 "::error::The folder" check PROJECT_ROOT=missing
+
 bash "$root/tests/gitlab-script.sh" > "$work/gitlab.sh"
 mkdir -p "$work/checkout/pkg" "$work/outside"
 # The template uses sha256sum, which macOS can miss.

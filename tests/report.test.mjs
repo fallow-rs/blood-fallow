@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 
@@ -323,3 +331,147 @@ test(
     assert.match((await waitForFile()).findings[0].message, /again/);
   },
 );
+
+function git(cwd, ...args) {
+  const identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"];
+  const result = spawnSync("git", [...identity, "-c", "commit.gpgsign=false", ...args], {
+    cwd,
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+}
+
+test("a saved baseline cannot replace source, a manifest, settings or a link", (t) => {
+  const { cwd, run, read, write } = project(t);
+  write("cov.info", "SF:main.blood\nDA:2,1\nend_of_record\n");
+  write("blood-fallow.json", '{"health":{"coverage":"cov.info"},"baseline":"base.json"}');
+  write("other.json", "keep");
+  symlinkSync("other.json", join(cwd, "link.json"));
+  const files = ["main.blood", "package.blood", "blood-fallow.json", "cov.info", "other.json"];
+  const before = files.map(read);
+  for (const file of ["main.blood", "package.blood", "blood-fallow.json", "cov.info", "link.json"])
+    run(2, "--no-baseline", "--save-baseline", file);
+  assert.deepEqual(files.map(read), before);
+  run(1, "--save-baseline", "base.json");
+  run(0);
+  run(1, "--baseline", "base.json", "--save-baseline", "base.json");
+  write("blood-fallow.json", JSON.stringify({ baseline: join(cwd, "base.json") }));
+  run(0, "--root", "../" + basename(cwd));
+});
+
+test("no command writes its output over a baseline, a coverage report or its own files", (t) => {
+  const { cwd, run, read, write } = project(t);
+  mkdirSync(join(cwd, ".git"));
+  mkdirSync(join(cwd, ".claude"));
+  write("cov.info", "SF:main.blood\nDA:2,1\nend_of_record\n");
+  write("blood-fallow.json", '{"health":{"coverage":"cov.info"},"baseline":"base.json"}');
+  write("base.json", '{"schema_version":1,"ids":[]}');
+  write("AGENTS.md", "keep");
+  write(".claude/settings.json", "{}");
+  const files = ["cov.info", "base.json", "AGENTS.md", ".claude/settings.json"];
+  const before = files.map(read);
+  for (const args of [
+    ["trace", "app.main"],
+    ["inspect", "--file", "main.blood"],
+    ["guard", "main.blood"],
+    ["mutation", "--all", "--plan"],
+    ["explain", "dead-private"],
+    ["doctor"],
+    ["schema"],
+    ["fix", "--dry-run"],
+  ]) {
+    run(2, ...args, "-o", "base.json");
+    run(2, ...args, "-o", "cov.info");
+  }
+  run(2, "init", "--guide", "-o", "AGENTS.md");
+  run(2, "setup", "hooks", "claude", "-o", ".claude/settings.json");
+  assert.deepEqual(files.map(read), before);
+});
+
+test("a missing output folder stops fix before it edits a file", (t) => {
+  const { cwd, run, read, write } = project(t);
+  write("plan.json", run(0, "fix", "--dry-run", "-fjson"));
+  run(2, "fix", "--plan", "plan.json", "-o", "missing/out");
+  assert.equal(read("main.blood"), problem);
+  run(2, "init", "-o", "missing/out");
+  assert.equal(existsSync(join(cwd, "blood-fallow.json")), false);
+  run(0, "fix", "--plan", "plan.json", "-o", "out");
+  assert.equal(read("main.blood"), clean);
+});
+
+test("a reader that stops early does not change the gate result", (t) => {
+  const { cwd } = project(t);
+  // CI runners often ignore SIGPIPE, and then the write fails.
+  const script = `trap '' PIPE; { sleep 0.3; "$0" "$@"; echo "exit $?" >&2; } | true; wait`;
+  for (const [args, code] of [
+    [[], 1],
+    [["--report-only"], 0],
+  ]) {
+    const result = spawnSync("bash", ["-c", script, binary, ...args], { cwd, encoding: "utf8" });
+    assert.equal(result.stderr, `exit ${code}\n`);
+  }
+});
+
+test(
+  "a failed write to stdout gives an error message",
+  { skip: !existsSync("/dev/full") && "this system has no /dev/full" },
+  (t) => {
+    const { cwd } = project(t);
+    const result = spawnSync("sh", ["-c", '"$0" > /dev/full', binary], { cwd, encoding: "utf8" });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /blood-fallow: cannot .*write the output: No space left/);
+  },
+);
+
+test("audit reports all findings of a project that the base does not have", (t) => {
+  const { cwd, run } = project(t);
+  git(cwd, "init", "-q", "-b", "main");
+  git(cwd, "commit", "-q", "--allow-empty", "-m", "base");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "project");
+  const report = JSON.parse(run(1, "audit", "--base", "main~1", "-fjson"));
+  assert.deepEqual(
+    report.findings.map((f) => f.rule),
+    ["dead-private"],
+  );
+  assert.equal(JSON.parse(run(0, "audit", "--base", "main", "-fjson")).total_issues, 0);
+});
+
+test("audit tells how to correct an unknown base and a clone without the common commit", (t) => {
+  const { cwd, run } = project(t);
+  git(cwd, "init", "-q", "-b", "main");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "one");
+  const message = (base) => JSON.parse(run(2, "audit", "--base", base, "-fjson")).message;
+  assert.match(message("origin/main"), /does not know the commit `origin\/main`; fetch it/);
+  git(cwd, "checkout", "-q", "--orphan", "other");
+  git(cwd, "commit", "-q", "-m", "two");
+  assert.match(message("main"), /no common commit.*git fetch --unshallow/);
+});
+
+test("a setting with a spelling error stops the run", (t) => {
+  const { run, write } = project(t);
+  for (const [config, name] of [
+    ['{"ignored":["*"]}', "ignored"],
+    ['{"health":{"maxCyclomatc":1}}', "maxCyclomatc"],
+    ['{"duplication":{"minToken":1}}', "minToken"],
+    ['{"boundaries":[{"from":"a","deny":[],"because":"b"}]}', "because"],
+  ]) {
+    write("blood-fallow.json", config);
+    const { message } = JSON.parse(run(2, "-fjson"));
+    assert.ok(message.includes("there is no setting `" + name + "`; use "), message);
+  }
+  write("blood-fallow.json", '{"health":{"maxCyclomatic":"x"}}');
+  assert.match(
+    JSON.parse(run(2, "-fjson")).message,
+    /expected .* for `maxCyclomatic` at byte \d+$/,
+  );
+  write("blood-fallow.json", '{"$schema":"x","rules":{"dead-private":"off"}}');
+  run(0);
+});
+
+test("a baseline with another schema version stops the run", (t) => {
+  const { run, write } = project(t);
+  write("base.json", '{"schema_version":2,"ids":[]}');
+  assert.match(JSON.parse(run(2, "--baseline", "base.json", "-fjson")).message, /schema version 2/);
+});
