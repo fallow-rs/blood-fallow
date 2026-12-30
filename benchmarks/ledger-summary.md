@@ -2,7 +2,7 @@
 
 # blood-fallow quality ledger
 
-Measured on 2026-12-30 with `blood-fallow` 0.1.0 (`64c13a28cb1a`) and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
+Measured on 2026-12-30 with `blood-fallow` 0.1.0 (`d34f39d2fa17`) and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
 See `docs/ledger.md` for the method, corpus split, and oracle matching rules.
 
 ## Compiler-judged dead code (precision and recall)
@@ -14,39 +14,39 @@ Each public `main` is an entry point. A `main` in a test file counts as a test.
 
 | Split | Projects | Rule group | Compiler | Reported | TP | FP | FN | Precision | Recall | Parse errors |
 |---|---|---|---|---|---|---|---|---|---|---|
-| `held_out` | 10 | `dead-public` / `dead-private` | 527 | 484 | 484 (+3 via unused-file) | 0 | 40 | 100.0% (99.2 to 100.0) | 92.4% (89.8 to 94.5) | 0 |
+| `held_out` | 10 | `dead-public` / `dead-private` | 527 | 490 | 490 (+3 via unused-file) | 0 | 34 | 100.0% (99.2 to 100.0) | 93.5% (91.1 to 95.5) | 0 |
 | `held_out` | 10 | `unused-file` | - | 1 | 1 | 0 | - | 100.0% (2.5 to 100.0) | - | 0 |
-| `held_out` | 10 | `test-only` | 764 | 640 | 634 | 6 | 130 | 99.1% (98.0 to 99.7) | 83.0% (80.1 to 85.6) | 0 |
+| `held_out` | 10 | `test-only` | 764 | 649 | 646 | 3 | 118 | 99.5% (98.7 to 99.9) | 84.6% (81.8 to 87.0) | 0 |
 | `tuning` | 6 | `dead-public` / `dead-private` | 2 | 2 | 2 | 0 | 0 | 100.0% (15.8 to 100.0) | 100.0% (15.8 to 100.0) | 0 |
 | `tuning` | 6 | `unused-file` | - | 0 | 0 | 0 | - | n/a | - | 0 |
-| `tuning` | 6 | `test-only` | 34 | 33 | 33 | 0 | 1 | 100.0% (89.4 to 100.0) | 97.1% (84.7 to 99.9) | 0 |
+| `tuning` | 6 | `test-only` | 34 | 34 | 34 | 0 | 0 | 100.0% (89.7 to 100.0) | 100.0% (89.7 to 100.0) | 0 |
 
 ### Per-project dead-code oracle results
 
 | Project | Role | Mode | Files | Compiler dead | Dead TP | Dead FP | Dead FN | Unused files (ok/fp) | Test-only TP/FP/FN | Parse errors |
 |---|---|---|---|---|---|---|---|---|---|---|
 | batatui | `held_out` | `default` | 37 | 9 | 9 | 0 | 0 | 0/0 | 14/0/1 | 0 |
-| bloodyframes | `held_out` | `default` | 222 | 154 | 134 (+3) | 0 | 17 | 1/0 | 233/0/92 | 0 |
-| bone-native | `held_out` | `internal` | 134 | 331 | 312 | 0 | 19 | 0/0 | 231/6/37 | 0 |
+| bloodyframes | `held_out` | `default` | 222 | 154 | 136 (+3) | 0 | 15 | 1/0 | 244/0/81 | 0 |
+| bone-native | `held_out` | `internal` | 134 | 331 | 315 | 0 | 16 | 0/0 | 232/3/36 | 0 |
 | blood-scanner | `held_out` | `internal` | 124 | 2 | 2 | 0 | 0 | 0/0 | 3/0/0 | 0 |
 | retina | `held_out` | `internal` | 133 | 16 | 13 | 0 | 3 | 0/0 | 76/0/0 | 0 |
 | blooddb | `held_out` | `default` | 54 | 2 | 2 | 0 | 0 | 0/0 | 1/0/0 | 0 |
 | blooddesk | `held_out` | `default` | 23 | 12 | 12 | 0 | 0 | 0/0 | 3/0/0 | 0 |
 | humanize | `held_out` | `internal` | 18 | 0 | 0 | 0 | 0 | 0/0 | 73/0/0 | 0 |
-| bpdf | `held_out` | `default` | 7 | 1 | 0 | 0 | 1 | 0/0 | 0/0/0 | 0 |
+| bpdf | `held_out` | `default` | 7 | 1 | 1 | 0 | 0 | 0/0 | 0/0/0 | 0 |
 | microgpt-blood | `held_out` | `default` | 2 | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 | 0 |
 | bandage | `tuning` | `default` | 64 | 0 | 0 | 0 | 0 | 0/0 | 25/0/0 | 0 |
 | blood-cloc | `tuning` | `default` | 42 | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 | 0 |
 | bloodwork | `tuning` | `default` | 9 | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 | 0 |
 | lancet | `tuning` | `default` | 12 | 2 | 2 | 0 | 0 | 0/0 | 1/0/0 | 0 |
-| lava | `tuning` | `internal` | 135 | 0 | 0 | 0 | 0 | 0/0 | 7/0/1 | 0 |
+| lava | `tuning` | `internal` | 135 | 0 | 0 | 0 | 0 | 0/0 | 8/0/0 | 0 |
 | urubu | `tuning` | `default` | 83 | 0 | 0 | 0 | 0 | 0/0 | 0/0/0 | 0 |
 
-Held-out missed dead items by kind: fn (28), struct (7), const (3), enum (1), service (1).
+Held-out missed dead items by kind: fn (23), struct (7), const (3), enum (1).
 
 ## Dead code with `--type-aware`
 
-Measured on 2026-12-30 with `blood-fallow` commit `64c13a28cb1a` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
+Measured on 2026-12-30 with `blood-fallow` commit `d34f39d2fa17` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
 The Blood compiler resolves the method calls here, so the oracle is not independent for those calls.
 The entry points and the reachability rules are those of blood-fallow.
 
@@ -83,14 +83,14 @@ The entry points and the reachability rules are those of blood-fallow.
 | Project | Role | Files | Lines | Health | Dead | Deps | Cycles | Size | Complexity | Dupes | Parse |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | batatui | `held_out` | 37 | 6646 | 92.5 (A) | 23 | 0 | 0 | 5 | 18 | 1 | 0 |
-| bloodyframes | `held_out` | 222 | 42893 | 96.3 (A) | 368 | 0 | 0 | 22 | 183 | 15 | 0 |
+| bloodyframes | `held_out` | 222 | 42893 | 96.3 (A) | 381 | 0 | 0 | 22 | 183 | 15 | 0 |
 | bone-native | `held_out` | 134 | 30568 | 96.6 (A) | 1 | 0 | 0 | 25 | 83 | 28 | 0 |
 | blood-scanner | `held_out` | 124 | 14853 | 96.5 (A) | 1 | 0 | 0 | 12 | 57 | 4 | 0 |
 | retina | `held_out` | 133 | 23329 | 88.3 (A) | 89 | 0 | 0 | 47 | 54 | 54 | 0 |
 | blooddb | `held_out` | 54 | 7165 | 90.8 (A) | 3 | 0 | 0 | 10 | 40 | 9 | 0 |
 | blooddesk | `held_out` | 23 | 10442 | 85.4 (A) | 15 | 0 | 0 | 28 | 24 | 26 | 0 |
 | humanize | `held_out` | 18 | 773 | 100 (A) | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| bpdf | `held_out` | 7 | 4252 | 76.4 (B) | 0 | 0 | 0 | 20 | 27 | 8 | 0 |
+| bpdf | `held_out` | 7 | 4252 | 76.3 (B) | 1 | 0 | 0 | 20 | 27 | 8 | 0 |
 | microgpt-blood | `held_out` | 2 | 888 | 90.2 (A) | 0 | 0 | 0 | 3 | 2 | 1 | 0 |
 | bandage | `tuning` | 64 | 10494 | 99.8 (A) | 25 | 0 | 0 | 1 | 10 | 3 | 0 |
 | blood-cloc | `tuning` | 42 | 7385 | 70 (B) | 0 | 0 | 0 | 15 | 54 | 0 | 0 |
@@ -98,7 +98,7 @@ The entry points and the reachability rules are those of blood-fallow.
 | lancet | `tuning` | 12 | 4301 | 69.7 (C) | 3 | 0 | 0 | 14 | 20 | 9 | 0 |
 | lava | `tuning` | 135 | 13416 | 97.5 (A) | 0 | 0 | 0 | 5 | 23 | 6 | 0 |
 | urubu | `tuning` | 83 | 12866 | 100 (A) | 0 | 0 | 0 | 0 | 0 | 12 | 0 |
-| blood | `tuning` | 6061 | 2134643 | 86.5 (A) | 962 | 2 | 7 | 4573 | 8104 | 5108 | 0 |
+| blood | `tuning` | 6061 | 2134643 | 86.5 (A) | 967 | 2 | 7 | 4573 | 8104 | 5108 | 0 |
 
 ## Reviewed precision of the other rules
 

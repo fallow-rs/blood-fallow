@@ -3,7 +3,7 @@
   "tool": {
     "name": "blood-fallow",
     "version": "0.1.0",
-    "commit": "64c13a28cb1a22750b9f2b182ee95da2f9b577f9",
+    "commit": "d34f39d2fa170c7f2023c1ded372d0420e8caa62",
     "blood_version": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
     "platform": "linux-x64",
     "measured_on": "2026-12-30"
@@ -234,20 +234,20 @@
         "parse_errors": 0,
         "dead": {
           "compiler": 527,
-          "reported_definitions": 484,
-          "true_positives_direct": 484,
+          "reported_definitions": 490,
+          "true_positives_direct": 490,
           "covered_by_unused_file": 3,
           "false_positives": 0,
-          "false_negatives": 40,
+          "false_negatives": 34,
           "precision": {
             "estimate": 100,
             "low": 99.2,
             "high": 100
           },
           "recall": {
-            "estimate": 92.4,
-            "low": 89.8,
-            "high": 94.5
+            "estimate": 93.5,
+            "low": 91.1,
+            "high": 95.5
           }
         },
         "unused_file": {
@@ -262,19 +262,19 @@
         },
         "test_only": {
           "compiler": 764,
-          "reported": 640,
-          "true_positives": 634,
-          "false_positives": 6,
-          "false_negatives": 130,
+          "reported": 649,
+          "true_positives": 646,
+          "false_positives": 3,
+          "false_negatives": 118,
           "precision": {
-            "estimate": 99.1,
-            "low": 98,
-            "high": 99.7
+            "estimate": 99.5,
+            "low": 98.7,
+            "high": 99.9
           },
           "recall": {
-            "estimate": 83,
-            "low": 80.1,
-            "high": 85.6
+            "estimate": 84.6,
+            "low": 81.8,
+            "high": 87
           }
         }
       },
@@ -307,19 +307,19 @@
         },
         "test_only": {
           "compiler": 34,
-          "reported": 33,
-          "true_positives": 33,
+          "reported": 34,
+          "true_positives": 34,
           "false_positives": 0,
-          "false_negatives": 1,
+          "false_negatives": 0,
           "precision": {
             "estimate": 100,
-            "low": 89.4,
+            "low": 89.7,
             "high": 100
           },
           "recall": {
-            "estimate": 97.1,
-            "low": 84.7,
-            "high": 99.9
+            "estimate": 100,
+            "low": 89.7,
+            "high": 100
           }
         }
       }
@@ -383,19 +383,19 @@
         "parse_errors": 0,
         "dead": {
           "compiler": 154,
-          "reported_definitions": 134,
-          "true_positives_direct": 134,
+          "reported_definitions": 136,
+          "true_positives_direct": 136,
           "true_positives_by_rule": {
-            "dead-public": 117,
+            "dead-public": 119,
             "dead-private": 17
           },
           "covered_by_unused_file": 3,
           "false_positives": 0,
-          "false_negatives": 17,
+          "false_negatives": 15,
           "false_positive_items": [],
           "missed_by_kind": {
             "enum": 1,
-            "fn": 12,
+            "fn": 10,
             "struct": 4
           }
         },
@@ -414,17 +414,17 @@
         },
         "test_only": {
           "compiler": 325,
-          "reported": 233,
-          "true_positives": 233,
+          "reported": 244,
+          "true_positives": 244,
           "false_positives": 0,
-          "false_negatives": 92,
+          "false_negatives": 81,
           "false_positive_items": [],
           "missed_by_kind": {
             "const": 4,
-            "enum": 12,
-            "fn": 41,
+            "enum": 11,
+            "fn": 35,
             "service": 1,
-            "struct": 34
+            "struct": 30
           }
         }
       },
@@ -442,19 +442,18 @@
         "parse_errors": 0,
         "dead": {
           "compiler": 331,
-          "reported_definitions": 312,
-          "true_positives_direct": 312,
+          "reported_definitions": 315,
+          "true_positives_direct": 315,
           "true_positives_by_rule": {
-            "dead-public": 289,
+            "dead-public": 292,
             "dead-private": 23
           },
           "covered_by_unused_file": 0,
           "false_positives": 0,
-          "false_negatives": 19,
+          "false_negatives": 16,
           "false_positive_items": [],
           "missed_by_kind": {
-            "fn": 15,
-            "service": 1,
+            "fn": 13,
             "struct": 3
           }
         },
@@ -466,32 +465,11 @@
         },
         "test_only": {
           "compiler": 268,
-          "reported": 237,
-          "true_positives": 231,
-          "false_positives": 6,
-          "false_negatives": 37,
+          "reported": 235,
+          "true_positives": 232,
+          "false_positives": 3,
+          "false_negatives": 36,
           "false_positive_items": [
-            {
-              "rule": "test-only",
-              "name": "bone.Cmds.clock",
-              "file": "bone/cmds.blood",
-              "line": 31,
-              "reason": "actually_dead"
-            },
-            {
-              "rule": "test-only",
-              "name": "bone.OtaEngine",
-              "file": "bone/ota_engine.blood",
-              "line": 14,
-              "reason": "actually_dead"
-            },
-            {
-              "rule": "test-only",
-              "name": "bone.OtaRun.close",
-              "file": "bone/ota_engine.blood",
-              "line": 38,
-              "reason": "actually_dead"
-            },
             {
               "rule": "test-only",
               "name": "bone.Link",
@@ -516,7 +494,7 @@
           ],
           "missed_by_kind": {
             "const": 1,
-            "fn": 30,
+            "fn": 29,
             "struct": 6
           }
         }
@@ -747,19 +725,17 @@
         "parse_errors": 0,
         "dead": {
           "compiler": 1,
-          "reported_definitions": 0,
-          "true_positives_direct": 0,
+          "reported_definitions": 1,
+          "true_positives_direct": 1,
           "true_positives_by_rule": {
-            "dead-public": 0,
+            "dead-public": 1,
             "dead-private": 0
           },
           "covered_by_unused_file": 0,
           "false_positives": 0,
-          "false_negatives": 1,
+          "false_negatives": 0,
           "false_positive_items": [],
-          "missed_by_kind": {
-            "fn": 1
-          }
+          "missed_by_kind": {}
         },
         "unused_file": {
           "reported": 0,
@@ -1035,14 +1011,12 @@
         },
         "test_only": {
           "compiler": 8,
-          "reported": 7,
-          "true_positives": 7,
+          "reported": 8,
+          "true_positives": 8,
           "false_positives": 0,
-          "false_negatives": 1,
+          "false_negatives": 0,
           "false_positive_items": [],
-          "missed_by_kind": {
-            "fn": 1
-          }
+          "missed_by_kind": {}
         }
       },
       {
@@ -1091,7 +1065,7 @@
   },
   "dead_code_type_aware": {
     "tool": {
-      "commit": "64c13a28cb1a22750b9f2b182ee95da2f9b577f9",
+      "commit": "d34f39d2fa170c7f2023c1ded372d0420e8caa62",
       "blood_version": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
       "platform": "linux-x64",
       "measured_on": "2026-12-30"
@@ -1925,10 +1899,10 @@
         "code-duplication": 15,
         "complexity": 183,
         "dead-private": 17,
-        "dead-public": 117,
+        "dead-public": 119,
         "high-crap-score": 464,
         "large-function": 22,
-        "test-only": 233,
+        "test-only": 244,
         "unused-file": 1
       }
     },
@@ -1944,7 +1918,7 @@
         "code-duplication": 28,
         "complexity": 83,
         "dead-private": 1,
-        "high-crap-score": 417,
+        "high-crap-score": 429,
         "large-function": 25
       }
     },
@@ -2034,12 +2008,13 @@
       "role": "held_out",
       "files": 7,
       "lines": 4252,
-      "health_score": 76.4,
+      "health_score": 76.3,
       "health_grade": "B",
       "rules": {
         "code-duplication": 8,
         "complexity": 27,
-        "high-crap-score": 27,
+        "dead-public": 1,
+        "high-crap-score": 28,
         "large-function": 20
       }
     },
@@ -2068,7 +2043,7 @@
       "rules": {
         "code-duplication": 3,
         "complexity": 10,
-        "high-crap-score": 112,
+        "high-crap-score": 113,
         "large-function": 1,
         "test-only": 25
       }
@@ -2159,9 +2134,9 @@
         "complexity": 8104,
         "dead-private": 61,
         "dead-public": 161,
-        "high-crap-score": 11916,
+        "high-crap-score": 11922,
         "large-function": 4573,
-        "test-only": 738,
+        "test-only": 743,
         "test-only-dependency": 1,
         "unused-dependency": 1,
         "unused-file": 2
