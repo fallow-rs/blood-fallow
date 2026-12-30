@@ -28,6 +28,32 @@ pub fn Lines.percent(c: Lines, path: str, from: u64, to: u64) -> Option<f64> {
 
 priv fn number(text: str) -> Option<u64> { (try std.num.parse_u64(text.trim())).ok() }
 
+/// Whether a number of hits is more than zero, `.None` when it is not a number. LCOV can write `1.5` or `2e+20`.
+priv fn has_run(text: str) -> Option<bool> {
+    let n = text.trim()
+    let minus = n.starts_with("-")
+    let i: u64 = if minus { 1 } else { 0 }
+    let from = i
+    let above = false
+    let digits: u64 = 0
+    while i < n.len() && (is_digit(n.byte(i)) || (n.byte(i) == '.' && i > from && !n[from..i].contains("."))) {
+        if n.byte(i) != '.' { digits += 1 }
+        if n.byte(i) >= '1' { above = true }
+        i += 1
+    }
+    if digits == 0 || n.byte(i - 1) == '.' { return .None }
+    if i < n.len() {
+        if n.byte(i) != 'e' && n.byte(i) != 'E' { return .None }
+        i += 1
+        if i < n.len() && (n.byte(i) == '+' || n.byte(i) == '-') { i += 1 }
+        if i == n.len() { return .None }
+        while i < n.len() { if is_digit(n.byte(i)) { i += 1 } else { return .None } }
+    }
+    .Some(above && !minus)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
 /// `line,hits` with an optional checksum. Some tools write a negative number of hits for a counter
 /// that overflowed.
 priv fn data(text: str) -> Option<Line> {
@@ -35,10 +61,8 @@ priv fn data(text: str) -> Option<Line> {
     if parts.len() < 2 || parts.len() > 3 { return .None }
     let .Some(line) = number(parts[0]) else { return .None }
     if line == 0 { return .None }
-    let hits = parts[1].trim()
-    if hits.starts_with("-") { return if number(hits.replace("-", "")).is_some() && !hits[1..hits.len()].contains("-") { .Some(Line { line, ran: false }) } else { .None } }
-    let .Some(n) = number(hits) else { return .None }
-    .Some(Line { line, ran: n > 0 })
+    let .Some(ran) = has_run(parts[1]) else { return .None }
+    .Some(Line { line, ran })
 }
 
 /// Whether the line is a comment or a record that the metrics do not need. A damaged `DA` has another name. A damaged
@@ -50,14 +74,15 @@ priv fn is_other(line: str) -> bool {
     match line[0..end] {
         "TN" | "VER" => true
         "FNF" | "FNH" | "BRF" | "BRH" | "MCF" | "MCH" | "LF" | "LH" => fields.len() == 1 && is_count(fields[0])
-        "FN" | "FNDA" => fields.len() > 1 && is_count(fields[0])
+        "FN" => fields.len() > 1 && is_count(fields[0])
+        "FNDA" => fields.len() > 1 && has_run(fields[0]).is_some()
         // The line, the size of the group, the sense, the count, the index and an expression.
-        "MCDC" => fields.len() > 5 && is_count(fields[0]) && is_block(fields[1]) && (fields[2] == "t" || fields[2] == "f") && is_count(fields[3]) && is_count(fields[4])
+        "MCDC" => fields.len() > 5 && is_count(fields[0]) && is_block(fields[1]) && (fields[2] == "t" || fields[2] == "f") && has_run(fields[3]).is_some() && is_count(fields[4])
         "FNL" => (fields.len() == 2 || fields.len() == 3) && !fields.any({ f => !is_count(f) })
-        "FNA" => fields.len() > 2 && is_count(fields[0]) && is_count(fields[1])
+        "FNA" => fields.len() > 2 && is_count(fields[0]) && has_run(fields[1]).is_some()
         "BA" => fields.len() == 2 && is_count(fields[0]) && is_count(fields[1])
         // The line, the block, a number or an expression that can have commas, and the count.
-        "BRDA" => fields.len() > 3 && is_count(fields[0]) && is_block(fields[1]) && !has_control(line) && (fields[fields.len() - 1].trim() == "-" || is_count(fields[fields.len() - 1]))
+        "BRDA" => fields.len() > 3 && is_count(fields[0]) && is_block(fields[1]) && !has_control(line) && (fields[fields.len() - 1].trim() == "-" || has_run(fields[fields.len() - 1]).is_some())
         _ => false
     }
 }
@@ -78,7 +103,7 @@ priv fn is_joined(field: str) -> bool {
     for name in ["DA", "SF", "LF", "LH", "BRDA", "BRF", "BRH"] {
         if end < name.len() || !field[0..end].ends_with(name) { continue }
         let before = std.text.from_utf8_lossy([c for c in std.bytes.of_str(field[0..end - name.len()].clone()) if c < 0x80])
-        if before == "-" || is_count(before) { return true }
+        if before == "-" || has_run(before).is_some() { return true }
     }
     false
 }

@@ -158,6 +158,21 @@ test "ignored files and suppressed dead code stay out of the scores" {
     }
 }
 
+test "the hits of an LCOV record can have a fraction or an exponent" {
+    let text = "SF:a.blood\nFNDA:1.5,main\nFNL:0,1,3\nFNA:0,1.84467440737096e+20,main\nMCDC:3,2,t,0.5,0,a\nBRDA:3,0,0,1.5\n"
+    let r = fallow.health.coverage.parse("$text${"DA:1,2e+20\nDA:2,0.5\nDA:3,0.0\nDA:4,0e5\nend_of_record\n"}", "/p")?
+    assert r.percent("a.blood", 1, 4) == .Some(50.0)
+    for data in ["1.", ".5", "1e", "1e+", "1.2.3", "1x", "1e5x", "-", ".", ""] {
+        for record in ["DA:3,$data", "FNDA:$data,main", "FNA:0,$data,main", "BRDA:3,0,0,${data}x"] {
+            let bad: Option<fallow.health.coverage.Lines> = try fallow.health.coverage.parse("SF:a.blood\nDA:2,1\n$record\n", "/p")
+            assert bad.is_none()
+        }
+    }
+    // The number of a line is an integer.
+    let bad: Option<fallow.health.coverage.Lines> = try fallow.health.coverage.parse("SF:a.blood\nDA:2.0,1\n", "/p")
+    assert bad.is_none()
+}
+
 test "a branch expression can look like two records" {
     // `LF` shows that no measured line is lost.
     let r = fallow.health.coverage.parse("SF:a.blood\nBRDA:3,0,ok,1DA:3,1\nBRDA:3,e0,1,-\nDA:3,1\nDA:3,1\nDA:2,0\nLF:2\nLH:1\nend_of_record\nSF:b.blood\nDA:1,1\n", "/p")?

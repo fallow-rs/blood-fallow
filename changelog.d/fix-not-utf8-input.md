@@ -21,6 +21,9 @@
   counter that is not a number, and a NUL byte. It also refuses a control character in a `BRDA` record, and such a
   record that can hide the next one when `LF` does not agree with the measured lines. Before, such damage could give a
   better coverage.
+- `health` now accepts a number of hits such as `1.5` or `2e+20` in an LCOV report, which LCOV itself can write.
+- A command now gives exit code 2 when the path of the project has a folder name that is not UTF-8 text, also without
+  `--root`. Before, it could miss the workspace above the project.
 - `watch` now sees a change to the set of files that it cannot read, and to a `workspace.blood` above the project.
 - `report` now refuses a saved report when its exit code does not agree with its gates, or when a gate does not agree
   with the findings. It also refuses a report with a member that occurs twice, with an unknown or absent section, with
@@ -28,11 +31,12 @@
   range.
 - A rule that occurs twice in the configuration, and a field that occurs twice in a manifest, now give exit code 2.
   Before, only one of the two was used without a message.
-- A manifest now stops the run when a field that the analyses read has a value that Blood refuses, for example `entry:
-  app.main` without its quotes or with a wrong escape. Before, `fix` could propose to delete the entry point. The same
-  applies to a wrong package name, a path outside the package or a grant with fewer than two names. It applies to a
-  pattern that does not start with the folder of the source files. It also applies to a dependency, member or package
-  that occurs twice, to a member without a `package.blood` and to a package without source files.
+- A manifest now stops the run when a field that the analyses read has a value that Blood refuses, for example
+  `entry: app.main` without its quotes or with a wrong escape. Before, `fix` could propose to delete the entry point.
+    The same applies to a package name with a wrong character, a path in `src`, `unloaded` or `batches` outside the
+  package, a grant with fewer than two names, and a pattern that does not start with the folder of the source files.
+  It also applies to a dependency, member or package that occurs twice, two grants for one package, a member without a
+  `package.blood` and a package without source files.
 - `fix` in the folder of a workspace member now keeps each definition that is not `priv`, because another package can
   use it. Run `fix` with `--root` at the workspace to remove such a definition.
 - `lsp` now refuses a project folder that is not text, for example `"rootUri": 42`. Before, it analyzed the current

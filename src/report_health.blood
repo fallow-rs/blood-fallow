@@ -1,13 +1,21 @@
 namespace fallow.health.view
 
+/// The sections with a table of the same name in the report.
+priv const TABLES: [str; 4] = ["file_scores", "hotspots", "targets", "coverage_gaps"]
+
+priv fn absent(name: str) -> std.json.Bad { std.json.Bad { at: 0, expected: name.clone(), found: .Missing } }
+
 /// Restore only the tables that the saved run selected. No Git or project reads.
 pub fn restore(doc: std.json.Cursor, top: Option<u64>) -> Option<View> fails { std.json.Bad } {
-    let .Some(keys) = doc.get_field("sections")? else { return .None }
-    let sections = keys.decode<Vec<str>>()?
-    // A table without its section would get no check.
-    for name in ["file_scores", "hotspots", "targets", "coverage_gaps"] {
-        if !sections.contains(name) && doc.get_field(name)?.is_some() { fail std.json.Bad { at: 0, expected: "the section $name", found: .Missing } }
+    let .Some(keys) = doc.get_field("sections")? else {
+        // Without the list, the tables would get no check.
+        if doc.field("kind")?.decode<str>()? == "health" { fail absent("sections") }
+        for name in TABLES { if doc.get_field(name)?.is_some() { fail absent("sections") } }
+        return .None
     }
+    let sections = keys.decode<Vec<str>>()?
+    for name in TABLES { if !sections.contains(name) && doc.get_field(name)?.is_some() { fail absent(name) } }
+    if sections.contains("score") != doc.get_field("health")?.is_some() { fail absent("score") }
     let files: Vec<fallow.health.files.FileScore> = []
     let gaps = fallow.health.files.Gaps {}
     let hot = fallow.health.churn.Ranking {

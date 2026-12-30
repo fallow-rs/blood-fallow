@@ -1020,6 +1020,8 @@ test("report refuses each health number that has no text", (t) => {
   replay(2, (saved) => (saved.coverage_gaps.files[0].value_export_count += 1));
   replay(2, (saved) => (saved.sections[0] = "file_score"));
   replay(2, (saved) => (saved.sections = ["score"]));
+  replay(2, (saved) => delete saved.sections);
+  replay(2, (saved) => saved.sections.push("score"));
   const factor = (metric, value) => (saved) =>
     (saved.targets[0].factors[0] = { ...saved.targets[0].factors[0], metric, value });
   replay(0, factor("hotspot_score", 100));
@@ -1475,6 +1477,83 @@ test("fix in a member keeps what another package can use", (t) => {
   // Without a workspace, no other package has access.
   rmSync(join(cwd, "workspace.blood"));
   assert.doesNotMatch(run(0, "fix", "--dry-run", "--root=app", "-fjson"), /visible_in_workspace/);
+});
+
+test(
+  "a member in the folder of another package keeps its unread files in the report",
+  { skip: onlyUtf8 },
+  (t) => {
+    const { cwd, run, write } = project(t);
+    rmSync(join(cwd, "package.blood"));
+    rmSync(join(cwd, "main.blood"));
+    write("outer/package.blood", 'Package { name: "outer" }');
+    write("outer/x.blood", "namespace outer\n");
+    for (const dir of ["outer/app", "outer/.app"]) {
+      write("workspace.blood", `Workspace { members: ["${dir}"] }`);
+      write(`${dir}/package.blood`, 'Package { name: "app", entry: "app.main" }');
+      write(`${dir}/main.blood`, "namespace app\npub fn main() { call() }\npriv fn used() {}\n");
+      write(`${dir}/x.blood`, "namespace app\npub fn call() { used() }\n");
+      run(0, "doctor");
+      renameSync(join(cwd, dir, "x.blood"), bytes(cwd, `${dir}/x\xff.blood`));
+      run(2, "doctor");
+      run(2, "mutation", "--plan", "--all");
+      assert.match(run(1, "dead-code"), /parse-error|not UTF-8/);
+      const { plan } = JSON.parse(run(0, "fix", "--dry-run", "-fjson"));
+      assert.deepEqual(plan.files, []);
+      renameSync(bytes(cwd, `${dir}/x\xff.blood`), join(cwd, dir, "x.blood"));
+      rmSync(join(cwd, dir), { recursive: true });
+    }
+  },
+);
+
+test("a project in a folder whose name is not UTF-8 text is refused", { skip: onlyUtf8 }, (t) => {
+  const { cwd, write } = project(t);
+  write("dir/workspace.blood", 'Workspace { members: ["app"] }');
+  write("dir/app/package.blood", 'Package { name: "app", entry: "app.main" }');
+  write("dir/app/main.blood", problem);
+  const check = (status, folder) => {
+    for (const args of [["health", "--score"], ["fix", "--dry-run"], ["doctor"]]) {
+      // The shell enters the folder, because Node accepts only text for it.
+      const script = `cd "$(printf '${folder}')/$1" && shift && exec "$0" "$@"`;
+      for (const place of ["app", "."]) {
+        const shell = spawnSync("sh", ["-c", script, binary, place, ...args], { cwd });
+        assert.equal(shell.status, status, `${args} ${place} ${shell.stderr}`);
+      }
+    }
+  };
+  check(0, "dir");
+  renameSync(join(cwd, "dir"), bytes(cwd, "dir\xff"));
+  check(2, "dir\\377");
+  renameSync(bytes(cwd, "dir\xff"), join(cwd, "dir"));
+});
+
+test("two grants for one package stop the run", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  for (const [name, deps] of [
+    ["app", '[Dep { name: "lib" }, Dep { name: "mid" }]'],
+    ["mid", '[Dep { name: "lib" }]'],
+    ["lib", "[]"],
+  ]) {
+    write(`${name}/package.blood`, `Package { name: "${name}", deps: ${deps} }`);
+    write(`${name}/a.blood`, `namespace ${name}\n`);
+  }
+  const grant = (via, right) => `Grant { via: [${via}], ${right} }`;
+  const [fs, ffi] = ["caps: [.Fs]", "allow_ffi: true"];
+  for (const [status, ...grants] of [
+    [2, grant('"app", "lib"', fs), grant('"app", "lib"', ffi)],
+    [2, grant('"app", "lib"', fs), grant('"app", "mid", "lib"', ffi)],
+    [0, grant('"app", "lib"', fs), grant('"app", "mid"', fs)],
+    [0, grant('"app", "lib"', `${fs}, ${ffi}`)],
+  ]) {
+    write(
+      "workspace.blood",
+      `Workspace { members: ["app", "mid", "lib"], grants: [${grants.join(", ")}] }`,
+    );
+    run(status, "doctor", "--root=app");
+    run(status, "fix", "--dry-run");
+  }
 });
 
 test("a workspace.blood that Blood does not see as a workspace is ignored", (t) => {

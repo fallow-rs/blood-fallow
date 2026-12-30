@@ -652,10 +652,14 @@ priv fn misshapen(source: str, tokens: [fallow.lex.Token], kind: str, lo: u64, h
             }
             .Items(name) => {
                 if !is_group(source, tokens, "[", a, b) { return .Some(Mistake { line, cause: "the field `$field` must be a list of `$name`" }) }
+                let targets: Set<str> = Set.new()
                 for (x, y) in parts(source, tokens, a + 1, b - 1) {
                     let (p, q) = unwrap(source, tokens, x, y)
                     let .Some(at) = body_of(source, tokens, name, p, q) else { return .Some(Mistake { line: tokens[std.num.min(x, tokens.len() - 1)].line, cause: "the field `$field` must be a list of `$name`" }) }
                     if misshapen(source, tokens, name, at + 1, q - 1) is .Some(m) { return .Some(m) }
+                    if name != "Grant" { continue }
+                    let via = strings(source, tokens[at..q], "via")
+                    if !targets.insert(via[via.len() - 1].clone()) { return .Some(Mistake { line: tokens[at].line, cause: "two grants are for the package `${via[via.len() - 1]}`" }) }
                 }
             }
             .One(name) => {
@@ -872,10 +876,16 @@ priv fn check_members(root: str, members: Vec<str>, files: Option<Vec<str>>) fai
     }
 }
 
+/// Fails when the path of the project has a name that is not UTF-8 text, because the workspace above it is then unknown.
+priv fn absolute(root: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let dir = if root.is_empty() { "." } else { root.clone() }
+    std.sys.Fs.resolve(dir) ?? { fail Problem { message: "cannot resolve the folder `$dir`; each name in its path must be UTF-8 text" } }
+}
+
 /// The path from the workspace of the project to the project, `""` when they are the same. Fails when the nearest
 /// workspace above the project has a mistake. Blood then refuses the project, also when the list does not name it.
 priv fn prefix(root: str) -> str needs { std.sys.Fs } fails { Problem } {
-    let full = std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() }) ?? { return "" }
+    let full = absolute(root)?
     if outer(full)? is .Some(file) { let _ = read_manifest(file, "Workspace")? }
     let base = workspace(full)
     if full != base { check_members(base, strings_of(join(base, "workspace.blood"), "members")?, .None)? }
@@ -1017,6 +1027,7 @@ priv fn nothing_found(message: str, unread: Vec<Unread>) -> Problem {
 pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem } {
     let unread: Vec<Unread> = []
     let paths = walk(root, mut unread)?
+    let _ = absolute(root)?
     let members: Option<Vec<str>> = .None
     let granted: Vec<str> = []
     let own = paths.contains("workspace.blood")
@@ -1054,7 +1065,7 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     // A project can have only files that its manifest leaves out.
     let left_out = false
     let prefix = if members.is_some() { "" } else { prefix(root)? }
-    if !prefix.is_empty() { granted = strings_of(join(workspace(std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() }) ?? root.clone()), "workspace.blood"), "grants")? }
+    if !prefix.is_empty() { granted = strings_of(join(workspace(absolute(root)?), "workspace.blood"), "grants")? }
     for p in packages {
         let place = join(join(prefix, p.dir), p.src)
         for g in p.patterns() {
@@ -1086,8 +1097,10 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     if files.is_empty() && !left_out { fail nothing_found("no package in $root has a source file", unread) }
     unread.retain { u =>
         if u.folder && members is .Some(m) && can_have_member(m, u.path) { return true }
-        if outside.any({ o => o.len() > 1 && "${u.path}/".starts_with(o) }) { return false }
         let .Some(i) = owner(packages, "${u.path}/") else { return false }
+        // As for the files above: a package can be in a folder of another package that is not a member.
+        let p = packages[i].dir.len()
+        if outside.any({ o => o.len() > p + 1 && "${u.path}/".starts_with(o) }) { return false }
         let path = if u.exact.is_empty() { u.path } else { u.exact }
         packages[i].loads_from(path, prefix, u.folder) && (u.folder || packages[i].loads(join(prefix, path)))
     }
