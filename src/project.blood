@@ -797,10 +797,19 @@ pub fn above(root: str) -> Vec<str> {
 /// Whether the text of a file with the name `workspace.blood` is a manifest. With other text, it is a source file.
 priv fn is_manifest(source: str) -> bool {
     let start: u64 = if source.starts_with("\u{feff}") { 3 } else { 0 }
+    // Only the first line can be a `#!` line.
+    if source[start..source.len()].starts_with("#!") { start = line_end(source, start) }
     start = after_space(source, start)
     if source[start..source.len()].starts_with(".") { start = after_space(source, start + 1) }
     if !source[start..source.len()].starts_with("Workspace") { return false }
     source[after_space(source, start + "Workspace".len())..source.len()].starts_with("{")
+}
+
+/// The first line feed or carriage return at `from` or after it.
+priv fn line_end(source: str, from: u64) -> u64 {
+    let at = from
+    while at < source.len() && source.byte(at) != '\n' && source.byte(at) != '\r' { at += 1 }
+    at
 }
 
 /// The place after the spaces, line breaks and comments at `from`. Blood finds no workspace after another character.
@@ -810,8 +819,8 @@ priv fn after_space(source: str, from: u64) -> u64 {
         let c = source.byte(at)
         if c == ' ' || (c >= 0x09 && c <= 0x0D) {
             at += 1
-        } else if source[at..source.len()].starts_with("//") || (at == 0 && source.starts_with("#!")) {
-            while at < source.len() && source.byte(at) != '\n' { at += 1 }
+        } else if source[at..source.len()].starts_with("//") {
+            at = line_end(source, at)
         } else {
             break
         }
@@ -929,10 +938,14 @@ priv fn add_hidden(root: str, dir: str, mut seen: Set<str>, mut out: Vec<str>, m
 priv fn link_in(root: str, dir: str) -> Option<str> needs { std.sys.Fs } {
     let parent = ""
     for name in dir.split("/") {
-        let full = join(root, parent)
-        let listing = std.sys.Fs.list_lossless(if full.is_empty() { "." } else { full.clone() }) ?? { return .None }
+        let above = join(root, parent)
+        let folder = if above.is_empty() { "." } else { above }
         parent = join(parent, name)
-        if listing.entries.any({ e => e.name == name && e.kind is .Symlink }) { return .Some(parent) }
+        let link = try { std.sys.Fs.list_lossless(folder)?.entries.any({ e => e.name == name && e.kind is .Symlink }) } catch {
+            // The system can refuse the list of a folder but give access to a name in it.
+            std.sys.IoError { .. } => (std.sys.Fs.resolve(join(root, parent)) ?? "") != join(std.sys.Fs.resolve(folder) ?? "", name)
+        }
+        if link { return .Some(parent) }
     }
     .None
 }
@@ -1041,6 +1054,7 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     // A project can have only files that its manifest leaves out.
     let left_out = false
     let prefix = if members.is_some() { "" } else { prefix(root)? }
+    if !prefix.is_empty() { granted = strings_of(join(workspace(std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() }) ?? root.clone()), "workspace.blood"), "grants")? }
     for p in packages {
         let place = join(join(prefix, p.dir), p.src)
         for g in p.patterns() {

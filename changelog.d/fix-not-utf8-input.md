@@ -17,25 +17,29 @@
 - `mutation` now names on stderr each file and folder that the copy for the tests leaves out because its name is not
   UTF-8 text. It gives this message, and the message about a symbolic link, also with `--quiet`.
 - `health` and `mutation` no longer give the Git history of a file with a name that is not UTF-8 text to another file.
-- `health` now refuses an LCOV `DA` record with more than three fields, a record with a name that LCOV does not have,
-  a counter that is not a number, and a NUL byte. It also refuses a control character in a `BRDA` record. Before, such damage could give a better coverage.
+- `health` now refuses an LCOV `DA` record with more than three fields, a record with a name that LCOV does not have, a
+  counter that is not a number, and a NUL byte. It also refuses a control character in a `BRDA` record, and such a
+  record that can hide the next one when `LF` does not agree with the measured lines. Before, such damage could give a
+  better coverage.
 - `watch` now sees a change to the set of files that it cannot read, and to a `workspace.blood` above the project.
 - `report` now refuses a saved report when its exit code does not agree with its gates, or when a gate does not agree
-  with the findings. It also refuses a report with a member that occurs twice, with an unknown section, with coverage gaps that do not
-  agree with their lists, or with a score in the tables of `health` that is absent or out of range.
+  with the findings. It also refuses a report with a member that occurs twice, with an unknown or absent section, with
+  coverage gaps that do not agree with their lists, or with a score in the tables of `health` that is absent or out of
+  range.
 - A rule that occurs twice in the configuration, and a field that occurs twice in a manifest, now give exit code 2.
   Before, only one of the two was used without a message.
-- A manifest now stops the run when a field that the analyses read has a value that Blood refuses, for example
-  `entry: app.main` without its quotes or with a wrong escape. Before, `fix` could propose to delete the entry point.
-  The same applies to a wrong package name, a path outside the package or a grant with fewer than two names. It
-  applies to a pattern that does not start with the folder of the source files. It also applies to a dependency,
-  member or package that occurs twice, to a member without a `package.blood` and to a package without source files.
-- `fix` in the folder of a workspace member now keeps each definition that is not `priv`, because another package can use
-  it. Run `fix` with `--root` at the workspace to remove such a definition.
+- A manifest now stops the run when a field that the analyses read has a value that Blood refuses, for example `entry:
+  app.main` without its quotes or with a wrong escape. Before, `fix` could propose to delete the entry point. The same
+  applies to a wrong package name, a path outside the package or a grant with fewer than two names. It applies to a
+  pattern that does not start with the folder of the source files. It also applies to a dependency, member or package
+  that occurs twice, to a member without a `package.blood` and to a package without source files.
+- `fix` in the folder of a workspace member now keeps each definition that is not `priv`, because another package can
+  use it. Run `fix` with `--root` at the workspace to remove such a definition.
 - `lsp` now refuses a project folder that is not text, for example `"rootUri": 42`. Before, it analyzed the current
   folder.
 - An explicit member of a workspace in a hidden folder, for example `.lib`, and a hidden `src` folder are now part of
-  the project. Before, `fix` could propose to delete code that only they use. A symbolic link in such a path stops the run.
+  the project. Before, `fix` could propose to delete code that only they use. A symbolic link in such a path stops the
+  run.
 - `security` now also reads `caps: [Fs]` and an `ffi` value in parentheses or in `.Some { value: .. }`.
 - A project whose manifest leaves out all its files no longer gives exit code 2.
 - A manifest now also works with parentheses around a value or a name before `{`, for example `entry: ("app.main")` or

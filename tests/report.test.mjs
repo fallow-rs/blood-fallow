@@ -1019,6 +1019,11 @@ test("report refuses each health number that has no text", (t) => {
   replay(2, (saved) => (saved.coverage_gaps.exports[0].line = 0));
   replay(2, (saved) => (saved.coverage_gaps.files[0].value_export_count += 1));
   replay(2, (saved) => (saved.sections[0] = "file_score"));
+  replay(2, (saved) => (saved.sections = ["score"]));
+  const factor = (metric, value) => (saved) =>
+    (saved.targets[0].factors[0] = { ...saved.targets[0].factors[0], metric, value });
+  replay(0, factor("hotspot_score", 100));
+  replay(2, factor("hotspot_score", 101));
   replay(2, (saved) => (saved.coverage.files_matched = saved.coverage.files_total + 1));
   replay(2, (saved) => (saved.targets[0].factors[0].value = -1));
   replay(2, (saved) => {
@@ -1362,12 +1367,30 @@ test("a hidden folder that is a symbolic link stops the run", (t) => {
     run(status, "doctor", "--root=real");
     run(status, "fix", "--dry-run", "--root=real");
   }
+  // The system can refuse the list of a folder that has the link.
+  mkdirSync(join(cwd, "real/.closed/dir/x"), { recursive: true });
+  write("real/.closed/dir/x/lib.blood", other);
+  write("sibling/lib.blood", other);
+  symlinkSync(join(cwd, "sibling"), join(cwd, "real/.closed/link"));
+  chmodSync(join(cwd, "real/.closed"), 0o111);
+  try {
+    for (const [status, src] of [
+      [2, ".closed/link"],
+      [0, ".closed/dir/x"],
+    ]) {
+      write("real/package.blood", `Package { name: "app", entry: "app.main", src: "${src}" }`);
+      run(status, "fix", "--dry-run", "--root=real");
+    }
+  } finally {
+    chmodSync(join(cwd, "real/.closed"), 0o700);
+  }
   rmSync(join(cwd, "real/package.blood"));
   for (const path of [".link/x", ".link/*"]) {
     write("real/workspace.blood", `Workspace { members: ["${path}"] }`);
     run(2, "fix", "--dry-run", "--root=real");
   }
   assert.equal(read("other/x/lib.blood"), other);
+  assert.equal(read("sibling/lib.blood"), other);
 });
 
 test("a pattern must start with the folder of the source files", (t) => {
@@ -1437,6 +1460,18 @@ test("fix in a member keeps what another package can use", (t) => {
   write("plan.json", plan);
   run(0, "fix", "--root=app", "--plan=plan.json");
   assert.equal(read("app/main.blood"), clean + code);
+  // A grant of the workspace names the dependency.
+  write("lib/lib.blood", "namespace lib\npub fn l() {}\n");
+  for (const [grants, reason] of [
+    ["", undefined],
+    [', grants: [Grant { via: ["lib", "app"], caps: [.Fs] }]', "used_by_grant"],
+  ]) {
+    write("workspace.blood", `Workspace { members: ["app", "lib"]${grants} }`);
+    for (const root of ["lib", "."]) {
+      const { fixes } = JSON.parse(run(0, "fix", "--dry-run", `--root=${root}`, "-fjson"));
+      assert.equal(fixes.find((f) => f.rule === "unused-dependency").skip_reason, reason, root);
+    }
+  }
   // Without a workspace, no other package has access.
   rmSync(join(cwd, "workspace.blood"));
   assert.doesNotMatch(run(0, "fix", "--dry-run", "--root=app", "-fjson"), /visible_in_workspace/);
@@ -1456,7 +1491,16 @@ test("a workspace.blood that Blood does not see as a workspace is ignored", (t) 
     write("workspace.blood", text + rest);
     run(0, "dead-code", "--root=app");
   }
-  for (const text of ["\ufeffWorkspace ", "// a\n Workspace\t", ". Workspace", "Workspace\n"]) {
+  const headers = [
+    "\ufeff",
+    "// a\n ",
+    ". ",
+    "\ufeff#!/bin/blood\n",
+    "#!/bin/blood\r",
+    "// a\r",
+    "// a\r\n",
+  ];
+  for (const text of [...headers.map((h) => `${h}Workspace `), "Workspace\n", "Workspace// a\r"]) {
     write("workspace.blood", `${text}{ members: [other] }`);
     run(2, "dead-code", "--root=app");
   }

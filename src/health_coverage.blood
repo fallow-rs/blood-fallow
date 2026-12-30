@@ -52,15 +52,24 @@ priv fn is_other(line: str) -> bool {
         "FNF" | "FNH" | "BRF" | "BRH" | "MCF" | "MCH" | "LF" | "LH" => fields.len() == 1 && is_count(fields[0])
         "FN" | "FNDA" => fields.len() > 1 && is_count(fields[0])
         // The line, the size of the group, the sense, the count, the index and an expression.
-        "MCDC" => fields.len() > 5 && is_count(fields[0]) && is_count(if fields[1].starts_with("e") { fields[1][1..fields[1].len()].clone() } else { fields[1].clone() }) && (fields[2] == "t" || fields[2] == "f") && is_count(fields[3]) && is_count(fields[4])
+        "MCDC" => fields.len() > 5 && is_count(fields[0]) && is_block(fields[1]) && (fields[2] == "t" || fields[2] == "f") && is_count(fields[3]) && is_count(fields[4])
         "FNL" => (fields.len() == 2 || fields.len() == 3) && !fields.any({ f => !is_count(f) })
         "FNA" => fields.len() > 2 && is_count(fields[0]) && is_count(fields[1])
         "BA" => fields.len() == 2 && is_count(fields[0]) && is_count(fields[1])
-        // The line, the block, a number or an expression that can have commas, and the count. Only a field after these can
-        // be from another record.
-        "BRDA" => fields.len() > 3 && is_count(fields[0]) && !has_control(line) && !fields[3..fields.len()].any({ f => is_joined(f) }) && (fields[fields.len() - 1].trim() == "-" || is_count(fields[fields.len() - 1]))
+        // The line, the block, a number or an expression that can have commas, and the count.
+        "BRDA" => fields.len() > 3 && is_count(fields[0]) && is_block(fields[1]) && !has_control(line) && (fields[fields.len() - 1].trim() == "-" || is_count(fields[fields.len() - 1]))
         _ => false
     }
+}
+
+/// Whether the text is the number of a branch block, with an `e` for an exception.
+priv fn is_block(text: str) -> bool { is_count(if text.starts_with("e") { text[1..text.len()].clone() } else { text.clone() }) }
+
+/// Whether a branch record can also be two records without the line break between them. The text of an expression can
+/// look the same.
+priv fn is_doubtful(line: str) -> bool {
+    let fields = line.split(",")
+    line.starts_with("BRDA:") && fields.len() > 4 && fields[3..fields.len()].any({ f => is_joined(f) })
 }
 
 /// Whether the number at the end of a branch record and the name of the next record are one field, as in `1DA:3`.
@@ -98,11 +107,23 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
     let out = Lines.none()
     let path = ""
     let n: u64 = 0
+    // The measured lines of the current file and their number in `LF`. With a doubtful record, the two must agree.
+    let measured: Set<u64> = Set.new()
+    let stated: Option<u64> = .None
+    let doubt: Option<u64> = .None
     for raw in text.lines() {
         n += 1
         let line = raw.trim()
         // A NUL in the place of a line break would hide the next record.
         if raw.contains("\0") { fail Bad { line: n } }
+        if raw.starts_with("SF:") || line == "end_of_record" {
+            if doubt is .Some(at) && stated != .Some(measured.len()) { fail Bad { line: at } }
+            measured = Set.new()
+            stated = .None
+            doubt = .None
+        }
+        if doubt.is_none() && is_doubtful(line) { doubt = .Some(n) }
+        if line.starts_with("LF:") { stated = number(line[3..line.len()].clone()) }
         if raw.starts_with("SF:") {
             // A space can be part of the name. Only the end of a Windows line is not.
             let name = if raw.ends_with("\r") { raw[3..raw.len() - 1].clone() } else { raw[3..raw.len()].clone() }
@@ -116,11 +137,13 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
             if path.is_empty() { fail Bad { line: n } }
             let known = out.files.remove(path) ?? []
             known.push(d)
+            let _ = measured.insert(d.line)
             out.files.insert(path.clone(), known)
         } else if !line.is_empty() && !is_other(line) {
             fail Bad { line: n }
         }
     }
+    if doubt is .Some(at) && stated != .Some(measured.len()) { fail Bad { line: at } }
     if out.files.len() == 0 { fail Bad { line: 1 } }
     out.total = out.files.len()
     out

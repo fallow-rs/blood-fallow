@@ -45,6 +45,7 @@ priv fn local_path(uri: str) -> str fails { Remote } { fallow.rpc.file_path(uri)
 /// The first workspace folder, then the older root fields. `.None` when the client has no folder open. Fails for a value
 /// that is not a folder, because the current folder can be another project.
 priv fn client_root(params: std.json.Value) -> Option<str> fails { Remote } {
+    if !(params is .Object { .. } | .Null) { fail Remote { uri: std.json.encode(params) } }
     if params.get_view("workspaceFolders") is .Some(folders) && !(folders is .Null) {
         if !(folders is .List { .. }) { fail Remote { uri: std.json.encode(folders) } }
         if folders.at_view(0) is .Some(first) {

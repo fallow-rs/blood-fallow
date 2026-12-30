@@ -179,6 +179,11 @@ test "a project folder with a wrong type stops the start" {
             assert !m.any({ v => text(v, "method") == "textDocument/publishDiagnostics" })
             assert text(session(["-r/p"], input, 0)?[1], "params.uri") == "file:///p/a%20b.blood"
         }
+        for params in ["42", "[{\"rootUri\":42}]", "\"file:///p\""] {
+            let input = full("").replace(frame(START), frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":$params}"))
+            let m = session([], input, 1)?
+            assert get(m[0], "error.code").as_i64().is_some() && !m.any({ v => text(v, "method") == "textDocument/publishDiagnostics" })
+        }
         for fields in ["\"rootUri\":null", "\"workspaceFolders\":null", "\"workspaceFolders\":[],\"rootUri\":\"file:///p\""] {
             let input = full("").replace(frame(START), frame(START.replace("\"rootUri\":\"file:///p\"", fields)))
             assert get(session([], input, 0)?[0], "error.code").as_i64().is_none()

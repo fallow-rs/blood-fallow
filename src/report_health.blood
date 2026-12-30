@@ -4,6 +4,10 @@ namespace fallow.health.view
 pub fn restore(doc: std.json.Cursor, top: Option<u64>) -> Option<View> fails { std.json.Bad } {
     let .Some(keys) = doc.get_field("sections")? else { return .None }
     let sections = keys.decode<Vec<str>>()?
+    // A table without its section would get no check.
+    for name in ["file_scores", "hotspots", "targets", "coverage_gaps"] {
+        if !sections.contains(name) && doc.get_field(name)?.is_some() { fail std.json.Bad { at: 0, expected: "the section $name", found: .Missing } }
+    }
     let files: Vec<fallow.health.files.FileScore> = []
     let gaps = fallow.health.files.Gaps {}
     let hot = fallow.health.churn.Ranking {
