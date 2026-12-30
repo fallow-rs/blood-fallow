@@ -80,14 +80,15 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
         })
     }
     // Each gate counts its errors, or all gates count all findings with `--fail-on-findings`. `--top` can leave out
-    // findings, so only the sum is always exact.
+    // findings of `health`, so only the sum is always exact.
     let hidden = saved.total_issues - list.len()
     let left = saved.total_issues
     let (strict, all) = (true, true)
     for check in saved.gate_outcomes.keys_view() {
         let .Some(gate) = saved.gate_outcomes.get_view(check) else { fail invalid() }
         let (bad, every) = shown.get_cloned(check) ?? (0, 0)
-        if gate.observed < bad || gate.observed > every + hidden || gate.observed > left { fail invalid() }
+        let most = every + if check == "health" { hidden } else { 0 }
+        if gate.observed < bad || gate.observed > most || gate.observed > left { fail invalid() }
         left -= gate.observed
         if hidden == 0 && gate.observed != bad { strict = false }
         if gate.observed < every || (hidden == 0 && gate.observed != every) { all = false }

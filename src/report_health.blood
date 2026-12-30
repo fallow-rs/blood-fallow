@@ -69,7 +69,9 @@ pub fn View.is_valid(v: View) -> bool {
     }
     for t in v.plan.targets { if !in_range(t.priority, 100.0) || !in_range(t.efficiency, 100.0) { return false } }
     let gaps = v.gaps.summary
-    !v.sections.contains("coverage_gaps") || (gaps.covered_files <= gaps.runtime_files && gaps.file_coverage_pct == fallow.health.number.percent(gaps.covered_files, gaps.runtime_files))
+    if !v.sections.contains("coverage_gaps") { return true }
+    if gaps.covered_files > gaps.runtime_files || gaps.untested_files != gaps.runtime_files - gaps.covered_files { return false }
+    gaps.untested_files == v.gaps.files.len() && gaps.untested_exports == v.gaps.exports.len() && gaps.file_coverage_pct == fallow.health.number.percent(gaps.covered_files, gaps.runtime_files)
 }
 
 /// The text of a number is from an integer with more digits, which must fit in 64 bits.

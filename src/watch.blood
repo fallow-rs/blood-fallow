@@ -22,7 +22,7 @@ priv fn snapshot(o: Options) -> Vec<(str, Option<std.sys.Stat>)> needs { std.sys
     if (try std.sys.Fs.resolve(o.root)).ok() is .Some(full) { for file in fallow.project.above(full) { paths.push(file.clone()) } }
     let out: Vec<(str, Option<std.sys.Stat>)> = []
     for path in paths { out.push((path.clone(), (try std.sys.Fs.stat(path)).ok())) }
-    for u in unread { out.push((u.failure(), .None)) }
+    for u in unread { out.push(("${u.failure()} ${u.exact}", .None)) }
     out
 }
 

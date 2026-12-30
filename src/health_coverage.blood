@@ -66,10 +66,12 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
     for raw in text.lines() {
         n += 1
         let line = raw.trim()
+        // A NUL in the place of a line break would hide the next record.
+        if raw.contains("\0") { fail Bad { line: n } }
         if raw.starts_with("SF:") {
             // A space can be part of the name. Only the end of a Windows line is not.
             let name = if raw.ends_with("\r") { raw[3..raw.len() - 1].clone() } else { raw[3..raw.len()].clone() }
-            if name.trim().is_empty() || name.contains("\0") { fail Bad { line: n } }
+            if name.trim().is_empty() { fail Bad { line: n } }
             path = local(name, root)
             if !out.files.contains(path) { out.files.insert(path.clone(), []) }
         } else if line == "end_of_record" {

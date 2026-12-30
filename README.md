@@ -126,8 +126,8 @@ Exit code 0 means success. Exit code 1 means that an enforced gate failed.
 Exit code 2 means invalid input or an execution error. An argument that is not UTF-8 text is invalid input.
 The exit code stays the same when a program such as `head` stops reading the output.
 Errors fail a gate by default. A source file or folder that the system refuses to read gives a `parse-error` finding and
-a message on stderr. The same applies to a symbolic link and to a source name that is not UTF-8, because Blood does not
-load them.
+a message on stderr. The same applies to a symbolic link and to a source name that is not UTF-8, because Blood refuses
+them. A name that is not UTF-8 gives no finding when `unloaded` or `batches` leaves the file out.
 The other files still get their checks, but the gate fails, also with a baseline and in `audit`.
 The report then leaves out what the missing code could make wrong: definitions that it could use, dependencies, and
 comments without a finding. Correct the permissions, or add the path to `ignore` to accept this. `mutation` stops

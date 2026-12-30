@@ -58,7 +58,7 @@ test "`r#` without a name is a mistake and gives no empty token" {
 test "a damaged string keeps its characters" {
     for (source, text) in [
         ("\"\\é ()}\"", "\\é ()}"), ("\"\\x4é\"", "\\4é"), ("\"\\xé\"", "\\é"), ("\"\"\"Té\" }", "Té")
-        ("\"\\x41\\u{e9}\\n\"", "Aé\n"), ("\"\"\"\n  é\n\"\"\"", "é"), ("r\"\\é\"", "\\é")
+        ("\"\\x41\\u{e9}\\n\"", "Aé\n"), ("\"\"\"\n  é\n\"\"\"", "  é"), ("\"\"\"\r  é\r  \"\"\"", "é"), ("r\"\\é\"", "\\é")
     ] { assert fallow.project.unquote(source, fallow.lex.lex(source).tokens[0]) == text }
 }
 

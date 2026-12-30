@@ -10,21 +10,26 @@
   in the base version.
 - Each analysis now stops with exit code 2 when a `workspace.blood` in a folder above the project is not UTF-8 text or
   has a mistake, because Blood refuses such a project. Before, `mutation` could test the project on its own and pass.
+- A source file with the name `workspace.blood` above the project no longer hides the workspace above it. In a workspace
+  member, such a file is now one of its source files.
 - `mutation` now stops when it cannot read a source file that Blood loads, also when that file gets no mutants or is in
   another member.
 - `mutation` now names on stderr each file and folder that the copy for the tests leaves out because its name is not
   UTF-8 text. It gives this message, and the message about a symbolic link, also with `--quiet`.
 - `health` and `mutation` no longer give the Git history of a file with a name that is not UTF-8 text to another file.
 - `health` now refuses an LCOV `DA` record with more than three fields, a record with a name that LCOV does not have,
-  and a file name with a NUL byte. Before, such damage could give a better coverage.
+  and a NUL byte. Before, such damage could give a better coverage.
 - `watch` now sees a change to the set of files that it cannot read, and to a `workspace.blood` above the project.
-- `report` now refuses a saved report when its exit code does not agree with its gates, when a gate does not agree with
-  the findings, when an object has a member twice, or when a number in the tables of `health` is absent or out of range.
+- `report` now refuses a saved report when its exit code does not agree with its gates, or when a gate does not agree
+  with the findings. It also refuses a report with a member that occurs twice, with coverage gaps that do not agree with
+  their lists, or with a number in the tables of `health` that is absent or out of range.
 - A rule that occurs twice in the configuration, and a field that occurs twice in a manifest, now give exit code 2.
   Before, only one of the two was used without a message.
 - A manifest now stops the run when a field that the analyses read has a value that Blood refuses, for example
-  `entry: app.main` without its quotes or with a wrong escape. Before, `fix` could propose to delete the entry point. An
-  `entry` in parentheses now also works, as in Blood.
+  `entry: app.main` without its quotes or with a wrong escape. The same applies to a package name that Blood
+  refuses. Before, `fix` could propose to delete the entry point.
+- A manifest now also works with the parentheses that Blood accepts, for example `entry: ("app.main")` or
+  `(Dep) { name: "lib" }`.
 - In the folder of a workspace member, the patterns of `unloaded` and `batches` now start at the workspace, as in Blood.
   A file with a name that is not UTF-8 text gives no `parse-error` when it is in no batch, because Blood does not load
   it.
