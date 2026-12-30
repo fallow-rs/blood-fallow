@@ -1,0 +1,53 @@
+namespace fallow.sign.tests
+
+/// The words with a sign whose name is the word itself.
+priv const WORDS: str = """
+    if else for in while loop match catch try return break continue let fail is assert provide defer errdefer move mut view
+    fn const struct enum type trait impl service layer bundle test prop pub priv linear shareable extern namespace
+    as where from needs fails requires ensures default true false quote scope fork all race
+    """
+
+test "a token knows its word" {
+    let tokens = fallow.lex.lex(WORDS).tokens
+    assert tokens.len() == 55
+    for t in tokens { assert "${t.sign}".lower() == "sign.${WORDS[t.lo..t.hi]}" }
+}
+
+priv fn signs(source: str) -> str { std.text.join(["${t.sign}".replace("Sign.", "") for t in fallow.lex.lex(source).tokens], " ") }
+
+test "a token knows its sign" {
+    assert signs("Self self _ race_ok with_timeout r#fn") == "BigSelf SmallSelf Blank RaceOk Timeout Fn"
+    assert signs("( ) [ ] { } . , : ; @ ! ?") == "Paren ParenEnd Square SquareEnd Brace BraceEnd Dot Comma Colon Semicolon At Not Question"
+    assert signs("< > >= = | - + -> => && || ?? ..") == "Less More MoreEqual Equal Bar Minus Plus Arrow Case And Or Fallback Range"
+}
+
+test "a longer word, a string and another operator have no sign" {
+    for w in ["fnx", "_fn", "Fn", "f", "namespaces", "__", "\"fn\"", "'('", "1", "==", "!=", "<=", "+=", "*"] { assert signs(w) == "Other" }
+}
+
+priv fn spans(source: str) -> str { std.text.join(["${t.span}" for t in fallow.lex.lex(source).tokens], " ") }
+
+test "each bracket knows the distance to its partner" {
+    assert spans("f(a[1], {})") == "0 8 0 2 0 2 0 1 1 8"
+    // A bracket in a string has no partner outside of it.
+    assert spans("(\"$${f(1)}\")") == "6 0 0 2 0 2 6"
+    assert spans("(\"$${a)}\")") == "4 0 0 0 4"
+}
+
+test "one mistake leaves the other pairs as they are" {
+    assert spans("} (a]") == "0 2 0 2"
+    assert spans("{ (a)") == "0 2 0 2"
+    assert fallow.lex.lex("{ (a)").broken == .Some((0, 0, 0))
+    assert fallow.lex.lex("{ (a] }").broken == .Some((0, 1, 3))
+}
+
+test "the distance to a partner is correct in a part of the tokens" {
+    let l = fallow.lex.lex("x y (a (b) c) d")
+    assert fallow.syntax.skip_brackets(l.tokens[2..l.tokens.len()], 0) == 7
+    assert fallow.syntax.skip_brackets(l.tokens[2..6], 0) == 4
+}
+
+test "the lexer lists the strings with a line break" {
+    let l = fallow.lex.lex("\"a\" \"b\nc\" r\"d\ne\" \"f\"")
+    assert l.blocks == [1, 2]
+}

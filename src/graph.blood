@@ -343,8 +343,8 @@ priv fn is_type(kind: fallow.syntax.ItemKind) -> bool { kind is .Struct | .Enum 
 
 /// Resolve the longest prefix in the current namespace and at the root.
 /// A local variable can hide a namespace, so a call on a local also checks companions.
-/// `owners` serves all items of one package. `visit` gets the index, the name, the definitions, whether nothing matches, and the number of
-/// definitions, from the start of the list, that the name itself shows.
+/// `owners` serves all items of one package. `visit` gets the index, the name, the definitions, whether nothing
+/// matches, and the number of definitions, from the start of the list, that the name itself shows.
 pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, mut owners: Owners, visit: (u64, [u8], [u64], bool, u64) -> ()) {
     let ns = if item.ns.is_empty() { BASIS } else { std.hash.fnv1a("${item.ns}.") }
     let out: Vec<u64> = []

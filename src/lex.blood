@@ -19,8 +19,9 @@ pub struct Token {
     pub hi: u64
     /// FNV-1a of the text of the token.
     pub hash: u64
-    /// The index of the other bracket of the pair, or `0`. Code in a string pairs only with code in the same string.
-    pub pair: u64 = 0
+    /// How many tokens the other bracket of the pair is away, or `0`. A distance is also correct in a part of the tokens.
+    /// Code in a string pairs only with code in the same string.
+    pub span: u64 = 0
 }
 
 @derive(Copy)
@@ -130,8 +131,8 @@ priv fn join(mut out: Lexed, sign: fallow.sign.Sign, inner: bool) {
         if !inner && out.broken.is_none() { out.broken = .Some((at, at, at)) }
         return
     }
-    out.tokens[from].pair = at
-    out.tokens[at].pair = from
+    out.tokens[from].span = at - from
+    out.tokens[at].span = at - from
     if !inner && out.broken.is_none() && !fallow.sign.is_pair(out.tokens[from].sign, sign) { out.broken = .Some((out.waiting.get_cloned(0) ?? from, from, at)) }
 }
 

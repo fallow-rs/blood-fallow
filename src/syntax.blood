@@ -133,7 +133,7 @@ pub fn attr_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
 /// The index after the bracket group that opens at `i`. A group without an end goes up to the last token.
 pub fn skip_brackets(tokens: [fallow.lex.Token], i: u64) -> u64 {
     if i >= tokens.len() || bracket(tokens[i]) <= 0 { return std.num.min(i + 1, tokens.len()) }
-    if tokens[i].pair > i { tokens[i].pair + 1 } else { tokens.len() }
+    if tokens[i].span > 0 { std.num.min(i + tokens[i].span + 1, tokens.len()) } else { tokens.len() }
 }
 
 pub fn is_upper(w: str) -> bool { !w.is_empty() && w.byte(0) >= 'A' && w.byte(0) <= 'Z' }
@@ -250,8 +250,8 @@ priv fn starts(source: str, tokens: [fallow.lex.Token]) -> Vec<u64> {
             attrs_to = k + 1
         }
         // No item starts between two brackets.
-        if depth == 0 && t.pair > i && !t.inner {
-            i = t.pair + 1
+        if depth == 0 && t.span > 0 && bracket(t) > 0 {
+            i += t.span + 1
             continue
         }
         depth += bracket(t)
