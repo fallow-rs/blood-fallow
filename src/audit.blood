@@ -48,6 +48,8 @@ priv fn extract(root: str, commit: str, dir: str) -> str needs { std.sys.Fs, std
     let base = fallow.project.workspace(full)
     let up = if inner.is_empty() { 0 } else { inner.split("/").len() }
     let depth = if full == base { 0 } else { std.path.relative(base, full).split("/").len() }
+    // A pattern in the manifest can start with the name of the folder, so the copy has the same name.
+    if depth == 0 && up == 0 { tree = fallow.project.join(tree, std.path.file_name(full) ?? "") }
     if depth > up {
         // The workspace is around the repository, for example with a submodule, so Git does not have its manifest.
         let parts = std.path.relative(base, full).split("/")

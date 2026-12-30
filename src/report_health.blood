@@ -71,7 +71,9 @@ priv fn has_members(doc: std.json.Value, full: std.json.Value) -> bool {
 }
 
 /// Whether the scores are in their ranges. The text of a report has no place for other numbers.
-pub fn View.is_valid(v: View) -> bool {
+/// `files` is the number of files in the project, or `.None` in a report without a summary.
+pub fn View.is_valid(v: View, files: Option<u64>) -> bool {
+    if files is .Some(n) && (v.gaps.summary.runtime_files > n || v.coverage.files_matched > n) { return false }
     for f in v.files {
         if !in_range(f.maintainability_index, 100.0) || !in_range(f.dead_code_ratio, 1.0) { return false }
         if !in_range(f.complexity_density, LARGEST) || !in_range(f.crap_max, LARGEST) { return false }
@@ -92,15 +94,15 @@ pub fn View.is_valid(v: View) -> bool {
     let gaps = v.gaps.summary
     if !v.sections.contains("coverage_gaps") { return true }
     if gaps.covered_files > gaps.runtime_files || gaps.untested_files != gaps.runtime_files - gaps.covered_files { return false }
-    let files: Set<str> = Set.new()
-    for f in v.gaps.files { if !files.insert(f.path.clone()) { return false } }
+    let untested: Set<str> = Set.new()
+    for f in v.gaps.files { if !untested.insert(f.path.clone()) { return false } }
     let exports: Map<str, u64> = Map.new()
     for e in v.gaps.exports { if !rows.insert("exports:${e.line}:${e.export_name}:${e.path}") { return false } }
     for e in v.gaps.exports { exports.insert(e.path.clone(), (exports.get_cloned(e.path) ?? 0) + 1) }
     // Each export of a file without a test is in the list.
     if v.gaps.files.any({ f => f.value_export_count != (exports.get_cloned(f.path) ?? 0) }) { return false }
     let covered: Set<str> = Set.new()
-    for e in v.gaps.exports { if !files.contains(e.path) { covered.insert(e.path.clone()) } }
+    for e in v.gaps.exports { if !untested.contains(e.path) { covered.insert(e.path.clone()) } }
     if covered.len() > gaps.covered_files { return false }
     gaps.untested_files == v.gaps.files.len() && gaps.untested_exports == v.gaps.exports.len() && gaps.file_coverage_pct == fallow.health.number.percent(gaps.covered_files, gaps.runtime_files)
 }

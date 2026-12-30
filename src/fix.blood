@@ -373,7 +373,11 @@ priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts
         let l = fallow.lex.lex(sources[f].text)
         for n in 0..items.len() {
             let candidate = wanted[from + n] || items[n].kind is .Impl
-            if candidate && item_lines(sources[f], l, items[n]).is_none() { doomed.reasons[from + n] = "no_safe_edit" }
+            if !candidate { continue }
+            let lines = item_lines(sources[f], l, items[n])
+            // A suppression for the whole file is also necessary for the code that stays.
+            let safe = if lines is .Some(s) { !facts[f].suppressions.any({ x => x.target == 0 && x.from >= s.lo && x.to <= s.hi }) } else { false }
+            if !safe { doomed.reasons[from + n] = "no_safe_edit" }
         }
     }
 }
@@ -397,7 +401,7 @@ priv fn plan_manifests(p: fallow.project.Project, outside: fallow.project.Outsid
                     reasons.insert("${f.id}:${d.line}", "named_in_text")
                     break
                 }
-                let local = d.origin is .Path || d.origin is .Workspace || (d.origin is .Member && outside.shared[n])
+                let local = d.origin is .Path || d.origin is .Workspace || (d.origin is .Member && (outside.shared[n] || !k.dir.is_empty()))
                 let unseen = if outside.other_files[n] { "other_files_in_workspace" } else if local && d.package(p.packages).is_none() { "unknown_dependency" } else { "" }
                 if !unseen.is_empty() {
                     reasons.insert("${f.id}:${d.line}", unseen)

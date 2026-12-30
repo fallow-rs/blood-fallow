@@ -44,6 +44,8 @@ pub struct Package {
     pub granted: Vec<str>
     /// The manifest says itself which files are tests.
     pub batches: bool
+    /// The name of its folder when no workspace has the package, or `""`.
+    alone: str = ""
 }
 
 pub struct File {
@@ -337,9 +339,18 @@ priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str>
     out
 }
 
+/// Whether a pattern of the manifest has the path. Without a workspace, a pattern can start with the name of the folder
+/// of the package, but not after a `./`.
+priv fn Package.has(p: Package, pattern: str, path: str) -> bool {
+    if p.alone.is_empty() || !pattern.starts_with("${p.alone}/") { return has_path(pattern, path) }
+    let from = p.alone.len()
+    while from < pattern.len() && pattern.byte(from) == '/' { from += 1 }
+    has_path(pattern[from..pattern.len()].clone(), path)
+}
+
 /// Whether Blood loads the source file. The path starts at the root of the workspace, or of the package when there is no
 /// workspace.
-priv fn Package.loads(p: Package, path: str) -> bool { !p.unloaded.any({ g => has_path(g, path) }) && (!p.batches || p.batch_of(path).is_some()) }
+priv fn Package.loads(p: Package, path: str) -> bool { !p.unloaded.any({ g => p.has(g, path) }) && (!p.batches || p.batch_of(path).is_some()) }
 
 /// Whether the pattern starts with the folder, as Blood needs it. Blood ignores a `./` at its start.
 priv fn is_in(pattern: str, dir: str) -> bool {
@@ -368,7 +379,7 @@ priv fn Package.batch_of(p: Package, path: str) -> Option<bool> {
         let open = after_name(p.source, tokens, i)
         if fallow.syntax.word_at(p.source, tokens, i) != "Batch" || fallow.syntax.word_at(p.source, tokens, open) != "{" { continue }
         let part = tokens[open..fallow.syntax.skip_brackets(tokens, open)]
-        if !strings(p.source, part, "include").any({ g => has_path(g, path) }) || strings(p.source, part, "exclude").any({ g => has_path(g, path) }) { continue }
+        if !strings(p.source, part, "include").any({ g => p.has(g, path) }) || strings(p.source, part, "exclude").any({ g => p.has(g, path) }) { continue }
         // Blood also accepts the mark without its dot.
         for k in 0..part.len() { if fallow.syntax.word_at(p.source, part, k) == "Test" { return .Some(true) } }
         return .Some(false)
@@ -938,8 +949,10 @@ pub fn Project.outside(p: Project) -> Outside needs { std.sys.Fs } fails { Probl
         files.push(join(dir, "workspace.blood"))
         let patterns = !p.packages[i].patterns().is_empty()
         let own = join(p.prefix, p.packages[i].dir)
+        // Blood can also run in the folder of the package, and it can find another workspace from there, or none.
+        if patterns && dir != root { out.other_files[i] = (prefix(dir) ?? "\0") != own }
         for file in files {
-            if file == join(root, "workspace.blood") || !(std.sys.Fs.exists(file) ?? true) { continue }
+            if file == join(root, "workspace.blood") || !(std.sys.Fs.exists(file) ?? true) || is_folder(file) { continue }
             let source = std.sys.Fs.read_text(file) ?? {
                 // Without its text, the workspace can have each package below it.
                 out.shared[i] = true
@@ -948,8 +961,7 @@ pub fn Project.outside(p: Project) -> Outside needs { std.sys.Fs } fails { Probl
             }
             let tokens = fallow.lex.lex(source).tokens
             let clear = is_manifest(source)
-            // Blood accepts more spellings, for example `(Workspace) { .. }`, but only in the folder of the workspace.
-            if !clear && !tokens.any({ t => source[t.lo..t.hi] == "Workspace" || source[t.lo..t.hi] == "r#Workspace" }) { continue }
+            if !clear && !is_unusual(source, tokens) { continue }
             let texts = [unquote(source, t) for t in tokens if t.kind is .Text]
             let place = if file == join(dir, "workspace.blood") { "" } else { std.path.relative(std.path.parent(file) ?? "/", dir) }
             if !is_member(if clear { strings(source, tokens, "members") } else { texts.clone() }, place, true) { continue }
@@ -961,10 +973,25 @@ pub fn Project.outside(p: Project) -> Outside needs { std.sys.Fs } fails { Probl
     out
 }
 
-priv fn links_folder(path: str) -> bool needs { std.sys.Fs } {
-    let target = std.sys.Fs.resolve(path) ?? { return false }
-    let stat = std.sys.Fs.stat(target) ?? { return false }
+/// Whether the file starts with a name of a workspace that Blood accepts only in the folder of the workspace, for example
+/// `(Workspace) { .. }`.
+priv fn is_unusual(source: str, tokens: [fallow.lex.Token]) -> bool {
+    let first = if source.starts_with("#!") { line_end(source, 0) } else { 0 }
+    for t in tokens {
+        let w = source[t.lo..t.hi]
+        if t.lo < first || w == "(" || w == "." || w == "\u{feff}" { continue }
+        return w == "Workspace" || w == "r#Workspace"
+    }
+    false
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? { return false }
     stat.kind is .Dir
+}
+
+priv fn links_folder(path: str) -> bool needs { std.sys.Fs } {
+    is_folder(std.sys.Fs.resolve(path) ?? { return false })
 }
 
 /// All source files and manifests below `root`, sorted. Hidden folders are left out, as in Blood, when no manifest names
@@ -1019,6 +1046,8 @@ priv fn link_in(root: str, dir: str) -> Option<str> needs { std.sys.Fs } {
     for name in dir.split("/") {
         let above = join(root, parent)
         let folder = if above.is_empty() { "." } else { above }
+        // A file or nothing is in the place of the folder.
+        if !is_folder(folder) { return .None }
         parent = join(parent, name)
         let link = try { std.sys.Fs.list_lossless(folder)?.entries.any({ e => e.name == name && e.kind is .Symlink }) } catch {
             // The system can refuse the list of a folder but give access to a name in it.
@@ -1089,7 +1118,7 @@ priv fn Package.loads_from(p: Package, dir: str, prefix: str, folder: bool) -> b
     if !src.is_empty() && !"$dir/".starts_with("$src/") && !src.starts_with("$dir/") { return false }
     if dir.len() > src.len() && is_hidden(if src.is_empty() { dir.clone() } else { dir[src.len() + 1..dir.len()].clone() }) { return false }
     let place = join(prefix, dir)
-    !p.unloaded.any({ g => has_path(g, place) || (folder && has_path(g, "$place/")) })
+    !p.unloaded.any({ g => p.has(g, place) || (folder && p.has(g, "$place/")) })
 }
 
 /// `message`, with the folders that can be the cause.
@@ -1139,6 +1168,7 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     // A project can have only files that its manifest leaves out.
     let left_out = false
     let prefix = if members.is_some() { "" } else { prefix(root)? }
+    if members.is_none() && prefix.is_empty() { for i in 0..packages.len() { packages[i].alone = std.path.file_name(absolute(root)?) ?? "" } }
     if !prefix.is_empty() { granted = strings_of(join(workspace(absolute(root)?), "workspace.blood"), "grants")? }
     for p in packages {
         let place = join(join(prefix, p.dir), p.src)
@@ -1173,7 +1203,7 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         filled[package] = true
         // These globs start at the root of the workspace, also in the manifest of a member.
         let place = join(prefix, path)
-        if packages[package].unloaded.any({ g => has_path(g, place) }) {
+        if packages[package].unloaded.any({ g => packages[package].has(g, place) }) {
             left_out = true
             continue
         }

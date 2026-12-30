@@ -45,6 +45,10 @@
 - `fix` now keeps a dependency on a local package when the project does not have the code of that package. Before, it
   could remove a dependency whose namespace has another name. `fix` also adds no second `test_deps` field when the first
   one is in parentheses.
+- A pattern in `unloaded` or `batches` can now start with the name of the folder of the package when no workspace has
+  the package, as in Blood. Before, the analysis read other files than Blood, and `fix` could remove code in use.
+- `fix` now keeps a definition with a `fallow-ignore-file` comment in it, because the other code of the file can need
+  the comment.
 - `lsp` now refuses a project folder that is not text, for example `"rootUri": 42`. Before, it analyzed the current
   folder.
 - An explicit member of a workspace in a hidden folder, for example `.lib`, and a hidden `src` folder are now part of

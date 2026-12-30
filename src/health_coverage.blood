@@ -62,6 +62,8 @@ priv fn data(text: str) -> Option<Line> {
     let .Some(line) = number(parts[0]) else { return .None }
     if line == 0 { return .None }
     let .Some(ran) = has_run(parts[1]) else { return .None }
+    // Without its line break, the next record would be a part of the checksum.
+    if parts.len() == 3 && (parts[2].contains(":") || has_control(parts[2])) { return .None }
     .Some(Line { line, ran })
 }
 
@@ -94,13 +96,14 @@ priv fn is_block(text: str) -> bool { is_count(if text.starts_with("e") { text[1
 /// the next record without the line break before it.
 priv fn is_doubtful(line: str) -> bool {
     if !line.starts_with("BRDA:") || line.split(",").len() < 5 { return false }
-    // No line number and no path starts with a quote, as in `x == "DA:"`.
+    // A line number starts with a digit, and no path starts with a quote, as in `x == "SF:"`.
     for at in "BRDA:".len()..line.len() {
         if line.byte(at) != 'D' && line.byte(at) != 'S' { continue }
         let rest = line[at..line.len()]
         if !rest.starts_with("DA:") && !rest.starts_with("SF:") { continue }
         let value = rest["DA:".len()..rest.len()].trim()
-        if !value.is_empty() && !value.starts_with("\"") && !value.starts_with("'") { return true }
+        if value.is_empty() { continue }
+        if if rest.starts_with("DA:") { is_digit(value.byte(0)) } else { value.byte(0) != '"' && value.byte(0) != '\'' } { return true }
     }
     false
 }

@@ -227,7 +227,7 @@ pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs 
         c.prefix = files.prefix.clone() ?? prefix(saved.report_path_prefix)?
         let top: Option<u64> = if c.summary is .Some(s) { s.top } else { .None }
         let sections = fallow.health.view.restore(doc, top)?
-        if sections is .Some(v) && !v.is_valid() { fail invalid() }
+        if sections is .Some(v) && !v.is_valid(if c.summary is .Some(s) { .Some(s.files) } else { .None }) { fail invalid() }
         // The output flags select the layout even when the saved report has indentation.
         let json = if format is .Json || !files.json.is_empty() { "${with_prefix(std.json.Value.parse(full)?, files.prefix).encode()}\n" } else { "" }
         emit(c, list, sections, format, files, all, json)?

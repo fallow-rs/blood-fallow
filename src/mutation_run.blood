@@ -418,7 +418,9 @@ pub fn run(root: str, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, st
     let project = std.sys.Fs.resolve(root) ?? { fail problem("cannot resolve `$root`") }
     let base = fallow.project.workspace(project)
     let dir = create(base)?
-    let lab = Lab { dir: dir.clone(), clean: "$dir/clean", tree: "$dir/run/tree", tmp: "$dir/run/tmp", store: "$dir/store", prefix: if project == base { "" } else { std.path.relative(base, project) } }
+    // A pattern in the manifest can start with the name of the folder, so the copy has the same name.
+    let tree = fallow.project.join("$dir/run/tree", std.path.file_name(base) ?? "")
+    let lab = Lab { dir: dir.clone(), clean: "$dir/clean", tree, tmp: "$dir/run/tmp", store: "$dir/store", prefix: if project == base { "" } else { std.path.relative(base, project) } }
     try {
         say(quiet, "copying $base to $dir")
         copy_project(base, lab.clean, lab.tree)?

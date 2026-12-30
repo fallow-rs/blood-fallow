@@ -1012,6 +1012,12 @@ test("report refuses untested exports in more files than it has", (t) => {
   assert.equal(saved.coverage_gaps.exports.length, 2);
   write("saved.json", JSON.stringify(saved));
   run(0, "report", "--from", "saved.json");
+  // The project has one file.
+  const { summary } = saved.coverage_gaps;
+  Object.assign(summary, { runtime_files: 2, covered_files: 2 });
+  write("saved.json", JSON.stringify(saved));
+  run(2, "report", "--from", "saved.json");
+  Object.assign(summary, { runtime_files: 1, covered_files: 1 });
   saved.coverage_gaps.exports[1].path = "other.blood";
   write("saved.json", JSON.stringify(saved));
   run(2, "report", "--from", "saved.json");
@@ -1145,7 +1151,7 @@ function member(t) {
   write("ws/workspace.blood", 'Workspace { members: ["app"] }');
   write(
     "ws/app/package.blood",
-    'Package { name: "app", entry: "app.main", unloaded: ["app/fixture.blood"] }',
+    'Package { name: "app", entry: "app.main", unloaded: ["./app/fixture.blood"] }',
   );
   write("ws/app/main.blood", clean);
   write("ws/app/fixture.blood", "namespace app\n");
@@ -1741,6 +1747,14 @@ test("a link in src stops the run", { skip: process.platform === "win32" }, (t) 
     write("package.blood", `Package { name: "app", src: "${src}"${batch} }`);
     mkdirSync(join(cwd, "a"), { recursive: true });
     run(0, "doctor");
+    if (src === "a/src") {
+      // A file in the place of the folder is no link.
+      rmSync(join(cwd, "a"), { recursive: true });
+      write("a", "text");
+      run(0, "doctor");
+      rmSync(join(cwd, "a"));
+      mkdirSync(join(cwd, "a"));
+    }
     for (const target of ["missing", join(cwd, "file.txt")]) {
       symlinkSync(target, join(cwd, src));
       run(2, "doctor");
@@ -1780,8 +1794,149 @@ test("a branch expression can have the name of a coverage record", (t) => {
   };
   coverage(0, 'f("DA:", value)');
   coverage(0, 'é("SF:", value)');
+  coverage(0, 'f("DA:word", value)');
   coverage(2, "x,1DA:3");
   coverage(2, "x,1,SF:other.blood");
+});
+
+test("a coverage checksum cannot hide the next record", (t) => {
+  const { run, write } = project(t);
+  write("main.blood", clean);
+  for (const [status, checksum] of [
+    [0, "1B2M2Y8AsgTpgAmY7PhCfg==\n"],
+    [2, "abc"],
+    [2, "abc\u0001"],
+  ]) {
+    write("lcov.info", `SF:main.blood\nDA:2,0,${checksum}SF:other.blood\nDA:2,1\nend_of_record\n`);
+    run(status, "health", "--coverage=lcov.info");
+  }
+});
+
+test("a pattern can start with the name of the folder of the package", (t) => {
+  const { cwd, read, run, write } = project(t);
+  const code = "namespace app\npub fn main() { helper() }\npriv fn used() {}\n";
+  const helper = (body) => `namespace app\npub fn helper() {${body}}\n`;
+  write("demo/main.blood", code);
+  const apply = () => {
+    write("plan.json", run(0, "fix", "--dry-run", "--root=demo", "-fjson"));
+    run(0, "fix", "--root=demo", "--plan=plan.json");
+    return read("demo/main.blood");
+  };
+  // Blood leaves out `helper.blood` for the first pattern and `demo/helper.blood` for the others.
+  for (const [pattern, loaded, other] of [
+    ["demo/helper.blood", "demo/demo/helper.blood", "demo/helper.blood"],
+    ["./demo/helper.blood", "demo/helper.blood", "demo/demo/helper.blood"],
+    ["demo/demo/helper.blood", "demo/helper.blood", "demo/demo/helper.blood"],
+  ]) {
+    write(
+      "demo/package.blood",
+      `Package { name: "app", entry: "app.main", unloaded: ["${pattern}"] }`,
+    );
+    write(loaded, helper(" used() "));
+    write(other, helper(""));
+    assert.equal(apply(), code, pattern);
+    write(other, Buffer.from("namespace app\n// \xff\n", "latin1"));
+    run(0, "doctor", "--root=demo");
+    write(loaded, Buffer.from("namespace app\n// \xff\n", "latin1"));
+    run(2, "doctor", "--root=demo");
+  }
+  // In a workspace, the pattern starts at the workspace.
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("workspace.blood", 'Workspace { members: ["demo"] }');
+  write(
+    "demo/package.blood",
+    'Package { name: "app", entry: "app.main", unloaded: ["demo/helper.blood"] }',
+  );
+  run(2, "doctor", "--root=demo");
+  write("demo/demo/helper.blood", helper(" used() "));
+  run(0, "doctor", "--root=demo");
+});
+
+test("the copies of audit and mutation keep the name of the folder", (t) => {
+  const { cwd, run, spawned, write } = project(t);
+  const root = join(cwd, "demo");
+  write(
+    "demo/package.blood",
+    'Package { name: "app", entry: "app.main", unloaded: ["demo/old.blood"] }',
+  );
+  const code = clean + 'pub fn f(a: u64) -> bool { a > 1 }\ntest "works" { assert f(5) }\n';
+  write("demo/main.blood", code);
+  // Blood does not load this file with a second `f`.
+  write("demo/old.blood", "namespace app\npub fn f() {}\npriv fn unused() {}\n");
+  const args = ["mutation", "--all", "--max-mutants=1", "--root=demo"];
+  assert.match(spawned(1, args, { timeout: 60000 }).stdout, /1 survived/);
+  git(root, "init", "-q", "-b", "main");
+  git(root, "add", ".");
+  git(root, "commit", "-q", "-m", "base");
+  // The base version of a damaged file that Blood does not load has no effect.
+  write("demo/old.blood", Buffer.from("namespace app\n// \xff\n", "latin1"));
+  git(root, "commit", "-q", "-a", "-m", "damaged");
+  write("demo/main.blood", code + "priv fn gone() {}\n");
+  const report = JSON.parse(run(1, "audit", "--base=main", "--root=demo", "-fjson"));
+  assert.deepEqual(
+    report.findings.map((f) => f.rule),
+    ["dead-private"],
+  );
+});
+
+test("fix keeps private code that the package needs in its own folder", (t) => {
+  const { cwd, read, run, write } = project(t);
+  rmSync(join(cwd, "main.blood"));
+  write("package.blood", 'Package { name: "outer" }');
+  const code = "namespace app\npub fn main() { helper() }\npriv fn used() {}\n";
+  const apply = (workspace, dir, unloaded, user) => {
+    write("workspace.blood", workspace);
+    write(
+      `${dir}/package.blood`,
+      `Package { name: "app", entry: "app.main", unloaded: ["${unloaded}"] }`,
+    );
+    write(`${dir}/main.blood`, code);
+    for (const file of [`${dir}/helper.blood`, `${dir}/${dir}/helper.blood`])
+      write(file, `namespace app\npub fn helper() {${file === user ? " used() " : ""}}\n`);
+    write("plan.json", run(0, "fix", "--dry-run", "-fjson"));
+    run(0, "fix", "--plan=plan.json");
+    const text = read(`${dir}/main.blood`);
+    rmSync(join(cwd, dir), { recursive: true });
+    return text;
+  };
+  // Only a run in the folder of the package loads the file with the call.
+  const own = (dir) => [dir, `./${dir}/helper.blood`, `${dir}/helper.blood`];
+  assert.equal(apply('(Workspace) { members: ["app"] }', ...own("app")), code);
+  assert.equal(apply('Workspace { members: ["pkg//*"] }', ...own("pkg/app")), code);
+  assert.doesNotMatch(apply('Workspace { members: ["app"] }', ...own("app")), /used/);
+});
+
+test("fix keeps a suppression for the whole file", (t) => {
+  const { read, run, write } = project(t);
+  const apply = (comment) => {
+    const code = `${clean}priv fn gone() {\n    // ${comment}\n}\npub fn kept() {}\n`;
+    write("main.blood", code);
+    write("plan.json", run(0, "fix", "--dry-run", "--only-rules=dead-private", "-fjson"));
+    run(0, "fix", "--only-rules=dead-private", "--plan=plan.json");
+    return read("main.blood") === code;
+  };
+  assert.equal(apply("fallow-ignore-file dead-public"), true);
+  assert.equal(apply("Only text."), false);
+});
+
+test("a folder or a source file with the name workspace.blood is no workspace", (t) => {
+  const { cwd, read, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("app/package.blood", 'Package { name: "app", entry: "app.main", unloaded: ["old.blood"] }');
+  write("app/old.blood", "namespace app\n");
+  const apply = () => {
+    write("app/main.blood", `${clean}pub fn a() {}\npriv fn b() {}\n`);
+    write("plan.json", run(0, "fix", "--dry-run", "--root=app", "-fjson"));
+    run(0, "fix", "--root=app", "--plan=plan.json");
+    return read("app/main.blood");
+  };
+  write("workspace.blood/README", "text");
+  assert.equal(apply(), clean);
+  rmSync(join(cwd, "workspace.blood"), { recursive: true });
+  write("workspace.blood", 'namespace x\npub struct Workspace { a: str }\nconst A: str = "app"\n');
+  assert.equal(apply(), clean);
 });
 
 test("two grants for one package stop the run", (t) => {
