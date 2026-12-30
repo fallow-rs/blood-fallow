@@ -808,7 +808,7 @@ test("mutation does not read a workspace in the folder for temporary files", (t)
   const { cwd, spawned, write } = project(t);
   write("app/package.blood", 'Package { name: "app", entry: "app.main" }');
   const code = "pub fn f(a: u64) -> bool { a > 1 }\n";
-  write("app/main.blood", clean + code + 'test "f" { assert f(5) }\n');
+  write("app/main.blood", clean + code + 'test "works" { assert f(5) }\n');
   write("temporary/workspace.blood", Buffer.from([0xff]));
   const env = { ...process.env, TMPDIR: join(cwd, "temporary") };
   const args = ["mutation", "--all", "--max-mutants=1", "--root=app"];
@@ -1357,6 +1357,15 @@ test("security reads each form of a capability and a C symbol", (t) => {
     [1, 'caps: [], ffi: Ffi { symbols: ["abc"] }'],
     [1, 'caps: [], ffi: (Ffi { symbols: ["abc"] })'],
     [1, 'caps: [], ffi: (Ffi) { symbols: [("abc")] }'],
+    // `ffi` is the only field that Blood also accepts as an option.
+    [1, 'caps: [], ffi: .Some { value: Ffi { symbols: ["abc"] } }'],
+    [1, 'caps: [], ffi: ((Some) { value: (.Ffi { symbols: ["abc"] }) })'],
+    [0, "caps: [], ffi: (.None)"],
+    [2, "caps: [], ffi: .Some"],
+    [2, "caps: [], ffi: .Some { value: .None }"],
+    [2, 'caps: [], ffi: .Some { value: Ffi { symbols: ["abc"] }, more: 1 }'],
+    [2, "caps: [], ffi: .Some { value: Ffi { symbols: [123] } }"],
+    [2, "caps: .Some { value: [.Fs] }"],
     [2, "caps: [], ffi: Ffi { symbols: [123] }"],
     [2, "caps: [], ffi: Ffi"],
   ]) {

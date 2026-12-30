@@ -32,7 +32,7 @@
   applies to a dependency, member or package that occurs twice, and to a member without a `package.blood`.
 - An explicit member of a workspace in a hidden folder, for example `.lib`, and a hidden `src` folder are now part of
   the project. Before, `fix` could propose to delete code that only they use.
-- `security` now also reads `caps: [Fs]` and an `ffi` value in parentheses.
+- `security` now also reads `caps: [Fs]` and an `ffi` value in parentheses or in `.Some { value: .. }`.
 - A project whose manifest leaves out all its files no longer gives exit code 2.
 - A manifest now also works with parentheses around a value or a name before `{`, for example `entry: ("app.main")` or
   `(Dep) { name: "lib" }`.

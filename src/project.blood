@@ -446,7 +446,7 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
 struct Mistake { line: u64, cause: str }
 
 /// What Blood accepts as the value of a field.
-enum Shape { Name, Text, Folder, Texts, Patterns, Chain, Items(str), One(str), Mark, Marks, Flag, Source, Any }
+enum Shape { Name, Text, Folder, Texts, Patterns, Chain, Items(str), One(str), Maybe(str), Mark, Marks, Flag, Source, Any }
 
 /// The shape of the fields that the analyses read. A later version of Blood can have more fields.
 priv fn shape(kind: str, field: str) -> Shape {
@@ -463,7 +463,7 @@ priv fn shape(kind: str, field: str) -> Shape {
         ("Batch", "marks") | ("Package", "caps") | ("Dep", "caps") | ("Grant", "caps") => .Marks
         ("Package", "trust") => .Mark
         ("Dep", "allow_ffi") | ("Grant", "allow_ffi") => .Flag
-        ("Package", "ffi") => .One("Ffi")
+        ("Package", "ffi") => .Maybe("Ffi")
         ("Package", "windows") => .One("Windows")
         ("Windows", "icon") | ("Windows", "product") | ("Windows", "description") | ("Windows", "company") | ("Windows", "copyright") => .Text
         ("Dep", "source") => .Source
@@ -602,6 +602,15 @@ priv fn body_of(source: str, tokens: [fallow.lex.Token], name: str, lo: u64, hi:
     if (found == name || found == ".$name") && is_group(source, tokens, "{", at, hi) && !tokens[at].nl { .Some(at) } else { .None }
 }
 
+/// The value in `.Some { value: .. }`, or `lo..hi` when it is no such option.
+priv fn some(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> (u64, u64) {
+    let .Some(at) = body_of(source, tokens, "Some", lo, hi) else { return (lo, hi) }
+    let fields = parts(source, tokens, at + 1, hi - 1)
+    if fields.len() != 1 { return (lo, hi) }
+    let (from, to) = fields[0]
+    if from + 2 < to && field_at(source, tokens, from) == "value" { unwrap(source, tokens, from + 2, to) } else { (lo, hi) }
+}
+
 /// Whether `lo..hi` is a mark of a batch, such as `.Test`.
 priv fn is_mark(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> bool {
     let (from, to) = unwrap(source, tokens, lo, hi)
@@ -653,6 +662,12 @@ priv fn misshapen(source: str, tokens: [fallow.lex.Token], kind: str, lo: u64, h
                 let .Some(at) = body_of(source, tokens, name, a, b) else { return .Some(Mistake { line, cause: "the field `$field` must be `$name { .. }`" }) }
                 if misshapen(source, tokens, name, at + 1, b - 1) is .Some(m) { return .Some(m) }
             }
+            .Maybe(name) => {
+                if constructor(source, tokens, a, b) is .Some((found, end)) && found == ".None" && end == b { continue }
+                let (x, y) = some(source, tokens, a, b)
+                let .Some(at) = body_of(source, tokens, name, x, y) else { return .Some(Mistake { line, cause: "the field `$field` must be `$name { .. }`" }) }
+                if misshapen(source, tokens, name, at + 1, y - 1) is .Some(m) { return .Some(m) }
+            }
             .Flag => if a + 1 != b || (fallow.syntax.word_at(source, tokens, a) != "true" && fallow.syntax.word_at(source, tokens, a) != "false") { return .Some(Mistake { line, cause: "the field `$field` must be `true` or `false`" }) }
             .Mark => if !is_mark(source, tokens, a, b) { return .Some(Mistake { line, cause: "the field `$field` must be a mark such as `.Std`" }) }
             .Marks => {
@@ -701,14 +716,17 @@ priv fn is_top(tokens: [fallow.lex.Token], lo: u64, i: u64) -> bool {
     depth == 0
 }
 
-/// The tokens of the value of a field, without parentheses around it. `tokens` starts at a constructor such as
+/// The tokens of the value of a field, without the parentheses or the `.Some { value: .. }` around it. `tokens` starts at a constructor such as
 /// `Package { .. }`.
 pub fn value(source: str, tokens: [fallow.lex.Token], field: str) -> Option<(u64, u64)> {
     let open: u64 = 0
     while open < tokens.len() && fallow.syntax.word_at(source, tokens, open) != "{" { open += 1 }
     if open == tokens.len() { return .None }
     for (from, to) in parts(source, tokens, open + 1, std.num.max(fallow.syntax.skip_brackets(tokens, open), open + 2) - 1) {
-        if from + 2 < to && field_at(source, tokens, from) == field { return .Some(unwrap(source, tokens, from + 2, to)) }
+        if from + 2 < to && field_at(source, tokens, from) == field {
+            let (a, b) = unwrap(source, tokens, from + 2, to)
+            return .Some(some(source, tokens, a, b))
+        }
     }
     .None
 }
