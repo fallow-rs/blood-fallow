@@ -1,12 +1,24 @@
 /// Finds the packages and the source files of a project.
 namespace fallow.project
 
+/// Where Blood finds the package of a dependency.
+@derive(Copy, Eq, Show)
+pub enum Origin {
+    /// Another member of the workspace, by its name.
+    Member
+    /// A package of the Blood release. Its namespaces start with its name.
+    Blood
+    /// A folder.
+    Path
+    /// Another Git repository, so its namespaces are not known.
+    Git
+}
+
 pub struct Dep {
     pub name: str
     pub line: u64
     pub in_test: bool
-    /// The dependency comes from another Git repository, so its namespaces are not known.
-    pub git: bool
+    pub origin: Origin
     /// The bytes of the `Dep { .. }` entry.
     pub lo: u64
     pub hi: u64
@@ -394,7 +406,7 @@ priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: boo
             }
             let open = after_name(source, tokens, k)
             let stop = std.num.min(fallow.syntax.skip_brackets(tokens, open), tokens.len())
-            let dep = Dep { name: "", line: tokens[k].line, in_test: test_only, git: false, lo: tokens[k].lo, hi: tokens[stop - 1].hi, plain: true, dir: .None }
+            let dep = Dep { name: "", line: tokens[k].line, in_test: test_only, origin: .Member, lo: tokens[k].lo, hi: tokens[stop - 1].hi, plain: true, dir: .None }
             let level: i64 = 0
             for j in open..stop {
                 let w = field_at(source, tokens, j)
@@ -402,7 +414,12 @@ priv fn deps(source: str, tokens: [fallow.lex.Token], field: str, test_only: boo
                 level += fallow.syntax.bracket(tokens[j])
                 if level == 1 && !w.is_empty() && w != "name" && w != "source" { dep.plain = false }
                 if w == "name" && dep.name.is_empty() && value < stop { dep.name = unquote(source, tokens[value]) }
-                if fallow.syntax.word_at(source, tokens, j) == "Git" { dep.git = true }
+                match fallow.syntax.word_at(source, tokens, j) {
+                    "Git" => { dep.origin = .Git }
+                    "Path" => { dep.origin = .Path }
+                    "Blood" => { dep.origin = .Blood }
+                    _ => {}
+                }
                 if w == "path" && dep.dir.is_none() && value < stop && tokens[value].kind is .Text { dep.dir = .Some(folder(dir, unquote(source, tokens[value]))) }
             }
             out.push(move dep)
@@ -901,6 +918,8 @@ priv fn prefix(root: str) -> str needs { std.sys.Fs } fails { Problem } {
 pub struct Outside {
     /// For each package, whether a package outside the project can use it.
     pub shared: Vec<bool>
+    /// For each package, whether Blood can load other files of it there. A pattern starts at the workspace.
+    pub other_files: Vec<bool>
     /// The names in the grants of these workspaces.
     pub granted: Vec<str>
 }
@@ -908,17 +927,20 @@ pub struct Outside {
 /// Workspaces can overlap, so another workspace above or below the root of the project can also have a package of it.
 pub fn Project.outside(p: Project) -> Outside needs { std.sys.Fs } fails { Problem } {
     let root = absolute(p.root)?
-    let out = Outside { shared: [!p.prefix.is_empty() for _ in p.packages], granted: p.granted.clone() }
+    let out = Outside { shared: [!p.prefix.is_empty() for _ in p.packages], other_files: [false for _ in p.packages], granted: p.granted.clone() }
     let seen: Set<str> = Set.new()
     for i in 0..p.packages.len() {
         let dir = join(root, p.packages[i].dir)
         let files = above(dir)
         files.push(join(dir, "workspace.blood"))
+        let patterns = !p.packages[i].patterns().is_empty()
+        let own = join(p.prefix, p.packages[i].dir)
         for file in files {
             if file == join(root, "workspace.blood") || !(std.sys.Fs.exists(file) ?? true) { continue }
             let source = std.sys.Fs.read_text(file) ?? {
                 // Without its text, the workspace can have each package below it.
                 out.shared[i] = true
+                out.other_files[i] = patterns
                 continue
             }
             if !is_manifest(source) { continue }
@@ -926,6 +948,7 @@ pub fn Project.outside(p: Project) -> Outside needs { std.sys.Fs } fails { Probl
             let place = if file == join(dir, "workspace.blood") { "" } else { std.path.relative(std.path.parent(file) ?? "/", dir) }
             if !is_member(strings(source, tokens, "members"), place, true) { continue }
             out.shared[i] = true
+            if patterns && place != own { out.other_files[i] = true }
             if seen.insert(file.clone()) { for name in strings(source, tokens, "grants") { out.granted.push(name.clone()) } }
         }
     }
@@ -1029,6 +1052,11 @@ priv fn walk_below(root: str, start: str, mut unread: Vec<Unread>) -> Vec<str> n
     out
 }
 
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? { return false }
+    !(stat.kind is .Dir)
+}
+
 /// The package with the deepest folder that holds `path`.
 priv fn owner(packages: Vec<Package>, path: str) -> Option<u64> {
     let best: Option<u64> = .None
@@ -1110,6 +1138,15 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         let place = join(join(prefix, p.dir), p.src)
         for g in p.patterns() {
             if !place.is_empty() && !is_in(g, place) { fail Problem { message: "${join(root, join(p.dir, "package.blood"))}: the pattern `${fallow.text.line(g)}` must start with `$place/`, the folder with the source files", manifest: true } }
+        }
+    }
+    for p in packages {
+        let folder = p.dir.clone()
+        for name in p.src.split("/") {
+            if name.is_empty() || name == "." { continue }
+            folder = join(folder, name)
+            let nested = is_there(join(root, join(folder, "package.blood"))) || is_workspace(join(root, join(folder, "workspace.blood")))
+            if nested { fail Problem { message: "${join(root, join(p.dir, "package.blood"))}: the folder `${p.src}` in `src` is in the package or workspace of `$folder`", manifest: true } }
         }
     }
     // Packages with a source file, also when the manifest leaves out that file.

@@ -44,7 +44,7 @@ pub fn check(g: fallow.graph.Graph, p: fallow.project.Project, sources: Vec<fall
         let path = fallow.project.join(k.dir, "package.blood")
         for d in k.deps {
             // The namespaces of a Git package can have any name, so its use is not decidable here.
-            if d.git || d.name.is_empty() { continue }
+            if d.origin is .Git || d.name.is_empty() { continue }
             let target = d.package(p.packages)
             let prod = uses(g, links, i, d.name, target, false)
             if prod { continue }

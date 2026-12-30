@@ -561,8 +561,7 @@ priv fn package_use(p: fallow.project.Project, own: Vec<Use>, start: u64) -> Use
                 }
             }
             // The compiler refuses a fetched package that needs more than its `caps` and `grants`.
-            let text = k.source[d.lo..d.hi]
-            if !known && (!(d.git || text.contains(".Blood")) || !p.granted.is_empty()) { out.live = ALL }
+            if !known && (d.origin is .Member || d.origin is .Path || !p.granted.is_empty()) { out.live = ALL }
         }
     }
     out

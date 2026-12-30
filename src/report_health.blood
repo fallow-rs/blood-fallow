@@ -86,6 +86,7 @@ pub fn View.is_valid(v: View) -> bool {
     let rows: Set<str> = Set.new()
     for f in v.files { if !rows.insert("files:${f.path}") { return false } }
     for h in v.hot.hotspots { if !rows.insert("hotspots:${h.path}") { return false } }
+    for t in v.plan.targets { if !rows.insert("targets:${t.path}") { return false } }
     // Without its name in the list, the numbers of a section would get no check.
     if v.sections.any({ s => !fallow.health.view.SECTIONS.any({ x => x == s }) }) { return false }
     let gaps = v.gaps.summary
@@ -94,6 +95,7 @@ pub fn View.is_valid(v: View) -> bool {
     let files: Set<str> = Set.new()
     for f in v.gaps.files { if !files.insert(f.path.clone()) { return false } }
     let exports: Map<str, u64> = Map.new()
+    for e in v.gaps.exports { if !rows.insert("exports:${e.line}:${e.export_name}:${e.path}") { return false } }
     for e in v.gaps.exports { exports.insert(e.path.clone(), (exports.get_cloned(e.path) ?? 0) + 1) }
     // Each export of a file without a test is in the list.
     if v.gaps.files.any({ f => f.value_export_count != (exports.get_cloned(f.path) ?? 0) }) { return false }

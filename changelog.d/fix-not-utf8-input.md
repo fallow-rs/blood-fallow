@@ -33,13 +33,16 @@
   Before, only one of the two was used without a message.
 - A manifest now stops the run when a field that the analyses read has a value that Blood refuses, for example
   `entry: app.main` without its quotes or with a wrong escape. Before, `fix` could propose to delete the entry point.
-    The same applies to a package name with a wrong character, a path in `src`, `unloaded` or `batches` outside the
-  package, a grant with fewer than two names, and a pattern that does not start with the folder of the source files.
-  It also applies to a dependency, member or package that occurs twice, two grants for one package, a member without a
-  `package.blood` and a package without source files.
+  The same applies to a package name with a wrong character, a path in `src`, `unloaded` or `batches` outside the
+  package, a grant with fewer than two names, and a pattern that does not start with the folder of the source files. It
+  also applies to a dependency, member or package that occurs twice, two grants for one package, a `src` folder in
+  another package, and a package without source files or batches. `doctor`, `mutation` and each command at the workspace
+  also stop for a member without a `package.blood`.
 - `fix` in the folder of a workspace member now keeps each definition that is not `priv`, because another package can
-  use it. Run `fix` with `--root` at the workspace to remove such a definition. `fix` also keeps it in a package that two
-  workspaces have.
+  use it. Run `fix` with `--root` at the workspace to remove such a definition. `fix` also keeps it in a package that
+  two workspaces have. When the patterns of such a package can select other files, `fix` does not edit the package.
+- `fix` now keeps a dependency on a local package when the project does not have the code of that package. Before, it
+  could remove a dependency whose namespace has another name.
 - `lsp` now refuses a project folder that is not text, for example `"rootUri": 42`. Before, it analyzed the current
   folder.
 - An explicit member of a workspace in a hidden folder, for example `.lib`, and a hidden `src` folder are now part of

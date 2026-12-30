@@ -90,22 +90,10 @@ priv fn is_other(line: str) -> bool {
 /// Whether the text is the number of a branch block, with an `e` for an exception.
 priv fn is_block(text: str) -> bool { is_count(if text.starts_with("e") { text[1..text.len()].clone() } else { text.clone() }) }
 
-/// Whether a branch record can also be two records without the line break between them. The text of an expression can
-/// look the same.
+/// Whether a branch record has the name of a record with measured lines in it. That can be the text of an expression, or
+/// the next record without the line break before it.
 priv fn is_doubtful(line: str) -> bool {
-    let fields = line.split(",")
-    line.starts_with("BRDA:") && fields.len() > 4 && fields[3..fields.len()].any({ f => is_joined(f) })
-}
-
-/// Whether the number at the end of a branch record and the name of the next record are one field, as in `1DA:3`.
-priv fn is_joined(field: str) -> bool {
-    let end = field.find(":") ?? { return false }
-    for name in ["DA", "SF", "LF", "LH", "BRDA", "BRF", "BRH"] {
-        if end < name.len() || !field[0..end].ends_with(name) { continue }
-        let before = std.text.from_utf8_lossy([c for c in std.bytes.of_str(field[0..end - name.len()].clone()) if c < 0x80])
-        if before == "-" || has_run(before).is_some() { return true }
-    }
-    false
+    line.starts_with("BRDA:") && line.split(",").len() > 4 && ["DA:", "SF:"].any({ name => line["BRDA:".len()..line.len()].contains(name) })
 }
 
 /// Whether the record has a control character, which can be in the place of a line break.

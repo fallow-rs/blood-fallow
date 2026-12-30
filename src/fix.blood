@@ -66,6 +66,8 @@ pub fn help(reason: str) -> str {
         "still_referenced" => "Code that stays names this definition. Remove that code first."
         "named_in_text" => "A raw string has code that names it. The first text of the string can miss its last `#`. Read the string, then edit by hand."
         "visible_in_workspace" => "Another package of a workspace can use this definition, because it is not `priv`. In the folder of a member, run `fix` with `--root` at the workspace. With more than one workspace, edit by hand."
+        "other_files_in_workspace" => "Two workspaces have this package, and its patterns can select other files in each of them. Edit it by hand."
+        "unknown_dependency" => "The project does not have the code of this dependency, so its namespaces are not known. In the folder of a member, run `fix` with `--root` at the workspace."
         "used_by_grant" => "A grant names this dependency. Run `blood pkg remove <name>`, which also changes the grants."
         "gives_capabilities" => "The entry has more than a name and a source, and another dependency can need its capabilities. Edit it by hand."
         "explicit_batches" => "The manifest has `batches`, so a file name does not show which code is a test. Move the entry by hand."
@@ -380,9 +382,10 @@ priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts
 priv fn is_quoted(facts: Vec<fallow.facts.Facts>, name: str) -> bool { facts.any({ f => f.quoted.contains(fallow.graph.hash_name(name)) }) }
 
 /// Plans the dependency edits. Returns the reason for each finding, by id.
-priv fn plan_manifests(p: fallow.project.Project, granted: Vec<str>, facts: Vec<fallow.facts.Facts>, findings: Vec<fallow.finding.Finding>, mut out: Drafts) -> Map<str, str> {
+priv fn plan_manifests(p: fallow.project.Project, outside: fallow.project.Outside, facts: Vec<fallow.facts.Facts>, findings: Vec<fallow.finding.Finding>, mut out: Drafts) -> Map<str, str> {
     let reasons: Map<str, str> = Map.new()
-    for k in p.packages {
+    for n in 0..p.packages.len() {
+        let k = p.packages[n]
         let path = fallow.project.join(k.dir, "package.blood")
         let ids: Vec<str> = []
         let changes: Vec<fallow.manifest.Change> = []
@@ -394,13 +397,19 @@ priv fn plan_manifests(p: fallow.project.Project, granted: Vec<str>, facts: Vec<
                     reasons.insert("${f.id}:${d.line}", "named_in_text")
                     break
                 }
+                let local = d.origin is .Path || (d.origin is .Member && outside.shared[n])
+                let unseen = if outside.other_files[n] { "other_files_in_workspace" } else if local && d.package(p.packages).is_none() { "unknown_dependency" } else { "" }
+                if !unseen.is_empty() {
+                    reasons.insert("${f.id}:${d.line}", unseen)
+                    break
+                }
                 changes.push(fallow.manifest.Change { name: d.name.clone(), line: d.line, to_tests: f.rule == "test-only-dependency" })
                 ids.push(f.id.clone())
                 break
             }
         }
         if changes.is_empty() { continue }
-        let planned = fallow.manifest.plan(k, granted, changes)
+        let planned = fallow.manifest.plan(k, outside.granted, changes)
         for i in 0..ids.len() { reasons.insert("${ids[i]}:${changes[i].line}", planned.skips[i].clone()) }
         put(mut out, path, k.source, planned.edits.clone())
     }
@@ -437,9 +446,13 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         for id in 0..size { if wanted[id] && doomed.reasons[id].is_empty() && is_quoted(facts, fallow.graph.last_name(g.defs[id].path)) { doomed.reasons[id] = "named_in_text" } }
         // The graph has only the callers in the packages of the project.
         let outside = project.outside()?
-        for id in 0..size { if wanted[id] && !(g.defs[id].visibility is .Priv) && outside.shared[project.files[g.defs[id].file].package] { doomed.reasons[id] = "visible_in_workspace" } }
+        for id in 0..size {
+            if !wanted[id] { continue }
+            let package = project.files[g.defs[id].file].package
+            if outside.other_files[package] { doomed.reasons[id] = "other_files_in_workspace" } else if outside.shared[package] && !(g.defs[id].visibility is .Priv) { doomed.reasons[id] = "visible_in_workspace" }
+        }
         let drafts = plan_sources(files, facts, g, mine, wanted, mut doomed)
-        reasons = plan_manifests(project, outside.granted, facts, mine, mut drafts)
+        reasons = plan_manifests(project, outside, facts, mine, mut drafts)
         definition_reasons(sources, facts, g, wanted, doomed, mut reasons)
         for f in mine {
             if f.rule == "stale-suppression" { reasons.insert("${f.id}:${f.place.line}", drafts.failed.get_cloned(f.place.path) ?? "") }

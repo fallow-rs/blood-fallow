@@ -989,6 +989,19 @@ test("report refuses gates that its findings contradict, and repeated members", 
   replay(2, JSON.stringify(moved));
 });
 
+test("report refuses two rows for one untested export", (t) => {
+  const { run, write } = project(t);
+  write("main.blood", "namespace app\npub fn main() { f() }\npub fn f() {}\n");
+  const saved = JSON.parse(run(0, "health", "--coverage-gaps", "-fjson"));
+  const { exports } = saved.coverage_gaps;
+  assert.equal(exports.length, 2);
+  write("saved.json", JSON.stringify(saved));
+  run(0, "report", "--from", "saved.json");
+  exports[1] = exports[0];
+  write("saved.json", JSON.stringify(saved));
+  run(2, "report", "--from", "saved.json");
+});
+
 test("report refuses each health number that has no text", (t) => {
   const { run, write } = project(t);
   write(
@@ -1020,6 +1033,7 @@ test("report refuses each health number that has no text", (t) => {
   replay(2, (saved) => (saved.coverage_gaps.files[0].value_export_count += 1));
   replay(2, (saved) => (saved.sections[0] = "file_score"));
   replay(2, (saved) => saved.file_scores.push(saved.file_scores[0]));
+  replay(2, (saved) => saved.targets.push(saved.targets[0]));
   replay(2, (saved) => {
     const gaps = saved.coverage_gaps;
     gaps.files.push(gaps.files[0]);
@@ -1472,12 +1486,16 @@ test("fix in a member keeps what another package can use", (t) => {
   assert.equal(read("app/main.blood"), clean + code);
   // A grant of the workspace names the dependency.
   write("lib/lib.blood", "namespace lib\npub fn l() {}\n");
-  for (const [grants, reason] of [
+  for (const [grants, planned] of [
     ["", undefined],
     [', grants: [Grant { via: ["lib", "app"], caps: [.Fs] }]', "used_by_grant"],
   ]) {
     write("workspace.blood", `Workspace { members: ["app", "lib"]${grants} }`);
-    for (const root of ["lib", "."]) {
+    // The folder `lib` does not have the code of the dependency.
+    for (const [root, reason] of [
+      ["lib", "unknown_dependency"],
+      [".", planned],
+    ]) {
       const { fixes } = JSON.parse(run(0, "fix", "--dry-run", `--root=${root}`, "-fjson"));
       assert.equal(fixes.find((f) => f.rule === "unused-dependency").skip_reason, reason, root);
     }
@@ -1571,6 +1589,90 @@ test("fix keeps what another workspace around the package can use", (t) => {
   write("plan.json", run(0, "fix", "--dry-run", "--root=app", "-fjson"));
   run(0, "fix", "--root=app", "--plan=plan.json");
   assert.equal(read("app/main.blood"), clean);
+});
+
+test("fix keeps private code that another workspace loads other files for", (t) => {
+  const { cwd, read, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  const code = "namespace app\npub fn main() { helper() }\npriv fn used() {}\n";
+  write("workspace.blood", 'Workspace { members: ["app/app"] }');
+  write("app/workspace.blood", 'Workspace { members: ["app"] }');
+  const app = (field) =>
+    write("app/app/package.blood", `Package { name: "app", entry: "app.main"${field} }`);
+  app(', unloaded: ["app/app/helper.blood"]');
+  write("app/app/main.blood", code);
+  write("app/app/helper.blood", "namespace app\npub fn helper() {}\n");
+  write("app/app/app/helper.blood", "namespace app\npub fn helper() { used() }\n");
+  const apply = (root) => {
+    write("plan.json", run(0, "fix", "--dry-run", `--root=${root}`, "-fjson"));
+    run(0, "fix", `--root=${root}`, "--plan=plan.json");
+    return read("app/app/main.blood");
+  };
+  for (const root of ["app/app", "app", "."]) assert.equal(apply(root), code, root);
+  // Without patterns, each workspace loads the same files.
+  app("");
+  rmSync(join(cwd, "app/app/helper.blood"));
+  write("app/app/app/helper.blood", "namespace app\npub fn helper() {}\n");
+  assert.doesNotMatch(apply("app/app"), /used/);
+});
+
+test("fix keeps a dependency whose code is not in the project", (t) => {
+  const { cwd, read, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("workspace.blood", 'Workspace { members: ["app", "lib"] }');
+  write("lib/package.blood", 'Package { name: "lib" }');
+  write("lib/lib.blood", "namespace maths\npub fn used() {}\n");
+  const fields = 'name: "app", entry: "app.main"';
+  const apply = (root) => {
+    write("plan.json", run(0, "fix", "--dry-run", `--root=${root}`, "-fjson"));
+    run(0, "fix", `--root=${root}`, "--plan=plan.json");
+    return read("app/package.blood");
+  };
+  // `fix` still removes a package of the Blood release in a member.
+  write("app/main.blood", clean);
+  write("app/package.blood", `Package { ${fields}, deps: [Dep { name: "csv", source: .Blood }] }`);
+  assert.doesNotMatch(apply("app"), /Dep/);
+  for (const dep of [
+    'name: "lib"',
+    'name: ("lib")',
+    'name: "lib", source: .Path { path: "../lib" }',
+  ]) {
+    const manifest = `Package { ${fields}, deps: [Dep { ${dep} }] }`;
+    write("app/package.blood", manifest);
+    write("app/main.blood", "namespace app\npub fn main() { maths.used() }\n");
+    for (const root of ["app", "."]) assert.equal(apply(root), manifest);
+    write("app/main.blood", clean);
+    assert.equal(apply("app"), manifest);
+    assert.doesNotMatch(apply("."), /Dep/);
+  }
+});
+
+test("the folder in src must not be in another package", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "main.blood"));
+  write("x/src/main.blood", clean);
+  const manifest = (field) =>
+    write("package.blood", `Package { name: "app", src: "x/src"${field} }`);
+  const batch = (include) => `, batches: [Batch { name: "a", include: [${include}] }]`;
+  for (const field of ["", batch(""), batch('"x/src/*"')]) {
+    manifest(field);
+    run(0, "doctor");
+    for (const [path, text] of [
+      ["x/package.blood", 'Package { name: "other" }'],
+      ["x/src/package.blood", 'Package { name: "other" }'],
+      ["x/src/workspace.blood", 'Workspace { members: ["a"] }'],
+    ]) {
+      write(path, text);
+      run(2, "doctor");
+      run(2, "fix", "--dry-run");
+      rmSync(join(cwd, path));
+    }
+    // Another package below the folder is no problem.
+    write("x/src/sub/package.blood", 'Package { name: "other" }');
+    run(0, "doctor");
+  }
 });
 
 test("two grants for one package stop the run", (t) => {
