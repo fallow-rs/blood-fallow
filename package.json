@@ -4,6 +4,11 @@
   "type": "module",
   "scripts": {
     "commitlint": "commitlint",
+    "generate:agent-adapters": "node scripts/generate-agent-adapters.mjs",
+    "check:agent-adapters": "node scripts/generate-agent-adapters.mjs --check",
+    "verify": "node scripts/verify-repo.mjs --fast",
+    "verify:fast": "node scripts/verify-repo.mjs --fast",
+    "verify:full": "node scripts/verify-repo.mjs --full",
     "lint:js": "node scripts/assert-local-resolution.mjs oxlint && oxlint --disable-nested-config scripts tests .github/scripts commitlint.config.mjs",
     "fmt:js": "node scripts/assert-local-resolution.mjs oxfmt && oxfmt --disable-nested-config scripts tests .github/scripts commitlint.config.mjs",
     "fmt:js:check": "node scripts/assert-local-resolution.mjs oxfmt && oxfmt --check --disable-nested-config scripts tests .github/scripts commitlint.config.mjs",
