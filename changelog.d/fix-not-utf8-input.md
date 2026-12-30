@@ -38,7 +38,8 @@
   It also applies to a dependency, member or package that occurs twice, two grants for one package, a member without a
   `package.blood` and a package without source files.
 - `fix` in the folder of a workspace member now keeps each definition that is not `priv`, because another package can
-  use it. Run `fix` with `--root` at the workspace to remove such a definition.
+  use it. Run `fix` with `--root` at the workspace to remove such a definition. `fix` also keeps it in a package that two
+  workspaces have.
 - `lsp` now refuses a project folder that is not text, for example `"rootUri": 42`. Before, it analyzed the current
   folder.
 - An explicit member of a workspace in a hidden folder, for example `.lib`, and a hidden `src` folder are now part of

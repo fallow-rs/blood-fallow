@@ -418,7 +418,8 @@ blood-fallow fix --plan plan.json                   # apply only the reviewed pr
   definition still names, a file with a parse error in the project, a generated file, and a
   dependency that a grant names.
 - In the folder of a workspace member, `fix` removes only `priv` definitions, because another package can use the
-  others. Use `--root` with the folder of the workspace to remove those too.
+  others. Use `--root` with the folder of the workspace to remove those too. The same applies to a package that two
+  workspaces have. Edit its other definitions by hand.
 - After you confirm, `fix` checks the project again. If the edits are not the same, it changes no files.
 - `fix` reads each edited text again before it writes. All other code must be the same, or the file
   stays as it is. It does not run the compiler, so run `blood check` and `blood test` after it.
@@ -566,7 +567,8 @@ the function and its file. Functions that come first in the file use the steps f
 
 A byte that is not UTF-8 text also gives a `parse-error` finding, because Blood refuses such a file. A mistake in
 `package.blood` or `workspace.blood` stops the run with exit code 2. This check reads only the fields that the analyses
-use. Run `blood check` to find other mistakes there, such as a field with an unknown name.
+use. Run `blood check` to find other mistakes there, such as a field with an unknown name. In the folder of a workspace
+member, only `doctor` and `mutation` also read the other members, so only they find a member that is absent.
 
 ## Limits
 

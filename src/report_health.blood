@@ -82,11 +82,17 @@ pub fn View.is_valid(v: View) -> bool {
     for t in v.plan.targets { if !in_range(t.priority, 100.0) || !in_range(t.efficiency, 100.0) { return false } }
     if v.plan.targets.any({ t => t.factors.any({ f => !in_range(f.value, if f.metric == "dead_code_ratio" { 1.0 } else if f.metric == "hotspot_score" { 100.0 } else { LARGEST }) || !in_range(f.threshold, LARGEST) }) }) { return false }
     if v.coverage.files_matched > v.coverage.files_total || v.gaps.exports.any({ e => e.line == 0 }) { return false }
+    // A file has one row in each of these tables.
+    let rows: Set<str> = Set.new()
+    for f in v.files { if !rows.insert("files:${f.path}") { return false } }
+    for h in v.hot.hotspots { if !rows.insert("hotspots:${h.path}") { return false } }
     // Without its name in the list, the numbers of a section would get no check.
     if v.sections.any({ s => !fallow.health.view.SECTIONS.any({ x => x == s }) }) { return false }
     let gaps = v.gaps.summary
     if !v.sections.contains("coverage_gaps") { return true }
     if gaps.covered_files > gaps.runtime_files || gaps.untested_files != gaps.runtime_files - gaps.covered_files { return false }
+    let files: Set<str> = Set.new()
+    for f in v.gaps.files { if !files.insert(f.path.clone()) { return false } }
     let exports: Map<str, u64> = Map.new()
     for e in v.gaps.exports { exports.insert(e.path.clone(), (exports.get_cloned(e.path) ?? 0) + 1) }
     // Each export of a file without a test is in the list.

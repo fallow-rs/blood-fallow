@@ -715,7 +715,12 @@ priv fn is_folder_name(path: str) -> bool {
 }
 
 /// Whether Blood refuses the pattern because it can name a file outside the package.
-priv fn is_outside(pattern: str) -> bool { pattern.starts_with("/") || pattern.contains("\\") || pattern.split("/").contains("..") }
+priv fn is_outside(pattern: str) -> bool {
+    let p = pattern[pattern_start(pattern)..pattern.len()]
+    // A letter and a `:` are a drive of Windows.
+    let drive = p.len() > 1 && p.byte(1) == ':' && ((p.byte(0) >= 'a' && p.byte(0) <= 'z') || (p.byte(0) >= 'A' && p.byte(0) <= 'Z'))
+    drive || pattern.starts_with("/") || pattern.contains("\\") || pattern.split("/").contains("..")
+}
 
 priv fn has_twice(names: Vec<str>) -> bool {
     let seen: Set<str> = Set.new()
@@ -890,6 +895,41 @@ priv fn prefix(root: str) -> str needs { std.sys.Fs } fails { Problem } {
     let base = workspace(full)
     if full != base { check_members(base, strings_of(join(base, "workspace.blood"), "members")?, .None)? }
     if full == base { "" } else { std.path.relative(base, full) }
+}
+
+/// What the other workspaces around the packages of a project need.
+pub struct Outside {
+    /// For each package, whether a package outside the project can use it.
+    pub shared: Vec<bool>
+    /// The names in the grants of these workspaces.
+    pub granted: Vec<str>
+}
+
+/// Workspaces can overlap, so another workspace above or below the root of the project can also have a package of it.
+pub fn Project.outside(p: Project) -> Outside needs { std.sys.Fs } fails { Problem } {
+    let root = absolute(p.root)?
+    let out = Outside { shared: [!p.prefix.is_empty() for _ in p.packages], granted: p.granted.clone() }
+    let seen: Set<str> = Set.new()
+    for i in 0..p.packages.len() {
+        let dir = join(root, p.packages[i].dir)
+        let files = above(dir)
+        files.push(join(dir, "workspace.blood"))
+        for file in files {
+            if file == join(root, "workspace.blood") || !(std.sys.Fs.exists(file) ?? true) { continue }
+            let source = std.sys.Fs.read_text(file) ?? {
+                // Without its text, the workspace can have each package below it.
+                out.shared[i] = true
+                continue
+            }
+            if !is_manifest(source) { continue }
+            let tokens = fallow.lex.lex(source).tokens
+            let place = if file == join(dir, "workspace.blood") { "" } else { std.path.relative(std.path.parent(file) ?? "/", dir) }
+            if !is_member(strings(source, tokens, "members"), place, true) { continue }
+            out.shared[i] = true
+            if seen.insert(file.clone()) { for name in strings(source, tokens, "grants") { out.granted.push(name.clone()) } }
+        }
+    }
+    out
 }
 
 priv fn links_folder(path: str) -> bool needs { std.sys.Fs } {

@@ -1019,6 +1019,14 @@ test("report refuses each health number that has no text", (t) => {
   replay(2, (saved) => (saved.coverage_gaps.exports[0].line = 0));
   replay(2, (saved) => (saved.coverage_gaps.files[0].value_export_count += 1));
   replay(2, (saved) => (saved.sections[0] = "file_score"));
+  replay(2, (saved) => saved.file_scores.push(saved.file_scores[0]));
+  replay(2, (saved) => {
+    const gaps = saved.coverage_gaps;
+    gaps.files.push(gaps.files[0]);
+    gaps.summary.untested_files += 1;
+    gaps.summary.runtime_files += 1;
+    gaps.summary.file_coverage_pct = 0;
+  });
   replay(2, (saved) => (saved.sections = ["score"]));
   replay(2, (saved) => delete saved.sections);
   replay(2, (saved) => saved.sections.push("score"));
@@ -1526,6 +1534,45 @@ test("a project in a folder whose name is not UTF-8 text is refused", { skip: on
   renameSync(bytes(cwd, "dir\xff"), join(cwd, "dir"));
 });
 
+test("fix keeps what another workspace around the package can use", (t) => {
+  const { cwd, read, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  const code = "pub fn used() {}\n";
+  const list = (...members) => `Workspace { members: ${JSON.stringify(members)} }`;
+  for (const [app, outer, inner, root] of [
+    ["pkg/.app", list("pkg/.app", "lib"), list(".app"), "pkg"],
+    ["pkg/app", list("pkg/app", "lib"), list("app"), "pkg"],
+    ["pkg/app", list("pkg/app", "lib"), list("other"), "pkg/app"],
+    ["pkg/app", list("pkg//*", "lib"), "", "pkg/app"],
+    // The caller is in the inner workspace, and the outer one does not have it.
+    ["pkg/app", list("pkg/app"), list("app", "other"), "."],
+  ]) {
+    write("workspace.blood", outer);
+    if (inner) write("pkg/workspace.blood", inner);
+    write(`${app}/package.blood`, 'Package { name: "app", entry: "app.main" }');
+    write(`${app}/main.blood`, clean + code + "priv fn gone() {}\n");
+    for (const [dir, name] of [
+      ["lib", "lib"],
+      ["pkg/other", "other"],
+    ]) {
+      write(`${dir}/package.blood`, `Package { name: "${name}" }`);
+      write(`${dir}/x.blood`, `namespace ${name}\n`);
+    }
+    write("plan.json", run(0, "fix", "--dry-run", `--root=${root}`, "-fjson"));
+    run(0, "fix", `--root=${root}`, "--plan=plan.json");
+    assert.equal(read(`${app}/main.blood`), clean + code, `${app} ${root}`);
+    rmSync(join(cwd, "pkg"), { recursive: true });
+  }
+  // A workspace without the package needs nothing from it.
+  write("workspace.blood", list("lib"));
+  write("app/package.blood", 'Package { name: "app", entry: "app.main" }');
+  write("app/main.blood", clean + code);
+  write("plan.json", run(0, "fix", "--dry-run", "--root=app", "-fjson"));
+  run(0, "fix", "--root=app", "--plan=plan.json");
+  assert.equal(read("app/main.blood"), clean);
+});
+
 test("two grants for one package stop the run", (t) => {
   const { cwd, run, write } = project(t);
   rmSync(join(cwd, "package.blood"));
@@ -1759,6 +1806,8 @@ test("a manifest field with the wrong shape stops the run", (t) => {
     ['deps: [Dep { name: "a", allow_ffi: 1 }]', "`allow_ffi` must be `true` or `false`"],
     ['src: "a/.."', "`src` must be a folder in the package"],
     ['unloaded: ["../a.blood"]', "`unloaded` has a path that is not in the package"],
+    ['unloaded: ["C:/a.blood"]', "`unloaded` has a path that is not in the package"],
+    ['unloaded: ["./c:a.blood"]', "`unloaded` has a path that is not in the package"],
     ['deps: [Dep { name: "a" }, Dep { name: "a" }]', "the dependency `a` occurs twice"],
     ['deps: [Dep { name: "a" }], test_deps: [Dep { name: "a" }]', "`a` occurs twice"],
     ['deps: [Dep { name: "a", source: . }]', "`source` must be a source"],
