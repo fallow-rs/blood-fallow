@@ -51,11 +51,11 @@ priv fn pattern(source: str, tokens: [fallow.lex.Token], start: u64, scope: Scop
 }
 
 priv fn parameters(source: str, tokens: [fallow.lex.Token], start: u64, scope: Scope, mut names: Vec<Scope>) {
-    let stop = fallow.syntax.skip_brackets(source, tokens, start)
+    let stop = fallow.syntax.skip_brackets(tokens, start)
     let i = start + 1
     while i < stop {
         if fallow.syntax.bracket(tokens[i]) > 0 {
-            i = fallow.syntax.skip_brackets(source, tokens, i)
+            i = fallow.syntax.skip_brackets(tokens, i)
             continue
         }
         if tokens[i].kind is .Word && fallow.syntax.word_at(source, tokens, i + 1) == ":" { names[i] = scope }
@@ -137,11 +137,11 @@ priv fn reference(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
 
 /// In a comprehension, the result expression precedes its local declaration.
 priv fn comprehension(source: str, tokens: [fallow.lex.Token], open: u64, mut names: Vec<Scope>, mut links: [u64]) {
-    let end = fallow.syntax.skip_brackets(source, tokens, open)
+    let end = fallow.syntax.skip_brackets(tokens, open)
     let at = open + 1
     while at < end {
         if fallow.syntax.word_at(source, tokens, at) == "for" { break }
-        at = fallow.syntax.skip_brackets(source, tokens, at)
+        at = fallow.syntax.skip_brackets(tokens, at)
     }
     if at >= end { return }
     for k in at + 1..end {

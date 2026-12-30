@@ -89,14 +89,14 @@ priv fn dead_branch(source: str, tokens: [fallow.lex.Token], from: u64, to: u64,
     let negated = at(source, tokens, from - 1) == "!"
     let head = from - if negated { 2 } else { 1 }
     if at(source, tokens, head) != "if" { return .None }
-    let first = fallow.syntax.skip_brackets(source, tokens, to)
+    let first = fallow.syntax.skip_brackets(tokens, to)
     let open = to
     if on != negated {
         // The first branch always runs, so only an `else` is dead.
         if at(source, tokens, first) != "else" || at(source, tokens, first + 1) != "{" { return .None }
         open = first + 1
     }
-    let end = fallow.syntax.skip_brackets(source, tokens, open)
+    let end = fallow.syntax.skip_brackets(tokens, open)
     .Some(fallow.syntax.Span { start: open, end })
 }
 

@@ -64,8 +64,8 @@ struct Found { names: Vec<u64>, loose: Vec<u64> }
 @derive(Copy)
 struct Piece { name: u64, lo: u64 = 0, hi: u64 = 0, value: u64 = 0, end: u64 = 0 }
 
-/// The tokens of one item. `closes` has the partner of each opening bracket, from the start of the item.
-pub struct Code { pub source: view str, pub tokens: [fallow.lex.Token], pub start: u64, pub end: u64, pub closes: Vec<u64> }
+/// The tokens of one item.
+pub struct Code { pub source: view str, pub tokens: [fallow.lex.Token], pub start: u64, pub end: u64 }
 
 pub fn word(c: Code, i: u64) -> view str from { c } {
     if i < c.end { fallow.syntax.word_at(c.source, c.tokens, i) } else { c.source[0..0] }
@@ -77,26 +77,27 @@ pub fn sign(c: Code, i: u64) -> fallow.sign.Sign { if i < c.end { fallow.sign.at
 /// Whether the token at `i` is a word of the item with a capital.
 pub fn is_upper(c: Code, i: u64) -> bool { i < c.end && fallow.syntax.is_upper_at(c.source, c.tokens, i) }
 
+/// The closing bracket for the opening one at `i`, or the end of the item when it has no partner there. For any other
+/// token it is `0`.
+priv fn close_of(c: Code, i: u64) -> u64 {
+    if fallow.syntax.bracket(c.tokens[i]) <= 0 { return 0 }
+    let pair = c.tokens[i].pair
+    if pair == 0 || pair > c.end { c.end } else { pair }
+}
+
+/// The opening bracket for the closing one at `i`, or `0` when it has no partner in the item.
+pub fn open_of(c: Code, i: u64) -> u64 {
+    let pair = c.tokens[i].pair
+    if pair < c.start || pair > i { 0 } else { pair }
+}
+
 /// The index after the token at `i`, after the brackets that it opens, or after the string with its code.
 pub fn after(c: Code, i: u64) -> u64 {
     if i >= c.end { return c.end }
-    let close = c.closes[i - c.start]
+    let close = close_of(c, i)
     let next = if close == 0 { i + 1 } else { close + 1 }
     if c.tokens[i].kind is .Text && !c.tokens[i].inner { while next < c.end && c.tokens[next].inner { next += 1 } }
     std.num.min(next, c.end)
-}
-
-priv fn partners(source: str, tokens: [fallow.lex.Token], start: u64, end: u64) -> Vec<u64> {
-    let out = Vec.filled<u64>(end - start, 0)
-    let open: Vec<u64> = []
-    for i in start..end {
-        let step = fallow.syntax.bracket(tokens[i])
-        if step > 0 { open.push(i) }
-        if step < 0 { if (try open.pop()).ok() is .Some(from) { out[from - start] = i } }
-    }
-    // Without a partner, the bracket goes up to the end of the item.
-    for i in open { out[i - start] = end }
-    out
 }
 
 /// Whether the token is a word that can name a local.
@@ -154,7 +155,7 @@ priv fn one_pattern(c: Code, from: u64, limit: u64, open: bool, mut out: Found) 
 /// Reads the patterns between the brackets that open at `open`. With `fields`, each can have a name.
 priv fn parts(c: Code, open: u64, fields: bool, mut out: Found) -> u64 {
     let close = after(c, open) - 1
-    if close >= c.end || c.closes[open - c.start] != close { return 0 }
+    if close >= c.end || close_of(c, open) != close { return 0 }
     let i = open + 1
     while i < close {
         if fields && sign(c, i) == .Range {
@@ -663,7 +664,7 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
 }
 
 pub fn code(source: view str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> Code {
-    Code { source, tokens, start: item.start, end: item.end, closes: partners(source, tokens, item.start, item.end) }
+    Code { source, tokens, start: item.start, end: item.end }
 }
 
 /// The locals of the item, sorted by the start of their scopes. For one start, a vague scope is the last.

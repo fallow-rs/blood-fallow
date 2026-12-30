@@ -93,6 +93,15 @@ pub fn is_open(s: Sign) -> bool { s is .Paren | .Square | .Brace }
 
 pub fn is_close(s: Sign) -> bool { s is .ParenEnd | .SquareEnd | .BraceEnd }
 
+/// Whether the brackets are of one kind.
+pub fn is_pair(open: Sign, close: Sign) -> bool {
+    match open {
+        .Paren => close is .ParenEnd
+        .Square => close is .SquareEnd
+        _ => close is .BraceEnd
+    }
+}
+
 /// Words that start another kind of statement, also before a parenthesis.
 pub fn is_keyword(s: Sign) -> bool {
     match s {

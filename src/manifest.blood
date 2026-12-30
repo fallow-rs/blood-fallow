@@ -28,7 +28,7 @@ priv fn find_list(k: fallow.project.Package, tokens: [fallow.lex.Token], field: 
         depth += fallow.syntax.bracket(tokens[i])
         if depth != 1 || fallow.syntax.word_at(source, tokens, i) != field || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
         if fallow.syntax.word_at(source, tokens, i + 2) != "[" { return .None }
-        let end = fallow.syntax.skip_brackets(source, tokens, i + 2)
+        let end = fallow.syntax.skip_brackets(tokens, i + 2)
         let inner = fallow.edit.Span { lo: tokens[i + 2].hi, hi: tokens[end - 1].lo }
         let deps = [d.clone() for d in k.deps if d.lo >= inner.lo && d.hi <= inner.hi]
         let odd = false
@@ -196,7 +196,7 @@ priv fn frame(k: fallow.project.Package) -> Option<Vec<u64>> {
         depth += fallow.syntax.bracket(l.tokens[i])
         let w = fallow.syntax.word_at(k.source, l.tokens, i)
         if depth == 1 && (w == "deps" || w == "test_deps") && fallow.syntax.word_at(k.source, l.tokens, i + 1) == ":" {
-            i = fallow.syntax.skip_brackets(k.source, l.tokens, i + 2)
+            i = fallow.syntax.skip_brackets(l.tokens, i + 2)
             continue
         }
         if w != "," { out.push(l.tokens[i].hash) }

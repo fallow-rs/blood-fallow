@@ -28,9 +28,8 @@ pub fn mistake(source: str, l: fallow.lex.Lexed) -> Option<Mistake> {
         }
         return .Some(Mistake { line: f.line, cause })
     }
-    if torn(source, l.tokens) is .Some(line) { return .Some(Mistake { line, cause: "a quote is missing before this line" }) }
-    let line = fallow.syntax.unbalanced(source, l.tokens) ?? { return .None }
-    .Some(Mistake { line, cause: "a bracket has no partner" })
+    if torn(source, l) is .Some(line) { return .Some(Mistake { line, cause: "a quote is missing before this line" }) }
+    if l.broken is .Some((_, _, at)) { .Some(Mistake { line: l.tokens[at].line, cause: "a bracket has no partner" }) } else { .None }
 }
 
 /// Words that can come after a value on the same line. Another word there is a syntax error in Blood.
@@ -233,10 +232,11 @@ priv const NESTED: str = "a definition starts inside another one, so a bracket i
 
 /// The line where a string with a line break ends next to a value. A quote is missing before it, so text and code have
 /// changed places.
-priv fn torn(source: str, tokens: [fallow.lex.Token]) -> Option<u64> {
-    for i in 0..tokens.len() {
+priv fn torn(source: str, l: fallow.lex.Lexed) -> Option<u64> {
+    let tokens: view Vec<fallow.lex.Token> = l.tokens
+    for i in l.blocks {
         let t = tokens[i]
-        if !(t.kind is .Text) || t.inner || source.byte(t.lo) != '"' || !source[t.lo..t.hi].contains("\n") { continue }
+        if t.inner || source.byte(t.lo) != '"' { continue }
         let k = i + 1
         while k < tokens.len() && tokens[k].inner { k += 1 }
         if k == tokens.len() || tokens[k].nl || tokens[k].kind is .Punct || is_infix(tokens[k].sign) { continue }
@@ -346,7 +346,7 @@ pub fn doubt(source: str, l: fallow.lex.Lexed, items: Vec<fallow.syntax.Item>, n
     let out = Doubt { names: Set.new(), defines: Set.new(), main: false, from: std.u64.MAX, swapped: false }
     let found = false
     // Also a wrong character can come from a missing quote, because a later quote ends the string.
-    let string: Option<u64> = if l.failure.is_some() || torn(source, l.tokens).is_some() { first_swapped(source, l.tokens) } else { .None }
+    let string: Option<u64> = if l.failure.is_some() || torn(source, l).is_some() { first_swapped(source, l.tokens) } else { .None }
     if string is .Some(at) {
         let lo = l.tokens[at].lo
         while lo > 0 && source.byte(lo - 1) != '\n' { lo -= 1 }
@@ -357,7 +357,7 @@ pub fn doubt(source: str, l: fallow.lex.Lexed, items: Vec<fallow.syntax.Item>, n
         out.swapped = true
         found = true
     }
-    let first: Option<u64> = if fallow.syntax.broken(source, l.tokens) is .Some((from, last, at)) {
+    let first: Option<u64> = if l.broken is .Some((from, last, at)) {
         add_joined(mut out, source, l.tokens[last..at])
         .Some(from)
     } else if nested(source, l.tokens, items) is .Some(inside) {
@@ -492,10 +492,11 @@ priv fn has_start(source: str, from: u64, to: u64) -> bool {
 /// The words of the raw strings that can have a missing `#`. `r#"a"` then goes on to the next `"#` and has the code between
 /// them, so its first line has a second quote, and later lines start a definition and the next raw string. `fix` does not
 /// delete what it names.
-pub fn quoted(source: str, tokens: [fallow.lex.Token]) -> Set<u64> {
+pub fn quoted(source: str, l: fallow.lex.Lexed) -> Set<u64> {
     let out: Set<u64> = Set.new()
-    for t in tokens {
-        if !(t.kind is .Text) || !source[t.lo..t.hi].starts_with("r#") { continue }
+    for k in l.blocks {
+        let t = l.tokens[k]
+        if !source[t.lo..t.hi].starts_with("r#") { continue }
         let first = source.find_from("\n", t.lo) ?? { continue }
         let quotes: u64 = 0
         for i in t.lo..first { if source.byte(i) == '"' { quotes += 1 } }

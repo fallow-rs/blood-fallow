@@ -19,6 +19,8 @@ pub struct Token {
     pub hi: u64
     /// FNV-1a of the text of the token.
     pub hash: u64
+    /// The index of the other bracket of the pair, or `0`. Code in a string pairs only with code in the same string.
+    pub pair: u64 = 0
 }
 
 @derive(Copy)
@@ -38,6 +40,14 @@ pub struct Lexed {
     pub failure: Option<Failure>
     /// A string or an interpolation has no end, also when `failure` has an earlier place.
     pub open: bool
+    /// The first bracket without a partner, after the outermost and the last bracket that are open there. The mistake is
+    /// between them.
+    pub broken: Option<(u64, u64, u64)> = .None
+    /// The strings with a line break, in the order of the file.
+    pub blocks: Vec<u64> = []
+    /// The brackets that wait for a partner, outside strings and in the current string.
+    waiting: Vec<u64> = []
+    inside: Vec<u64> = []
 }
 
 priv const VERTICAL_TAB: u8 = 0x0b
@@ -103,6 +113,26 @@ priv fn emit(s: [u8], mut out: Lexed, mut c: Cursor, kind: Kind, sign: fallow.si
     out.tokens.push(Token { kind, sign, inner, nl: c.nl, line: c.line, lo: c.at, hi, hash: std.hash.fnv1a(s[c.at..hi]) })
     c.at = hi
     c.nl = false
+    if !inner && !out.inside.is_empty() { out.inside.clear() }
+    if kind is .Punct { join(mut out, sign, inner) }
+}
+
+/// Pairs the last token, when it is a bracket. The kind of the bracket does not matter, so that one mistake leaves the
+/// other pairs as they are.
+priv fn join(mut out: Lexed, sign: fallow.sign.Sign, inner: bool) {
+    let at = out.tokens.len() - 1
+    if fallow.sign.is_open(sign) {
+        if inner { out.inside.push(at) } else { out.waiting.push(at) }
+        return
+    }
+    if !fallow.sign.is_close(sign) { return }
+    let .Some(from) = (if inner { try out.inside.pop() } else { try out.waiting.pop() }).ok() else {
+        if !inner && out.broken.is_none() { out.broken = .Some((at, at, at)) }
+        return
+    }
+    out.tokens[from].pair = at
+    out.tokens[at].pair = from
+    if !inner && out.broken.is_none() && !fallow.sign.is_pair(out.tokens[from].sign, sign) { out.broken = .Some((out.waiting.get_cloned(0) ?? from, from, at)) }
 }
 
 /// Reads a string whose first quote is at `quote`. A `raw` string has no escapes. Code in
@@ -112,6 +142,7 @@ priv fn text(s: [u8], mut out: Lexed, mut c: Cursor, quote: u64, hashes: u64, ra
     let block = hashes == 0 && byte_at(s, quote + 1) == '"' && byte_at(s, quote + 2) == '"'
     let width: u64 = if block { 3 } else { 1 }
     let slot = out.tokens.len()
+    if !inner && !out.inside.is_empty() { out.inside.clear() }
     out.tokens.push(Token { kind: .Text, sign: .Other, inner, nl: c.nl, line: c.line, lo: c.at, hi: c.at, hash: 0 })
     let i = quote + width
     loop {
@@ -153,6 +184,7 @@ priv fn text(s: [u8], mut out: Lexed, mut c: Cursor, quote: u64, hashes: u64, ra
     }
     let hi = std.num.min(i + width + hashes, s.len())
     out.tokens[slot].hi = hi
+    if c.line > start.line { out.blocks.push(slot) }
     out.tokens[slot].hash = std.hash.fnv1a(s[start.at..hi])
     c.at = hi
     c.nl = false
@@ -290,6 +322,7 @@ pub fn lex(s: [u8]) -> Lexed {
     let out = Lexed { tokens: Vec.with_capacity<Token>(s.len() / 4), comments: [], lines: 0, failure: .None, open: false }
     let c = Cursor { at: code_start(s), line: 1, nl: true }
     scan(s, mut out, mut c, false)
+    if out.broken.is_none() && !out.waiting.is_empty() { out.broken = .Some((out.waiting[0], out.waiting[0], out.waiting[0])) }
     out.lines = if s.len() > 0 && s[s.len() - 1] == '\n' { c.line - 1 } else { c.line }
     out
 }

@@ -19,8 +19,6 @@ pub struct Locals {
     lost: Map<u64, u64>
     /// The type parameters of the item and its operations.
     generics: Set<u64>
-    /// The opening bracket for each closing one, from the start of the item.
-    opens: Vec<u64>
 }
 
 /// The limits for values that depend on other values.
@@ -64,22 +62,7 @@ pub fn Locals.new(c: fallow.scope.Code, item: fallow.syntax.Item, move found: Ve
         list.push(i)
         at.insert(found[i].name, move list)
     }
-    let opens = Vec.filled<u64>(c.end - c.start, 0)
-    for k in 0..c.closes.len() { if c.closes[k] > 0 && c.closes[k] < c.end { opens[c.closes[k] - c.start] = c.start + k } }
-    // `Code` has no partners for the brackets of the code in a string.
-    let inner: Vec<u64> = []
-    for i in c.start..c.end {
-        if !c.tokens[i].inner {
-            if !inner.is_empty() { inner.truncate(0) }
-            continue
-        }
-        match fallow.scope.sign(c, i) {
-            .Paren | .Square | .Brace => inner.push(i)
-            .ParenEnd | .SquareEnd | .BraceEnd => { if (try inner.pop()).ok() is .Some(open) { opens[i - c.start] = open } }
-            _ => {}
-        }
-    }
-    Locals { found, at, lost, generics: generics(c, item), opens }
+    Locals { found, at, lost, generics: generics(c, item) }
 }
 
 /// The type in the tokens `from..to` without spaces, or `""` when it is not a simple type. A type parameter
@@ -372,7 +355,7 @@ priv fn value(c: fallow.scope.Code, l: Locals, hi: u64, inner: bool, depth: u64)
             continue
         }
         if w == .SquareEnd {
-            let open = l.opens[j - c.start]
+            let open = fallow.scope.open_of(c, j)
             if open <= c.start { return .None }
             if c.tokens[open].nl || !fallow.scope.is_value_end(c, open - 1) || fallow.scope.sign(c, open - 1) == .BraceEnd {
                 // A list with a `for` is a `Vec`. Another one can be an array.
@@ -384,7 +367,7 @@ priv fn value(c: fallow.scope.Code, l: Locals, hi: u64, inner: bool, depth: u64)
             continue
         }
         if w == .BraceEnd {
-            let open = l.opens[j - c.start]
+            let open = fallow.scope.open_of(c, j)
             if open <= c.start || !(c.tokens[open - 1].kind is .Word) { return .None }
             let start = chain_start(c, open - 1)
             if fallow.scope.sign(c, start - 1) == .Dot || !fallow.scope.is_upper(c, open - 1) { return .None }
@@ -392,7 +375,7 @@ priv fn value(c: fallow.scope.Code, l: Locals, hi: u64, inner: bool, depth: u64)
             return finish(start, "{${fallow.syntax.chain_text(c.source, c.tokens, start, open)}", steps)
         }
         if w == .ParenEnd {
-            let open = l.opens[j - c.start]
+            let open = fallow.scope.open_of(c, j)
             if open <= c.start || c.tokens[open].nl { return .None }
             let name = open - 1
             if fallow.scope.sign(c, name) == .More {

@@ -101,7 +101,7 @@ pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
     let out = Facts {
         items, namespaces, functions: [], owners: []
         suppressions: fallow.syntax.suppressions(source.text, l.comments)
-        lines: l.lines, failure: .None, quoted: fallow.partial.quoted(source.text, l.tokens)
+        lines: l.lines, failure: .None, quoted: fallow.partial.quoted(source.text, l)
     }
     if fallow.partial.mistake(source.text, l) is .Some(m) {
         out.failure = .Some(m.line)
