@@ -193,6 +193,16 @@ pub fn load(root: str, c: fallow.config.Config) -> Input needs { std.sys.Fs, std
     input
 }
 
+/// How many bytes of text the tasks read at the same time. The tokens of a text need several times its size. A larger
+/// file waits until no other file is open.
+priv const TEXT_LIMIT: u64 = 4 * 1024 * 1024
+
+/// The part of `TEXT_LIMIT` that the file needs. `read` reports a file that the system does not show.
+priv fn weight(root: str, f: fallow.project.File) -> u64 needs { std.sys.Fs } {
+    let size = try { std.sys.Fs.stat(fallow.project.join(root, f.path))?.len } catch { std.sys.IoError { .. } => 0 }
+    std.num.clamp(size, 1, TEXT_LIMIT)
+}
+
 /// One file after `scan`. The text is empty when no later step needs it, so that only the files that the tasks read at
 /// this moment are in memory.
 struct Read { source: fallow.facts.Source, scan: Scan }
@@ -217,7 +227,10 @@ priv fn scan_all(root: str, c: fallow.config.Config, analyses: Vec<str>, detail:
     let rows: Vec<fallow.dupes.Row> = []
     let candidates: Vec<fallow.dupes.Candidate> = []
     let security: Vec<fallow.security.File> = []
-    let results = std.tasks.par_map_dynamic(project.files, 4) { f => try read(root, f, c, analyses, detail) }
+    let budget = std.sync.Semaphore.new(TEXT_LIMIT)
+    let results = std.tasks.par_map_dynamic(project.files, 4) { f =>
+        budget.with_permit(weight(root, f)) { try read(root, f, c, analyses, detail) }
+    }
     // A file that the system refuses to read goes to `unread`, so `files` and `sources` keep the same order.
     for result in move results {
         match result {
@@ -357,4 +370,14 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
     if plan is .Ok(edits) { mark(mut findings, edits) }
     let types: Option<fallow.type_aware.Status> = if input.types is .Some(t) { .Some(t.status.clone()) } else { .None }
     Report { findings, near_clone_groups, checks: analyses, counts, packages, health, code, view: .None, plan, types }
+}
+
+test "a file over the limit waits for the whole limit and not for more" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/big.blood", std.text.repeat(" ", TEXT_LIMIT + 1))?
+        std.sys.write_text("/small.blood", "abc")?
+        std.sys.write_text("/empty.blood", "")?
+        let weights = [weight("/", fallow.project.File { path: p.clone(), package: 0, in_test: false }) for p in ["big.blood", "small.blood", "empty.blood", "absent.blood"]]
+        assert weights == [TEXT_LIMIT, 3, 1, 1]
+    }
 }
