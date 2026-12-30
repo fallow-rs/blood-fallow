@@ -2,7 +2,7 @@
 
 - `lsp` no longer stops with exit code 101 on a `textDocument/hover` request for the largest line number.
 - `mcp` and `lsp` no longer stop with exit code 101 on a tool argument with the name `from,to`. `lsp` also refuses
-  `arguments` that are not `null` or a list with one object.
+  `arguments` that are not `null` or a list with at most one item.
 - An argument that is not UTF-8 text now gives exit code 2. Before, such a `--root` or `--config` could select a
   different project or file.
 - `audit` no longer stops with exit code 2 when a manifest of the base version is not UTF-8 text. It now treats this as
@@ -10,21 +10,25 @@
   in the base version.
 - `mutation` now stops when a `workspace.blood` in a folder above the project is not UTF-8 text or has a mistake,
   because Blood refuses such a project. Before, it could test the project on its own and pass. It also stops when it
-  cannot read a source file that Blood loads, also when that file gets no mutants.
+  cannot read a source file that Blood loads, also when that file gets no mutants or is in another member.
 - `mutation` now names on stderr each file and folder that the copy for the tests leaves out because its name is not
   UTF-8 text. It gives this message, and the message about a symbolic link, also with `--quiet`.
 - `health` and `mutation` no longer give the Git history of a file with a name that is not UTF-8 text to another file.
-- `health` now refuses an LCOV `DA` record with more than three fields, and a record with a damaged name. Before, a NUL
-  byte before `DA` could give a better coverage.
+- `health` now refuses an LCOV `DA` record with more than three fields, a record with a name that LCOV does not have,
+  and a file name with a NUL byte. Before, such damage could give a better coverage.
 - `watch` now sees a change to the set of files that it cannot read.
 - `report` now refuses a saved report when its exit code does not agree with its gates, when a gate does not agree with
-  the findings, when an object has a member twice, or when a health number is out of range.
+  the findings, when an object has a member twice, or when a health number is absent or out of range.
 - A rule that occurs twice in the configuration, and a field that occurs twice in a manifest, now give exit code 2.
   Before, only one of the two was used without a message.
-- A manifest field that the analyses read must now have a value that Blood accepts, for example `entry: "app.main"`
-  with its quotes. Before, `fix` could propose to delete the entry point. An `entry` in parentheses or with the name
-  `r#entry` now also works, as in Blood.
-- A command with `--baseline` now also gives a message on stderr for a file that is not UTF-8 text when the baseline
-  has that finding.
-- `doctor` now gives an error for a source file that is not UTF-8 text when Blood loads it. Before, the project
-  was `ok`. It also finds the `blood-fallow` command in a CI file that is not UTF-8 text.
+- A manifest now stops the run when a field that the analyses read has a value that Blood refuses, for example
+  `entry: app.main` without its quotes or with a wrong escape. Before, `fix` could propose to delete the entry point. An
+  `entry` in parentheses now also works, as in Blood.
+- In the folder of a workspace member, the patterns of `unloaded` and `batches` now start at the workspace, as in Blood.
+  A file with a name that is not UTF-8 text gives no `parse-error` when it is in no batch, because Blood does not load
+  it.
+- A command with `--baseline` now also gives a message on stderr for a file that is not UTF-8 text when the baseline has
+  that finding.
+- `doctor` now gives an error for a source file that is not UTF-8 text when Blood loads it, also in another member of
+  the workspace. Before, the project was `ok`. It also finds the `blood-fallow` command in a CI file that is not UTF-8
+  text.

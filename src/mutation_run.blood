@@ -64,29 +64,6 @@ pub fn check_workspace(root: str) needs { std.sys.Fs } fails { fallow.project.Pr
     }
 }
 
-/// The nearest folder with a `workspace.blood` that lists the project, because a member can use its siblings.
-pub fn workspace(root: str) -> str needs { std.sys.Fs } {
-    let dir = root.clone()
-    loop {
-        let file = fallow.project.join(dir, "workspace.blood")
-        if std.sys.Fs.exists(file) ?? false {
-            // Blood reads a project outside the list on its own.
-            let member = dir == root || fallow.project.lists_member(std.sys.Fs.read_text(file) ?? "", std.path.relative(dir, root))
-            return if member { dir } else { root.clone() }
-        }
-        let up = std.path.parent(dir) ?? { return root.clone() }
-        if up == dir || up.is_empty() { return root.clone() }
-        dir = up
-    }
-}
-
-/// The path from the workspace of the project to the project, `""` when they are the same. The patterns of a manifest start
-/// at the workspace. `root` is absolute.
-pub fn prefix(root: str) -> str needs { std.sys.Fs } {
-    let base = workspace(root)
-    if root == base { "" } else { std.path.relative(base, root) }
-}
-
 priv fn is_below(path: str, dir: str) -> bool { path == dir || path.starts_with(if dir.ends_with("/") { dir.clone() } else { "$dir/" }) }
 
 /// A repository folder can point back to the real checkout, so a test must not find it.
@@ -450,7 +427,7 @@ priv fn run_in(lab: Lab, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str,
 /// Runs the first `limit` mutants, each at most `cap` seconds. The result has the order of `mutants`.
 pub fn run(root: str, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, str>, limit: u64, cap: u64, quiet: bool, signals: std.sys.SignalWatcher) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
     let project = std.sys.Fs.resolve(root) ?? { fail problem("cannot resolve `$root`") }
-    let base = workspace(project)
+    let base = fallow.project.workspace(project)
     let dir = create(base)?
     let lab = Lab { dir: dir.clone(), clean: "$dir/clean", tree: "$dir/run/tree", tmp: "$dir/run/tmp", store: "$dir/store", prefix: if project == base { "" } else { std.path.relative(base, project) } }
     try {

@@ -921,6 +921,20 @@ test("report refuses gates that its findings contradict, and repeated members", 
   const twice = text.replace('"exit_code":1', '"exit_code":0');
   replay(2, twice.replace('"gate_outcomes":{', `"gate_outcomes":{${gate},`));
   replay(2, text.replace('"exit_code":1', '"exit_code":1,"exit_code":1'));
+  const extra = JSON.parse(text);
+  extra.gate_outcomes.architecture = { status: "fail", enforced: true, observed: 1, threshold: 0 };
+  replay(2, JSON.stringify(extra));
+  // `--top` hides the finding, and the gate still counts it.
+  write("blood-fallow.json", '{"rules":{"high-crap-score":"error"}}');
+  const top = run(1, "health", "--max-crap=1", "--top=0", "-fjson");
+  replay(0, top);
+  const hidden = JSON.parse(top);
+  hidden.exit_code = 0;
+  Object.assign(hidden.gate_outcomes.health, { status: "pass", observed: 0 });
+  replay(2, JSON.stringify(hidden));
+  write("blood-fallow.json", "{}");
+  replay(0, run(1, "health", "--max-crap=1", "--top=0", "--fail-on-findings", "-fjson"));
+  replay(0, run(1, "health", "--max-crap=1", "--fail-on-findings", "-fjson"));
 });
 
 test("report refuses each health number that has no text", (t) => {
@@ -942,6 +956,9 @@ test("report refuses each health number that has no text", (t) => {
   replay(2, (saved) => (saved.targets[0].efficiency = 101));
   replay(2, (saved) => (saved.coverage_gaps.summary.file_coverage_pct = 105));
   replay(2, (saved) => (saved.file_scores[0].complexity_density = 1e18));
+  // The decoder has a default for these members, but the schema needs them.
+  replay(2, (saved) => delete saved.coverage_gaps.summary.file_coverage_pct);
+  replay(2, (saved) => delete saved.file_scores[0].maintainability_index);
 });
 
 test("doctor and mutation accept a damaged file that Blood does not load", (t) => {
@@ -959,6 +976,10 @@ test("doctor and mutation accept a damaged file that Blood does not load", (t) =
   manifest(batch('"main.blood", "bad_tests.blood"'));
   run(2, "doctor", "--root=app");
   run(2, "mutation", "--plan", "--all", "--root=app");
+  // Without a batch in the list, Blood loads each file.
+  manifest(", batches: []");
+  run(2, "doctor", "--root=app");
+  run(2, "mutation", "--plan", "--all", "--root=app");
   // The patterns start at the workspace.
   rmSync(join(cwd, "package.blood"));
   rmSync(join(cwd, "main.blood"));
@@ -967,6 +988,40 @@ test("doctor and mutation accept a damaged file that Blood does not load", (t) =
   accepts();
   manifest("");
   run(2, "doctor", "--root=app");
+});
+
+test("doctor and mutation read all files that Blood loads for a member", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("workspace.blood", 'Workspace { members: ["app", "lib"] }');
+  write("app/main.blood", clean + "pub fn f(a: u64) -> bool { a > 1 }\n");
+  write("app/package.blood", 'Package { name: "app", unloaded: ["app/fixture.blood"] }');
+  write("lib/package.blood", 'Package { name: "lib" }');
+  write("lib/lib.blood", "namespace lib\n");
+  const damaged = Buffer.from("namespace app\n// \xff\n", "latin1");
+  const both = (status) => {
+    run(status, "doctor", "--root=app");
+    run(status, "mutation", "--plan", "--all", "--root=app");
+  };
+  write("app/fixture.blood", damaged);
+  both(0);
+  // The pattern names no file in the folder `app/app`.
+  write("app/app/fixture.blood", damaged);
+  both(2);
+  rmSync(join(cwd, "app/app"), { recursive: true });
+  // Blood loads all members, also without a dependency on them.
+  write("lib/lib.blood", damaged);
+  both(2);
+  write("lib/lib.blood", "namespace lib\n)\n");
+  run(2, "mutation", "--plan", "--all", "--root=app");
+  write("lib/lib.blood", "namespace lib\n");
+  write("lib/package.blood", "Package { name: lib }");
+  both(2);
+  // Blood reads a project outside the list on its own.
+  write("workspace.blood", 'Workspace { members: ["lib"] }');
+  write("app/package.blood", 'Package { name: "app", unloaded: ["fixture.blood"] }');
+  both(0);
 });
 
 test("a manifest field with the wrong shape stops the run", (t) => {
@@ -985,15 +1040,33 @@ test("a manifest field with the wrong shape stops the run", (t) => {
     ["deps: [Dep { source: .Blood }]", "`Dep` needs a field `name`"],
     ['deps: [Dep { name: "a", source: .Path { path: x } }]', "the field `path` must be a string"],
     ['batches: [Batch { name: "a", include: "x" }]', "`include` must be a list of strings"],
+    ['batches: [Batch { name: "a", marks: .Test }]', "`marks` must be a list of marks"],
+    ['batches: [Batch { include: ["x"] }]', "`Batch` needs a field `name`"],
+    ["grants: [Grant {}]", "`Grant` needs a field `via`"],
+    ["grants: [Grant { via: 1 }]", "`via` must be a list of strings"],
+    ['deps: [Dep { name: "a", source: . }]', "`source` must be a source"],
+    ['deps: [Dep { name: "a", source: .Git {} }]', "`Git` needs a field `url`"],
+    ...["\\u{D800}", "\\u{110000}", "\\u{}", "\\u6e", "\\x80", "\\q", "$x", "${}"].map((escape) => [
+      `entry: "app.go${escape}ne"`,
+      "the field `entry` must be a string",
+    ]),
   ])
     assert.ok(parse(`Package { name: "app", ${more} }`).includes(message), more);
   assert.match(parse("Package { }"), /needs a field `name`/);
   assert.match(parse('Package { name: "app" } x'), /there is text after the end of `Package`/);
   write("main.blood", clean + "priv fn gone() {}\n");
   // Blood accepts parentheses, line breaks for commas and raw names.
-  for (const entry of ['entry: ("app.gone")', 'r#entry: "app.gone"', 'entry:\n"app.gone"']) {
+  for (const entry of [
+    'entry: ("app.gone")',
+    'r#entry: "app.gone"',
+    'entry:\n"app.gone"',
+    'entry: "app.go\\u{6e}e"',
+    'entry: "app.go\\x6ee"',
+    'entry: r"app.gone"',
+    'entry: "app.gone"\ndeps: [Dep { name: "lib", source: .\nPath { path: "../lib" } }]',
+  ]) {
     write("package.blood", `Package {\nname: "app"\n${entry}\n}`);
-    assert.match(run(0, "fix", "--dry-run"), /Nothing to fix/);
+    assert.doesNotMatch(run(0, "fix", "--dry-run"), /app\.gone/);
   }
   write("app/package.blood", 'Package { name: "app" }');
   write("app/main.blood", clean + "pub fn f(a: u64) -> bool { a > 1 }\n");

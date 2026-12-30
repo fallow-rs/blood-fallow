@@ -563,7 +563,8 @@ that function are unknown, so the results can leave out findings, but they give 
 the function and its file. Functions that come first in the file use the steps first.
 
 A byte that is not UTF-8 text also gives a `parse-error` finding, because Blood refuses such a file. A mistake in
-`package.blood` or `workspace.blood` stops the run with exit code 2.
+`package.blood` or `workspace.blood` stops the run with exit code 2. This check reads only the fields that the analyses
+use. Run `blood check` to find other mistakes there, such as a field with an unknown name.
 
 ## Limits
 

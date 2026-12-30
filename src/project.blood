@@ -61,7 +61,12 @@ pub struct Project {
     /// The folders that can have source files of the project and that the run could not list, and the source files
     /// that it could not read. `files` does not have these files.
     pub unread: Vec<Unread>
+    /// The path from the workspace to the root. The patterns of a manifest start at the workspace.
+    prefix: str
 }
+
+/// Whether Blood loads the source file of the package.
+pub fn Project.loads(p: Project, path: str, package: u64) -> bool { p.packages[package].loads(join(p.prefix, path)) }
 
 /// The package that `d` names. A path wins, because the entry can give the package another name.
 pub fn Dep.package(d: Dep, packages: Vec<Package>) -> Option<u64> {
@@ -238,12 +243,9 @@ priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str>
     out
 }
 
-/// Whether the first batch of the manifest that has `path` is for tests. The path starts at the root of the
-/// workspace, or of the package when there is no workspace.
-pub fn Package.is_test_batch(p: Package, path: str) -> bool { p.batch_of(path) == .Some(true) }
-
-/// Whether Blood loads the source file. The path starts at the same place as for `is_test_batch`.
-pub fn Package.loads(p: Package, path: str) -> bool { !p.unloaded.any({ g => has_path(g, path) }) && (!p.batches || p.batch_of(path).is_some()) }
+/// Whether Blood loads the source file. The path starts at the root of the workspace, or of the package when there is no
+/// workspace.
+priv fn Package.loads(p: Package, path: str) -> bool { !p.unloaded.any({ g => has_path(g, path) }) && (!p.batches || p.batch_of(path).is_some()) }
 
 /// `.Some(true)` for a batch of tests, `.Some(false)` for another batch, and `.None` without a batch.
 priv fn Package.batch_of(p: Package, path: str) -> Option<bool> {
@@ -253,17 +255,21 @@ priv fn Package.batch_of(p: Package, path: str) -> Option<bool> {
         if fallow.syntax.word_at(p.source, tokens, i) != "Batch" || fallow.syntax.word_at(p.source, tokens, i + 1) != "{" { continue }
         let part = tokens[i + 1..fallow.syntax.skip_brackets(tokens, i + 1)]
         if !strings(p.source, part, "include").any({ g => has_path(g, path) }) || strings(p.source, part, "exclude").any({ g => has_path(g, path) }) { continue }
-        for k in 0..part.len() { if fallow.syntax.word_at(p.source, part, k) == "." && fallow.syntax.word_at(p.source, part, k + 1) == "Test" { return .Some(true) } }
+        // Blood also accepts the mark without its dot.
+        for k in 0..part.len() { if fallow.syntax.word_at(p.source, part, k) == "Test" { return .Some(true) } }
         return .Some(false)
     }
     .None
 }
 
-priv fn has_field(source: str, tokens: [fallow.lex.Token], field: str) -> bool {
+/// Whether the field has a list that is not empty.
+priv fn has_items(source: str, tokens: [fallow.lex.Token], field: str) -> bool {
     let depth: i64 = 0
     for i in 0..tokens.len() {
         depth += fallow.syntax.bracket(tokens[i])
-        if depth == 1 && field_at(source, tokens, i) == field { return true }
+        if depth != 1 || field_at(source, tokens, i) != field { continue }
+        let at = bare(source, tokens, i + 2)
+        return fallow.syntax.word_at(source, tokens, at) == "[" && fallow.syntax.word_at(source, tokens, at + 1) != "]"
     }
     false
 }
@@ -315,7 +321,7 @@ pub fn Package.parse(source: str, dir: str) -> Package {
     Package {
         name: first(strings(source, l.tokens, "name")), dir: dir.clone(), entry: first(strings(source, l.tokens, "entry")).replace("r#", "")
         deps: list, src: std.path.normalize(first(strings(source, l.tokens, "src"))), unloaded: strings(source, l.tokens, "unloaded")
-        source: source.clone(), granted: strings(source, l.tokens, "grants"), batches: has_field(source, l.tokens, "batches")
+        source: source.clone(), granted: strings(source, l.tokens, "grants"), batches: has_items(source, l.tokens, "batches")
     }
 }
 
@@ -339,22 +345,23 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
 struct Mistake { line: u64, cause: str }
 
 /// What Blood accepts as the value of a field.
-enum Shape { Text, Texts, Items(str), Source, Any }
+enum Shape { Text, Texts, Items(str), Marks, Source, Any }
 
 /// The shape of the fields that the analyses read. A later version of Blood can have more fields.
 priv fn shape(kind: str, field: str) -> Shape {
     match (kind, field) {
-        ("Package", "name") | ("Package", "entry") | ("Package", "src") | ("Dep", "name") | ("Batch", "name") | ("Path", "path") => .Text
-        ("Package", "unloaded") | ("Workspace", "members") | ("Batch", "include") | ("Batch", "exclude") => .Texts
+        ("Package", "name") | ("Package", "entry") | ("Package", "src") | ("Dep", "name") | ("Batch", "name") | ("Path", "path") | ("Git", "url") => .Text
+        ("Package", "unloaded") | ("Workspace", "members") | ("Batch", "include") | ("Batch", "exclude") | ("Grant", "via") => .Texts
         ("Package", "deps") | ("Package", "test_deps") => .Items("Dep")
         ("Package", "batches") => .Items("Batch")
         ("Package", "grants") | ("Workspace", "grants") => .Items("Grant")
+        ("Batch", "marks") => .Marks
         ("Dep", "source") => .Source
         _ => .Any
     }
 }
 
-/// The parts of `lo..hi` between the commas and the line breaks. A line break after a `:` separates nothing.
+/// The parts of `lo..hi` between the commas and the line breaks. A line break after a `:` or a `.` separates nothing.
 priv fn parts(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let from = lo
@@ -366,7 +373,7 @@ priv fn parts(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> Vec<
             from = i
             continue
         }
-        if i > from && tokens[i].nl && fallow.syntax.word_at(source, tokens, i) != ":" && fallow.syntax.word_at(source, tokens, i - 1) != ":" {
+        if i > from && tokens[i].nl && fallow.syntax.word_at(source, tokens, i) != ":" && fallow.syntax.word_at(source, tokens, i - 1) != ":" && fallow.syntax.word_at(source, tokens, i - 1) != "." {
             out.push((from, i))
             from = i
         }
@@ -386,16 +393,64 @@ priv fn unwrap(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> (u6
     (from, to)
 }
 
-/// Whether `lo..hi` is one string without code in it.
+/// Whether `lo..hi` is one string that Blood accepts, without code in it.
 priv fn is_text(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> bool {
     let (from, to) = unwrap(source, tokens, lo, hi)
-    from + 1 == to && tokens[from].kind is .Text
+    from + 1 == to && tokens[from].kind is .Text && is_literal(fallow.syntax.text_of(source, tokens[from]))
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// Whether the escapes of a string are correct. `unescape` gives other text for a wrong one, so it could name another
+/// definition.
+priv fn is_literal(text: str) -> bool {
+    if text.starts_with("r") { return true }
+    if !text.starts_with("\"") { return false }
+    if text.starts_with("\"\"\"") && !text[3..text.find("\n") ?? text.len()].trim().is_empty() { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if (c != '$' && c != '\\') || i >= text.len() { continue }
+        let e = text.byte(i)
+        if c == '$' {
+            if e == '{' || e == '_' || (e >= 'a' && e <= 'z') || (e >= 'A' && e <= 'Z') { return false }
+            if e == '$' { i += 1 }
+            continue
+        }
+        i += 1
+        if e == 'x' {
+            if i + 2 > text.len() || text.byte(i) < '0' || text.byte(i) > '7' || !is_hex(text.byte(i + 1)) { return false }
+            i += 2
+        } else if e == 'u' {
+            if i >= text.len() || text.byte(i) != '{' { return false }
+            let code: u64 = 0
+            let from = i + 1
+            i = from
+            while i < text.len() && is_hex(text.byte(i)) {
+                code = std.num.min(code * 16 + hex_digit(text.byte(i)), 0x110000)
+                i += 1
+            }
+            if i == from || i >= text.len() || text.byte(i) != '}' || code >= 0x110000 || (code >= 0xD800 && code < 0xE000) { return false }
+            i += 1
+        } else if !(e == 'n' || e == 't' || e == 'r' || e == '0' || e == '"' || e == '\'' || e == '\\') {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `lo..hi` is a mark of a batch, such as `.Test`.
+priv fn is_mark(source: str, tokens: [fallow.lex.Token], lo: u64, hi: u64) -> bool {
+    let (from, to) = unwrap(source, tokens, lo, hi)
+    if fallow.syntax.word_at(source, tokens, from) == "." { from += 1 }
+    from + 1 == to && tokens[from].kind is .Word
 }
 
 /// Finds a value that the analyses would read as an absent field, for example `entry: app.main` without its quotes.
 priv fn misshapen(source: str, tokens: [fallow.lex.Token], kind: str, lo: u64, hi: u64) -> Option<Mistake> {
     let named = false
-    let needed = match kind { "Package" | "Dep" => "name", "Workspace" => "members", "Path" => "path", _ => "" }
+    let needed = match kind { "Package" | "Dep" | "Batch" => "name", "Workspace" => "members", "Path" => "path", "Git" => "url", "Grant" => "via", _ => "" }
     for (from, to) in parts(source, tokens, lo, hi) {
         let line = tokens[std.num.min(from, tokens.len() - 1)].line
         let field = if from < to { field_at(source, tokens, from) } else { "" }
@@ -417,11 +472,16 @@ priv fn misshapen(source: str, tokens: [fallow.lex.Token], kind: str, lo: u64, h
                     if misshapen(source, tokens, name, p + 2, q - 1) is .Some(m) { return .Some(m) }
                 }
             }
+            .Marks => {
+                if !is_group(source, tokens, "[", a, b) || parts(source, tokens, a + 1, b - 1).any({ part => !is_mark(source, tokens, part.0, part.1) }) { return .Some(Mistake { line, cause: "the field `$field` must be a list of marks such as `.Test`" }) }
+            }
             .Source => {
-                if fallow.syntax.word_at(source, tokens, a) != "." { return .Some(Mistake { line, cause: "the field `$field` must start with a `.`" }) }
-                if fallow.syntax.word_at(source, tokens, a + 1) != "Path" { continue }
-                if !is_group(source, tokens, "{", a + 2, b) { return .Some(Mistake { line, cause: "`.Path` needs a field `path`" }) }
-                if misshapen(source, tokens, "Path", a + 3, b - 1) is .Some(m) { return .Some(m) }
+                let name = if a + 1 < b { fallow.syntax.word_at(source, tokens, a + 1).to_owned() } else { "" }
+                let alone = a + 2 == b
+                if fallow.syntax.word_at(source, tokens, a) != "." || !fallow.syntax.is_upper(name) || (!alone && !is_group(source, tokens, "{", a + 2, b)) { return .Some(Mistake { line, cause: "the field `$field` must be a source such as `.Path { path: \"../a\" }`" }) }
+                if name != "Path" && name != "Git" { continue }
+                if alone { return .Some(Mistake { line, cause: "`.$name` needs its fields" }) }
+                if misshapen(source, tokens, name, a + 3, b - 1) is .Some(m) { return .Some(m) }
             }
         }
     }
@@ -466,6 +526,30 @@ priv fn read_manifest(path: str, kind: str) -> str needs { std.sys.Fs } fails { 
 pub fn check_workspace(path: str) needs { std.sys.Fs } fails { Problem } {
     let source = read(path)?
     if fallow.syntax.word_at(source, fallow.lex.lex(source).tokens, 0) == "Workspace" { let _ = read_manifest(path, "Workspace")? }
+}
+
+/// The nearest folder with a `workspace.blood` that lists the project, because a member can use its siblings. `root` is
+/// absolute.
+pub fn workspace(root: str) -> str needs { std.sys.Fs } {
+    let dir = root.clone()
+    loop {
+        let file = join(dir, "workspace.blood")
+        if std.sys.Fs.exists(file) ?? false {
+            // Blood reads a project outside the list on its own.
+            let member = dir == root || lists_member(std.sys.Fs.read_text(file) ?? "", std.path.relative(dir, root))
+            return if member { dir } else { root.clone() }
+        }
+        let up = std.path.parent(dir) ?? { return root.clone() }
+        if up == dir || up.is_empty() { return root.clone() }
+        dir = up
+    }
+}
+
+/// The path from the workspace of the project to the project, `""` when they are the same.
+priv fn prefix(root: str) -> str needs { std.sys.Fs } {
+    let full = std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() }) ?? { return "" }
+    let base = workspace(full)
+    if full == base { "" } else { std.path.relative(base, full) }
 }
 
 /// Whether a file with the name `workspace.blood` in a folder is a manifest. With other text, it is a source file.
@@ -534,10 +618,11 @@ priv fn can_have_member(patterns: Vec<str>, dir: str) -> bool {
 }
 
 /// Whether the package loads source files from `dir`, a folder that is not in another package.
-priv fn Package.loads_from(p: Package, dir: str) -> bool {
+priv fn Package.loads_from(p: Package, dir: str, prefix: str) -> bool {
     let src = join(p.dir, p.src)
     if !src.is_empty() && !"$dir/".starts_with("$src/") && !src.starts_with("$dir/") { return false }
-    !p.unloaded.any({ g => has_path(g, dir) || has_path(g, "$dir/") })
+    let place = join(prefix, dir)
+    !p.unloaded.any({ g => has_path(g, place) || has_path(g, "$place/") })
 }
 
 /// `message`, with the folders that can be the cause.
@@ -577,6 +662,7 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     if packages.is_empty() && paths.contains("workspace.blood") { fail nothing_found("the workspace in $root has no package; add the folder of one or more packages to `members` in workspace.blood", unread) }
     if packages.is_empty() { fail nothing_found("there is no package.blood or workspace.blood in $root", unread) }
     let files: Vec<File> = []
+    let prefix = if members.is_some() { "" } else { prefix(root) }
     for path in paths {
         if is_file(path, "package.blood") || path == "workspace.blood" || nested.contains(path) { continue }
         let .Some(package) = owner(packages, path) else { continue }
@@ -585,9 +671,10 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         let src = join(packages[package].dir, packages[package].src)
         if !src.is_empty() && !path.starts_with("$src/") { continue }
         // These globs start at the root of the workspace, also in the manifest of a member.
-        if packages[package].unloaded.any({ g => has_path(g, path) }) { continue }
+        let place = join(prefix, path)
+        if packages[package].unloaded.any({ g => has_path(g, place) }) { continue }
         // Explicit batches replace the rule about file names, as in Blood.
-        let in_test = packages[package].batch_of(path) ?? is_test_file(path)
+        let in_test = packages[package].batch_of(place) ?? is_test_file(path)
         files.push(File { in_test, path: path.clone(), package })
     }
     if files.is_empty() { fail nothing_found("no package in $root has a source file", unread) }
@@ -595,11 +682,11 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         if u.folder && members is .Some(m) && can_have_member(m, u.path) { return true }
         if outside.any({ o => o.len() > 1 && "${u.path}/".starts_with(o) }) { return false }
         let .Some(i) = owner(packages, "${u.path}/") else { return false }
-        packages[i].loads_from(u.path)
+        packages[i].loads_from(u.path, prefix) && (u.folder || packages[i].loads(join(prefix, u.path)))
     }
     for i in 0..unread.len() {
         if unread[i].folder && members is .Some(m) && can_have_member(m, unread[i].path) { continue }
         unread[i].package = owner(packages, "${unread[i].path}/")
     }
-    Project { root: root.clone(), packages, files, granted, unread }
+    Project { root: root.clone(), packages, files, granted, unread, prefix }
 }

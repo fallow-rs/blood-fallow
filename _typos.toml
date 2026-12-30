@@ -10,3 +10,8 @@ extend-ignore-re = ["commit:[0-9a-f]+", "-fpr-comment", "Caf\\\\u"]
 
 [default.extend-words]
 unparseable = "unparseable"
+
+[default.extend-identifiers]
+# LCOV record names.
+BA = "BA"
+MCH = "MCH"

@@ -231,9 +231,9 @@ test "only a listed project uses the workspace around it" {
         std.sys.Fs.make_dir_all("/w/libs/a")?
         std.sys.Fs.make_dir_all("/w/other")?
         std.sys.write_text("/w/workspace.blood", "Workspace { members: [\"libs/*\"] }")?
-        assert fallow.mutation.run.workspace("/w/libs/a") == "/w"
-        assert fallow.mutation.run.workspace("/w/other") == "/w/other"
-        assert fallow.mutation.run.workspace("/w") == "/w"
+        assert fallow.project.workspace("/w/libs/a") == "/w"
+        assert fallow.project.workspace("/w/other") == "/w/other"
+        assert fallow.project.workspace("/w") == "/w"
     }
 }
 

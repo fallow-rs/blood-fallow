@@ -41,13 +41,14 @@ priv fn data(text: str) -> Option<Line> {
     .Some(Line { line, ran: n > 0 })
 }
 
-/// Whether the line is a comment, or a record that the metrics do not need. A damaged `DA` or `SF` is no such record.
+/// The records that the metrics do not need.
+priv const OTHER: [str; 17] = ["TN", "VER", "FN", "FNL", "FNA", "FNDA", "FNF", "FNH", "BA", "BRDA", "BRF", "BRH", "MCDC", "MCF", "MCH", "LF", "LH"]
+
+/// Whether the line is a comment or one of the other records. A damaged `DA` has another name.
 priv fn is_other(line: str) -> bool {
-    if line.starts_with("#") { return true }
-    let end = line.find(":") ?? { return false }
-    let name = line[0..end]
-    for i in 0..end { if !(name.byte(i) >= 'A' && name.byte(i) <= 'Z') && !(name.byte(i) >= '0' && name.byte(i) <= '9') && name.byte(i) != '_' { return false } }
-    end > 0 && name != "SF" && name != "DA"
+    let end = line.find(":") ?? 0
+    for name in OTHER { if line[0..end] == name { return true } }
+    line.starts_with("#")
 }
 
 /// The path from the project root. `root` is the absolute path of the project.
@@ -68,7 +69,7 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
         if raw.starts_with("SF:") {
             // A space can be part of the name. Only the end of a Windows line is not.
             let name = if raw.ends_with("\r") { raw[3..raw.len() - 1].clone() } else { raw[3..raw.len()].clone() }
-            if name.trim().is_empty() { fail Bad { line: n } }
+            if name.trim().is_empty() || name.contains("\0") || name.contains("\u{feff}") { fail Bad { line: n } }
             path = local(name, root)
             if !out.files.contains(path) { out.files.insert(path.clone(), []) }
         } else if line == "end_of_record" {

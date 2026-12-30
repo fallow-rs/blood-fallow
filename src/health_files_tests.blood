@@ -170,7 +170,7 @@ test "LCOV data is exact, and a name keeps its spaces" {
     }
     // Damage before the name of a record does not hide the record. Other records and comments have no lines.
     for damage in ["\0", "\u{feff}", " \u{200b}", "x"] {
-        for record in ["DA:3,0", "SF:b.blood"] {
+        for record in ["DA:3,0", "SF:b.blood", "SF:b\0.blood", "A:3,0"] {
             let bad: Option<fallow.health.coverage.Lines> = try fallow.health.coverage.parse("SF:a.blood\nDA:2,1\n$damage$record\n", "/p")
             assert bad.is_none()
         }

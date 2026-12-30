@@ -17,18 +17,45 @@ pub fn restore(doc: std.json.Cursor, top: Option<u64>) -> Option<View> fails { s
         targets: []
         thresholds: fallow.health.targets.Thresholds { fan_in_p95: 0, fan_in_p75: 0, fan_in_p25: 0, fan_out_p95: 0, fan_out_p90: 0 }
     }
-    if sections.contains("file_scores") { files = doc.field("file_scores")?.decode<Vec<fallow.health.files.FileScore>>()? }
+    if sections.contains("file_scores") { files = complete<Vec<fallow.health.files.FileScore>>(doc.field("file_scores")?)? }
     if sections.contains("hotspots") {
-        hot.hotspots = doc.field("hotspots")?.decode<Vec<fallow.health.churn.Hotspot>>()?
-        hot.summary = doc.field("hotspot_summary")?.decode<fallow.health.churn.Summary>()?
+        hot.hotspots = complete<Vec<fallow.health.churn.Hotspot>>(doc.field("hotspots")?)?
+        hot.summary = complete<fallow.health.churn.Summary>(doc.field("hotspot_summary")?)?
     }
     if sections.contains("targets") {
-        plan.targets = doc.field("targets")?.decode<Vec<fallow.health.targets.Target>>()?
-        plan.thresholds = doc.field("target_thresholds")?.decode<fallow.health.targets.Thresholds>()?
+        plan.targets = complete<Vec<fallow.health.targets.Target>>(doc.field("targets")?)?
+        plan.thresholds = complete<fallow.health.targets.Thresholds>(doc.field("target_thresholds")?)?
     }
-    if sections.contains("coverage_gaps") { gaps = doc.field("coverage_gaps")?.decode<fallow.health.files.Gaps>()? }
-    let coverage = doc.field("coverage")?.decode<fallow.health.files.CoverageInput>()?
+    if sections.contains("coverage_gaps") { gaps = complete<fallow.health.files.Gaps>(doc.field("coverage_gaps")?)? }
+    let coverage = complete<fallow.health.files.CoverageInput>(doc.field("coverage")?)?
     .Some(View { sections, top, findings: [], metrics: Map.new(), files, hot, plan, gaps, coverage })
+}
+
+/// Decodes a value that has each member. The decoder accepts an absent member with a default, for example 100 percent, but
+/// the schema does not.
+priv fn complete<T: std.Json>(doc: std.json.Cursor) -> T fails { std.json.Bad } {
+    let out = doc.decode<T>()?
+    if !has_members(doc.decode<std.json.Value>()?, std.json.Value.parse(std.json.encode(out))?) { fail std.json.Bad { at: 0, expected: "each member", found: .Missing } }
+    out
+}
+
+priv fn has_members(doc: std.json.Value, full: std.json.Value) -> bool {
+    match full {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(v) = doc.get_view(keys[i]) else { return false }
+                if !has_members(v.to_owned(), values[i]) { return false }
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(v) = doc.at_view(i) else { return false }
+                if !has_members(v.to_owned(), items[i]) { return false }
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 /// Whether the scores are in their ranges. The text of a report has no place for other numbers.

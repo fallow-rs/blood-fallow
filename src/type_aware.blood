@@ -248,7 +248,7 @@ priv fn apply(g: fallow.graph.Graph, sources: Vec<fallow.facts.Source>, facts: V
 
 priv fn ask(root: str, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, refs: Vec<fallow.graph.Names>, g: fallow.graph.Graph) -> Resolved needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Refusal } {
     let full = std.sys.Fs.resolve(root) ?? { fail Refusal { reason: "cannot resolve `$root`" } }
-    let workspace = fallow.mutation.run.workspace(full)
+    let workspace = fallow.project.workspace(full)
     let prefix = if full == workspace { "" } else { std.path.relative(workspace, full) }
     let number = version(full)?
     check(full)?

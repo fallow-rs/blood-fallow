@@ -80,6 +80,23 @@ pub fn source(root: str, f: fallow.project.File) -> Source needs { std.sys.Fs } 
     Source { path: f.path.clone(), text, package: f.package, in_test: f.in_test, intact: malformed.is_none(), malformed }
 }
 
+/// Fails when Blood cannot load the workspace above the project, because it loads all members and not only the project.
+/// `root` is absolute. With `code`, a mistake in the code also counts.
+pub fn check_workspace(root: str, code: bool) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let base = fallow.project.workspace(root)
+    if base == root { return }
+    let p = fallow.project.Project.open(base)?
+    for u in p.unread { fail fallow.project.Problem { message: "the workspace $base is not complete: ${u.failure()}" } }
+    for f in p.files {
+        if !p.loads(f.path, f.package) { continue }
+        let path = fallow.project.join(base, f.path)
+        let s = try { source(base, f)? } catch { u => fail fallow.project.Problem { message: "the workspace $base is not complete: ${u.failure()}" } }
+        if s.malformed is .Some(line) { fail fallow.project.Problem { message: "$path:$line: the file is not UTF-8 text on this line" } }
+        if !code { continue }
+        if read(s, fallow.lex.lex(s.text)).failure is .Some(line) { fail fallow.project.Problem { message: "cannot read $path:$line; run `blood check` and correct the syntax error" } }
+    }
+}
+
 /// The line of the first byte that differs in `text`.
 priv fn first_replaced(bytes: [u8], text: str) -> u64 {
     let line: u64 = 1

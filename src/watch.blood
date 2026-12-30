@@ -7,7 +7,7 @@ priv fn config_path(o: Options) -> str {
 /// Include paths as well as file metadata so that a rename also starts a new check.
 priv fn snapshot(o: Options) -> Vec<(str, Option<std.sys.Stat>)> needs { std.sys.Fs } fails { fallow.project.Problem } {
     // The compiler also reads the calls from the other members of a workspace.
-    let root = if o.type_aware { fallow.mutation.run.workspace((try std.sys.Fs.resolve(o.root)).ok() ?? o.root.clone()) } else { o.root.clone() }
+    let root = if o.type_aware { fallow.project.workspace((try std.sys.Fs.resolve(o.root)).ok() ?? o.root.clone()) } else { o.root.clone() }
     let unread: Vec<fallow.project.Unread> = []
     let paths = [fallow.project.join(root, path) for path in fallow.project.walk(root, mut unread)?]
     paths.push(config_path(o))

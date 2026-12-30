@@ -62,7 +62,7 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
     }
     let rules = fallow.finding.rules()
     let list: Vec<fallow.finding.Finding> = []
-    let shown: Map<str, u64> = Map.new()
+    let shown: Map<str, (u64, u64)> = Map.new()
     for row in saved.findings {
         if !rules.any({ r => r.name == row.rule && r.check == row.check }) { fail invalid() }
         if row.check == "security" && saved.kind != "security" { fail invalid() }
@@ -72,17 +72,26 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
             _ => fail invalid()
         }
         if row.location.line == 0 || row.location.end_line < row.location.line { fail invalid() }
-        if severity is .Error { let _ = shown.insert(row.check.clone(), (shown.get_cloned(row.check) ?? 0) + 1) }
+        let (bad, every) = shown.get_cloned(row.check) ?? (0, 0)
+        let _ = shown.insert(row.check.clone(), (bad + if severity is .Error { 1 } else { 0 }, every + 1))
         list.push(fallow.finding.Finding {
             id: row.id.clone(), rule: row.rule.clone(), severity, message: row.message.clone()
             place: row.location.clone(), related: row.related_locations.clone(), action: ""
         })
     }
-    // A gate also counts what `--top` leaves out, but never less than the errors in the report.
-    for check in shown.keys_view() {
+    // A gate counts the errors, or all findings with `--fail-on-findings`. `--top` can leave out some of them.
+    let hidden = saved.total_issues - list.len()
+    let sum: u64 = 0
+    for check in saved.gate_outcomes.keys_view() {
         let .Some(gate) = saved.gate_outcomes.get_view(check) else { fail invalid() }
-        if gate.observed < (shown.get_cloned(check) ?? 0) { fail invalid() }
+        let (bad, every) = shown.get_cloned(check) ?? (0, 0)
+        if gate.observed < bad || gate.observed > every + hidden { fail invalid() }
+        if hidden == 0 && gate.observed != bad && gate.observed != every { fail invalid() }
+        sum += gate.observed
     }
+    for check in shown.keys_view() { if !saved.gate_outcomes.contains(check) { fail invalid() } }
+    let least = if saved.summary is .Some(s) { s.errors } else { errors(list) }
+    if sum < least || sum > saved.total_issues { fail invalid() }
     if saved.summary is .Some(s) {
         let visible = errors(list)
         if s.errors < visible || s.errors - visible > saved.total_issues - list.len() { fail invalid() }
