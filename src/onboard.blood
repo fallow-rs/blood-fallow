@@ -118,7 +118,8 @@ priv fn discovery(root: str) -> Check needs { std.sys.Fs } {
     }
     for u in p.unread { return check("project", "error", u.failure()) }
     for f in p.files {
-        let _ = try { fallow.facts.source(root, f)? } catch { u => return check("project", "error", u.failure()) }
+        let source = try { fallow.facts.source(root, f)? } catch { u => return check("project", "error", u.failure()) }
+        if source.malformed is .Some(line) { return check("project", "error", "${f.path}:$line: the file is not UTF-8 text on this line") }
     }
     let file = if std.sys.Fs.exists(fallow.project.join(root, "workspace.blood")) ?? false { "workspace.blood" } else { "package.blood" }
     check("project", "ok", "$file, packages: ${p.packages.len()}, source files: ${p.files.len()}")

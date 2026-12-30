@@ -234,5 +234,10 @@ test "only a listed project uses the workspace around it" {
         assert fallow.mutation.run.workspace("/w/libs/a") == "/w"
         assert fallow.mutation.run.workspace("/w/other") == "/w/other"
         assert fallow.mutation.run.workspace("/w") == "/w"
+        // Blood refuses this workspace, so the run must not go on without it.
+        let latin: Vec<u8> = std.bytes.of_str("Workspace { members: [\"libs/*\"] } // ")
+        latin.push(0xe9)
+        std.sys.Fs.write("/w/workspace.blood", latin)?
+        assert fallow.mutation.run.workspace("/w/libs/a") == "/w"
     }
 }

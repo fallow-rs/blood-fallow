@@ -211,7 +211,7 @@ UTF-8 text, or when it is a link to a file outside the project. The output gives
 
 `doctor` reads local files and checks for an executable `blood` on `PATH`. It also tells if `blood-fallow` is not on
 `PATH`, because the hooks start it by name.
-It checks the root, package or workspace, config, hooks and CI files, and that it can read each source file.
+It checks the root, package or workspace, config, hooks and CI files, and that it can read each source file as UTF-8 text.
 It accepts `human` and `json`. A broken project, invalid config or missing tool returns 2.
 The config, hooks and CI files are optional.
 

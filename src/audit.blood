@@ -92,7 +92,7 @@ priv fn undecided(root: str, input: Option<fallow.analysis.Input>, current: Vec<
         let global = f.rule == "circular-dependency" || f.rule == "boundary-violation" || f.rule == "stale-suppression" || f.rule.ends_with("-dependency")
         if !open && !global && !paths.contains(f.symbol) && !(f.symbol.is_empty() && files.contains(path)) { continue }
         // A name that the base version of the file does not have is new.
-        let text = std.sys.Fs.read_text(fallow.project.join(root, path)) ?? {
+        let text = fallow.text.read_lossy(fallow.project.join(root, path)) ?? {
             if folders.any({ d => path.starts_with(d) }) || hidden.contains(path) { out.push(f.id.clone()) }
             continue
         }

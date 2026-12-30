@@ -57,8 +57,9 @@ pub fn workspace(root: str) -> str needs { std.sys.Fs } {
     loop {
         let file = fallow.project.join(dir, "workspace.blood")
         if std.sys.Fs.exists(file) ?? false {
-            // Blood reads a project outside the list on its own.
-            let member = dir == root || fallow.project.lists_member(std.sys.Fs.read_text(file) ?? "", std.path.relative(dir, root))
+            // Blood reads a project outside the list on its own. It refuses a member of a workspace with a damaged manifest,
+            // so the bytes that are not UTF-8 must not hide the list.
+            let member = dir == root || fallow.project.lists_member(fallow.text.read_lossy(file) ?? "", std.path.relative(dir, root))
             return if member { dir } else { root.clone() }
         }
         let up = std.path.parent(dir) ?? { return root.clone() }
@@ -90,7 +91,11 @@ priv fn copy_project(base: str, clean: str, tree: str, quiet: bool) needs { std.
     let open: Vec<str> = [""]
     while (try open.pop()).ok() is .Some(dir) {
         std.sys.Fs.make_dir_all(fallow.project.join(clean, dir))?
-        for e in std.sys.Fs.list(fallow.project.join(base, dir))? {
+        let listing = std.sys.Fs.list_lossless(fallow.project.join(base, dir))?
+        for raw in listing.invalid {
+            say(quiet, "the copy has no ${fallow.project.join(fallow.project.join(base, dir), std.text.from_utf8_lossy(raw))}, because its name is not UTF-8 text")
+        }
+        for e in listing.entries {
             if is_repository(e.name) { continue }
             let path = fallow.project.join(dir, e.name)
             let (from, to) = (fallow.project.join(base, path), fallow.project.join(clean, path))

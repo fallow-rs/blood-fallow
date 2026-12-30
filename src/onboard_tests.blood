@@ -113,6 +113,11 @@ test "doctor detects missing roots, empty workspaces, member packages and missin
         std.sys.write_text("/p/app/package.blood", "Package { name: \"app\" }")?
         std.sys.write_text("/p/app/lib.blood", "namespace app\npub fn f() {}")?
         assert invoke(["doctor"], 0)?.contains("workspace.blood")
+        let latin: Vec<u8> = std.bytes.of_str("namespace app\n// ")
+        latin.push(0xe9)
+        std.sys.Fs.write("/p/app/lib.blood", latin)?
+        assert invoke(["doctor"], 2)?.contains("app/lib.blood:2: the file is not UTF-8 text")
+        std.sys.write_text("/p/app/lib.blood", "namespace app\npub fn f() {}")?
         std.sys.Fs.remove("/p/blood")?
         assert invoke(["doctor"], 2)?.contains("PATH")
     }

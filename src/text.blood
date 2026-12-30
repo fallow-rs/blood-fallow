@@ -37,6 +37,9 @@ pub fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.
     if from == 0 { text } else { text[from..text.len()].clone() }
 }
 
+/// Reads a file that can have bytes that are not UTF-8. Each of them becomes a replacement character.
+pub fn read_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
+
 test "text for one row has no line break, terminal code or CI command" {
     for (text, row) in [
         ("a b\t\u{e9}", "a b\t\u{e9}"), ("a\r\nb", "a\\r\\nb"), ("\u{1b}[0Ksection", "\\x1b[0Ksection"), ("\u{7f}", "\\x7f")

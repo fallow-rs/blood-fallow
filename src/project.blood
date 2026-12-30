@@ -309,10 +309,11 @@ priv fn is_test_file(path: str) -> bool {
         || path.starts_with("tests/") || path.contains("/tests/")
 }
 
+/// The text of a manifest.
 priv fn read(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => fail Problem { message: "cannot read $path: ${kind.message()}" }
-        std.Malformed { .. } => fail Problem { message: "$path is not UTF-8 text" }
+        std.Malformed { .. } => fail Problem { message: "$path is not UTF-8 text", manifest: true }
     }
 }
 

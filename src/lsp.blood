@@ -102,7 +102,7 @@ priv fn hover(s: Session, params: std.json.Value, run: (str, Vec<str>) -> fallow
     // Editors encode the same path in different ways.
     let uri = uri_of("", path)
     let args: Vec<str> = ["explain"]
-    for m in s.marks { if m.uri == uri && m.line == at + 1 && !args.contains(m.rule) { args.push(m.rule.clone()) } }
+    for m in s.marks { if m.uri == uri && m.line > 0 && m.line - 1 == at && !args.contains(m.rule) { args.push(m.rule.clone()) } }
     if args.len() == 1 { return "null" }
     args.push("--format=human")
     let reply = run(s.root, args)

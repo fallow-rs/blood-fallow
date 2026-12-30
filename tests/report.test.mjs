@@ -784,6 +784,18 @@ test(
   },
 );
 
+test(
+  "mutation names a file that its copy leaves out",
+  { skip: process.platform === "darwin" && "macOS accepts only UTF-8 names" },
+  (t) => {
+    const { cwd, spawned, write } = project(t);
+    write("main.blood", clean + "pub fn f(a: u64) -> bool { a > 1 }\n");
+    writeFileSync(Buffer.concat([Buffer.from(join(cwd, "a")), Buffer.from([0xff])]), "");
+    const { stderr } = spawned(0, ["mutation", "--all", "--max-mutants=1"], { timeout: 60000 });
+    assert.match(stderr, /the copy has no .*a\ufffd, because its name is not UTF-8 text/);
+  },
+);
+
 test("mcp answers a last message without a line break or tells that it is cut off", (t) => {
   const { spawned } = project(t);
   const ping = '{"jsonrpc":"2.0","id":1,"method":"ping"}';
@@ -1162,7 +1174,7 @@ test("a baseline option has an effect with each selection of analyses", (t) => {
 });
 
 test("audit does not report old code as new after the correction of a mistake", (t) => {
-  const { cwd, spawned, write } = project(t);
+  const { cwd, read, spawned, write } = project(t);
   const audit = (status) => {
     const { stdout, stderr } = spawned(status, ["audit", "--base", "HEAD", "-fjson"]);
     return { symbols: JSON.parse(stdout).findings.map((f) => f.message), stderr };
@@ -1195,6 +1207,16 @@ test("audit does not report old code as new after the correction of a mistake", 
     result.stderr,
     /has a mistake \(package\.blood:1: a bracket has no partner, so Blood/,
   );
+  // The mistake can also be a byte that is not UTF-8, in the manifest and in a source file.
+  write("package.blood", Buffer.from(manifest + " } // \xe9", "latin1"));
+  write("help.blood", Buffer.from(read("help.blood") + "// \xe9\n", "latin1"));
+  git(cwd, "commit", "-q", "-a", "-m", "latin1");
+  write("package.blood", manifest + " }");
+  write("help.blood", "namespace app\npub fn help() {}\npub fn used() {}\n");
+  result = audit(0);
+  assert.deepEqual(result.symbols, []);
+  assert.match(result.stderr, /has a mistake \(package\.blood is not UTF-8 text\), so/);
+
   write("new.blood", "namespace app\npriv fn d() {}\npriv fn e() { d() }\n");
   assert.deepEqual(audit(1).symbols, ["nothing uses this file"]);
 });
