@@ -106,10 +106,25 @@ pub fn bracket(t: fallow.lex.Token) -> i64 {
     }
 }
 
+/// Whether the token before the one at `i` is from the code in a string that ends between them. In `"$x".len()`, the name
+/// `x` is not the value of `len`. A comment between two tokens in a string has the same result.
+pub fn is_after_string(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
+    if i == 0 || i >= tokens.len() || !tokens[i - 1].inner { return false }
+    if !tokens[i].inner { return true }
+    !(tokens[i - 1].kind is .Text) && blank_start(source, tokens[i]) != tokens[i - 1].hi
+}
+
+/// Where the spaces and the line breaks before the token start.
+pub fn blank_start(source: str, t: fallow.lex.Token) -> u64 {
+    let at = t.lo
+    while at > 0 && source.byte(at - 1) is ' ' | '\n' | '\t' | '\r' { at -= 1 }
+    at
+}
+
 /// The end of a dotted name at `i`: the index after its last word. A line break can come before a dot.
 pub fn chain_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
     let k = i + 1
-    while k + 1 < tokens.len() && fallow.sign.at(tokens, k) == .Dot && tokens[k + 1].kind is .Word { k += 2 }
+    while k + 1 < tokens.len() && fallow.sign.at(tokens, k) == .Dot && tokens[k + 1].kind is .Word && !is_after_string(source, tokens, k) { k += 2 }
     k
 }
 
@@ -131,9 +146,10 @@ pub fn attr_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
     skip_brackets(tokens, k)
 }
 
-/// The index after the bracket group that opens at `i`. A group without an end goes up to the last token.
+/// The index after the bracket group that opens at `i`, also for code in a string. A group without an end goes up to the
+/// last token.
 pub fn skip_brackets(tokens: [fallow.lex.Token], i: u64) -> u64 {
-    if i >= tokens.len() || bracket(tokens[i]) <= 0 { return std.num.min(i + 1, tokens.len()) }
+    if i >= tokens.len() || !fallow.sign.is_open(tokens[i].sign) { return std.num.min(i + 1, tokens.len()) }
     if tokens[i].span > 0 { std.num.min(i + tokens[i].span + 1, tokens.len()) } else { tokens.len() }
 }
 

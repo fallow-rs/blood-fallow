@@ -1,0 +1,102 @@
+/// Calls in the code of a string, and functions with the name of a keyword. `blood lint --dead` accepts each program here,
+/// and none of the functions that a test wants alive is dead for it.
+namespace fallow.receiver.forms.tests
+
+/// `make` gives a `File`, `app.tag"..."` too, and `LAST` is a `Sock`.
+priv const CODE: str = r#"
+pub struct File { pub n: u64 }
+pub struct Sock { pub n: u64 }
+pub const LAST: Sock = Sock { n: 1 }
+fn make() -> File { File { n: 1 } }
+pub fn File.close(f: File) -> u64 { f.n }
+pub fn Sock.close(s: Sock) -> u64 { s.n }
+pub fn File.each(f: File, run: (u64) -> u64) -> u64 { run(f.n) }
+pub fn Sock.each(s: Sock, run: (u64) -> u64) -> u64 { run(s.n) }
+pub fn File.pick<T>(f: File, run: (u64) -> T) -> T { run(f.n) }
+pub fn Sock.pick<T>(s: Sock, run: (u64) -> T) -> T { run(s.n) }
+"#
+
+priv const TAG: str = r#"
+pub struct Made { n: u64 }
+pub fn Made.lit(mut m: Made, s: str) { m.n += s.len() }
+pub fn Made.val<T>(mut m: Made, x: T) { m.n += 1 }
+pub fn Made.finish(move m: Made) -> File { File { n: m.n } }
+namespace app.tag
+@interpolator
+pub fn begin(holes: u64, static_bytes: u64) -> app.Made { app.Made { n: holes + static_bytes } }
+"#
+
+/// The messages for the program with `main` and the other code.
+priv fn messages(main: str, more: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+    std.sys.write_text("/p/a.blood", "namespace app\n$CODE\npub fn main() -> u64 {\n let f = make()\n $main\n}\n$more")?
+    let c = fallow.config.load("/p", "")?
+    let input = fallow.analysis.open("/p", c, ["dead-code"], false, [], [], false)?
+    let r = fallow.analysis.evaluate(input, c, ["dead-code"], false, [], [])
+    std.text.join([f.message.clone() for f in r.findings], "\n")
+}
+
+/// Each of these programs calls `File.each` and `File.pick`.
+priv const IN_STRING: [str; 11] = [
+    r#""${f.each { x => x + 1 } + f.pick({ x => x })}".len()"#
+    r#""${f.pick<(u64, u64)>({ x => (x, x) }).0 + f.each({ x => x })}".len()"#
+    r#""${"${f.pick<(u64, u64)>({ x => (x, x) }).0}".len() + f.each { x => x + 1 }}".len()"#
+    r#"f.each { x => "${f.pick { y => y }}".len() + x }"#
+    r#""${f.each { x => match x { 1 => f.pick { y => y }, _ => 3 } }}".len()"#
+    "let n = f.each { x => x }\n \"$$n$${(f).pick { x => x }}\".len()"
+    "let s = Sock { n: 1 }\n \"$${s.n}$${(f).each { x => f.pick { y => y } }}\".len()"
+    "let fs: Vec<File> = [make()]\n let ns = [1u64, 2]\n \"$${fs[ns[0..1].len() - 1].each { x => x }}\".len() + f.pick { x => x }"
+    "let s = Sock { n: 1 }\n \"$${app.tag\"a $$s\".each { x => x }}\".len() + f.pick { x => x }"
+    r#"app.tag"a ${LAST}".each { x => x } + f.pick { x => x }"#
+    r#""${app.tag"${app.tag"$LAST".pick { x => x }}".each { x => x }}".len()"#
+]
+
+test "a call in the code of a string counts" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for code in IN_STRING {
+            let found = messages(code, TAG)?
+            for name in ["File.each", "File.pick"] { assert "$code $name ${found.contains("`app.$name`")}" == "$code $name false" }
+            if !code.contains("app.tag") { continue }
+            for name in ["Made.lit", "Made.val", "Made.finish", "tag.begin"] { assert "$code $name ${found.contains("`app.$name`")}" == "$code $name false" }
+        }
+    }
+}
+
+/// `NAME` is a function that gives a `Sock` for a `File`.
+priv const NAMED: [str; 6] = [
+    "NAME(f).close()"
+    "(NAME(f)).close()"
+    "let s = NAME(f)\n s.close()"
+    "match NAME(f) { s => s.close() }"
+    "\"$${NAME(f).close()}\".len()"
+    "let s = [NAME(f)]\n s[0].close()"
+]
+
+test "a function can have the name of a keyword" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for name in ["view", "in", "is", "catch", "provide", "defer", "errdefer", "r#view", "r#move", "r#mut", "r#match", "r#let", "r#if", "r#try", "r#return"] {
+            for form in NAMED {
+                let code = form.replace("NAME", name)
+                let found = messages(code, "fn $name(f: File) -> Sock { Sock { n: f.n } }\n")?
+                assert "$code ${found.contains("`app.Sock.close`")}" == "$code false"
+                // Nothing else can have a raw name, so the type is known.
+                if name == "r#match" && !form.contains("[") { assert "$code ${found.contains("`app.File.close`")}" == "$code true" }
+            }
+        }
+    }
+}
+
+test "the parentheses after a function with the name is are not a pattern" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let more = "const last: File = File { n: 1 }\nfn is(f: File) -> bool { f.n == 1 }\n"
+        assert !messages("if is(last) && last.n == 1 { 1 } else { 2 }", more)?.contains("`app.last`")
+    }
+}
+
+test "the message for a method that a test can reach only by its name is true" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let found = messages("f.n", "fn sock(n: u64) -> Sock { Sock { n } }\ntest \"t\" { assert (sock(1), 1u64).0.close() == 1 }\n")?
+        assert found.contains("no code outside tests uses function `app.File.close`") && !found.contains("only tests use")
+    }
+}

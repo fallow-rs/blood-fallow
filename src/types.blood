@@ -11,6 +11,8 @@ enum Owner {
     Type(str)
     /// A type outside the project, with its last name.
     Outside(str)
+    /// A trait, a service or a type parameter. Its operations are in an `impl` or a `layer`, and never a function such as `File.close`.
+    Nowhere
 }
 
 /// A type as the source has it, with the namespace and the package that give its names a meaning.
@@ -42,7 +44,7 @@ priv fn is_known(g: Graph, package: u64, ns: str, name: str) -> bool {
 }
 
 priv fn head(g: Graph, t: Type) -> Head {
-    if t.text.is_empty() || t.text.byte(0) == '?' { return .Unknown }
+    if t.text.is_empty() || t.text.byte(0) is '?' | '\'' { return .Unknown }
     // The compiler does not show which `len` the call on an array finds.
     if t.text.byte(0) == '(' { return .Unknown }
     if t.text.byte(0) == '[' { return if t.text.contains(";") { .Unknown } else { .Outside("Vec") } }
@@ -110,7 +112,10 @@ priv fn field(g: Graph, t: Type, name: str) -> Option<Type> {
     let .Known(ids) = head(g, t) else { return .None }
     for part in shape(g, ids).split("|") {
         if part.len() > name.len() && part.starts_with(name) && part.byte(name.len()) == ':' {
-            return .Some(Type { text: part[name.len() + 1..part.len()].clone(), ns: g.defs[ids[0]].ns.clone(), package: g.defs[ids[0]].package })
+            let text = part[name.len() + 1..part.len()].clone()
+            // The field has the type of an argument, such as `File` for `value: T` of `Box<File>`.
+            if text.starts_with("'") { return nth(t, text[1..text.len()]) }
+            return .Some(Type { text: fallow.receiver.forget(text), ns: g.defs[ids[0]].ns.clone(), package: g.defs[ids[0]].package })
         }
     }
     .None
@@ -161,6 +166,8 @@ priv fn standard(text: str, name: str) -> Option<str> {
         }
         "Vec" | "[]" if !args.is_empty() => match name {
             "to_vec" | "slice" | "filter" => .Some("Vec<${args[0]}>")
+            "try_pop" | "try_remove" => .Some("Option<${args[0]}>")
+            "swap_remove" | "take" | "replace" => .Some("${args[0]}^")
             "view_of" => .Some("[${args[0]}]")
             "get" | "pop" | "remove" => .Some("${args[0]}^")
             "get_view" | "get_cloned" | "find" => .Some("Option<${args[0]}>")
@@ -168,7 +175,8 @@ priv fn standard(text: str, name: str) -> Option<str> {
         }
         "Map" if args.len() == 2 => match name {
             "get" => .Some("${args[1]}^")
-            "get_view" | "get_cloned" | "lookup" | "remove" => .Some("Option<${args[1]}>")
+            "get_view" | "get_cloned" | "lookup" | "remove" | "shift_remove" | "replace" => .Some("Option<${args[1]}>")
+            "take_or" => .Some("${args[1]}")
             "keys" => .Some("Vec<${args[0]}>")
             "values" => .Some("Vec<${args[1]}>")
             "keys_view" => .Some("[${args[0]}]")
@@ -176,6 +184,19 @@ priv fn standard(text: str, name: str) -> Option<str> {
             _ => .None
         }
         "Set" if args.len() == 1 && name == "items_view" => .Some("[${args[0]}]")
+        "Set" if args.len() == 1 && name == "items" => .Some("Vec<${args[0]}>")
+        "Option" if args.len() == 1 => match name {
+            "unwrap_or" | "unwrap_or_else" => .Some("${args[0]}")
+            "take" | "filter" | "cloned" => .Some("Option<${args[0]}>")
+            "get" => .Some("${args[0]}^")
+            _ => .None
+        }
+        "Result" if args.len() == 2 => match name {
+            "ok" => .Some("Option<${args[0]}>")
+            "err" => .Some("Option<${args[1]}>")
+            "unwrap_or" | "unwrap_or_else" => .Some("${args[0]}")
+            _ => .None
+        }
         _ => .None
     }
 }
@@ -259,11 +280,13 @@ priv fn value(g: Graph, package: u64, ns: str, text: str) -> Option<Type> {
             // `?` on an `Option` or a `Result` gives the value inside of it.
             "?" => if fails { like(t, t.text[0..t.text.len() - 1].clone()) } else { payload(g, t) }
             "~" => if payload(g, t).is_some() { if fails { .None } else { payload(g, t) } } else if fails { like(t, t.text[0..t.text.len() - 1].clone()) } else { .None }
+            "^" => if fails { like(t, "Result<${t.text[0..t.text.len() - 1]},?>") } else { .None }
             _ if fails => .None
             "." => field(g, t, name)
             "(" => method(g, t, name)
             "[" => item(g, t)
             "*" => item(g, t)
+            "-" => if is_builtin(g, t, "str") { .Some(t.clone()) } else if item(g, t) is .Some(x) { like(x, "[${x.text}]") } else { .None }
             "#" => if t.text.starts_with("(") { nth(t, name) } else { .None }
             _ => part(g, t, name)
         }
@@ -272,9 +295,14 @@ priv fn value(g: Graph, package: u64, ns: str, text: str) -> Option<Type> {
     if t.text.ends_with("^") { .None } else { .Some(t) }
 }
 
+priv fn is_interface(g: Graph, ids: Vec<u64>) -> bool { !ids.is_empty() && ids.all({ id => g.defs[id].kind is .Trait | .Service }) }
+
 /// The type that has the method of a call on the value `text`.
 priv fn owner(g: Graph, package: u64, ns: str, text: str) -> Option<Owner> {
+    if text.starts_with("@") && is_interface(g, find(g, package, ns, text[1..text.len()])) { return .Some(.Nowhere) }
     let .Some(t) = value(g, package, ns, text) else { return .None }
+    // A type parameter has only the operations of its traits.
+    if t.text.starts_with("'") && !is_known(g, t.package, t.ns, t.text[1..t.text.len()]) { return .Some(.Nowhere) }
     match head(g, t) {
         .Known(ids) => .Some(.Type(g.defs[ids[0]].path.clone()))
         .Outside(name) => .Some(.Outside(name.clone()))

@@ -106,7 +106,9 @@ test "type-aware analysis keeps the code that a trait, a closure or a string cal
         let dir = temp.path()
         health_write(dir, [("package.blood", TYPED_APP), ("a.blood", TYPED_TRAITS)])?
         let names = typed_json(dir, [])?
-        assert typed_total(names) == 2 && typed_has(names, "dead-public", "app.Ghost.scaled") && typed_has(names, "dead-public", "app.Ghost.text")
+        // The call `x.area()` in `total` is on a type parameter, so it uses only the trait.
+        assert typed_total(names) == 3
+        for name in ["scaled", "area", "text"] { assert typed_has(names, "dead-public", "app.Ghost.$name") }
         let types = typed_json(dir, ["--type-aware"])?
         assert types.contains("\"enabled\":true")
         assert typed_total(types) == 3

@@ -111,4 +111,7 @@ pub fn is_keyword(s: Sign) -> bool {
     }
 }
 
+/// Whether a function can have the keyword as its name, such as `view(x)`. `r#name` has no sign.
+pub fn is_name(s: Sign) -> bool { s is .View | .In | .Is | .Catch | .Provide | .Defer | .Errdefer }
+
 pub fn is_modifier(s: Sign) -> bool { s is .Pub | .Priv | .Linear | .Shareable | .Extern }

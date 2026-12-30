@@ -198,7 +198,7 @@ priv fn closes(s: [u8], at: u64, width: u64, hashes: u64) -> bool {
 }
 
 /// Reads the word at the cursor. `r"..."`, `r#"..."#`, `b"..."` and `c"..."` are strings.
-/// `r#name` is a word.
+/// `r#name` is a word, and never a keyword.
 priv fn word(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
     let end = word_end(s, c.at)
     let next = byte_at(s, end)
@@ -218,7 +218,7 @@ priv fn word(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
             let from = c
             c.at = end + 1
             let stop = word_end(s, end + 1)
-            emit(s, mut out, mut c, .Word, fallow.sign.of_word(s, c.at, stop), stop, inner)
+            emit(s, mut out, mut c, .Word, .Other, stop, inner)
             let last = out.tokens.len() - 1
             out.tokens[last].nl = from.nl
             return

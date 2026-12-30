@@ -105,7 +105,7 @@ pub fn check(g: fallow.graph.Graph, r: Reach, sources: Vec<fallow.facts.Source>,
         let test_only = r.tested[id]
         if r.live[id] || (test_only && d.in_test) { continue }
         let rule = if test_only { "test-only" } else if d.visibility is .Priv { "dead-private" } else { "dead-public" }
-        let message = if test_only { "only tests use ${d.kind.label()} `${d.path}`" } else { "nothing uses ${d.kind.label()} `${d.path}`" }
+        let message = if test_only { "no code outside tests uses ${d.kind.label()} `${d.path}`" } else { "nothing uses ${d.kind.label()} `${d.path}`" }
         out.push(fallow.finding.make(rule, "${d.path}@${sources[d.file].path}", message, fallow.finding.Place {
             path: sources[d.file].path.clone(), line: d.line, end_line: d.end_line
         }).for_symbol(d.path))

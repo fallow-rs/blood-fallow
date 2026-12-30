@@ -39,6 +39,9 @@ pub struct Binding {
     pub lost: bool = false
 }
 
+/// The name of the binding for an item with a `quote`. The code in it runs at another place, so no path in it is certain.
+pub const QUOTED: u64 = 1
+
 priv const NOTHING: Source = Source { origin: .Unknown, lo: 0, hi: 0 }
 
 /// An open bracket, or the item itself.
@@ -80,7 +83,7 @@ pub fn is_upper(c: Code, i: u64) -> bool { i < c.end && fallow.syntax.is_upper_a
 /// The closing bracket for the opening one at `i`, or the end of the item when it has no partner there. For any other
 /// token it is `0`.
 priv fn close_of(c: Code, i: u64) -> u64 {
-    if fallow.syntax.bracket(c.tokens[i]) <= 0 { return 0 }
+    if !fallow.sign.is_open(c.tokens[i].sign) { return 0 }
     let span = c.tokens[i].span
     if span == 0 { c.end } else { std.num.min(i + span, c.end) }
 }
@@ -96,7 +99,7 @@ pub fn after(c: Code, i: u64) -> u64 {
     if i >= c.end { return c.end }
     let close = close_of(c, i)
     let next = if close == 0 { i + 1 } else { close + 1 }
-    if c.tokens[i].kind is .Text && !c.tokens[i].inner { while next < c.end && c.tokens[next].inner { next += 1 } }
+    if c.tokens[i].kind is .Text { while next < c.end && c.tokens[next].lo < c.tokens[i].hi { next += 1 } }
     std.num.min(next, c.end)
 }
 
@@ -344,7 +347,9 @@ pub fn has_header(c: Code, from: u64, to: u64) -> bool {
     let i = from
     while i < to {
         match sign(c, i) {
-            .If | .Else | .Match | .For | .While | .Loop | .Try | .Catch | .Provide | .Quote => return true
+            .If | .Else | .Match | .For | .While | .Loop | .Catch | .Provide | .Quote => return true
+            // `try f()` has no block.
+            .Try => if sign(c, i + 1) == .Brace { return true }
             .Scope | .Fork | .All | .Race | .RaceOk | .Timeout => if sign(c, i + 1) == .Brace || sign(c, i + 1) == .Paren { return true }
             _ => {}
         }
@@ -473,7 +478,7 @@ priv fn loop_names(c: Code, open: u64, mut out: Vec<Binding>) {
 }
 
 /// The first `=>` in `from..to`, outside other brackets, or `to`.
-priv fn arrow(c: Code, from: u64, to: u64) -> u64 {
+pub fn arrow(c: Code, from: u64, to: u64) -> u64 {
     let i = from
     while i < to && sign(c, i) != .Case { i = after(c, i) }
     std.num.min(i, to)
@@ -525,15 +530,36 @@ pub fn is_value_end(c: Code, i: u64) -> bool {
     w == .ParenEnd || w == .SquareEnd || w == .BraceEnd || w == .Question || (!(c.tokens[i].kind is .Punct) && !fallow.sign.is_keyword(w))
 }
 
+/// Binds the names of `|a: T, mut b| -> R { .. }` when it is an argument of a call, so that the `|` is not an operator.
+/// The scope is then certain. The result is `false` for any other form.
+priv fn bar_closure(c: Code, open: u64, f: Frame, mut out: Vec<Binding>) -> bool {
+    if open == 0 || !(sign(c, open - 1) is .Paren | .Comma) || sign(c, f.open) != .Paren { return false }
+    let last = open + 1
+    while last < f.close && sign(c, last) != .Bar {
+        if sign(c, last) is .Brace | .Semicolon | .Case { return false }
+        last = after(c, last)
+    }
+    if last >= f.close { return false }
+    let body = last + 1
+    if sign(c, body) == .Arrow { while body < f.close && sign(c, body) != .Brace { body = after(c, body) } }
+    if sign(c, body) != .Brace || sign(c, body - 1) is .Fails | .Needs | .From { return false }
+    let end = after(c, body)
+    if sign(c, end) != .Comma && end != f.close { return false }
+    bind_pieces(c, pieces(c, open + 1, last, mut out), body, end, mut out)
+    true
+}
+
 /// The names of a closure in the older form `|a, mut b| ..`. The end of its body is not clear. `a | b | c`
 /// has the same tokens, and then only the type of `b` is unknown.
 priv fn pipe_names(c: Code, open: u64, f: Frame, mut out: Vec<Binding>) {
+    if bar_closure(c, open, f, mut out) { return }
     let i = open + 1
     while i < f.close {
         let w = sign(c, i)
         if w == .Bar || w == .Brace || w == .Semicolon || w == .Case { break }
         let next = sign(c, i + 1)
-        if c.tokens[i].kind is .Word && (next == .Comma || next == .Colon || next == .Bar) {
+        // The last word of `a: T` is a type.
+        if c.tokens[i].kind is .Word && sign(c, i - 1) != .Colon && (next == .Comma || next == .Colon || next == .Bar) {
             out.push(Binding { name: c.tokens[i].hash, from: open, to: f.close, vague: true })
         }
         i = after(c, i)
@@ -546,26 +572,40 @@ priv fn is_arm(c: Code, at: u64, to: u64) -> bool {
     end == to || (end > 0 && sign(c, end) == .If)
 }
 
+/// The start of the first arm after the arm with its `=>` at `to`, or `0`, and the number of places where it can start. The
+/// next `=>` is at `next`. The last arm ends at `close`.
+priv fn body_end(c: Code, to: u64, next: u64, close: u64) -> (u64, u64) {
+    if next == close { return (close, 1) }
+    let end: u64 = 0
+    let count: u64 = 0
+    let i = to + 1
+    while i + 1 < next {
+        i = after(c, i)
+        if i >= next { break }
+        let last = sign(c, i - 1)
+        let free = last == .Comma || last == .BraceEnd || last == .Semicolon || (c.tokens[i].nl && (is_value_end(c, i - 1) || !(c.tokens[i - 1].kind is .Punct)))
+        if sign(c, i) != .Comma && free && is_arm(c, i, next) {
+            count += 1
+            if end == 0 { end = i }
+        }
+    }
+    (end, count)
+}
+
+/// The end of the body of the arm with its `=>` at `to`, when it is certain.
+pub fn arm_end(c: Code, to: u64, close: u64) -> Option<u64> {
+    let (end, count) = body_end(c, to, arrow(c, to + 1, close), close)
+    if count == 1 { .Some(end) } else { .None }
+}
+
 /// Binds the names of the arms between the braces of a `match` or a `catch`.
 priv fn arm_names(c: Code, open: u64, close: u64, subject: u64, mut out: Vec<Binding>) {
     let at = open + 1
     let to = arrow(c, at, close)
     while to < close {
-        // The body goes up to the next arm. Without one clear start, the names there are unknown.
+        // Without one clear end of the body, the names there are unknown.
         let next = arrow(c, to + 1, close)
-        let end = if next == close { close } else { 0 }
-        let count: u64 = 0
-        let i = to + 1
-        while end < close && i + 1 < next {
-            i = after(c, i)
-            if i >= next { break }
-            let last = sign(c, i - 1)
-            let free = last == .Comma || last == .BraceEnd || last == .Semicolon || (c.tokens[i].nl && (is_value_end(c, i - 1) || !(c.tokens[i - 1].kind is .Punct)))
-            if sign(c, i) != .Comma && free && is_arm(c, i, next) {
-                count += 1
-                if end == 0 { end = i }
-            }
-        }
+        let (end, count) = body_end(c, to, next, close)
         let found = Found { names: [], loose: [] }
         let guard = pattern(c, at, to, false, mut found)
         if guard == to || (guard > 0 && sign(c, guard) == .If) {
@@ -643,9 +683,13 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
                 stack[top].subject = 0
             }
             .If | .While => stack[top].condition = i
-            .Is => is_names(c, i, stack, mut out)
+            // `if is(x)` calls a function with the name `is`.
+            .Is if sign(c, i + 1) != .Paren || is_value_end(c, i - 1) || fallow.sign.is_name(sign(c, i - 1)) => is_names(c, i, stack, mut out)
             .Const if top > 0 => lose(c, i + 1, i + 2, mut out)
-            .Quote if sign(c, i + 1) == .Brace => lose_all(c, mut out)
+            .Quote if sign(c, i + 1) == .Brace => {
+                lose_all(c, mut out)
+                out.push(Binding { name: QUOTED, from: c.start, to: c.end, vague: true, lost: true })
+            }
             // A function inside an item that is not one of its operations.
             .Fn if top > level && i + 1 < c.end && c.tokens[i + 1].kind is .Word => lose_all(c, mut out)
             _ => {}

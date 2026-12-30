@@ -289,3 +289,84 @@ test "a type that a mistake can hide or change is not certain" {
         assert unused("${hidden}pub fn main() -> u64 { make().close() }\n")? == ""
     }
 }
+
+/// Each of these statements calls only `Sock.close`. The compiler gives the same result.
+priv const SOCK_ONLY: [str; 21] = [
+    "n + call(|f: Sock| { f.close() })"
+    "n + call(|f: Sock| -> u64 { f.close() })"
+    "let g = match n { 1 => sock(), _ => return 1 }\n g.close()"
+    "let g = match n {\n 1 => { sock() }\n _ => sock()\n }\n g.close()"
+    "let g = match some() { .Some(f) => f, .None => sock() }\n g.close()"
+    "let g = provide { std.tasks.Tasks.Deterministic } { sock() }\n g.close()"
+    "match try fails_sock() { .Ok(f) => f.close(), .Err(_) => 0 }"
+    "let g = (try fails_sock()).ok() ?? sock()\n g.close()"
+    "(some() ?? sock()).close()"
+    "some().unwrap_or(sock()).close()"
+    "let xs: Vec<Sock> = [sock()]\n if xs.try_pop() is .Some(f) { f.close() } else { 0 }"
+    "let xs: Vec<Sock> = [sock()]\n for f in xs[0..1] { n += f.close() }\n n"
+    "let m: Map<(u64, u64), Sock> = Map.new<(u64, u64), Sock>()\n if m.get_view((1, 2)) is .Some(f) { f.close() } else { 0 }"
+    "let k = Keep { v: 1u64, w: 2u64 }\n k.v + sock().close()"
+    "let k: Keep<File, Sock> = Keep { v: make(), w: sock() }\n k.w.close()"
+    "let e: Which<File, Sock> = .B(sock())\n match e { .A(x) => x.n, .B(x) => x.close() }"
+    "match side() { .Left(f) | .Right(f) => f.close(), .Other(g) => g.n }"
+    "let d = Door { close: 3 }\n if d.close < n { 1 } else { sock().close() }"
+    "let d = Door { close: 3 }\n match d.close { 1 => 2, _ => sock().close() }"
+    "sock().shut()"
+    "Shut.close(make()) + sock().close()"
+]
+
+/// `Shut` has an operation with the name of the methods.
+priv const FORMS: str = """
+    pub struct Keep<V, W> { pub v: V, pub w: W }
+    pub enum Which<X, Y> { A(X), B(Y) }
+    pub enum Side { Left(Sock), Right(Sock), Other(File) }
+    pub struct Door { pub close: u64 }
+    fn side() -> Side { .Left(sock()) }
+    pub trait Shut { fn close(x: Self) -> u64 }
+    impl Shut for File { fn close(x: File) -> u64 { x.n } }
+    pub trait Stop { fn shut(x: Self) -> u64 }
+    impl Stop for Sock { fn shut(x: Self) -> u64 { x.close() } }
+
+    """
+
+test "a call finds the type of a value from a match, a closure, a pattern or a type argument" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for code in SOCK_ONLY {
+            assert "$code: ${unused("$HELPERS$FORMS\npub fn main() -> u64 {\n let f = make()\n let n = f.n\n $code\n}\n")?}" == "$code: File.close"
+        }
+    }
+}
+
+test "an operation of a trait or a service uses no method of a type" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let more = "pub service Net { fn close(n: u64) -> u64 }\npub layer Live: Net { fn close(n: u64) -> u64 { n } }\n"
+        assert unused("pub fn main() -> u64 { provide { Live } { Net.close(1) } }\n$more")? == "File.close Sock.close"
+        assert unused("$FORMS\nfn sock() -> Sock { Sock { n: 1 } }\nfn run<T: Shut>(x: T) -> u64 { x.close() }\npub fn main() -> u64 { run(make()) }\n")? == "File.close Sock.close"
+    }
+}
+
+test "a form that can hide the type keeps each method alive" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            // `view` is a word of the language and here a method.
+            "let g = pair()\n n + Pair.view(g).close()"
+            "let g = match n { 1 => make(), _ => make() }.sock()\n n + g.close()"
+            "let g = match n {\n 1 => make()\n .sock()\n _ => sock()\n }\n n + g.close()"
+            "let g = match n { 1 => { make()\n sock() }, _ => sock() }\n n + g.close()"
+            "let g = provide { std.tasks.Tasks.Deterministic } { make() }.sock()\n n + g.close()"
+            "n + (make()).sock().close()"
+            "n + call(|f| f.close())"
+            "n + call_two(|File, f: Sock| { File.n + f.close() })"
+            "n + call({ LEVEL => LEVEL.close() })"
+            "n + call(|LEVEL| { LEVEL.close() })"
+            "n + sock().each<u64> { x => x }"
+            "n + sock().each <u64>({ x => x })"
+            "n + match Two.A(make(), sock()) { .A(_, f) | .B(f, _) => f.close() }"
+        ], "pub fn Pair.view(p: Pair) -> Sock { Sock { n: p.sock.n } }\npub fn File.sock(f: File) -> Sock { Sock { n: f.n } }\npub fn Sock.each<T>(s: Sock, run: (u64) -> T) -> T { run(s.close()) }\npub enum Two { A(File, Sock), B(Sock, File) }")?
+        // The type parameter of another operation has the name of a type.
+        let ops = "pub trait Ops { fn one<File>(x: Self, y: File) -> u64\n fn two(x: Self, y: File) -> u64 }\nimpl Ops for Sock { fn one<File>(x: Sock, y: File) -> u64 { x.n }\n fn two(x: Sock, y: File) -> u64 { y.close() } }\n"
+        assert unused("pub fn main() -> u64 { Ops.two(Sock { n: 1 }, make()) }\n$ops")? == ""
+        // The code in a `quote` runs at another place.
+        assert unused("pub trait Shut { fn close(x: Self) -> u64 }\npub fn main() -> u64 {\n let q = quote { Shut.close($$x) }\n 1\n}\n")? == ""
+    }
+}
