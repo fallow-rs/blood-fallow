@@ -2,6 +2,11 @@ namespace fallow.health.files.tests
 
 priv const APP: str = "Package { name: \"app\", entry: \"app.main\" }"
 
+priv fn report(root: str, c: fallow.config.Config, analyses: Vec<str>, only_set: bool, only: Vec<str>, skip: Vec<str>) -> fallow.analysis.Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let input = fallow.analysis.open(root, c, analyses, only_set, only, skip, false)?
+    fallow.analysis.evaluate(input, c, analyses.clone(), only_set, only, skip)
+}
+
 /// A body with a cyclomatic complexity of `n`.
 priv fn branches(n: u64) -> str {
     let out = "{\n"
@@ -15,7 +20,7 @@ priv fn code(files: [(str, str)], c: fallow.config.Config) -> fallow.health.file
         std.sys.Fs.make_dir_all(std.path.parent("/p/$path") ?? "/p")?
         std.sys.write_text("/p/$path", text)?
     }
-    let r = fallow.analysis.run("/p", c, ["health"], false, [], [])?
+    let r = report("/p", c, ["health"], false, [], [])?
     r.code.clone()
 }
 
@@ -75,12 +80,12 @@ test "maxCrap sets the limit of the high-crap-score rule, and 0 turns it off" {
         let c = fallow.config.Config {}
         let files = [("package.blood", APP), ("a.blood", "namespace app\npub fn main() { none(1) }\npub fn none(x: u64) -> u64 ${branches(5)}")]
         let _ = code(files, c)?
-        let r = fallow.analysis.run("/p", c, ["health"], false, [], [])?
+        let r = report("/p", c, ["health"], false, [], [])?
         assert r.findings.len() == 1 && r.findings[0].rule == "high-crap-score" && r.findings[0].message.contains("CRAP score 30.0")
         c.health.maxCrap = 30.5
-        assert fallow.analysis.run("/p", c, ["health"], false, [], [])?.findings.is_empty()
+        assert report("/p", c, ["health"], false, [], [])?.findings.is_empty()
         c.health.maxCrap = 0.0
-        assert fallow.analysis.run("/p", c, ["health"], false, [], [])?.findings.is_empty()
+        assert report("/p", c, ["health"], false, [], [])?.findings.is_empty()
     }
 }
 

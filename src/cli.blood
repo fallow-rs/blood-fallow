@@ -838,6 +838,7 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
         fallow.health.view.narrow(o.health, mut r.findings)
         r.view = .Some(fallow.health.view.build(o.root, o.health, r.code, r.findings, c.health)?)
     }
+    warn_partial(fallow.partial.unreported(input.sources, input.facts, r.findings))
     let policy = fallow.report.Policy { enforced: !o.report_only, fail_on_findings: o.fail_on_findings }
     fallow.report.live(r, o.format, o.files, o.command, policy, o.all)?
 }

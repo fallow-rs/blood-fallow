@@ -1348,3 +1348,74 @@ test("a call without its first bracket keeps the functions that it names", (t) =
     );
   }
 });
+
+test("only the trait of an operation decides if the operation is a mistake", (t) => {
+  const { spawned, write } = project(t);
+  const trait = "pub trait Show {\n    fn mine(x: Self) -> u64\n}\n";
+  const implement = (name) =>
+    `pub struct S { a: u64 }\nimpl ${name} for S {\nfn show(x: S) {}\n}\n`;
+  const error = /^b\.blood:\d: parse-error: a definition starts inside another one/m;
+  const hint = /^blood-fallow: b\.blood:\d: this function is in the braces of/m;
+  write("main.blood", clean + trait);
+  for (const [name, namespace, wrong] of [
+    ["Show", "app", true],
+    ["app.Show", "app.b", true],
+    ["std.Show", "app", false],
+    // Blood does not look in the namespace above.
+    ["Show", "app.b", false],
+    ["other.Show", "app", false],
+    ["Show<u64>", "app", true],
+  ]) {
+    write("b.blood", `namespace ${namespace}\n` + implement(name));
+    const { stdout, stderr } = spawned(0, ["--report-only", "-fcompact"]);
+    assert.equal(error.test(stdout), wrong, name + " in " + namespace);
+    assert.equal(hint.test(stderr), !wrong, name + " in " + namespace);
+  }
+});
+
+test("a mistake that the result does not show gives a message", (t) => {
+  const { cwd, spawned, write } = project(t);
+  const broken =
+    "namespace app\npub fn live() {}\npriv fn a() { if true {\n}\npriv fn b() { old() }\n";
+  const message =
+    /^blood-fallow: x\.blood:3: a bracket has no partner; the result leaves out findings that depend on this file$/m;
+  write("main.blood", "namespace app\npub fn main() { live() }\n");
+  write("help.blood", "namespace app\npub fn old() {}\n");
+  write("x.blood", broken);
+  git(cwd, "init", "-q", "-b", "main");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "base");
+  write("help.blood", "namespace app\npub fn old() {}\npub fn added() {}\n");
+  write("x.blood", broken + "priv fn fresh() { added() }\n");
+  const audit = spawned(0, ["audit", "--base", "HEAD", "-fcompact"]);
+  assert.equal(audit.stdout, "");
+  assert.match(audit.stderr, message);
+  // A baseline can have the finding too. A run that reports it needs no message.
+  assert.equal(spawned(1, ["dead-code", "--save-baseline", "base.json"]).stderr, "");
+  assert.match(spawned(0, ["dead-code", "--baseline", "base.json"]).stderr, message);
+});
+
+test("fix keeps the code that a broken attribute or raw string hides", (t) => {
+  const { run, write } = project(t);
+  write("main.blood", "namespace app\npub fn main() { keep() run() }\n");
+  write(
+    "help.blood",
+    "namespace app\npub fn keep() {}\npub fn help() -> u64 { 1 }\npriv fn lost() {}\n",
+  );
+  const plan = () => JSON.parse(run(0, "fix", "--dry-run", "-fjson"));
+  write(
+    "x.blood",
+    'namespace app\npub fn run() {}\n@budget(max_steps: 3\ntest "x" { assert help() == 1 }\n)\npriv fn dead() {}\n',
+  );
+  assert.match(run(1, "-fcompact"), /^x\.blood:4: parse-error: a definition starts inside/m);
+  assert.deepEqual(plan().plan.files, []);
+  write(
+    "x.blood",
+    'namespace app\nconst A: str = r#"text"\npub fn run() { let q = help() }\nconst B: str = r#"text"#\n',
+  );
+  const fixes = plan().fixes.map((f) => [f.message, f.skip_reason]);
+  assert.deepEqual(fixes, [
+    ["nothing uses function `app.help`", "named_in_text"],
+    ["nothing uses function `app.lost`", undefined],
+  ]);
+});

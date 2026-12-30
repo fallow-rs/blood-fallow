@@ -64,6 +64,7 @@ pub fn help(reason: str) -> str {
     match reason {
         "incomplete_analysis" => "A file has a parse error, or a file or folder is not readable, so the analysis can miss a use. Correct the error first."
         "still_referenced" => "Code that stays names this definition. Remove that code first."
+        "named_in_text" => "A raw string has code that names it. The first text of the string can miss its last `#`. Read the string, then edit by hand."
         "used_by_grant" => "A grant names this dependency. Run `blood pkg remove <name>`, which also changes the grants."
         "gives_capabilities" => "The entry has more than a name and a source, and another dependency can need its capabilities. Edit it by hand."
         "explicit_batches" => "The manifest has `batches`, so a file name does not show which code is a test. Move the entry by hand."
@@ -369,8 +370,11 @@ priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts
     }
 }
 
+/// Whether a raw string that can miss its last `#` has the name.
+priv fn is_quoted(facts: Vec<fallow.facts.Facts>, name: str) -> bool { facts.any({ f => f.quoted.contains(fallow.graph.hash_name(name)) }) }
+
 /// Plans the dependency edits. Returns the reason for each finding, by id.
-priv fn plan_manifests(p: fallow.project.Project, findings: Vec<fallow.finding.Finding>, mut out: Drafts) -> Map<str, str> {
+priv fn plan_manifests(p: fallow.project.Project, facts: Vec<fallow.facts.Facts>, findings: Vec<fallow.finding.Finding>, mut out: Drafts) -> Map<str, str> {
     let reasons: Map<str, str> = Map.new()
     for k in p.packages {
         let path = fallow.project.join(k.dir, "package.blood")
@@ -380,6 +384,10 @@ priv fn plan_manifests(p: fallow.project.Project, findings: Vec<fallow.finding.F
             if f.place.path != path || !f.rule.ends_with("-dependency") || !is_fixable(f.rule) { continue }
             for d in k.deps {
                 if d.line != f.place.line || f.id != fallow.finding.id_of(f.rule, "${k.name}:${d.name}") { continue }
+                if is_quoted(facts, d.name) || is_quoted(facts, d.name.replace("-", "_")) {
+                    reasons.insert("${f.id}:${d.line}", "named_in_text")
+                    break
+                }
                 changes.push(fallow.manifest.Change { name: d.name.clone(), line: d.line, to_tests: f.rule == "test-only-dependency" })
                 ids.push(f.id.clone())
                 break
@@ -420,8 +428,9 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         select(sources, g, at, mut wanted)
         let files = restore(project, sources, g, wanted, mine)?
         if size > 0 { layouts(files, facts, g, wanted, mut doomed) }
+        for id in 0..size { if wanted[id] && doomed.reasons[id].is_empty() && is_quoted(facts, fallow.graph.last_name(g.defs[id].path)) { doomed.reasons[id] = "named_in_text" } }
         let drafts = plan_sources(files, facts, g, mine, wanted, mut doomed)
-        reasons = plan_manifests(project, mine, mut drafts)
+        reasons = plan_manifests(project, facts, mine, mut drafts)
         definition_reasons(sources, facts, g, wanted, doomed, mut reasons)
         for f in mine {
             if f.rule == "stale-suppression" { reasons.insert("${f.id}:${f.place.line}", drafts.failed.get_cloned(f.place.path) ?? "") }

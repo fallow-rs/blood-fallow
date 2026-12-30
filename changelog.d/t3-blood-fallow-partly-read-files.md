@@ -16,7 +16,8 @@
 - A definition in a place where Blood accepts none, for example a test in the braces of a function, gives a
   `parse-error`, because a bracket is missing before it. Before, `fix` could delete such a definition.
 - `audit` does not report old code as new when a change corrects a missing quote or bracket, or a mistake in a manifest.
-  A message tells how many findings it cannot decide.
+  A message tells how many findings it cannot decide. When the same mistake is still there, a message names the file.
+- `fix` does not delete a definition or a dependency that code after a raw string without its last `#` names.
 - `trace`, `inspect`, `flags` and `fix` tell about a file with a mistake.
 - A byte that is not UTF-8 text in a comment or a string gives a `parse-error`.
 - The definition after a `/* */` comment is in the report.

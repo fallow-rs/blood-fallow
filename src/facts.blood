@@ -29,9 +29,11 @@ pub struct Facts {
     /// The part of the file that the mistake hides.
     pub doubt: Option<fallow.partial.Doubt> = .None
     /// An operation whose place shows that a bracket can be missing before it.
-    pub outdented: Option<fallow.partial.Inside> = .None
-    /// The operations of the traits and services.
+    pub outdented: Option<fallow.partial.Outdented> = .None
+    /// The traits, the services and their operations.
     pub declared: Vec<str> = []
+    /// Words in raw strings that can be code.
+    pub quoted: Set<u64>
 }
 
 priv const WORD: u64 = 11
@@ -99,7 +101,7 @@ pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
     let out = Facts {
         items, namespaces, functions: [], owners: []
         suppressions: fallow.syntax.suppressions(source.text, l.comments)
-        lines: l.lines, failure: .None
+        lines: l.lines, failure: .None, quoted: fallow.partial.quoted(source.text, l.tokens)
     }
     if fallow.partial.mistake(source.text, l) is .Some(m) {
         out.failure = .Some(m.line)
