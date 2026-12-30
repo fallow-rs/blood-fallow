@@ -4,5 +4,5 @@
 
 ### Performance
 
-- A project with many large files needs less memory. The run reads at most 4 MiB
-  of source text at the same time, or one larger file.
+- A project with many source files of 4 MiB or more needs less memory. The run
+  reads at most 4 MiB of source text at the same time, or one larger file.
