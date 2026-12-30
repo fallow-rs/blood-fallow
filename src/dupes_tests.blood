@@ -379,7 +379,7 @@ test "the binder scan leaves guards, constants and members intact" {
     for i in 1..ts.len() {
         let w = fallow.syntax.text_of(source, ts[i])
         if w == "LOW" || w == "None" { assert names[i] is .None }
-        if w == "count" { assert !reference(source, ts, i) }
+        if w == "count" { assert !reference(source, ts, i, 0) }
     }
     let code = ".Some(pair) => { pair }"
     let tokens = fallow.lex.lex(code).tokens
@@ -395,7 +395,7 @@ test "tuple comprehension names refer to the result expression" {
     let names = Vec.filled<Scope>(ts.len(), .None)
     pattern(code, ts, 5, .Body, mut names)
     let links = Vec.filled<u64>(ts.len(), std.u64.MAX)
-    comprehension(code, ts, 0, mut names, mut links.items.slice_mut(0, ts.len()))
+    comprehension(code, ts, 0, 0, mut names, mut links.items.slice_mut(0, ts.len()))
     assert links[1] == 0 && links[3] == 0
     assert links[6] == 3 && links[8] == 7
     assert links[11] == std.u64.MAX

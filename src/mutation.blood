@@ -146,11 +146,14 @@ priv fn is_spaced(s: Site, i: u64) -> bool {
     t.lo > 0 && t.hi < s.source.len() && is_space(s.source.byte(t.lo - 1)) && is_space(s.source.byte(t.hi))
 }
 
+/// More tokens than type arguments have. A bracket counts as one token.
+priv const MAX_ANGLE: u64 = 200
+
 /// The index after the `>` of the type arguments that open at `i`, or `i` for a comparison.
 priv fn angle_end(s: Site, i: u64) -> u64 {
     let depth: u64 = 0
     let k = i
-    while k < s.body.close {
+    while k < s.body.close && k - i < MAX_ANGLE {
         let w = word(s, k)
         if w == "<" { depth += 1 } else if w == ">" || w == ">=" {
             depth -= 1

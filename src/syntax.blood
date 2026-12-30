@@ -437,22 +437,20 @@ pub fn operations(source: str, tokens: [fallow.lex.Token], item: Item) -> Vec<Sp
     while i < item.end {
         depth += bracket(tokens[i])
         if depth == 1 && !tokens[i].inner && fallow.sign.at(tokens, i) == .Fn && i + 1 < item.end && tokens[i + 1].kind is .Word {
-            let end = operation_end(source, tokens, i, item.end)
-            if end > i {
-                out.push(Span { start: i, end })
-                i = end
-                continue
-            }
+            let (end, body) = operation_end(source, tokens, i, item.end)
+            if body { out.push(Span { start: i, end }) }
+            // Without a body, no operation up to `end` has one.
+            i = end
+            continue
         }
         i += 1
     }
     out
 }
 
-/// The index after the body of the operation at `from`, or `from` when it has no body. The last
+/// The index after the body of the operation at `from`, or the place where the search for a body ends and `false`. The last
 /// brace group before the next operation is the body, because `needs {}` and `fails {}` come first.
-priv fn operation_end(source: str, tokens: [fallow.lex.Token], from: u64, limit: u64) -> u64 {
-    let end = from
+priv fn operation_end(source: str, tokens: [fallow.lex.Token], from: u64, limit: u64) -> (u64, bool) {
     let i = from + 1
     while i < limit {
         let w = fallow.sign.at(tokens, i)
@@ -462,12 +460,12 @@ priv fn operation_end(source: str, tokens: [fallow.lex.Token], from: u64, limit:
         if w == .Brace || w == .Paren || w == .Square {
             let row = fallow.sign.at(tokens, i - 1)
             i = skip_brackets(tokens, i)
-            if w == .Brace && row != .Needs && row != .Fails && row != .From { return i }
+            if w == .Brace && row != .Needs && row != .Fails && row != .From { return (i, true) }
             continue
         }
         i += 1
     }
-    end
+    (std.num.min(i, limit), false)
 }
 
 priv const NEXT_LINE: str = "// fallow-ignore-next-line"

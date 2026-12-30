@@ -59,7 +59,7 @@ pub fn is_toggle(name: str) -> bool {
 priv fn in_condition(source: str, tokens: [fallow.lex.Token], from: u64, i: u64) -> bool {
     let k = i
     let depth: i64 = 0
-    while k > from {
+    while k > from && i - k < MAX_CONDITION {
         // A condition can continue on the next line only inside brackets or after an operator.
         if tokens[k].nl && depth == 0 && !(tokens[k - 1].kind is .Punct) && !(tokens[k].kind is .Punct) { return false }
         k -= 1
@@ -74,7 +74,7 @@ priv fn in_condition(source: str, tokens: [fallow.lex.Token], from: u64, i: u64)
 /// Whether the condition at `i` only reads the value into a name, as `if x is .Some(v)` does.
 priv fn binds(source: str, tokens: [fallow.lex.Token], i: u64, to: u64) -> bool {
     let k = i
-    while k + 4 < to && at(source, tokens, k) != "{" && at(source, tokens, k) != "&&" && at(source, tokens, k) != "||" {
+    while k + 4 < to && k - i < MAX_CONDITION && at(source, tokens, k) != "{" && at(source, tokens, k) != "&&" && at(source, tokens, k) != "||" {
         if at(source, tokens, k) == "is" && at(source, tokens, k + 1) == "." && at(source, tokens, k + 3) == "(" {
             return tokens[k + 4].kind is .Word && at(source, tokens, k + 4) != "_"
         }
@@ -99,6 +99,9 @@ priv fn dead_branch(source: str, tokens: [fallow.lex.Token], from: u64, to: u64,
     let end = fallow.syntax.skip_brackets(tokens, open)
     .Some(fallow.syntax.Span { start: open, end })
 }
+
+/// More tokens than a condition has.
+priv const MAX_CONDITION: u64 = 1000
 
 /// Whether the item declares `name` as a local variable, a parameter or a loop variable.
 priv fn is_local(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, name: str) -> bool {
@@ -148,6 +151,8 @@ priv fn checks_flag(chain: str) -> bool {
     }
 }
 
+priv fn is_condition(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, i: u64) -> bool { in_condition(source, tokens, item.start, i) && !binds(source, tokens, i, item.end) }
+
 priv fn read_file(s: fallow.facts.Source, items: Vec<fallow.syntax.Item>, base: u64, constants: Map<str, Constant>) -> Found {
     let out = Found { uses: [], dynamic: 0 }
     let l = fallow.lex.lex(s.text)
@@ -155,6 +160,7 @@ priv fn read_file(s: fallow.facts.Source, items: Vec<fallow.syntax.Item>, base: 
         let item: view fallow.syntax.Item = items[n]
         let i = item.start
         let dead: Vec<fallow.syntax.Span> = []
+        let locals: Map<str, bool> = Map.new()
         while i < item.end {
             if !(l.tokens[i].kind is .Word) {
                 i += 1
@@ -165,28 +171,34 @@ priv fn read_file(s: fallow.facts.Source, items: Vec<fallow.syntax.Item>, base: 
             let member = i > item.start && at(s.text, l.tokens, i - 1) == "."
             let line = l.tokens[i].line
             let skipped = dead.any({ d => i >= d.start && i < d.end })
-            let conditional = in_condition(s.text, l.tokens, item.start, i) && !binds(s.text, l.tokens, i, item.end)
             let called = at(s.text, l.tokens, end) == "("
             let env = called && !member && reads_environment(chain)
             if env || (called && checks_flag(chain)) {
                 let fixed = end + 1 < item.end && l.tokens[end + 1].kind is .Text && is_fixed(s.text, l.tokens[end + 1])
                 if fixed && (at(s.text, l.tokens, end + 2) == ")" || at(s.text, l.tokens, end + 2) == ",") {
                     let name = fallow.project.unquote(s.text, l.tokens[end + 1])
-                    if !name.is_empty() { out.uses.push(Use { name, kind: if env { "environment" } else { "check" }, item: base + n, line, skipped, conditional, dead_branch: .None }) }
+                    if !name.is_empty() { out.uses.push(Use { name, kind: if env { "environment" } else { "check" }, item: base + n, line, skipped, conditional: is_condition(s.text, l.tokens, item, i), dead_branch: .None }) }
                 } else if env {
                     out.dynamic += 1
                 }
             } else if !member && i != item.name_at {
                 let near = "${item.ns}.$chain"
                 let name = if constants.contains(near) { near } else { chain.clone() }
-                if constants.get_view(name) is .Some(c) && c.id != base + n && !is_local(s.text, l.tokens, item, chain) {
+                if constants.get_view(name) is .Some(c) && c.id != base + n {
+                    let hidden = locals.get_cloned(chain) ?? is_local(s.text, l.tokens, item, chain)
+                    locals.insert(chain.clone(), hidden)
+                    if hidden {
+                        i = end
+                        continue
+                    }
                     let branch = dead_branch(s.text, l.tokens, i, end, c.on)
                     let lines: Option<Lines> = .None
                     if branch is .Some(b) {
                         lines = .Some(Lines { line: l.tokens[b.start].line, end_line: l.tokens[b.end - 1].line })
+                        dead.retain { d => d.end > i }
                         dead.push(b)
                     }
-                    out.uses.push(Use { name, kind: "constant", item: base + n, line, skipped, conditional, dead_branch: lines })
+                    out.uses.push(Use { name, kind: "constant", item: base + n, line, skipped, conditional: is_condition(s.text, l.tokens, item, i), dead_branch: lines })
                 }
             }
             i = end

@@ -218,7 +218,8 @@ priv fn stale_names(findings: Vec<fallow.finding.Finding>, facts: fallow.facts.F
     let ids: Set<str> = Set.new()
     for f in findings { if f.rule == "stale-suppression" && f.place.path == path { ids.insert(f.id.clone()) } }
     if ids.is_empty() { return out }
-    let prose = with_prose(facts)
+    let prose: Set<str> = Set.new()
+    for name in move with_prose(facts) { prose.insert(name) }
     for s in facts.suppressions {
         let name = "${s.rule}:${s.line}"
         if prose.contains(name) { continue }
@@ -439,12 +440,11 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         for f in mine {
             if f.rule == "stale-suppression" { reasons.insert("${f.id}:${f.place.line}", drafts.failed.get_cloned(f.place.path) ?? "") }
         }
+        let prose: Set<str> = Set.new()
         for i in 0..sources.len() {
-            for name in with_prose(facts[i]) {
-                let id = fallow.finding.id_of("stale-suppression", "$name@${sources[i].path}")
-                for f in mine { if f.id == id { reasons.insert("$id:${f.place.line}", "no_safe_edit") } }
-            }
+            for name in with_prose(facts[i]) { prose.insert(fallow.finding.id_of("stale-suppression", "$name@${sources[i].path}")) }
         }
+        for f in mine { if prose.contains(f.id) { reasons.insert("${f.id}:${f.place.line}", "no_safe_edit") } }
         out.files = drafts.files.clone()
         out.texts = drafts.texts.clone()
     }

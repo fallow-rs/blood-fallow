@@ -157,7 +157,8 @@ pub fn scan(s: fallow.facts.Source, tokens: [fallow.lex.Token], items: Vec<fallo
             continue
         }
         out.uses |= uses
-        let v = Visit { s, tokens, item }
+        let open = brackets(tokens, item)
+        let v = Visit { s, tokens, item, around: open }
         strings(v, mut out.findings)
         unsafe_blocks(v, mut out.findings)
         c_functions(v, mut out.findings)
@@ -177,7 +178,25 @@ pub fn scan(s: fallow.facts.Source, tokens: [fallow.lex.Token], items: Vec<fallo
 }
 
 /// One production item.
-struct Visit { s: view fallow.facts.Source, tokens: [fallow.lex.Token], item: view fallow.syntax.Item }
+struct Visit { s: view fallow.facts.Source, tokens: [fallow.lex.Token], item: view fallow.syntax.Item, around: view Vec<u64> }
+
+/// For each token of the item, the open bracket around it, or `NONE`.
+priv fn brackets(tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(item.end - item.start)
+    let open: Vec<u64> = []
+    for i in item.start..item.end {
+        out.push(if open.is_empty() { NONE } else { open[open.len() - 1] })
+        let step = fallow.syntax.bracket(tokens[i])
+        if step > 0 { open.push(i) }
+        if step < 0 { let _ = (try open.pop()).ok() }
+    }
+    out
+}
+
+priv const NONE: u64 = std.u64.MAX
+
+/// The open bracket around the token at `i`, or `NONE`.
+priv fn around(v: Visit, i: u64) -> u64 { v.around[i - v.item.start] }
 
 priv fn report(v: Visit, rule: str, detail: str, message: str, line: u64, mut out: Vec<fallow.finding.Finding>) {
     let identity = "$detail:${v.item.path}@${v.s.path}"
@@ -383,16 +402,11 @@ priv fn sends(source: str, tokens: [fallow.lex.Token], open: u64) -> bool {
 /// Whether the string at `i` is an argument of a request, or of `curl` or `wget`.
 priv fn is_transport(v: Visit, i: u64) -> bool {
     let source: view str = v.s.text
-    let depth: i64 = 0
-    let levels: u64 = 0
     let k = i
-    while k > v.item.start && levels < 3 {
-        k -= 1
-        depth += fallow.syntax.bracket(v.tokens[k])
-        if depth != 1 { continue }
+    for _ in 0..3 {
+        k = around(v, k)
+        if k == NONE { break }
         if sends(source, v.tokens, k) { return true }
-        depth = 0
-        levels += 1
     }
     program(v, i) is .Some(name) && (name == "curl" || name == "wget")
 }
@@ -401,13 +415,8 @@ priv fn is_transport(v: Visit, i: u64) -> bool {
 /// `x.args.push("a")` or `x.args = ["a"]`.
 priv fn command_of(v: Visit, i: u64) -> Option<str> {
     let source: view str = v.s.text
-    let depth: i64 = 0
-    let k = i
-    while k > v.item.start && depth != 1 {
-        k -= 1
-        depth += fallow.syntax.bracket(v.tokens[k])
-    }
-    if depth != 1 || k < v.item.start + 5 { return .None }
+    let k = around(v, i)
+    if k == NONE || k < v.item.start + 5 { return .None }
     if at(source, v.tokens, k) == "[" {
         if at(source, v.tokens, k - 1) != "=" || at(source, v.tokens, k - 2) != "args" || at(source, v.tokens, k - 3) != "." { return .None }
         return .Some(at(source, v.tokens, k - 4).to_owned())

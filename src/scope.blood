@@ -67,8 +67,24 @@ struct Found { names: Vec<u64>, loose: Vec<u64> }
 @derive(Copy)
 struct Piece { name: u64, lo: u64 = 0, hi: u64 = 0, value: u64 = 0, end: u64 = 0 }
 
-/// The tokens of one item.
-pub struct Code { pub source: view str, pub tokens: [fallow.lex.Token], pub start: u64, pub end: u64 }
+/// The tokens of one item. `left` is the number of tokens that the readers of the item can still visit.
+pub struct Code { pub source: view str, pub tokens: [fallow.lex.Token], pub start: u64, pub end: u64, left: view std.sync.Atomic<i64> }
+
+/// Counts visits to tokens. Only one task reads an item, so this needs no atomic subtraction.
+pub fn spend(c: Code, count: u64) { let _ = take(c.left, count.to_i64()) }
+
+/// Gives the new number.
+priv fn take(left: std.sync.Atomic<i64>, count: i64) -> i64 {
+    let rest = left.load(.Relaxed) - count
+    left.store(rest, .Relaxed)
+    rest
+}
+
+/// Whether the item needs too much work. Many readers look for an end in the rest of the item, so without a limit the
+/// work grows with the square of the size of damaged code. All names of such an item are unknown.
+pub fn is_over(c: Code) -> bool { rest_of(c.left) < 0 }
+
+priv fn rest_of(left: std.sync.Atomic<i64>) -> i64 { left.load(.Relaxed) }
 
 pub fn word(c: Code, i: u64) -> view str from { c } {
     if i < c.end { fallow.syntax.word_at(c.source, c.tokens, i) } else { c.source[0..0] }
@@ -97,10 +113,13 @@ pub fn open_of(c: Code, i: u64) -> u64 {
 /// The index after the token at `i`, after the brackets that it opens, or after the string with its code.
 pub fn after(c: Code, i: u64) -> u64 {
     if i >= c.end { return c.end }
-    let close = close_of(c, i)
-    let next = if close == 0 { i + 1 } else { close + 1 }
-    if c.tokens[i].kind is .Text { while next < c.end && c.tokens[next].lo < c.tokens[i].hi { next += 1 } }
-    std.num.min(next, c.end)
+    if take(c.left, 1) < 0 { return c.end }
+    let t = c.tokens[i]
+    if t.kind is .Word { return i + 1 }
+    if fallow.sign.is_open(t.sign) { return std.num.min(close_of(c, i) + 1, c.end) }
+    let next = i + 1
+    if t.kind is .Text { while next < c.end && c.tokens[next].lo < t.hi { next += 1 } }
+    next
 }
 
 /// Whether the token is a word that can name a local.
@@ -114,6 +133,7 @@ priv fn is_name(c: Code, i: u64) -> bool {
 
 /// The type of each word in the tokens is unknown in the whole item.
 priv fn lose(c: Code, from: u64, to: u64, mut out: Vec<Binding>) {
+    if from < to { spend(c, to - from) }
     for i in from..std.num.min(to, c.end) {
         if c.tokens[i].kind is .Word { out.push(Binding { name: c.tokens[i].hash, from: c.start, to: c.end, vague: true, lost: true }) }
     }
@@ -135,6 +155,7 @@ priv fn pattern(c: Code, from: u64, limit: u64, open: bool, mut out: Found) -> u
 
 priv fn one_pattern(c: Code, from: u64, limit: u64, open: bool, mut out: Found) -> u64 {
     if from >= limit || c.tokens[from].inner { return 0 }
+    spend(c, 1)
     let w = sign(c, from)
     if w == .Paren { return parts(c, from, false, mut out) }
     if w == .Minus { return if from + 1 < limit && c.tokens[from + 1].kind is .Number { from + 2 } else { 0 } }
@@ -480,7 +501,17 @@ priv fn loop_names(c: Code, open: u64, mut out: Vec<Binding>) {
 /// The first `=>` in `from..to`, outside other brackets, or `to`.
 pub fn arrow(c: Code, from: u64, to: u64) -> u64 {
     let i = from
-    while i < to && sign(c, i) != .Case { i = after(c, i) }
+    let words: u64 = 0
+    while i < to && sign(c, i) != .Case {
+        // Most tokens are words. This loop reads each block, so it does not call `after` for them.
+        if c.tokens[i].kind is .Word {
+            i += 1
+            words += 1
+        } else {
+            i = after(c, i)
+        }
+    }
+    spend(c, words)
     std.num.min(i, to)
 }
 
@@ -652,6 +683,7 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
         if step > 0 {
             let close = std.num.min(after(c, i) - 1, c.end)
             if w == .Brace {
+                if is_over(c) { break }
                 let f = stack[top]
                 stack[top].matching = false
                 stack[top].condition = 0
@@ -664,8 +696,9 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
             if top > 0 { stack.truncate(top) }
             continue
         }
-        if w == .Bar { pipe_names(c, i, stack[top], mut out) }
+        if w == .Bar && !is_over(c) { pipe_names(c, i, stack[top], mut out) }
         if i == c.start || !(c.tokens[i].kind is .Word) || sign(c, i - 1) == .Dot { continue }
+        if is_over(c) { break }
         match w {
             .Let => let_names(c, i, stack[top], top == 1 && level == 1, mut out)
             .For => {
@@ -698,13 +731,25 @@ priv fn bindings(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
     out
 }
 
-pub fn code(source: view str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> Code {
-    Code { source, tokens, start: item.start, end: item.end }
+priv fn set(left: std.sync.Atomic<i64>, count: i64) { left.store(count, .Relaxed) }
+
+/// Sets `left` for the item.
+pub fn code(source: view str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, left: view std.sync.Atomic<i64>) -> Code {
+    set(left, MIN_STEPS + STEPS * (item.end - item.start).to_i64())
+    Code { source, tokens, start: item.start, end: item.end, left }
 }
+
+priv const MIN_STEPS: i64 = 16384
+priv const STEPS: i64 = 64
 
 /// The locals of the item, sorted by the start of their scopes. For one start, a vague scope is the last.
 pub fn locals(c: Code, item: fallow.syntax.Item) -> Vec<Binding> {
     let found = bindings(c, item)
+    if is_over(c) {
+        found = []
+        lose_all(c, mut found)
+        found.push(Binding { name: QUOTED, from: c.start, to: c.end, vague: true, lost: true })
+    }
     found.sort_by { a, b => (a.from * 2 + if a.vague { 1 } else { 0 }).cmp(b.from * 2 + if b.vague { 1 } else { 0 }) }
     found
 }

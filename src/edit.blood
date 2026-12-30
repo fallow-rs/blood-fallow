@@ -42,13 +42,14 @@ pub fn newline(text: str) -> str { if text.contains("\r\n") { "\r\n" } else { "\
 
 /// The full lines of `s`, when they hold no other code. A comment after `s` goes with it.
 pub fn full_lines(text: str, comments: [fallow.lex.Comment], s: Span) -> Option<Span> {
-    let lo = line_start(text, s.lo)
-    if !is_blank(text, Span { lo, hi: s.lo }) { return .None }
+    // Many spans can be on one long line, so this stops at the first other code.
+    let lo = s.lo
+    while lo > 0 && (text.byte(lo - 1) == ' ' || text.byte(lo - 1) == '\t' || text.byte(lo - 1) == '\r') { lo -= 1 }
+    if lo > 0 && text.byte(lo - 1) != '\n' { return .None }
     let hi = line_end(text, s.hi)
     let rest = Span { lo: s.hi, hi }
     if is_blank(text, rest) { return .Some(Span { lo, hi }) }
-    for c in comments {
-        if c.lo < s.hi || c.lo >= hi { continue }
+    if comment_in(comments, rest) is .Some(c) {
         // This comment is about the next line.
         if text[c.lo..c.hi].starts_with("// fallow-ignore") { return .None }
         return if is_blank(text, Span { lo: s.hi, hi: c.lo }) { .Some(Span { lo, hi }) } else { .None }
@@ -67,8 +68,9 @@ priv fn is_banner(comment: str) -> bool {
 }
 
 priv fn comment_in(comments: [fallow.lex.Comment], s: Span) -> Option<fallow.lex.Comment> {
-    for c in comments { if c.lo >= s.lo && c.lo < s.hi { return .Some(c) } }
-    .None
+    // The comments are in the order of the file.
+    let n = comments.partition_point({ c => c.lo < s.lo })
+    if n < comments.len() && comments[n].lo < s.hi { .Some(comments[n]) } else { .None }
 }
 
 /// The start of the comment block directly above the line that starts at `lo`. A banner, a comment

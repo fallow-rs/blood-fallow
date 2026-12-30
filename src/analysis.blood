@@ -55,10 +55,13 @@ priv fn check_of(rule: str, rules: Vec<fallow.finding.Rule>) -> str {
     ""
 }
 
-/// Whether the comment is about a definition that is dead when nothing uses the file.
-priv fn hides_dead(facts: fallow.facts.Facts, s: fallow.syntax.Suppression) -> bool {
-    if s.rule != "dead-public" && s.rule != "dead-private" { return false }
-    facts.items.any({ d => fallow.graph.is_named(d.kind) && (d.visibility is .Priv) == (s.rule == "dead-private") && (s.target == 0 || s.target == d.line) })
+/// Marks the comments about a definition that is dead when nothing uses the file.
+priv fn hide_dead(facts: fallow.facts.Facts, mut used: Vec<bool>) {
+    if facts.suppressions.is_empty() { return }
+    for d in facts.items {
+        if !fallow.graph.is_named(d.kind) { continue }
+        for n in fallow.facts.matching(facts, if d.visibility is .Priv { "dead-private" } else { "dead-public" }, d.line) { used[n] = true }
+    }
 }
 
 /// Sets severities and removes findings that the configuration, rule filters, or a comment turns off. `complete` tells
@@ -73,11 +76,9 @@ priv fn settle(move all: Vec<fallow.finding.Finding>, facts: Vec<fallow.facts.Fa
         if check != "parse" && !analyses.contains(check) { return false }
         let hidden = false
         if files.get_cloned(f.place.path) is .Some(i) {
-            for n in 0..facts[i].suppressions.len() {
-                let s = facts[i].suppressions[n]
-                // This one finding replaces the findings about each definition of the file.
-                if f.rule == "unused-file" && hides_dead(facts[i], s) { used[i][n] = true }
-                if s.rule != f.rule || (s.target != 0 && s.target != f.place.line) { continue }
+            // This one finding replaces the findings about each definition of the file.
+            if f.rule == "unused-file" { hide_dead(facts[i], mut used[i]) }
+            for n in fallow.facts.matching(facts[i], f.rule, f.place.line) {
                 used[i][n] = true
                 hidden = true
             }
