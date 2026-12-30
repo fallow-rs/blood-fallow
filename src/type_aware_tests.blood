@@ -34,7 +34,9 @@ priv fn typed_json(dir: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Pro
 /// The message of a refused command, or `""`.
 priv fn typed_problem(args: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     try {
-        let _ = run(parse([a.clone() for a in args])?)?
+        let o = parse([a.clone() for a in args])?
+        validate(o)?
+        let _ = run(o)?
         ""
     } catch {
         fallow.project.Problem { message } => message.clone()

@@ -262,7 +262,7 @@ pub fn evaluate(input: Input, c: fallow.config.Config, move analyses: Vec<str>, 
     for i in 0..facts.len() {
         if !sources[i].in_test { lines += facts[i].lines }
         if facts[i].failure is .Some(line) {
-            all.push(fallow.finding.make("parse-error", sources[i].path, "a string or an interpolation has no end", fallow.finding.Place {
+            all.push(fallow.finding.make("parse-error", sources[i].path, facts[i].cause.clone(), fallow.finding.Place {
                 path: sources[i].path.clone(), line, end_line: line
             }))
         }

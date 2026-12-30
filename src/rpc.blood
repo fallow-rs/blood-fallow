@@ -141,7 +141,7 @@ pub fn file_path(uri: str) -> Option<str> {
 
 /// Tells the person who started the server why the session ends too early. The client cannot get an answer.
 pub fn report_lost(server: str, input: Input) needs { std.sys.Stdio } {
-    if input is .Lost(cause) { std.sys.Stdio.eprintln("blood-fallow $server: $cause, so the session ends") }
+    if input is .Lost(cause) { fallow.text.say("blood-fallow $server: $cause, so the session ends") }
 }
 
 /// The member `key`, or `null`.
@@ -165,8 +165,8 @@ pub fn failure(id: str, code: i64, message: str) -> str {
 
 pub fn notification(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}" }
 
-pub fn send_line(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$message\n")? }
+pub fn send_line(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } { fallow.text.send("$message\n")? }
 
 pub fn send_frame(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("Content-Length: ${message.len()}\r\n\r\n$message")?
+    fallow.text.send("Content-Length: ${message.len()}\r\n\r\n$message")?
 }

@@ -95,7 +95,7 @@ priv fn check_settings(text: str, source: str) fails { fallow.project.Problem, s
 pub fn load(root: str, explicit_path: str) -> Config needs { std.sys.Fs } fails { fallow.project.Problem } {
     let explicit = !explicit_path.is_empty()
     let path = if explicit { explicit_path.clone() } else { fallow.project.join(root, FILE) }
-    let text = try { std.sys.Fs.read_text(path)? } catch {
+    let text = try { fallow.text.read(path)? } catch {
         std.sys.IoError { kind, .. } if !explicit && kind is .NotFound => return Config {}
         std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
         std.Malformed { .. } => fail fallow.project.Problem { message: "$path is not UTF-8 text" }

@@ -1,5 +1,5 @@
 /// Splits Blood source into tokens. The lexer accepts all code that compiles, and it reports
-/// the first place that it cannot read.
+/// the first place that it cannot read. Then it goes on, except after a string without an end.
 namespace fallow.lex
 
 @derive(Copy, Eq, Show)
@@ -22,8 +22,12 @@ pub struct Token {
 @derive(Copy)
 pub struct Comment { pub line: u64, pub lo: u64, pub hi: u64 }
 
+/// Why the lexer cannot read a place: a string without an end, or a character that Blood does not accept in code.
 @derive(Copy, Eq, Show)
-pub struct Failure { pub line: u64 }
+pub enum Cause { Open, Character }
+
+@derive(Copy, Eq, Show)
+pub struct Failure { pub line: u64, pub cause: Cause = .Open }
 
 pub struct Lexed {
     pub tokens: Vec<Token>
@@ -32,12 +36,14 @@ pub struct Lexed {
     pub failure: Option<Failure>
 }
 
+priv const VERTICAL_TAB: u8 = 0x0b
+priv const FORM_FEED: u8 = 0x0c
+
 @derive(Copy)
 struct Cursor { at: u64, line: u64, nl: bool }
 
-priv fn is_word_start(c: u8) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c > 127
-}
+/// Names are ASCII, so `"$nameé"` reads `name` and then text.
+priv fn is_word_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
 
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
@@ -70,6 +76,24 @@ priv fn is_pair(a: u8, b: u8) -> bool {
     a == b && (a == '&' || a == '|' || a == '?' || a == '.')
 }
 
+/// Keeps the first failure. The lexer goes on after it, so that the code after a wrong character still counts.
+priv fn fail_at(mut out: Lexed, line: u64, cause: Cause) {
+    if out.failure.is_none() { out.failure = .Some(Failure { line, cause }) }
+}
+
+/// The end of the line. Blood also ends a line at a carriage return, but counts only line feeds.
+priv fn line_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s[i] != '\n' && !(s[i] == '\r' && i + 1 < s.len() && s[i + 1] != '\n') { i += 1 }
+    i
+}
+
+/// Whether Blood accepts the character at `i` outside strings, comments, names and numbers. It has no block comments.
+priv fn is_punct(s: [u8], i: u64) -> bool {
+    let c = s[i]
+    c > ' ' && c < 0x7f && c != '#' && c != '`' && c != '\\' && !(c == '/' && byte_at(s, i + 1) == '*')
+}
+
 priv fn emit(s: [u8], mut out: Lexed, mut c: Cursor, kind: Kind, hi: u64, inner: bool) {
     out.tokens.push(Token { kind, inner, nl: c.nl, line: c.line, lo: c.at, hi, hash: std.hash.fnv1a(s[c.at..hi]) })
     c.at = hi
@@ -86,8 +110,8 @@ priv fn text(s: [u8], mut out: Lexed, mut c: Cursor, quote: u64, hashes: u64, ra
     out.tokens.push(Token { kind: .Text, inner, nl: c.nl, line: c.line, lo: c.at, hi: c.at, hash: 0 })
     let i = quote + width
     loop {
-        if i >= s.len() || out.failure.is_some() {
-            if out.failure.is_none() { out.failure = .Some(Failure { line: start.line }) }
+        if i >= s.len() {
+            fail_at(mut out, start.line, .Open)
             break
         }
         let b = s[i]
@@ -166,25 +190,28 @@ priv fn word(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
 
 priv fn char_end(s: [u8], from: u64) -> u64 {
     let i = from + 1
-    while i < s.len() && s[i] != '\'' && s[i] != '\n' { i += if s[i] == '\\' { 2 } else { 1 } }
-    std.num.min(i + 1, s.len())
+    while i < s.len() && s[i] != '\'' && s[i] != '\n' { i += if s[i] == '\\' && byte_at(s, i + 1) != '\n' { 2 } else { 1 } }
+    std.num.min(if byte_at(s, i) == '\'' { i + 1 } else { i }, s.len())
 }
 
 /// Reads tokens up to the end. With `inner`, it stops at the `}` that ends an interpolation and
 /// leaves the cursor there.
 priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
     let depth: u64 = 0
-    while c.at < s.len() && out.failure.is_none() {
+    while c.at < s.len() {
         let b = s[c.at]
         if b == '\n' {
             c.line += 1
             c.nl = true
             c.at += 1
-        } else if b == ' ' || b == '\t' || b == '\r' {
+        } else if b == '\r' {
+            c.nl = true
+            c.at += 1
+        } else if b == ' ' || b == '\t' || b == VERTICAL_TAB || b == FORM_FEED {
             c.at += 1
         } else if b == '/' && byte_at(s, c.at + 1) == '/' {
             let from = c.at
-            while c.at < s.len() && s[c.at] != '\n' { c.at += 1 }
+            c.at = line_end(s, from)
             out.comments.push(Comment { line: c.line, lo: from, hi: c.at })
         } else if is_word_start(b) {
             word(s, mut out, mut c, inner)
@@ -194,7 +221,12 @@ priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
         } else if b == '"' {
             text(s, mut out, mut c, c.at, 0, false, false, inner)
         } else if b == '\'' {
-            emit(s, mut out, mut c, .Char, char_end(s, c.at), inner)
+            let end = char_end(s, c.at)
+            if s[end - 1] != '\'' || end < c.at + 3 { fail_at(mut out, c.line, .Character) }
+            emit(s, mut out, mut c, .Char, end, inner)
+        } else if !is_punct(s, c.at) {
+            fail_at(mut out, c.line, .Character)
+            c.at += 1
         } else {
             if inner && b == '{' { depth += 1 }
             if inner && b == '}' {
@@ -210,10 +242,15 @@ priv fn scan(s: [u8], mut out: Lexed, mut c: Cursor, inner: bool) {
 /// The index after the UTF-8 byte order mark, if there is one.
 pub fn text_start(s: [u8]) -> u64 { if byte_at(s, 0) == 0xEF && byte_at(s, 1) == 0xBB && byte_at(s, 2) == 0xBF { 3 } else { 0 } }
 
+/// Blood skips a first line such as `#!/usr/bin/env blood`.
+priv fn code_start(s: [u8]) -> u64 {
+    let from = text_start(s)
+    if byte_at(s, from) == '#' && byte_at(s, from + 1) == '!' { line_end(s, from) } else { from }
+}
+
 pub fn lex(s: [u8]) -> Lexed {
     let out = Lexed { tokens: Vec.with_capacity<Token>(s.len() / 4), comments: [], lines: 0, failure: .None }
-    // A byte order mark is not a part of the first word.
-    let c = Cursor { at: text_start(s), line: 1, nl: true }
+    let c = Cursor { at: code_start(s), line: 1, nl: true }
     scan(s, mut out, mut c, false)
     out.lines = if s.len() > 0 && s[s.len() - 1] == '\n' { c.line - 1 } else { c.line }
     out

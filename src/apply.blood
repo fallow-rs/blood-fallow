@@ -22,6 +22,8 @@ priv fn read(path: str) -> (Approved, str) needs { std.sys.Fs, std.sys.Stdio } f
         std.sys.IoError { kind, .. } => fail problem("cannot read $path: ${kind.message()}")
     }
     if bytes.len() > MAX_BYTES { fail problem("$path is larger than 64 MiB") }
+    let from = fallow.lex.text_start(bytes)
+    if from > 0 { bytes = bytes.slice(from, bytes.len()) }
     let approved = try { std.json.decode_bytes<Approved>(bytes)? } catch {
         std.json.Bad { .. } => fail problem("$path is not a preview from `blood-fallow fix --dry-run --format json`")
     }

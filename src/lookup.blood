@@ -39,20 +39,6 @@ pub fn request(command: str, args: Vec<str>, option: Option<Query>) -> Option<Qu
     }
 }
 
-/// Whether the option changes the answer of the query.
-pub fn Query.accepts(q: Query, flag: str) -> bool {
-    let findings = q is .File(_) | .Symbol(_) | .Guard(_)
-    let functions = q is .File(_) | .Symbol(_)
-    match flag {
-        "-r" | "--root" | "-c" | "--config" | "-f" | "--format" | "-q" | "--quiet" | "-o" | "--output-file" | "--pretty" => true
-        "--path" | "--dependency" | "--trace" | "--file" | "--symbol" => true
-        "--baseline" | "--no-baseline" => findings
-        "--mode" | "--min-tokens" | "--min-lines" | "--min-occurrences" | "--skip-local" => functions || q is .Clone(_)
-        "--max-cyclomatic" | "--max-cognitive" | "--max-crap" | "--coverage" => functions
-        _ => false
-    }
-}
-
 /// The command as the user writes it.
 pub fn Query.command(q: Query) -> str {
     match q {

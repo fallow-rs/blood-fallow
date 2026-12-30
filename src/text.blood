@@ -23,6 +23,20 @@ pub fn line(s: str) -> str {
     "${safe[0..at]}\\x3a${safe[at + 1..safe.len()]}"
 }
 
+/// Writes to stdout. A reader such as `head` can stop early, and then the default action of the system would end the
+/// program before it returns the gate result. Here the write fails with `BrokenPipe`.
+pub fn send(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out_no_sigpipe(text)? }
+
+/// Writes a line to stderr. A failure has no effect.
+pub fn say(text: str) needs { std.sys.Stdio } { let _ = (try std.sys.Stdio.write_err_bytes_no_sigpipe("$text\n")).ok() }
+
+/// Reads a text file without its byte order mark, which some editors write.
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let from = fallow.lex.text_start(text)
+    if from == 0 { text } else { text[from..text.len()].clone() }
+}
+
 test "text for one row has no line break, terminal code or CI command" {
     for (text, row) in [
         ("a b\t\u{e9}", "a b\t\u{e9}"), ("a\r\nb", "a\\r\\nb"), ("\u{1b}[0Ksection", "\\x1b[0Ksection"), ("\u{7f}", "\\x7f")

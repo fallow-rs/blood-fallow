@@ -20,7 +20,10 @@ pub struct Facts {
     pub owners: Vec<u64>
     pub suppressions: Vec<fallow.syntax.Suppression>
     pub lines: u64
+    /// The first line that the run cannot read.
     pub failure: Option<u64>
+    /// Why it cannot read that line.
+    pub cause: str = ""
 }
 
 priv const WORD: u64 = 11
@@ -79,7 +82,16 @@ pub fn read(source: Source, l: fallow.lex.Lexed) -> Facts {
         suppressions: fallow.syntax.suppressions(source.text, l.comments)
         lines: l.lines, failure: .None
     }
-    out.failure = if l.failure is .Some(f) { .Some(f.line) } else { fallow.syntax.unbalanced(source.text, l.tokens) }
+    if l.failure is .Some(f) {
+        out.failure = .Some(f.line)
+        out.cause = match f.cause {
+            .Open => "a string or an interpolation has no end"
+            .Character => "Blood does not accept a character on this line"
+        }
+    } else {
+        out.failure = fallow.syntax.unbalanced(source.text, l.tokens)
+        out.cause = "a bracket has no partner"
+    }
     for n in 0..out.suppressions.len() {
         if out.suppressions[n].target != 0 { out.suppressions[n].target = protected(l, out.items, out.suppressions[n].target) }
     }

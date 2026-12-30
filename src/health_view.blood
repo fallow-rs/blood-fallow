@@ -77,12 +77,6 @@ pub fn Options.set(mut o: Options, flag: str, value: str) fails { fallow.project
     }
 }
 
-/// The first given flag that only `health` has.
-pub fn Options.exclusive(o: Options) -> Option<str> {
-    for flag in o.given { if flag != "--max-crap" && flag != "--coverage" { return .Some(flag.clone()) } }
-    .None
-}
-
 /// The sections of the run. Without a section flag, that is each section except the coverage gaps.
 priv fn sections(o: Options) -> Vec<str> {
     [s.clone() for s in SECTIONS if if o.asked.is_empty() { s != "coverage_gaps" } else { o.asked.contains(s) }]

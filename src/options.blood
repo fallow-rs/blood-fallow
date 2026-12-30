@@ -1,0 +1,98 @@
+/// Which options each command accepts. An option that cannot change the result of a command is an error, because the
+/// user expects an effect.
+namespace fallow.options
+
+struct Row { flags: str, commands: str }
+
+/// `combined` is a run without a command. A lookup with a target option has a name with that option.
+priv fn table() -> Vec<Row> {
+    let single = "dead-code, architecture, duplication, health, security"
+    let runs = "combined, $single, audit, watch"
+    let lookups = "trace, trace --path, trace --dependency, duplication --trace, inspect, guard"
+    let answers = "$runs, report, $lookups, fix, mutation, flags, explain, init, doctor, setup, schema"
+    [
+        Row { flags: "-r, --root", commands: "$answers, lsp, mcp, setup hooks run" }
+        Row { flags: "-c, --config", commands: "$runs, $lookups, fix, mutation, flags, doctor, lsp, mcp" }
+        Row { flags: "-q, --quiet", commands: "$answers, lsp, mcp" }
+        Row { flags: "-f, --format, -o, --output-file, --pretty", commands: answers.clone() }
+        Row { flags: "--json-file, --sarif-file, --report-path-prefix, --lean", commands: "$runs, report" }
+        Row { flags: "--from", commands: "report" }
+        Row { flags: "--once", commands: "watch" }
+        Row { flags: "--all", commands: "$runs, report, mutation" }
+        Row { flags: "--only-analyses, --skip-analyses", commands: "combined, audit, watch" }
+        Row { flags: "--only-rules, --skip-rules", commands: "$single, fix" }
+        Row { flags: "--changed-since, --base", commands: "audit, mutation" }
+        Row { flags: "--save-baseline", commands: "combined, $single" }
+        // `audit` compares with the base version and reads no baseline.
+        Row { flags: "--baseline, --no-baseline", commands: "combined, $single, watch, inspect, guard" }
+        Row { flags: "--report-only", commands: "$runs, mutation" }
+        Row { flags: "--fail-on-findings, --ci", commands: runs.clone() }
+        // The health score counts the copies. `fix` and `inspect` run all analyses.
+        Row { flags: "--mode, --min-tokens, --min-lines, --min-occurrences, --skip-local", commands: "combined, duplication, duplication --trace, health, audit, watch, inspect, fix" }
+        Row { flags: "--near", commands: "combined, duplication, audit, watch" }
+        Row { flags: "--type-aware", commands: "combined, dead-code, health, watch" }
+        Row { flags: "--max-cyclomatic, --max-cognitive, --max-crap", commands: "combined, health, audit, watch, inspect, fix" }
+        // A coverage report describes the current code and not the base version.
+        Row { flags: "--coverage", commands: "combined, health, watch, inspect, fix" }
+        Row { flags: "--score, --complexity, --file-scores, --hotspots, --targets, --coverage-gaps, --top, --sort, --since, --min-commits", commands: "health" }
+        Row { flags: "--candidates", commands: "security" }
+        Row { flags: "--file, --symbol", commands: "inspect" }
+        Row { flags: "--path", commands: "trace, trace --path" }
+        Row { flags: "--dependency", commands: "trace, trace --dependency" }
+        Row { flags: "--trace", commands: "duplication, duplication --trace" }
+        Row { flags: "--dry-run", commands: "fix" }
+        Row { flags: "--plan", commands: "fix, mutation" }
+        Row { flags: "--skipped, --max-mutants, --mutant-time-cap", commands: "mutation" }
+        Row { flags: "--guide, --agents, --hooks", commands: "init" }
+        Row { flags: "--target, --status, --check, --remove", commands: "setup" }
+    ]
+}
+
+/// All options of the command line. `--help` and `--version` go before each command.
+pub fn flags() -> Vec<str> {
+    let out: Vec<str> = []
+    for row in table() { for flag in row.flags.split(", ") { out.push(flag.clone()) } }
+    for flag in ["-v", "-V", "--version", "-h", "--help"] { out.push(flag.clone()) }
+    out
+}
+
+priv fn shown(command: str) -> str { if command == "combined" { "a run of all analyses" } else { "`$command`" } }
+
+/// The commands in a message. A command with a target option is left out when the list has the command itself.
+priv fn places(commands: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for c in commands { if !names.any({ n => c.starts_with("$n ") }) { names.push(c.clone()) } }
+    let all = [shown(n) for n in names]
+    let last = all.pop() ?? ""
+    if all.is_empty() { last } else { "${std.text.join(all, ", ")} and $last" }
+}
+
+/// Refuses the first option without an effect on the command. The caller reports an unknown command.
+pub fn check(command: str, given: Vec<str>) fails { fallow.project.Problem } {
+    let rows = table()
+    if !rows[0].commands.split(", ").contains(command) { return }
+    for flag in given {
+        for row in rows {
+            if !row.flags.split(", ").contains(flag) { continue }
+            let commands = row.commands.split(", ")
+            if commands.contains(command) { continue }
+            fail fallow.project.Problem { message: "`$flag` does not apply to ${shown(command)}; it applies to ${places(commands)}" }
+        }
+    }
+}
+
+priv fn message(command: str, flag: str) -> str {
+    try {
+        check(command, ["--root", flag.clone()])?
+        ""
+    } catch { fallow.project.Problem { message } => message }
+}
+
+test "each option has one row, and a refusal names the option, the command and the correct commands" {
+    let all = flags()
+    for i in 0..all.len() { assert !all.slice(0, i).contains(all[i]) }
+    assert message("health", "--coverage") == "" && message("unknown", "--coverage") == ""
+    assert message("architecture", "--once") == "`--once` does not apply to `architecture`; it applies to `watch`"
+    assert message("combined", "--path") == "`--path` does not apply to a run of all analyses; it applies to `trace`"
+    assert message("architecture", "--type-aware") == "`--type-aware` does not apply to `architecture`; it applies to a run of all analyses, `dead-code`, `health` and `watch`"
+}

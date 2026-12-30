@@ -84,7 +84,7 @@ pub struct Bad { pub line: u64 }
 
 pub fn load(path: str, root: str) -> Lines needs { std.sys.Fs } fails { fallow.project.Problem } {
     let absolute = (try std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() })).ok() ?? root.clone()
-    let text = try { std.sys.Fs.read_text(path)? } catch {
+    let text = try { fallow.text.read(path)? } catch {
         std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read the coverage report $path: ${kind.message()}" }
         std.Malformed { .. } => fail fallow.project.Problem { message: "the coverage report $path is not UTF-8 text" }
     }
