@@ -1,0 +1,49 @@
+/// Keeps a run correct when the system refuses to read a part of the project.
+namespace fallow.unread
+
+/// Whether the part can have code of the package.
+priv fn is_in(u: fallow.project.Unread, package: u64) -> bool { u.package.is_none() || u.package == .Some(package) }
+
+pub fn touches(unread: Vec<fallow.project.Unread>, package: u64) -> bool { unread.any({ u => is_in(u, package) }) }
+
+/// The definitions that code in an unread part can use, directly or through other code. Its namespace is not known, so
+/// it can use each definition of its package, except the private companions, which only their own file can name.
+pub fn reachable(g: fallow.graph.Graph, unread: Vec<fallow.project.Unread>) -> Vec<bool> {
+    let out = Vec.filled<bool>(g.defs.len(), false)
+    if unread.is_empty() { return out }
+    let sees = [false for _ in 0..g.visible.len()]
+    for from in 0..g.visible.len() {
+        if !touches(unread, from) { continue }
+        for to in 0..g.visible.len() { if g.visible[from][to] { sees[to] = true } }
+    }
+    let starts: Vec<u64> = []
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if sees[d.package] && !(d.visibility is .Priv && fallow.graph.is_companion(d.path)) { starts.push(id) }
+    }
+    fallow.graph.follow(g.edges, starts, mut out)
+    out
+}
+
+/// Adds the definitions that an unread part can use. Such a part can also have a test, so they count as tested too.
+pub fn widen(move r: fallow.dead.Reach, g: fallow.graph.Graph, unread: Vec<fallow.project.Unread>) -> fallow.dead.Reach {
+    let more = reachable(g, unread)
+    for id in 0..more.len() {
+        if !more[id] { continue }
+        r.live[id] = true
+        r.tested[id] = true
+        r.by_tests[id] = true
+        r.direct[id] = true
+    }
+    r
+}
+
+/// The identity of the finding about the path. It is not the one of a syntax error in the same file, because a baseline
+/// or a base version can have that finding.
+pub fn identity(u: fallow.project.Unread) -> str { if u.folder { "${u.path}/" } else { "unread:${u.path}" } }
+
+/// `ids` without the findings about unread parts. A baseline with one of them would make an incomplete run look clean.
+pub fn known(ids: Vec<str>, unread: Vec<fallow.project.Unread>) -> Vec<str> {
+    let never = [fallow.finding.id_of("parse-error", identity(u)) for u in unread]
+    [id.clone() for id in ids if !never.contains(id)]
+}

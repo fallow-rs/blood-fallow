@@ -10,6 +10,10 @@ priv const GUIDE: str = """
 
     """
 
+/// `init --guide` changes only the text between these lines.
+priv const START: str = "<!-- blood-fallow guide start: `blood-fallow init --guide` replaces the text up to the end line -->"
+priv const END: str = "<!-- blood-fallow guide end -->"
+
 priv fn problem(move message: str) -> fallow.project.Problem { fallow.project.Problem { message } }
 
 pub fn owner(flag: str) -> Option<str> {
@@ -49,11 +53,61 @@ priv fn starter(root: str, file: str, body: str) -> str needs { std.sys.Fs } fai
     }
 }
 
+/// `text` with the current guide between the marks. A text without marks gets them at the end. `.None` when the marks
+/// do not show clearly which text is the guide.
+pub fn with_guide(text: str) -> Option<str> {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let section = "$START\n${GUIDE}$END".replace("\n", nl)
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    for line in text.split("\n") {
+        let row = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if row == START { starts.push(at) }
+        if row == END { ends.push(at + row.len()) }
+        at += line.len() + 1
+    }
+    if starts.len() == 1 && ends.len() == 1 && starts[0] < ends[0] { return .Some("${text[0..starts[0]]}$section${text[ends[0]..text.len()]}") }
+    if !starts.is_empty() || !ends.is_empty() { return .None }
+    // Before the marks, `init --guide` wrote only the guide.
+    if text == GUIDE { return .Some("$section$nl") }
+    let gap = if text.is_empty() { "" } else if text.ends_with("\n") { nl.clone() } else { "$nl$nl" }
+    .Some("$text$gap$section$nl")
+}
+
+/// Adds the guide to AGENTS.md, which `blood new` also creates. All other text of the file stays the same.
+priv fn guide(root: str) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let path = fallow.project.join(root, "AGENTS.md")
+    try {
+        if !std.sys.Fs.exists(path)? {
+            fallow.hooks.create(path, with_guide("") ?? "", 0o644)?
+            return "created $path"
+        }
+        // Another name such as CLAUDE.md can be the real file, so the link must stay.
+        let full = std.sys.Fs.resolve(path)?
+        if !std.sys.Fs.exists(full)? { return "skipped $path: it is a link to a missing file" }
+        let base = std.sys.Fs.resolve(root)?
+        if !full.starts_with(if base == "/" { "/" } else { "$base/" }) { return "skipped $path: it is a link to a file outside the project" }
+        let stat = std.sys.Fs.stat(full)?
+        if !(stat.kind is .File) { return "skipped $path: it is not a file" }
+        // Virtual files have no mode bits.
+        if stat.mode != 0 && (stat.mode & 0o222) == 0 { return "skipped $path: it is read-only" }
+        let text = std.sys.Fs.read_text(full)?
+        let .Some(next) = with_guide(text) else { return "skipped $path: the start and end lines of the blood-fallow guide are not one correct pair" }
+        if next == text { return "unchanged $path" }
+        fallow.hooks.replace(full, next)?
+        if text.contains(START) { "updated the guide in $path" } else { "added the guide to $path" }
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot write the guide to $path: ${kind.message()}")
+        std.Malformed { .. } => "skipped $path: it is not UTF-8 text"
+    }
+}
+
 priv fn init(root: str, flags: Vec<str>, json: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
     let config = "${std.json.encode_pretty(fallow.config.Config {})}\n"
     let files: Vec<str> = [starter(root, fallow.config.FILE, config)?]
     if flags.contains("--guide") || flags.contains("--agents") {
-        files.push(starter(root, "AGENTS.md", GUIDE)?)
+        files.push(guide(root)?)
     }
     if flags.contains("--hooks") {
         let hooks = fallow.hooks.update(root, "git", .Install)?
@@ -77,7 +131,7 @@ priv fn discovery(root: str) -> Check needs { std.sys.Fs } {
     for pkg in p.packages {
         if pkg.name.is_empty() { return check("project", "error", "${fallow.project.join(pkg.dir, "package.blood")} needs a package name") }
     }
-    for u in p.unread { return check("project", "error", "cannot list ${u.path}: ${u.reason}") }
+    for u in p.unread { return check("project", "error", u.failure()) }
     let file = if std.sys.Fs.exists(fallow.project.join(root, "workspace.blood")) ?? false { "workspace.blood" } else { "package.blood" }
     check("project", "ok", "$file, packages: ${p.packages.len()}, source files: ${p.files.len()}")
 }
@@ -179,6 +233,8 @@ priv fn request(args: Vec<str>, flags: Vec<str>, selection: str) -> (str, fallow
         if action(flag) is .Some(a) { actions.push(a) }
     }
     for i in 1..args.len() {
+        // An unset variable in a script would select all targets.
+        if args[i].is_empty() { fail problem("the hook target is empty; use git, claude, codex or all") }
         if action(args[i]) is .Some(a) {
             actions.push(a)
         } else {
@@ -215,4 +271,20 @@ pub fn run(command: str, args: Vec<str>, flags: Vec<str>, target: str, root: str
         "doctor" => doctor(root, config, json)
         _ => setup(args, flags, target, root, json)?
     }
+}
+
+test "the guide keeps all other text and a second run changes nothing" {
+    let section = with_guide("") ?? ""
+    assert section.contains("blood-fallow doctor")
+    for text in ["", "Mine\n", "Mine", "Mine\r\n\r\nMore\r\n", "\u{feff}Mine\n"] {
+        let once = with_guide(text) ?? ""
+        assert once.starts_with(text)
+        assert with_guide(once) == .Some(once.clone())
+        assert !text.contains("\r") || !once.replace("\r\n", "").contains("\n")
+        // An older guide between the marks.
+        let old = once.replace("Run `blood test` after a change.", "Old text.")
+        assert old != once && with_guide("${old}After\n") == .Some("${once}After\n")
+    }
+    assert with_guide(GUIDE) == .Some(section.clone())
+    for text in ["$section$section", "$START\nMine\n", "Mine\n$END\n", "$END\nMine\n$START\n"] { assert with_guide(text).is_none() }
 }

@@ -218,10 +218,10 @@ priv fn status_of(sites: Vec<Site>, value: Option<bool>) -> str {
 }
 
 pub fn find(root: str, c: fallow.config.Config) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
-    let input = fallow.analysis.load(root, c, ["dead-code"])?
+    let input = fallow.analysis.prepare(root, c, ["dead-code"], .Sources)?
     let g: view fallow.graph.Graph = input.graph
     let packages: view Vec<fallow.project.Package> = input.project.packages
-    let reach = fallow.dead.trace(g, .None, fallow.dead.api(g, packages, c.internalPackages), packages)
+    let reach = fallow.unread.widen(fallow.dead.trace(g, .None, fallow.dead.api(g, packages, c.internalPackages), packages), g, input.project.unread)
     let fixed = constants(input)
     let bases: Vec<u64> = []
     let size: u64 = 0
@@ -231,7 +231,7 @@ pub fn find(root: str, c: fallow.config.Config) -> Report needs { std.sys.Fs, st
     }
     let order = [i for i in 0..input.sources.len()]
     let found = std.tasks.par_map_dynamic(order, 8) { i => read_file(input.sources[i], input.facts[i].items, bases[i], fixed) }
-    let out = Report { flags: [], dynamic_reads: 0, unread: [fallow.project.Unread { path: u.path.clone(), reason: u.reason.clone() } for u in input.project.unread] }
+    let out = Report { flags: [], dynamic_reads: 0, unread: input.project.unread.clone() }
     let index: Map<str, u64> = Map.new()
     for f in 0..found.len() {
         let path: view str = input.sources[f].path

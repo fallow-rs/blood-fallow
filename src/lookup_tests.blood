@@ -282,6 +282,14 @@ test "a namespace path excludes the synthetic edge to an implementation" {
     }
 }
 
+test "a source path before a symbol can have a colon" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        std.sys.write_text("/p/a:b.blood", "namespace more\nfn spare() {}")?
+        assert invoke(["trace", "a:b.blood:spare"], "json", 0)?.contains("a:b.blood")
+    }
+}
+
 test "a source path distinguishes identical full symbol names" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         fixture()?
@@ -310,6 +318,39 @@ test "a lookup rejects the options of fix" {
         fixture()?
         let _ = invoke(["trace", "draw", "--dry-run"], "human", 2)?
         let _ = invoke(["guard", "main.blood", "--plan", "p.json"], "human", 2)?
+    }
+}
+
+test "a lookup refuses each option that cannot change its answer" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let copies: Vec<str> = ["--mode=loose", "--min-tokens=9", "--min-lines=9", "--min-occurrences=3", "--skip-local"]
+        let functions: Vec<str> = ["--max-cyclomatic=9", "--max-cognitive=9", "--max-crap=9"]
+        let never: Vec<str> = ["--all", "--report-only", "--fail-on-findings", "--ci", "--near", "--only-rules=dead-public", "--skip-analyses=health", "--base=x", "--save-baseline=x"]
+        // The query, and whether it uses the options for copies, functions and findings.
+        let queries: Vec<(Vec<str>, bool, bool, bool)> = [
+            (["trace", "draw"], false, false, false), (["trace", "--path", "app", "app"], false, false, false)
+            (["trace", "--dependency", "std"], false, false, false), (["guard", "main.blood"], false, false, true)
+            (["inspect", "--file", "main.blood"], true, true, true), (["inspect", "--symbol", "draw"], true, true, true)
+        ]
+        for (query, by_copies, by_functions, by_findings) in queries {
+            let cases: Vec<(Vec<str>, bool)> = [(copies.clone(), by_copies), (functions.clone(), by_functions), (["--no-baseline"], by_findings), (["--coverage=none"], false), (never.clone(), false)]
+            for (flags, known) in cases {
+                for flag in flags {
+                    let args = query.clone()
+                    args.push(flag.clone())
+                    let name = flag.split("=")[0].clone()
+                    let out = invoke(args, "json", if known { 0 } else { 2 })?
+                    // `inspect` reads the coverage report, which does not exist.
+                    assert known || name == "--coverage" || out.contains("`$name` does not apply to `${query[0]}")
+                }
+            }
+        }
+        for flag in ["--no-baseline", "--max-crap=9", "--near", "--all"] {
+            assert invoke(["duplication", "--trace", "dup:x", flag.clone()], "json", 2)?.contains("does not apply to `duplication --trace`")
+        }
+        assert invoke(["duplication", "--trace", "dup:x", "--min-lines=2"], "json", 2)?.contains("unknown clone group")
+        assert invoke(["", "trace"], "json", 2)?.contains("the command is empty")
     }
 }
 

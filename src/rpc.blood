@@ -51,10 +51,20 @@ priv fn text_of(bytes: Vec<u8>) -> Input {
     .Message(text)
 }
 
+/// The text after the last line break, when the input ends there. Only complete JSON is a message.
+priv fn last_line(mut r: Reader) -> Input {
+    if r.buffer.len() > LIMIT { return .Lost(TOO_LARGE.clone()) }
+    let line = r.buffer.view_range(0, r.buffer.len()).to_vec()
+    r.buffer.consume(line.len())
+    if std.text.from_utf8_lossy(line).trim().is_empty() { return .End }
+    let text = std.text.from_utf8(line) ?? { return .Lost(CUT_OFF.clone()) }
+    if (try std.json.Value.parse(text)).is_ok() { .Message(text) } else { .Lost(CUT_OFF.clone()) }
+}
+
 /// One message for each line, as in MCP.
 pub fn Reader.line(mut r: Reader) -> Input needs { std.sys.Stdio } fails { std.sys.IoError } {
     loop {
-        let .Some(line) = take_line(mut r)? else { return if r.buffer.len() > LIMIT { .Lost(TOO_LARGE.clone()) } else { .End } }
+        let .Some(line) = take_line(mut r)? else { return last_line(mut r) }
         if !std.text.from_utf8_lossy(line).trim().is_empty() { return text_of(line) }
     }
 }

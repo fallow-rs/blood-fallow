@@ -9,12 +9,16 @@ line, so the answers are the same.
 Put `blood-fallow` on `PATH` first. The servers accept `--root`, `--config` and `--quiet`.
 They read saved files, so save a file to update its findings.
 A message larger than 64 MiB, or input that does not follow the protocol, ends the session with exit code 1. The
-server writes the cause to stderr, which most clients show in their log.
+server writes the cause to stderr, which most clients show in their log. This also applies to an MCP message at the end of
+the input that is not complete. A complete last message gets its answer, also without a line break.
 
 ## Language server
 
 The server publishes the findings of a bare run at the start and after each save. Hover over a
 finding to read its rule and fix. The project folder is `--root`, or else the first workspace folder.
+Without both, it is the current folder of the server. When the folder has a URI of another host or another type than
+`file:`, the server answers `initialize` with an error that names the URI. Then start the server on the machine with the
+files, or use `--root`.
 
 `workspace/executeCommand` runs a tool. The first argument is an object, as in the table below.
 The command name is `blood-fallow.` and the tool name, for example `blood-fallow.trace`.

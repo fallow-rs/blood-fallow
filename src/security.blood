@@ -620,12 +620,14 @@ pub fn check(p: fallow.project.Project, files: Vec<File>, facts: Vec<fallow.fact
         own[id].tests |= files[i].test_uses
         mine[id].push(i)
     }
+    // The use of code that the run could not read is not known.
+    for id in 0..own.len() { if fallow.unread.touches(p.unread, id) { own[id].live = ALL } }
     for id in 0..p.packages.len() {
         let k: view fallow.project.Package = p.packages[id]
         let path = fallow.project.join(k.dir, "package.blood")
         let tokens = fallow.lex.lex(k.source).tokens
         check_caps(path, k, tokens, package_use(p, own, id), mut out)
-        if !mine[id].any({ f => facts[f].failure.is_some() }) { check_symbols(path, k, tokens, files, mine[id], mut out) }
+        if !fallow.unread.touches(p.unread, id) && !mine[id].any({ f => facts[f].failure.is_some() }) { check_symbols(path, k, tokens, files, mine[id], mut out) }
     }
     out
 }

@@ -47,10 +47,10 @@ priv fn is_keyword(w: str) -> bool {
     }
 }
 
-pub fn source(root: str, f: fallow.project.File) -> Source needs { std.sys.Fs } fails { fallow.project.Problem } {
+pub fn source(root: str, f: fallow.project.File) -> Source needs { std.sys.Fs } fails { fallow.project.Unread } {
     let path = fallow.project.join(root, f.path)
     let bytes = try { std.sys.Fs.read(path)? } catch {
-        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
+        std.sys.IoError { kind, .. } => fail fallow.project.Unread { path: f.path.clone(), reason: "${kind.message()}", folder: false, package: .Some(f.package) }
     }
     let intact = true
     let text = try { std.text.from_utf8(bytes)? } catch {

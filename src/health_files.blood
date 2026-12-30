@@ -247,13 +247,13 @@ priv fn cover(g: fallow.graph.Graph, reach: fallow.dead.Reach, facts: Vec<fallow
 /// A coverage report and how it fits the project.
 pub struct Measured { lines: fallow.health.coverage.Lines, input: CoverageInput }
 
-/// Reads the coverage report at `path`. An empty path is no report.
-pub fn report(root: str, sources: Vec<fallow.facts.Source>, path: str) -> Measured needs { std.sys.Fs } fails { fallow.project.Problem } {
+/// Reads the coverage report at `path`. An empty path is no report. `complete` tells that `sources` has all files.
+pub fn report(root: str, sources: Vec<fallow.facts.Source>, path: str, complete: bool) -> Measured needs { std.sys.Fs } fails { fallow.project.Problem } {
     if path.is_empty() { return Measured { lines: fallow.health.coverage.Lines.none(), input: CoverageInput {} } }
     let lines = fallow.health.coverage.load(path, root)?
     let matched: u64 = 0
     for s in sources { if lines.has(s.path) { matched += 1 } }
-    if matched == 0 { fail fallow.project.Problem { message: "the coverage report $path has no file of this project" } }
+    if matched == 0 && complete { fail fallow.project.Problem { message: "the coverage report $path has no file of this project" } }
     let input = CoverageInput { source: "lcov", files_matched: matched, files_total: lines.total }
     Measured { lines, input }
 }
