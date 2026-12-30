@@ -820,12 +820,14 @@ test("an argument that is not UTF-8 does not select another file", { skip: onlyU
   write("c\ufffd", '{"rules":{"dead-private":"off"}}');
   writeFileSync(bytes(cwd, "c\xff"), "{}");
   // Node cannot pass such an argument, so the shell makes it.
-  const run = (more) =>
-    spawnSync("sh", ["-c", `"$1" --config "$(printf 'c\\377')" ${more}`, "sh", binary], {
+  const script = `"$BINARY" --config "$(printf 'c\\377')" "$@"`;
+  const run = (...more) =>
+    spawnSync("sh", ["-c", script, "sh", ...more], {
       cwd,
       encoding: "utf8",
+      env: { ...process.env, BINARY: binary },
     });
-  const human = run("");
+  const human = run();
   assert.equal(human.status, 2);
   assert.equal(human.stdout, "");
   assert.match(human.stderr, /an argument is not UTF-8 text/);
@@ -896,7 +898,7 @@ test("report refuses an exit code that its gates contradict, and a score out of 
 
 test("doctor finds the CI file when it is not UTF-8 text", (t) => {
   const { run, write } = project(t);
-  write(".gitlab-ci.yml", Buffer.from("# caf\xe9\nrun: blood-fallow\n", "latin1"));
+  write(".gitlab-ci.yml", Buffer.from("# \xe9\nrun: blood-fallow\n", "latin1"));
   const checks = JSON.parse(run(0, "doctor", "-fjson")).checks;
   assert.equal(checks.find((c) => c.name === "CI").status, "ok");
 });
