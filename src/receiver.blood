@@ -418,7 +418,7 @@ priv fn value(c: fallow.scope.Code, l: Locals, hi: u64, inner: bool, depth: u64)
             steps.truncate(steps.len() - 1)
             end += 2
         }
-        return finish(j, l.path(c, j, end), steps)
+        return finish(j, path(l, c, j, end), steps)
     }
     .None
 }
@@ -458,10 +458,16 @@ pub fn Locals.before(l: Locals, c: fallow.scope.Code, dot: u64) -> str {
     v.text.clone()
 }
 
-/// Describes the start of a dotted name such as `Map.new`. It gives `""` when the first word can be a local.
-pub fn Locals.path(l: Locals, c: fallow.scope.Code, from: u64, to: u64) -> str {
-    if l.lost.contains(0) || binding(c, l, from).is_some() || (c.tokens[from].inner && !is_plain(c, from)) { return "" }
-    if l.generics.contains(c.tokens[from].hash) || fallow.scope.sign(c, from) == .BigSelf { "" } else { "@${fallow.syntax.chain_text(c.source, c.tokens, from, to)}" }
+/// Whether the dotted name at `from`, such as `Map.new`, is certain to name a definition. Its first word can also be a
+/// local or a type parameter. The description of such a name is `@` and the name.
+pub fn Locals.is_path(l: Locals, c: fallow.scope.Code, from: u64) -> bool {
+    if l.lost.contains(0) || binding(c, l, from).is_some() || (c.tokens[from].inner && !is_plain(c, from)) { return false }
+    !l.generics.contains(c.tokens[from].hash) && fallow.scope.sign(c, from) != .BigSelf
+}
+
+/// The description of the dotted name in `from..to`, or `""` when it is not certain.
+priv fn path(l: Locals, c: fallow.scope.Code, from: u64, to: u64) -> str {
+    if l.is_path(c, from) { "@${fallow.syntax.chain_text(c.source, c.tokens, from, to)}" } else { "" }
 }
 
 /// What an item says about the types of other code: the result of a function, the type of a constant,

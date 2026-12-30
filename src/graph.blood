@@ -177,6 +177,17 @@ priv fn has_type(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) ->
     false
 }
 
+/// Adds the text of the dotted name in `from..to`, without the spaces and line breaks between its parts.
+priv fn push_name(mut data: Vec<u8>, source: str, tokens: [fallow.lex.Token], from: u64, to: u64) {
+    let i = from
+    while i < to {
+        let lo = tokens[i].lo
+        while i + 1 < to && tokens[i + 1].lo == tokens[i].hi { i += 1 }
+        data.push_str(source[lo..tokens[i].hi])
+        i += 1
+    }
+}
+
 /// Save dotted names before the lexer releases its tokens. Later files can define any of them. An item that reaches the
 /// line `unsure` gives no types, because a mistake hides a part of the code from there on.
 pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>, sites: bool, unsure: u64) -> Names {
@@ -218,18 +229,20 @@ pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax
                 let start = out.data.len()
                 // A name with a capital is not a local.
                 let named = kind == CALL || (kind == LOCAL && fallow.syntax.is_upper_at(source, tokens, i))
-                if certain && (named || kind == MEMBER || kind == HIDDEN_CALL) {
-                    let value = if named { values.path(code, i, end - 2) } else { values.before(code, if member && !dotted { i - 1 } else { end - 2 }) }
+                if certain && named {
+                    if values.is_path(code, i) {
+                        out.data.push('@')
+                        push_name(mut out.data, source, tokens, i, end - 2)
+                        out.data.push(VALUE)
+                    }
+                } else if certain && (kind == MEMBER || kind == HIDDEN_CALL) {
+                    let value = values.before(code, if member && !dotted { i - 1 } else { end - 2 })
                     if !value.is_empty() {
                         out.data.push_str(value)
                         out.data.push(VALUE)
                     }
                 }
-                let k = if member { end - 1 } else { i }
-                while k < end {
-                    out.data.push_str(fallow.syntax.text_of(source, tokens[k]))
-                    k += 1
-                }
+                push_name(mut out.data, source, tokens, if member { end - 1 } else { i }, end)
                 if tag { out.data.push_str(".begin") }
                 out.data.push(kind)
                 if !sites { remember(mut out.data, mut recent, base, start, tokens[end - 1].hash % recent.len()) }
@@ -259,9 +272,25 @@ priv fn methods(g: Graph, package: u64, hash: u64, mut out: Vec<u64>) {
     }
 }
 
+/// The types that `owner` found for the values of one file. A value often comes back, and its text shows all that the
+/// result depends on, next to the namespace and the package.
+pub struct Owners { ns: str = "", at: Map<u64, u64> = Map.new(), values: Vec<Vec<u8>> = [], found: Vec<Option<Owner>> = [] }
+
+/// The index of the result for the value.
+priv fn Owners.find(mut o: Owners, g: Graph, package: u64, ns: str, value: [u8]) -> u64 {
+    if o.ns != ns { o = Owners { ns: ns.clone() } }
+    let hash = std.hash.fnv1a(value)
+    if o.at.get_cloned(hash) is .Some(k) && o.values[k] == value { return k }
+    o.at.insert(hash, o.found.len())
+    o.values.push(value.to_vec())
+    o.found.push(owner(g, package, ns, std.text.from_utf8_lossy(value)))
+    o.found.len() - 1
+}
+
 /// Keeps the methods of the type of `value`, when the source shows that type. The first `from` stay.
-priv fn choose(g: Graph, package: u64, ns: str, value: str, from: u64, mut out: Vec<u64>) {
-    let .Some(found) = owner(g, package, ns, value) else { return }
+priv fn choose(g: Graph, package: u64, ns: str, value: [u8], from: u64, mut owners: Owners, mut out: Vec<u64>) {
+    let k = owners.find(g, package, ns, value)
+    let .Some(found) = owners.found[k] else { return }
     let n: u64 = 0
     out.retain { id =>
         n += 1
@@ -306,9 +335,9 @@ priv fn is_type(kind: fallow.syntax.ItemKind) -> bool { kind is .Struct | .Enum 
 
 /// Resolve the longest prefix in the current namespace and at the root.
 /// A local variable can hide a namespace, so a call on a local also checks companions.
-/// `visit` gets the index, the name, the definitions, whether nothing matches, and the number of
+/// `owners` serves all items of one package. `visit` gets the index, the name, the definitions, whether nothing matches, and the number of
 /// definitions, from the start of the list, that the name itself shows.
-pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, visit: (u64, [u8], [u64], bool, u64) -> ()) {
+pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, mut owners: Owners, visit: (u64, [u8], [u64], bool, u64) -> ()) {
     let ns = if item.ns.is_empty() { BASIS } else { std.hash.fnv1a("${item.ns}.") }
     let out: Vec<u64> = []
     let i = refs.offsets[n]
@@ -357,7 +386,7 @@ pub fn names(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.It
         if kind == MEMBER || kind == LOCAL || kind == HIDDEN_CALL || (kind == CALL && !full) {
             let from = out.len()
             methods(g, package, std.hash.fnv1a(name[last..name.len()]), mut out)
-            if typed && out.len() > from { choose(g, package, item.ns, std.text.from_utf8_lossy(value), from, mut out) }
+            if typed && out.len() > from { choose(g, package, item.ns, value, from, mut owners, mut out) }
         }
         visit(index, name, out, !known && kind != MEMBER && !local, sure)
         index += 1
@@ -397,10 +426,10 @@ priv fn dependencies(p: fallow.project.Package) -> Set<u64> {
     names
 }
 
-priv fn link_item(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, declared: Set<u64>, own: u64, mut unknown: Vec<u64>) -> (Vec<u64>, u64) {
+priv fn link_item(g: Graph, package: u64, refs: Names, n: u64, item: fallow.syntax.Item, declared: Set<u64>, own: u64, mut owners: Owners, mut unknown: Vec<u64>) -> (Vec<u64>, u64) {
     let out: Vec<u64> = []
     let guesses: Vec<u64> = []
-    names(g, package, refs, n, item) { _, name, targets, unresolved, sure =>
+    names(g, package, refs, n, item, mut owners) { _, name, targets, unresolved, sure =>
         for i in 0..targets.len() {
             if targets[i] == own { continue }
             if i < sure { out.push(targets[i]) } else { guesses.push(targets[i]) }
@@ -418,12 +447,13 @@ priv fn link_item(g: Graph, package: u64, refs: Names, n: u64, item: fallow.synt
 
 priv fn link(g: Graph, source: fallow.facts.Source, facts: fallow.facts.Facts, refs: Names, declared: Set<u64>, base: u64) -> Links {
     let out = Links { edges: [], sure: [], targets: [], unknown: [], unknown_test: [] }
+    let owners = Owners {}
     for n in 0..facts.items.len() {
         let item = facts.items[n]
         let (edges, sure) = if source.in_test || item.kind is .Test {
-            link_item(g, source.package, refs, n, item, declared, base + n, mut out.unknown_test)
+            link_item(g, source.package, refs, n, item, declared, base + n, mut owners, mut out.unknown_test)
         } else {
-            link_item(g, source.package, refs, n, item, declared, base + n, mut out.unknown)
+            link_item(g, source.package, refs, n, item, declared, base + n, mut owners, mut out.unknown)
         }
         let target: Option<u64> = .None
         if item.kind is .Impl {

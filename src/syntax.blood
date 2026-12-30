@@ -114,6 +114,10 @@ pub fn chain_end(source: str, tokens: [fallow.lex.Token], i: u64) -> u64 {
 }
 
 pub fn chain_text(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> str {
+    // Most names have no space between their parts.
+    let last = from
+    while last + 1 < to && tokens[last + 1].lo == tokens[last].hi { last += 1 }
+    if from < to && last + 1 == to { return source[tokens[from].lo..tokens[last].hi].clone() }
     let out = ""
     for k in from..to { out.push(text_of(source, tokens[k])) }
     out
@@ -455,6 +459,7 @@ priv const WHOLE_FILE: str = "// fallow-ignore-file"
 pub fn suppressions(source: str, comments: [fallow.lex.Comment]) -> Vec<Suppression> {
     let out: Vec<Suppression> = []
     for c in comments {
+        if c.hi < c.lo + 4 || source.byte(c.lo + 3) != 'f' { continue }
         let text = source[c.lo..c.hi]
         let next = text.starts_with(NEXT_LINE)
         if !next && !text.starts_with(WHOLE_FILE) { continue }
