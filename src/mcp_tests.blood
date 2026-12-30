@@ -68,6 +68,27 @@ test "initialize, ping, notifications and tools/list follow the protocol" {
     }
 }
 
+test "only the protocol version 2025-03-26 has batches" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        let again = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}"
+        let batches = "[$ping,$note,3,$again]\n[]\n[$note]\n"
+        let m = session("${request(0, "initialize", "{\"protocolVersion\":\"2025-03-26\"}")}$batches", 0)?
+        assert m.len() == 3
+        assert get(m[1], "0.id").as_u64() == .Some(1) && get(m[1], "0.result").is_object()
+        assert get(m[1], "1.error.code").as_i64() == .Some(-32600) && get(m[1], "1.id").is_null()
+        assert get(m[1], "2.id").as_u64() == .Some(2) && text(m[1], "2.error.message").contains("batch")
+        assert m[1].len() == 3
+        assert get(m[2], "error.code").as_i64() == .Some(-32600)
+        for version in ["2025-11-25", "2025-06-18", "2024-11-05"] {
+            let other = session("${request(0, "initialize", "{\"protocolVersion\":\"$version\"}")}[$ping]\n", 0)?
+            assert text(other[0], "result.protocolVersion") == version
+            assert get(other[1], "error.code").as_i64() == .Some(-32600)
+        }
+    }
+}
+
 test "each tool gives the same document as the command line" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         fixture()?

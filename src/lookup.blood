@@ -110,7 +110,7 @@ priv fn definition(input: fallow.analysis.Input, id: u64) -> Definition {
     }
 }
 
-priv fn describe(d: Definition) -> str { "${d.symbol} (${d.path}:${d.line})" }
+priv fn describe(d: Definition) -> str { "${d.symbol} (${fallow.text.line(d.path)}:${d.line})" }
 
 /// A breadth-first search gives a shortest route, also when the graph has cycles.
 priv fn shortest(edges: Vec<Vec<u64>>, starts: Vec<u64>, goal: u64) -> Vec<u64> {
@@ -208,7 +208,7 @@ priv fn path(input: fallow.analysis.Input, from: str, to: str, json: bool) -> st
     let names = [spaces.names[i].clone() for i in route]
     let reachable = !route.is_empty()
     let reason = if reachable { std.text.join(names, " -> ") } else { "No path from $from to $to." }
-    if !json { return "$reason\n" }
+    if !json { return "${fallow.text.line(reason)}\n" }
     let hops: Vec<Hop> = []
     for i in 1..names.len() { hops.push(Hop { from: names[i - 1].clone(), to: names[i].clone() }) }
     let ends = "\"from\":${std.json.encode(from)},\"to\":${std.json.encode(to)},\"reachable\":$reachable"
@@ -222,8 +222,8 @@ priv fn clone_group(findings: Vec<fallow.finding.Finding>, key: str, json: bool)
         let locations: Vec<fallow.finding.Place> = [f.place.clone()]
         for p in f.related { locations.push(p.clone()) }
         if json { return envelope("trace", "\"fingerprint\":\"$key\",\"locations\":${std.json.encode(locations)}") }
-        let out = "$key  ${f.message}\n"
-        for p in locations { out.push("  ${p.path}:${p.line}-${p.end_line}\n") }
+        let out = "$key  ${fallow.text.line(f.message)}\n"
+        for p in locations { out.push("  ${fallow.text.line(p.path)}:${p.line}-${p.end_line}\n") }
         return out
     }
     fail problem("unknown clone group `$key`")
@@ -285,12 +285,12 @@ priv fn dependency(input: fallow.analysis.Input, name: str, json: bool) -> str f
         let note = if warning.is_empty() { "" } else { ",\"warning\":${std.json.encode(warning)}" }
         return envelope("trace", "$info,\"sites\":${std.json.encode(sites)}$note")
     }
-    let out = "Dependency $name\n"
-    for d in declarations { out.push("  Declared in $d\n") }
+    let out = "Dependency ${fallow.text.line(name)}\n"
+    for d in declarations { out.push("  Declared in ${fallow.text.line(d)}\n") }
     if !warning.is_empty() { out.push("  $warning\n") } else if sites.is_empty() { out.push("  No uses.\n") }
     for s in sites {
         let test_code = if s.in_test { " (test)" } else { "" }
-        out.push("  ${s.package}  ${s.path}:${s.line}  ${s.symbol}$test_code\n")
+        out.push("  ${fallow.text.line(s.package)}  ${fallow.text.line(s.path)}:${s.line}  ${s.symbol}$test_code\n")
     }
     out
 }
@@ -344,7 +344,7 @@ priv fn matches(p: fallow.finding.Place, path: str, symbol: Option<u64>, g: fall
 
 priv fn show_findings(mut out: str, findings: Vec<fallow.finding.Finding>) {
     for f in findings {
-        out.push("  ${f.place.path}:${f.place.line}  ${fallow.report.level(f.severity)} ${f.rule}  ${f.message}\n")
+        out.push("  ${fallow.text.line(f.place.path)}:${f.place.line}  ${fallow.report.level(f.severity)} ${f.rule}  ${fallow.text.line(f.message)}\n")
     }
 }
 
@@ -373,10 +373,10 @@ priv fn inspect(input: fallow.analysis.Input, findings: Vec<fallow.finding.Findi
         let info = "\"file\":${std.json.encode(path)},\"definitions\":${std.json.encode(defs)},\"references\":${std.json.encode(refs)}"
         return envelope("inspect-target", "$info,\"complexity\":${std.json.encode(metrics)},\"findings\":${fallow.report.findings_json(active, .None)}")
     }
-    let out = "$path\nDefinitions (${defs.len()})\n"
+    let out = "${fallow.text.line(path)}\nDefinitions (${defs.len()})\n"
     for d in defs { out.push("  ${d.kind} ${describe(d)}\n") }
     out.push("References (${refs.len()})\n")
-    for r in refs { out.push("  ${r.path}:${r.line}  ${r.from} -> ${r.to}\n") }
+    for r in refs { out.push("  ${fallow.text.line(r.path)}:${r.line}  ${r.from} -> ${r.to}\n") }
     out.push("Complexity (${metrics.len()})\n")
     for m in metrics { out.push("  ${m.name}  cyclomatic ${m.cyclomatic}, cognitive ${m.cognitive}, lines ${m.end_line - m.line + 1}\n") }
     out.push("Findings (${active.len()})\n")
@@ -401,11 +401,11 @@ priv fn guard(input: fallow.analysis.Input, c: fallow.config.Config, findings: V
             files.push("{\"path\":${std.json.encode(s.path)},\"rules\":${std.json.encode(rules)},\"violations\":${fallow.report.findings_json(violations, .None)}}")
             continue
         }
-        out.push("${s.path}\n")
+        out.push("${fallow.text.line(s.path)}\n")
         if rules.is_empty() { out.push("  No boundary rules apply.\n") }
         for r in rules {
-            let why = if r.reason.is_empty() { "" } else { " (${r.reason})" }
-            out.push("  ${r.from} must not use ${std.text.join(r.deny, ", ")}$why\n")
+            let why = if r.reason.is_empty() { "" } else { " (${fallow.text.line(r.reason)})" }
+            out.push("  ${fallow.text.line(r.from)} must not use ${fallow.text.line(std.text.join(r.deny, ", "))}$why\n")
         }
         show_findings(mut out, violations)
     }

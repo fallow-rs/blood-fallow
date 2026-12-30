@@ -9,18 +9,28 @@ the Blood version of [fallow](https://github.com/fallow-rs/fallow) and
 
 ## Use
 
+Build the binary and put it on `PATH`, or [download a release](#ci-and-release-binaries):
+
 ```sh
+git clone https://github.com/fallow-rs/blood-fallow
+cd blood-fallow
 blood build --release -o blood-fallow
-./blood-fallow                              # all analyses on the current folder
-./blood-fallow dead-code                    # unused code, unused files, and dependency hygiene
-./blood-fallow architecture                 # namespace cycles and boundary rules
-./blood-fallow duplication --mode structural # copies with consistent local names
-./blood-fallow health                       # score, complexity, hotspots, and refactoring targets
-./blood-fallow audit --base main            # only findings introduced by your branch
-./blood-fallow --format json --report-only  # JSON output without failing the exit code
-./blood-fallow fix --dry-run                # show the edits and change no files
-./blood-fallow mutation --plan              # show the mutants of your changes and run no tests
-./blood-fallow explain dead-public
+export PATH="$PWD:$PATH"                    # for this shell only
+```
+
+Then go to the folder of your project, which has a `package.blood` or a `workspace.blood`:
+
+```sh
+blood-fallow                              # all analyses on the current folder
+blood-fallow dead-code                    # unused code, unused files, and dependency hygiene
+blood-fallow architecture                 # namespace cycles and boundary rules
+blood-fallow duplication --mode structural # copies with consistent local names
+blood-fallow health                       # score, complexity, hotspots, and refactoring targets
+blood-fallow audit --base main            # only findings introduced by your branch
+blood-fallow --format json --report-only  # JSON output without failing the exit code
+blood-fallow fix --dry-run                # show the edits and change no files
+blood-fallow mutation --plan              # show the mutants of your changes and run no tests
+blood-fallow explain dead-public
 ```
 
 | Command | Finds |
@@ -39,7 +49,8 @@ Method calls match by name unless you add [`--type-aware`](#resolve-method-calls
 
 Filter analyses in bare or `audit` mode with `--only-analyses` and `--skip-analyses`. Filter rules
 with `--only-rules` and `--skip-rules` (including the v4 groups `unused-deps`, `misplaced-deps`,
-and `suppressions`).
+and `suppressions`). `--only-analyses` and `--only-rules` need one or more names: an empty value, for example from an
+unset CI variable, stops the run with exit code 2. An empty `--skip-rules` skips nothing.
 
 ## Reports and watch mode
 
@@ -58,16 +69,18 @@ Use `-f` or `--format` to select an analysis report.
 | `badge` | SVG with the health score, or the finding count when the report has no score |
 
 ```sh
-./blood-fallow --report-only --json-file report.json --sarif-file scan.sarif
-./blood-fallow report --from report.json -f markdown -o findings.md
-./blood-fallow report --from report.json -f sarif
-./blood-fallow health -f badge --output-file health.svg
-./blood-fallow watch --only-analyses dead-code -f compact
+blood-fallow --report-only --json-file report.json --sarif-file scan.sarif
+blood-fallow report --from report.json -f markdown -o findings.md
+blood-fallow report --from report.json -f sarif
+blood-fallow health -f badge --output-file health.svg
+blood-fallow watch --only-analyses dead-code -f compact
 ```
 
 - `-o` or `--output-file` sends the primary output to a file. Use separate paths for each file.
   The CLI refuses to write a report or a baseline to a `.blood` file, a link, the configuration or the
   coverage report. A report also cannot replace the baseline. The folder of the file must exist.
+- The formats with lines, such as `human` and `compact`, show a line break or a terminal code in a file name as `\n` or
+  `\x1b`. They also escape text that a GitHub runner would read as a command, so a name cannot make a false row.
 - `--report-path-prefix DIR` adds the project folder to paths in CI formats, including SARIF.
   Both CI integrations set it for projects inside a repository. The JSON report preserves the prefix for replay.
   With `report --from`, a new prefix replaces the one in the saved report.
@@ -85,7 +98,10 @@ Use `-f` or `--format` to select an analysis report.
 Exit code 0 means success. Exit code 1 means that an enforced gate failed.
 Exit code 2 means invalid input or an execution error.
 The exit code stays the same when a program such as `head` stops reading the output.
-Errors fail a gate by default. Use `--report-only` to keep exit code 0 for findings.
+Errors fail a gate by default. A folder that blood-fallow cannot list gives a `parse-error` finding and a message on
+stderr. The other files still get their checks, but the gate fails, because the report can miss code. Correct the
+permissions, or add the folder to `ignore` to accept this. `mutation` stops instead.
+Use `--report-only` to keep exit code 0 for findings.
 Use `--fail-on-findings` to fail on warnings too. `--ci` also selects SARIF and quiet mode.
 
 `audit` compares with the last common commit of `HEAD` and the base, so a CI job needs the Git history
@@ -140,23 +156,24 @@ chmod +x "$file"
 ## Set up a project
 
 ```sh
-./blood-fallow init
-./blood-fallow init --guide --hooks
-./blood-fallow doctor
-./blood-fallow doctor -f json
-./blood-fallow setup hooks --status
-./blood-fallow setup hooks --target git
-./blood-fallow setup hooks claude
-./blood-fallow setup hooks codex --check
-./blood-fallow setup hooks --remove
-./blood-fallow schema
+blood-fallow init
+blood-fallow init --guide --hooks
+blood-fallow doctor
+blood-fallow doctor -f json
+blood-fallow setup hooks --status
+blood-fallow setup hooks --target git
+blood-fallow setup hooks claude
+blood-fallow setup hooks codex --check
+blood-fallow setup hooks --remove
+blood-fallow schema
 ```
 
 `init` writes the default settings to `blood-fallow.json`.
 Use `--guide` for a project guide and `--hooks` for the Git pre-commit hook.
-`init` skips existing files. Use `--root DIR` to select another project.
+`init` skips existing files. The output tells if it did not install the Git hook, and why. Use `--root DIR` to select another project.
 
-`doctor` reads local files and checks for an executable `blood` on `PATH`.
+`doctor` reads local files and checks for an executable `blood` on `PATH`. It also tells if `blood-fallow` is not on
+`PATH`, because the hooks start it by name.
 It checks the root, package or workspace, source files, config, hooks and CI files.
 It accepts `human` and `json`. A broken project, invalid config or missing tool returns 2.
 The config, hooks and CI files are optional.
@@ -173,7 +190,8 @@ A hook is inactive if its matcher does not cover shell commands or if `disableAl
 - Claude Code and Codex use `.claude/settings.json` and `.codex/hooks.json`.
   The installer keeps other settings and hooks.
   The shell hook checks direct `git commit` and `git push` commands, including commands after shell separators.
-  It follows `cd` and `git -C` to the folder of the command, and does nothing in a folder without a Blood project.
+  It follows `cd`, `pushd`, `popd`, `git -C` and `git --work-tree` to the folder of the command. For
+  `git --git-dir=app/.git` without a work tree, it uses `app`. It does nothing in a folder without a Blood project.
   It does not see Git commands inside scripts, aliases or wrapper programs such as `timeout`.
   It uses the enclosing workspace when you run a command in a member package.
   It reads the command from a `PreToolUse` event and never executes it.
@@ -185,8 +203,8 @@ Validate JSON reports, baseline files and error responses against the whole docu
 ## Resolve method calls with the compiler
 
 ```sh
-./blood-fallow dead-code --type-aware
-./blood-fallow --type-aware -f json
+blood-fallow dead-code --type-aware
+blood-fallow --type-aware -f json
 ```
 
 By default, blood-fallow compiles nothing. A call `x.close()` then keeps each `close` companion alive.
@@ -210,8 +228,8 @@ A `close` that no code calls for its own type is then a finding, together with t
 ## Find repeated code
 
 ```sh
-./blood-fallow duplication --mode structural --min-occurrences 3 --skip-local
-./blood-fallow duplication --near -f json
+blood-fallow duplication --mode structural --min-occurrences 3 --skip-local
+blood-fallow duplication --near -f json
 ```
 
 - `exact` compares token values. This is the default.
@@ -236,13 +254,13 @@ Near matches do not affect findings, gates, exit codes, or health scores.
 ## Check the impact of an edit
 
 ```sh
-./blood-fallow trace fallow.cli.command
-./blood-fallow trace --path fallow fallow.graph
-./blood-fallow trace --dependency std
-./blood-fallow duplication --trace 'dup:<id>'
-./blood-fallow inspect --file src/main.blood
-./blood-fallow inspect --symbol fallow.cli.command -f json
-./blood-fallow guard src/main.blood src/cli.blood
+blood-fallow trace fallow.cli.command
+blood-fallow trace --path fallow fallow.graph
+blood-fallow trace --dependency std
+blood-fallow duplication --trace 'dup:<id>'
+blood-fallow inspect --file src/main.blood
+blood-fallow inspect --symbol fallow.cli.command -f json
+blood-fallow guard src/main.blood src/cli.blood
 ```
 
 - `trace` lists callers and callees. It shows the path from an entry point, public API, external caller, or test when one exists.
@@ -302,10 +320,10 @@ show only those sections, in all formats that have them (`human` and `json`).
 | `--coverage-gaps` | files and public functions that no test reaches |
 
 ```sh
-./blood-fallow health --file-scores --top 5         # the five most urgent files
-./blood-fallow health --hotspots --since 6m --min-commits 5
-./blood-fallow health --complexity --sort cognitive # or cyclomatic, lines, severity
-./blood-fallow health --coverage coverage.lcov --max-crap 40
+blood-fallow health --file-scores --top 5         # the five most urgent files
+blood-fallow health --hotspots --since 6m --min-commits 5
+blood-fallow health --complexity --sort cognitive # or cyclomatic, lines, severity
+blood-fallow health --coverage coverage.lcov --max-crap 40
 ```
 
 - `--since` accepts a duration (`90d`, `2w`, `6m`, `1y`) or a date (`2025-06-01`). The default is
@@ -339,10 +357,10 @@ show only those sections, in all formats that have them (`human` and `json`).
 | `stale-suppression` | deletes the rule name, or the full comment when no name stays |
 
 ```sh
-./blood-fallow fix --dry-run                          # show the edits
-./blood-fallow fix                                    # show the edits, ask, and apply them
-./blood-fallow fix --dry-run --format json > plan.json
-./blood-fallow fix --plan plan.json                   # apply only the reviewed preview
+blood-fallow fix --dry-run                          # show the edits
+blood-fallow fix                                    # show the edits, ask, and apply them
+blood-fallow fix --dry-run --format json > plan.json
+blood-fallow fix --plan plan.json                   # apply only the reviewed preview
 ```
 
 - `--dry-run` changes no files. The JSON preview has a `fixes` list, and `plan.files` has the byte
@@ -367,11 +385,11 @@ changed function. A mutant that no test detects survives. The command runs only 
 and it needs `blood` on `PATH`.
 
 ```sh
-./blood-fallow mutation --plan                  # show the mutants and run no tests
-./blood-fallow mutation --plan --skipped        # also show the equivalent mutants
-./blood-fallow mutation --base main             # test the functions that your branch changes
-./blood-fallow mutation src/lex.blood           # test some files or folders
-./blood-fallow mutation --all --max-mutants 50  # test all production code, at most 50 mutants
+blood-fallow mutation --plan                  # show the mutants and run no tests
+blood-fallow mutation --plan --skipped        # also show the equivalent mutants
+blood-fallow mutation --base main             # test the functions that your branch changes
+blood-fallow mutation src/lex.blood           # test some files or folders
+blood-fallow mutation --all --max-mutants 50  # test all production code, at most 50 mutants
 ```
 
 | Flag | Effect |

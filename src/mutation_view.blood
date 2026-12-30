@@ -82,6 +82,8 @@ priv fn check(o: Options, r: Request) fails { fallow.project.Problem } {
 
 priv fn plan(r: Request, c: fallow.config.Config) -> Plan needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
     let input = fallow.analysis.load(r.root, c, [])?
+    // The copy for the tests needs each file of the project.
+    for u in input.project.unread { fail problem("cannot list ${u.path}: ${u.reason}") }
     let full = std.sys.Fs.resolve(r.root) ?? { fail problem("cannot resolve `${r.root}`") }
     let base = fallow.mutation.run.workspace(full)
     let prefix = if full == base { "" } else { std.path.relative(base, full) }
@@ -147,15 +149,15 @@ priv fn title(p: Plan) -> str {
         "paths" => std.text.join([if q.is_empty() { "." } else { q.clone() } for q in s.paths], ", ")
         _ => "functions changed since ${s.base}"
     }
-    "$what: ${plural(p.mutants.len(), "mutant")} in ${plural(p.functions, "function")}"
+    "${fallow.text.line(what)}: ${plural(p.mutants.len(), "mutant")} in ${plural(p.functions, "function")}"
 }
 
-priv fn row(m: fallow.mutation.Mutant) -> str { "  ${m.path}:${m.line}:${m.column}  ${m.operator} in ${m.function}" }
+priv fn row(m: fallow.mutation.Mutant) -> str { "  ${fallow.text.line(m.path)}:${m.line}:${m.column}  ${m.operator} in ${m.function}" }
 
 /// The lines of the change, without the position.
 priv fn change(p: Plan, m: fallow.mutation.Mutant) -> str {
     let out = ""
-    for line in diff(p, m).lines() { if !line.starts_with("@@ ") { out.push("    $line\n") } }
+    for line in diff(p, m).lines() { if !line.starts_with("@@ ") { out.push("    ${fallow.text.line(line)}\n") } }
     out
 }
 
@@ -232,7 +234,7 @@ priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary
             if r.status != status { continue }
             if first { out.push("\n$text\n") }
             first = false
-            let detail = if r.detail.is_empty() { "" } else { ": ${r.detail}" }
+            let detail = if r.detail.is_empty() { "" } else { ": ${fallow.text.line(r.detail)}" }
             out.push("${row(p.mutants[i])}$detail\n${if status == "survived" { change(p, p.mutants[i]) } else { "" }}")
         }
     }

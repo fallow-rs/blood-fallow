@@ -12,6 +12,9 @@ pub const NOT_READY: i64 = -32002
 
 /// A larger message ends the session, because the server keeps each message in memory.
 priv const LIMIT: u64 = 64 * 1024 * 1024
+priv const TOO_LARGE: str = "a message is larger than 64 MiB"
+priv const NO_LENGTH: str = "a message does not start with a valid Content-Length header"
+priv const CUT_OFF: str = "the input ended inside a message"
 
 pub enum Input {
     Message(str)
@@ -19,8 +22,8 @@ pub enum Input {
     Bad
     /// The end of stdin.
     End
-    /// The start of the next message is not known.
-    Lost
+    /// The start of the next message is not known. The text has the cause.
+    Lost(str)
 }
 
 pub struct Reader { priv buffer: std.bytes.Bytes }
@@ -51,7 +54,7 @@ priv fn text_of(bytes: Vec<u8>) -> Input {
 /// One message for each line, as in MCP.
 pub fn Reader.line(mut r: Reader) -> Input needs { std.sys.Stdio } fails { std.sys.IoError } {
     loop {
-        let .Some(line) = take_line(mut r)? else { return if r.buffer.len() > LIMIT { .Lost } else { .End } }
+        let .Some(line) = take_line(mut r)? else { return if r.buffer.len() > LIMIT { .Lost(TOO_LARGE.clone()) } else { .End } }
         if !std.text.from_utf8_lossy(line).trim().is_empty() { return text_of(line) }
     }
 }
@@ -61,20 +64,22 @@ pub fn Reader.frame(mut r: Reader) -> Input needs { std.sys.Stdio } fails { std.
     let size: Option<u64> = .None
     let first = true
     loop {
-        let .Some(line) = take_line(mut r)? else { return if first && r.buffer.is_empty() { .End } else { .Lost } }
+        let .Some(line) = take_line(mut r)? else {
+            return if r.buffer.len() > LIMIT { .Lost(TOO_LARGE.clone()) } else if first && r.buffer.is_empty() { .End } else { .Lost(CUT_OFF.clone()) }
+        }
         let header = std.text.from_utf8_lossy(line).trim().clone()
         if header.is_empty() {
             if first { continue }
             break
         }
         first = false
-        let colon = header.find(":") ?? { return .Lost }
+        let colon = header.find(":") ?? { return .Lost(NO_LENGTH.clone()) }
         if !std.text.eq_ignore_ascii_case(header[0..colon], "content-length") { continue }
-        size = .Some(std.text.parse_u64(header[colon + 1..header.len()].trim()) ?? { return .Lost })
+        size = .Some(std.text.parse_u64(header[colon + 1..header.len()].trim()) ?? { return .Lost(NO_LENGTH.clone()) })
     }
-    let .Some(n) = size else { return .Lost }
-    if n > LIMIT { return .Lost }
-    while r.buffer.len() < n { if std.sys.Stdio.read_in(mut r.buffer)? == 0 { return .Lost } }
+    let .Some(n) = size else { return .Lost(NO_LENGTH.clone()) }
+    if n > LIMIT { return .Lost(TOO_LARGE.clone()) }
+    while r.buffer.len() < n { if std.sys.Stdio.read_in(mut r.buffer)? == 0 { return .Lost(CUT_OFF.clone()) } }
     let body = r.buffer.view_range(0, n).to_vec()
     r.buffer.consume(n)
     text_of(body)
@@ -90,9 +95,14 @@ pub struct Request {
 
 pub struct Refused { pub code: i64, pub id: str, pub message: str }
 
+pub fn decode(text: str) -> std.json.Value fails { Refused } {
+    std.json.Value.parse(text) ?? { fail Refused { code: PARSE_ERROR, id: "null", message: "the message is not JSON" } }
+}
+
+pub fn parse(text: str) -> Option<Request> fails { Refused } { request(decode(text)?)? }
+
 /// A response of the client has no method, so it gives `.None`.
-pub fn parse(text: str) -> Option<Request> fails { Refused } {
-    let doc = std.json.Value.parse(text) ?? { fail Refused { code: PARSE_ERROR, id: "null", message: "the message is not JSON" } }
+pub fn request(doc: std.json.Value) -> Option<Request> fails { Refused } {
     let id: Option<str> = .None
     if doc.get_view("id") is .Some(v) {
         if !(v.is_str() || v.is_number() || v.is_null()) { fail Refused { code: INVALID_REQUEST, id: "null", message: "`id` must be a string or a number" } }
@@ -105,6 +115,23 @@ pub fn parse(text: str) -> Option<Request> fails { Refused } {
         fail Refused { code: INVALID_REQUEST, id: back, message: "the request has no method" }
     }
     .Some(Request { id, method, params: member(doc, "params") })
+}
+
+/// The path of a `file:` URI on this machine. The host can be empty or `localhost` (RFC 8089).
+pub fn file_path(uri: str) -> Option<str> {
+    let end = uri.find("://") ?? { return .None }
+    if !std.text.eq_ignore_ascii_case(uri[0..end], "file") { return .None }
+    let rest = uri[end + 3..uri.len()]
+    let slash = rest.find("/") ?? { return .None }
+    if slash > 0 && !std.text.eq_ignore_ascii_case(rest[0..slash], "localhost") { return .None }
+    let out = ""
+    try { std.enc.push_percent_decode(mut out, rest[slash..rest.len()])? } catch { std.Malformed { .. } => return .None }
+    .Some(out)
+}
+
+/// Tells the person who started the server why the session ends too early. The client cannot get an answer.
+pub fn report_lost(server: str, input: Input) needs { std.sys.Stdio } {
+    if input is .Lost(cause) { std.sys.Stdio.eprintln("blood-fallow $server: $cause, so the session ends") }
 }
 
 /// The member `key`, or `null`.

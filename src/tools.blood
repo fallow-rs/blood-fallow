@@ -55,11 +55,7 @@ pub struct Invalid { pub message: str }
 priv fn operand(key: str, text: str) -> str fails { Invalid } {
     if text.is_empty() || text.starts_with("-") { fail Invalid { message: "`$key` cannot be empty or start with `-`" } }
     if !text.starts_with("file://") { return text.clone() }
-    let path = ""
-    let rest: view str = text[7..text.len()]
-    try { std.enc.push_percent_decode(mut path, rest)? } catch { std.Malformed { .. } => fail Invalid { message: "`$key` is not a valid file URI" } }
-    if !path.starts_with("/") { fail Invalid { message: "`$key` is not a local file URI" } }
-    path
+    fallow.rpc.file_path(text) ?? { fail Invalid { message: "`$key` is not a valid URI of a local file" } }
 }
 
 priv fn list(input: std.json.Value, key: str) -> Vec<str> fails { Invalid } {

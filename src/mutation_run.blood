@@ -380,7 +380,7 @@ priv fn is_called(lab: Lab, m: fallow.mutation.Mutant, source: str, r: Reach, b:
     }
 }
 
-priv fn say(quiet: bool, text: str) needs { std.sys.Stdio } { if !quiet { std.sys.Stdio.eprintln(text) } }
+priv fn say(quiet: bool, text: str) needs { std.sys.Stdio } { if !quiet { std.sys.Stdio.eprintln(fallow.text.line(text)) } }
 
 priv fn run_in(lab: Lab, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, str>, limit: u64, cap: u64, quiet: bool, signals: std.sys.SignalWatcher) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     let count = std.num.min(limit, mutants.len())

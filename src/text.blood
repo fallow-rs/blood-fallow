@@ -1,0 +1,34 @@
+/// Text from a project in the output of blood-fallow.
+namespace fallow.text
+
+/// Text for one row of a line-based format. A file name can have a line break, a terminal code or the start of a
+/// GitHub workflow command. The runner finds `::` after leading spaces, and `##[` at each position.
+pub fn line(s: str) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= ' ' && b != 0x7f) || b == '\t' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        let (hi, lo) = ((b / 16).to_u64(), (b % 16).to_u64())
+        out.push(match b { '\n' => "\\n", '\r' => "\\r", _ => "\\x${digits[hi..hi + 1]}${digits[lo..lo + 1]}" })
+    }
+    out.push(s[from..s.len()])
+    let safe = out.replace("##[", "#\\x23[")
+    let at = safe.find("::") ?? { return safe }
+    // The runner also skips the spaces of Unicode, so only a visible ASCII character makes the text safe.
+    for i in 0..at { if safe.byte(i) > ' ' && safe.byte(i) < 0x7f { return safe } }
+    "${safe[0..at]}\\x3a${safe[at + 1..safe.len()]}"
+}
+
+test "text for one row has no line break, terminal code or CI command" {
+    for (text, row) in [
+        ("a b\t\u{e9}", "a b\t\u{e9}"), ("a\r\nb", "a\\r\\nb"), ("\u{1b}[0Ksection", "\\x1b[0Ksection"), ("\u{7f}", "\\x7f")
+        ("::error::x", "\\x3a:error::x"), (" ::error::x", " \\x3a:error::x"), ("\u{a0}::error::x", "\u{a0}\\x3a:error::x")
+        ("a::b", "a::b"), ("a##[error]b", "a#\\x23[error]b"), ("", "")
+    ] {
+        assert line(text) == row
+    }
+}

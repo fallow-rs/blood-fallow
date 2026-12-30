@@ -211,6 +211,12 @@ priv fn add_rules(list: str, mut out: Vec<str>) fails { fallow.project.Problem }
     }
 }
 
+/// Refuses a list without a name, for example from an empty CI variable. Such a selection checks nothing.
+priv fn need_names(flag: str, list: str) -> str fails { fallow.project.Problem } {
+    if !list.split(",").any({ name => !name.trim().is_empty() }) { fail problem("`$flag` has no names, so nothing would be checked; give one or more names, or leave out the flag to select all") }
+    list.clone()
+}
+
 priv fn parse_u64(flag: str, value: str) -> u64 fails { fallow.project.Problem } {
     let .Some(n) = (try std.text.parse_u64(value)).ok() else { fail problem("`$flag` needs a non-negative integer, got `$value`") }
     n
@@ -381,7 +387,7 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
             }
             "--only-analyses" => {
                 o.only_analyses_set = true
-                add_analyses(take_value(a, inline, args, mut i, false)?, mut o.only_analyses)?
+                add_analyses(need_names(a, take_value(a, inline, args, mut i, true)?)?, mut o.only_analyses)?
             }
             "--skip-analyses" => {
                 o.skip_analyses_set = true
@@ -389,10 +395,11 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
             }
             "--only-rules" => {
                 o.only_rules_set = true
-                add_rules(take_value(a, inline, args, mut i, true)?, mut o.only_rules)?
+                add_rules(need_names(a, take_value(a, inline, args, mut i, true)?)?, mut o.only_rules)?
             }
             "--skip-rules" => {
                 o.skip_rules_set = true
+                // An empty value is correct here, because it skips nothing.
                 add_rules(take_value(a, inline, args, mut i, true)?, mut o.skip_rules)?
             }
             "--changed-since" | "--base" => {
@@ -490,7 +497,16 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
     o
 }
 
-priv fn explain(rules_arg: Vec<str>, format: fallow.report.Format) -> str fails { fallow.project.Problem } {
+/// Runs `explain`. It reads no project, so the options about analyses and gates do not apply.
+priv fn explain(rules_arg: Vec<str>, flags: Vec<str>, format: fallow.report.Format) -> str fails { fallow.project.Problem } {
+    for flag in flags {
+        let known = match flag {
+            "-r" | "--root" | "-f" | "--format" | "-q" | "--quiet" | "-o" | "--output-file" | "--pretty" => true
+            _ => false
+        }
+        if !known { fail problem("`$flag` does not apply to `explain`") }
+    }
+    if !(format is .Human | .Json) { fail problem("`explain` supports only the formats human and json") }
     if rules_arg.is_empty() { fail problem("`explain` needs at least one rule name") }
     let known = fallow.finding.rules()
     let matched: Vec<fallow.finding.Rule> = []
@@ -619,7 +635,15 @@ priv fn apply_baseline(o: Options, c: fallow.config.Config, mut r: fallow.analys
     if !path.is_empty() { subtract(mut r, read_baseline(path)?, o.command == "combined" || o.command == "inspect") }
 }
 
-priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+/// Writes a message to stderr. A CI runner also reads commands there, so the message stays on one line.
+priv fn complain(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("blood-fallow: ${fallow.text.line(message)}") }
+
+/// The analyses report these folders as parse errors, and the other commands only have this message.
+priv fn warn_unread(folders: Vec<fallow.project.Unread>) needs { std.sys.Stdio } {
+    for u in folders { complain("cannot list the folder ${u.path}: ${u.reason}; the results can be wrong without its files") }
+}
+
+priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     if o.only_analyses_set || o.skip_analyses_set || o.only_rules_set || o.skip_rules_set {
         fail problem("a lookup does not accept analysis or rule filters")
     }
@@ -628,6 +652,7 @@ priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, st
     let checks = q.checks()
     let detail: fallow.analysis.Detail = if q is .Trace(_) | .Dependency(_) | .File(_) | .Symbol(_) { .Sites } else { .Report }
     let input = fallow.analysis.prepare(o.root, c, checks, detail)?
+    warn_unread(input.project.unread)
     let findings: Vec<fallow.finding.Finding> = if checks.is_empty() {
         []
     } else if q is .Clone(_) {
@@ -676,9 +701,11 @@ priv fn confirm(p: fallow.fix.Plan) -> bool needs { std.sys.Stdio } fails { std.
     word == "y" || word == "Y" || word == "yes"
 }
 
-priv fn fix_plan(o: Options, c: fallow.config.Config) -> fallow.fix.Plan needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+priv fn fix_plan(o: Options, c: fallow.config.Config) -> fallow.fix.Plan needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     let analyses: Vec<str> = [a.clone() for a in fallow.analysis.ANALYSES]
-    let plan = match fallow.analysis.run(o.root, c, analyses, o.only_rules_set, o.only_rules, o.skip_rules)?.plan {
+    let input = fallow.analysis.open(o.root, c, analyses, o.only_rules_set, o.only_rules, o.skip_rules, false)?
+    warn_unread(input.project.unread)
+    let plan = match fallow.analysis.evaluate(input, c, analyses, o.only_rules_set, o.only_rules, o.skip_rules).plan {
         .Ok(edits) => edits
         .Err(e) => fail e
     }
@@ -730,7 +757,7 @@ priv fn mutation(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, s
 priv fn resolve_types(o: Options, analyses: Vec<str>, mut input: fallow.analysis.Input) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     if !analyses.contains("dead-code") && !analyses.contains("health") { fail problem("`--type-aware` needs the analysis dead-code or health") }
     let types = fallow.type_aware.resolve(o.root, input.sources, input.facts, input.refs, input.graph)
-    if !types.status.enabled { std.sys.Stdio.eprintln("blood-fallow: --type-aware has no effect: ${types.status.reason}") }
+    if !types.status.enabled { std.sys.Stdio.eprintln("blood-fallow: --type-aware has no effect: ${fallow.text.line(types.status.reason)}") }
     input.types = .Some(types)
 }
 
@@ -759,7 +786,7 @@ priv fn protect_inputs(o: Options) needs { std.sys.Fs } fails { fallow.project.P
 }
 
 /// Runs `flags`. It has no gate, so only the options about input and output apply.
-priv fn flags(o: Options) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+priv fn flags(o: Options) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     for flag in o.flags {
         let known = match flag {
             "-r" | "--root" | "-c" | "--config" | "-f" | "--format" | "-q" | "--quiet" | "-o" | "--output-file" | "--pretty" => true
@@ -770,7 +797,9 @@ priv fn flags(o: Options) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { f
     if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
     if !(o.format is .Human | .Json) { fail problem("`flags` supports only the formats human and json") }
     let c = settings(o)?
-    fallow.flags.render(fallow.flags.find(o.root, c)?, o.format)?
+    let found = fallow.flags.find(o.root, c)?
+    warn_unread(found.unread)
+    fallow.flags.render(found, o.format)?
 }
 
 /// Runs the command. Returns the text for stdout and the exit code.
@@ -797,7 +826,7 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     if o.command == "mutation" { return mutation(o)? }
     if !o.mutation.given.is_empty() { fail problem("`${o.mutation.given[0]}` applies only to `mutation`") }
     if fallow.lookup.request(o.command, o.operands, o.query)? is .Some(q) { return (lookup(o, q)?, 0) }
-    if o.command == "explain" { return (explain(o.operands, o.format)?, 0) }
+    if o.command == "explain" { return (explain(o.operands, o.flags, o.format)?, 0) }
     if o.command == "fix" { return (fix(o)?, 0) }
     let skip = skipped_rules(o)?
     if o.command == "flags" { return (flags(o)?, 0) }
@@ -829,6 +858,7 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
     let c = settings(o)?
     let input = fallow.analysis.open(o.root, c, selected, o.only_rules_set, o.only_rules, skip, o.type_aware)?
+    warn_unread(input.project.unread)
     if o.type_aware { resolve_types(o, selected, mut input)? }
     let r = fallow.analysis.evaluate(input, c, selected, o.only_rules_set, o.only_rules, skip)
     if audit {
@@ -891,7 +921,8 @@ priv fn wants_json(args: Vec<str>) -> bool {
 /// Answers a request of a server with the same steps as a command. The server gives the project.
 priv fn answer(server: Options, root: str, args: Vec<str>) -> fallow.rpc.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let argv: Vec<str> = ["--root=$root", "--quiet"]
-    if server.config_set { argv.push("--config=${server.config}") }
+    // `explain` reads no configuration.
+    if server.config_set && args[0] != "explain" { argv.push("--config=${server.config}") }
     if !args.any({ a => a.starts_with("--format=") }) { argv.push("--format=json") }
     for a in args { argv.push(a.clone()) }
     try {
@@ -966,7 +997,7 @@ pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     } catch {
         fallow.project.Problem { message } => {
             let format: fallow.report.Format = if wants_json(args) { .Json } else { .Human }
-            std.sys.Stdio.eprintln("blood-fallow: $message")
+            complain(message)
             let _ = (try std.sys.Stdio.write_out(fallow.report.failure(format, message))).ok()
             2
         }

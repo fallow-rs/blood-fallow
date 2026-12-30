@@ -326,6 +326,7 @@ test "the Git hook needs a project in its folder" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.make_dir_all("/p/.git")?
         assert invoke(["setup", "hooks", "git"], 1)?.contains("there is no package.blood")
+        assert invoke(["init", "--hooks"], 0)?.contains("not installed")
         assert !std.sys.Fs.exists("/p/.git/hooks/pre-commit")?
     }
 }

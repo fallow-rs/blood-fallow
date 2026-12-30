@@ -237,7 +237,7 @@ priv fn files_text(v: View, all: bool) -> str {
     let n = rows(v, all, v.files.len())
     for i in 0..n {
         let f = v.files[i]
-        out.push("  ${one(f.maintainability_index)}  ${f.path}  ${f.lines} lines, fan-in ${f.fan_in}, fan-out ${f.fan_out}, ${fallow.health.number.fixed(f.dead_code_ratio * 100.0, 0)}% dead, density ${fallow.health.number.fixed(f.complexity_density, 2)}, CRAP ${fallow.health.number.fixed(f.crap_max, 1)}\n")
+        out.push("  ${one(f.maintainability_index)}  ${fallow.text.line(f.path)}  ${f.lines} lines, fan-in ${f.fan_in}, fan-out ${f.fan_out}, ${fallow.health.number.fixed(f.dead_code_ratio * 100.0, 0)}% dead, density ${fallow.health.number.fixed(f.complexity_density, 2)}, CRAP ${fallow.health.number.fixed(f.crap_max, 1)}\n")
     }
     out.push(more(n, v.files.len()))
     out
@@ -260,7 +260,7 @@ priv fn hotspots_text(v: View, all: bool) -> str {
     let n = rows(v, all, v.hot.hotspots.len())
     for i in 0..n {
         let h = v.hot.hotspots[i]
-        out.push("  ${one(h.score)}  ${h.path}  ${plural(h.commits, "commit")}, +${h.lines_added} -${h.lines_deleted}, density ${fallow.health.number.fixed(h.complexity_density, 2)}, ${h.trend}\n")
+        out.push("  ${one(h.score)}  ${fallow.text.line(h.path)}  ${plural(h.commits, "commit")}, +${h.lines_added} -${h.lines_deleted}, density ${fallow.health.number.fixed(h.complexity_density, 2)}, ${h.trend}\n")
     }
     out.push(more(n, v.hot.hotspots.len()))
     if s.files_excluded > 0 { out.push("  ${plural(s.files_excluded, "file")} with fewer than ${plural(s.min_commits, "commit")} left out\n") }
@@ -273,7 +273,7 @@ priv fn targets_text(v: View, all: bool) -> str {
     let n = rows(v, all, v.plan.targets.len())
     for i in 0..n {
         let t = v.plan.targets[i]
-        out.push("  ${one(t.efficiency)}  ${t.path}  ${t.recommendation} (priority ${fallow.health.number.fixed(t.priority, 1)}, ${t.effort} effort, ${t.confidence} confidence)\n")
+        out.push("  ${one(t.efficiency)}  ${fallow.text.line(t.path)}  ${fallow.text.line(t.recommendation)} (priority ${fallow.health.number.fixed(t.priority, 1)}, ${t.effort} effort, ${t.confidence} confidence)\n")
     }
     out.push(more(n, v.plan.targets.len()))
     out
@@ -284,13 +284,13 @@ priv fn gaps_text(v: View, all: bool) -> str {
     let out = "\nCoverage gaps: tests reach ${s.covered_files} of ${plural(s.runtime_files, "file")} (${fallow.health.number.fixed(s.file_coverage_pct, 1)}%)\n"
     if v.gaps.files.len() > 0 { out.push("  ${plural(v.gaps.files.len(), "file")} that no test reaches\n") }
     let n = rows(v, all, v.gaps.files.len())
-    for i in 0..n { out.push("    ${v.gaps.files[i].path}\n") }
+    for i in 0..n { out.push("    ${fallow.text.line(v.gaps.files[i].path)}\n") }
     out.push(more(n, v.gaps.files.len()))
     if v.gaps.exports.len() > 0 { out.push("  ${plural(v.gaps.exports.len(), "public function")} that no test reaches\n") }
     let m = rows(v, all, v.gaps.exports.len())
     for i in 0..m {
         let e = v.gaps.exports[i]
-        out.push("    ${e.path}:${e.line}  `${e.export_name}`\n")
+        out.push("    ${fallow.text.line(e.path)}:${e.line}  `${e.export_name}`\n")
     }
     out.push(more(m, v.gaps.exports.len()))
     out

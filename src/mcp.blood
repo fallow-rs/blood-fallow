@@ -4,10 +4,16 @@ namespace fallow.mcp
 /// The protocol versions with the messages that this server uses, newest first.
 priv const VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
-priv fn initialize(params: std.json.Value) -> str {
+/// The only version with batches: 2025-03-26 added them and 2025-06-18 removed them.
+priv const BATCHES: str = "2025-03-26"
+
+/// The version that the client asks for, or the newest one.
+priv fn version_for(params: std.json.Value) -> str {
     let asked = fallow.rpc.text_field(params, "protocolVersion") ?? ""
-    let known = VERSIONS[0..4].any({ v => v == asked })
-    let version = if known { asked } else { "${VERSIONS[0]}" }
+    if VERSIONS[0..4].any({ v => v == asked }) { asked } else { "${VERSIONS[0]}" }
+}
+
+priv fn initialize(version: str) -> str {
     "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"blood-fallow\",\"version\":\"${fallow.report.VERSION}\"}}"
 }
 
@@ -32,15 +38,19 @@ priv fn content(text: str, extra: str, failed: bool) -> str {
     "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]$extra,\"isError\":$failed}"
 }
 
-/// The response to one message. A notification has none.
-priv fn answer(text: str, run: Vec<str> -> fallow.rpc.Reply) -> Option<str> {
-    let parsed = try { fallow.rpc.parse(text)? } catch {
+/// The response to one request. A notification has none. `version` changes when the client initializes.
+priv fn respond(doc: std.json.Value, in_batch: bool, mut version: str, run: Vec<str> -> fallow.rpc.Reply) -> Option<str> {
+    let parsed = try { fallow.rpc.request(doc)? } catch {
         fallow.rpc.Refused { code, id, message } => return .Some(fallow.rpc.failure(id, code, message))
     }
     let .Some(r) = parsed else { return .None }
     let .Some(id) = r.id else { return .None }
     .Some(match r.method {
-        "initialize" => fallow.rpc.result(id, initialize(r.params))
+        "initialize" if in_batch => fallow.rpc.failure(id, fallow.rpc.INVALID_REQUEST, "`initialize` cannot be in a batch")
+        "initialize" => {
+            version = version_for(r.params)
+            fallow.rpc.result(id, initialize(version))
+        }
         "ping" => fallow.rpc.result(id, "{}")
         "tools/list" => fallow.rpc.result(id, tools())
         "tools/call" => call(id, r.params, run)
@@ -48,15 +58,31 @@ priv fn answer(text: str, run: Vec<str> -> fallow.rpc.Reply) -> Option<str> {
     })
 }
 
+/// The answer to one message: a response, a list of responses for a batch, or nothing.
+priv fn answer(text: str, mut version: str, run: Vec<str> -> fallow.rpc.Reply) -> Option<str> {
+    let doc = try { fallow.rpc.decode(text)? } catch {
+        fallow.rpc.Refused { code, id, message } => return .Some(fallow.rpc.failure(id, code, message))
+    }
+    let .List { items } = doc else { return respond(doc, false, mut version, run) }
+    if version != BATCHES { return .Some(fallow.rpc.failure("null", fallow.rpc.INVALID_REQUEST, "only protocol version $BATCHES has batches; send one message on each line")) }
+    if items.len() == 0 { return .Some(fallow.rpc.failure("null", fallow.rpc.INVALID_REQUEST, "the batch is empty")) }
+    let out: Vec<str> = []
+    for i in 0..items.len() { if respond(items[i], true, mut version, run) is .Some(reply) { out.push(reply) } }
+    if out.is_empty() { .None } else { .Some("[${std.text.join(out, ",")}]") }
+}
+
 /// Serves until the client closes stdin.
 pub fn serve(run: Vec<str> -> fallow.rpc.Reply) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let reader = fallow.rpc.Reader.new()
+    let version = ""
     loop {
-        let reply: Option<str> = match reader.line()? {
+        let input = reader.line()?
+        fallow.rpc.report_lost("mcp", input)
+        let reply: Option<str> = match input {
             .End => return 0
-            .Lost => return 1
+            .Lost(_) => return 1
             .Bad => .Some(fallow.rpc.failure("null", fallow.rpc.PARSE_ERROR, "the message is not UTF-8 text"))
-            .Message(text) => answer(text, run)
+            .Message(text) => answer(text, mut version, run)
         }
         if reply is .Some(message) { fallow.rpc.send_line(message)? }
     }

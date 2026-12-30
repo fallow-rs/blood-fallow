@@ -86,7 +86,7 @@ priv fn human(c: Context, list: Vec<fallow.finding.Finding>, sections: Option<fa
             }
             let f = list[k]
             let key = if f.rule == "code-duplication" { "  dup:${f.id}" } else { "" }
-            out.push("  ${f.place.path}:${f.place.line}  ${f.message}$key\n")
+            out.push("  ${fallow.text.line(f.place.path)}:${f.place.line}  ${fallow.text.line(f.message)}$key\n")
         }
         out.push("  fix: ${rules[rule_of(rules, rule)].fix}\n")
         i = end
@@ -94,7 +94,7 @@ priv fn human(c: Context, list: Vec<fallow.finding.Finding>, sections: Option<fa
     if c.near is .Some(groups) && !groups.is_empty() {
         out.push("\nNear matches (advisory)\n")
         for group in groups {
-            let places = ["${p.file}:${p.start_line}-${p.end_line}" for p in group.instances]
+            let places = ["${fallow.text.line(p.file)}:${p.start_line}-${p.end_line}" for p in group.instances]
             out.push("  ${std.text.join(places, ", ")}\n")
         }
     }
@@ -181,7 +181,7 @@ pub fn failure(format: Format, message: str) -> str {
 
 priv fn compact(list: Vec<fallow.finding.Finding>) -> str {
     let out = ""
-    for f in list { out.push("${f.place.path}:${f.place.line}: ${f.rule}: ${f.message}\n") }
+    for f in list { out.push("${fallow.text.line(f.place.path)}:${f.place.line}: ${f.rule}: ${fallow.text.line(f.message)}\n") }
     out
 }
 
@@ -256,15 +256,15 @@ priv fn fix_json(p: fallow.fix.Plan, dry_run: bool) -> str {
 }
 
 priv fn push_lines(mut out: str, mark: str, text: str) {
-    for line in text.lines() { out.push("$mark $line\n") }
+    for part in text.lines() { out.push("$mark ${fallow.text.line(part)}\n") }
 }
 
 priv fn fix_human(p: fallow.fix.Plan, dry_run: bool) -> str {
     let out = if dry_run { "blood-fallow fix: preview, no files changed\n" } else { "blood-fallow fix\n" }
-    for f in p.fixes { if f.skip_reason.is_empty() { out.push("  ${f.path}:${f.line}  ${f.action}: ${f.message}\n") } }
+    for f in p.fixes { if f.skip_reason.is_empty() { out.push("  ${fallow.text.line(f.path)}:${f.line}  ${f.action}: ${fallow.text.line(f.message)}\n") } }
     if dry_run {
         for i in 0..p.files.len() {
-            out.push("\n${p.files[i].path}\n")
+            out.push("\n${fallow.text.line(p.files[i].path)}\n")
             for h in fallow.edit.hunks(p.texts[i], p.files[i].edits) {
                 out.push("@@ line ${h.line}\n")
                 push_lines(mut out, "-", h.before)
@@ -274,7 +274,7 @@ priv fn fix_human(p: fallow.fix.Plan, dry_run: bool) -> str {
     }
     let count = p.count()
     if count < p.fixes.len() { out.push("\nleft for a person:\n") }
-    for f in p.fixes { if !f.skip_reason.is_empty() { out.push("  ${f.path}:${f.line}  ${f.message}\n    ${fallow.fix.help(f.skip_reason)}\n") } }
+    for f in p.fixes { if !f.skip_reason.is_empty() { out.push("  ${fallow.text.line(f.path)}:${f.line}  ${fallow.text.line(f.message)}\n    ${fallow.fix.help(f.skip_reason)}\n") } }
     if p.fixes.is_empty() { out.push("\nNothing to fix.\n") } else {
         out.push("\n${plural(count, "finding")} ${if dry_run { "to fix" } else { "fixed" }} in ${plural(p.files.len(), "file")}\n")
         if !dry_run && count > 0 { out.push("Run `blood check` and `blood test`, then run `fix` again: an edit can show more dead code.\n") }

@@ -87,7 +87,7 @@ priv fn diff(root: str, more: [str]) -> str needs { std.sys.Process } fails { fa
 /// The changes since the merge base of HEAD and `base`, also those without a commit.
 priv fn changed(root: str, base: str, known: Vec<str>) -> Scope needs { std.sys.Process } fails { fallow.project.Problem } {
     if base.starts_with("-") { fail problem("`$base` is not a Git revision") }
-    let commit = fallow.audit.git_output(root, ["merge-base", "HEAD", base.clone()])?.trim().clone()
+    let commit = fallow.audit.merge_base(root, base)?
     let touched: Map<str, Vec<Lines>> = Map.new()
     for (path, old) in changed_files(diff(root, ["--name-status", "-z", commit.clone(), "--"])?) {
         if !known.contains(path) { continue }
