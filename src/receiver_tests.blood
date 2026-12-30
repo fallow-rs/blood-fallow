@@ -221,3 +221,33 @@ test "the braces and the lines after a header belong to its value" {
         keeps_sock([code], "")?
     }
 }
+
+test "a line after a fallback value is another statement" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "let g = if n > 0 {\n maybe() ?? make()\n sock()\n } else { sock() }\n g.close()"
+            "let g = if n > 0 {\n open() ?? make()\n n += 1\n sock()\n } else { sock() }\n g.close()"
+            "let g = if n > 0 {\n maybe() ?? return 1\n sock()\n } else { sock() }\n g.close()"
+            "let g = try {\n maybe() ?? make()\n fails_sock()?\n } catch { Bad {} => sock() }\n g.close()"
+        ], "")?
+        assert unused("pub fn main() -> u64 {\n let f = maybe()\n ?? make()\n f.close()\n}\n")? == "Sock.close"
+    }
+}
+
+test "an equals sign right after a generic type starts the value" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "let f: Vec<File> = [make()]\n if f.len() > 0 {\n let f: Vec<Sock>= [sock()]\n n += f[0].close()\n let z: u64 = 1\n n += z\n }\n n"
+            "n + loop (i: Vec<u64>= [1], f: Sock = sock()) { break f.close() + i.len() }"
+        ], "")?
+    }
+}
+
+test "a line break also separates the parts of a pattern or a variant" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        keeps_sock([
+            "let (a\n b, g) = (make(), make(), sock())\n n + a.n + b.n + g.close()"
+            "match Three.All(make(), sock(), make()) { .All(a, b, c) => a.n + b.close() + c.n }"
+        ], "pub enum Three { All(File\n Sock, File) }")?
+    }
+}

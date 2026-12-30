@@ -210,6 +210,18 @@ priv fn is_break(c: Code, i: u64) -> bool {
     c.tokens[i].nl && (is_value_end(c, i - 1) || word(c, i - 1) == ">") && !fallow.syntax.goes_on(c.source, c.tokens, i)
 }
 
+/// Whether a line break without a `,` separates two parts of a list in `from..to`. Blood allows this in most
+/// lists, so the position of a part is not the number of commas before it.
+pub fn has_line_parts(c: Code, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let i = after(c, from)
+    while i < to {
+        if c.tokens[i].nl && word(c, i - 1) != "," { return true }
+        i = after(c, i)
+    }
+    false
+}
+
 /// Reads a list such as `a: T, mut b: U = value, c` in the tokens `from..to`.
 priv fn pieces(c: Code, from: u64, to: u64, mut out: Vec<Binding>) -> Vec<Piece> {
     let list: Vec<Piece> = []
@@ -230,7 +242,7 @@ priv fn pieces(c: Code, from: u64, to: u64, mut out: Vec<Binding>) -> Vec<Piece>
             for k in i + 2..p.hi { if k < p.hi && is_break(c, k) { p.hi = k } }
             i = p.hi
         }
-        if i < to && word(c, i) == "=" {
+        if i < to && is_equal(c, i) {
             p.value = i + 1
             i += 1
             while i < to && word(c, i) != "," && !(i > p.value && is_break(c, i)) { i = after(c, i) }
@@ -271,7 +283,11 @@ priv fn parameters(c: Code, open: u64, to: u64, mut out: Vec<Binding>) {
     bind_pieces(c, list, from, to, mut out)
 }
 
-/// The end of the type that starts at `from`: a `,` or a `=` outside its brackets, or `limit`.
+/// Whether the token at `i` is the `=` after a type. In `Vec<u8>= []`, the `>` of the type is a part of it.
+priv fn is_equal(c: Code, i: u64) -> bool { word(c, i) == "=" || word(c, i) == ">=" }
+
+/// The end of the type that starts at `from`: a `,` or a `=` outside its brackets, or `limit`. Without the last
+/// `>` of `Vec<u8>= []`, the type is not complete, and `fallow.receiver` does not use it.
 pub fn type_end(c: Code, from: u64, limit: u64) -> u64 {
     let depth: u64 = 0
     let i = from
@@ -280,7 +296,7 @@ pub fn type_end(c: Code, from: u64, limit: u64) -> u64 {
             "<" => depth += 1
             ">" => if depth > 0 { depth -= 1 }
             "," => if depth == 0 { return i }
-            "=" => return i
+            "=" | ">=" => return i
             _ => {}
         }
         i = after(c, i)
@@ -361,10 +377,10 @@ priv fn let_names(c: Code, at: u64, f: Frame, member: bool, mut out: Vec<Binding
     let from = at + 1
     if word(c, from) == "assert" && word(c, from + 1) != "=" && word(c, from + 1) != ":" { from += 1 }
     let equal = from
-    while equal < f.close && word(c, equal) != "=" { equal = after(c, equal) }
+    while equal < f.close && !is_equal(c, equal) { equal = after(c, equal) }
     let found = Found { names: [], loose: [] }
     let i = pattern(c, from, f.close, false, mut found)
-    if i == 0 || equal >= f.close || !(i == equal || word(c, i) == ":") {
+    if i == 0 || equal >= f.close || !(word(c, i) == "=" || word(c, i) == ":") {
         lose(c, from, equal, mut out)
         return
     }

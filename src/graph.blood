@@ -36,7 +36,7 @@ pub struct Graph {
     pub unknown_test: Vec<Set<u64>>
     /// The type of each function such as `Line.total`.
     pub owners: Vec<Option<u64>>
-    /// For each definition, the types that `fallow.receiver.shape` read.
+    /// For each definition, the types that `fallow.receiver` read.
     pub shapes: Vec<str>
     paths: Index
     methods: Index
@@ -172,7 +172,7 @@ pub fn capture(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax
         let found = fallow.scope.locals(code, item)
         let locals = fallow.scope.hidden(tokens, item, found)
         let values = fallow.receiver.Locals.new(code, item, move found)
-        out.shapes.push(fallow.receiver.shape(source, tokens, item))
+        out.shapes.push(values.shape(code, item))
         let i = item.start
         while i < item.end {
             if !(tokens[i].kind is .Word) {
