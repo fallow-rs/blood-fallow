@@ -539,8 +539,9 @@ See [`benchmarks/ledger-summary.md`](benchmarks/ledger-summary.md) for the curre
 ## Files with a mistake
 
 A missing quote or bracket hides a part of the file. The run gives a `parse-error` finding for the file and goes on.
-It also finds a missing bracket when a later one makes the numbers equal, because a definition then starts in a place
-where Blood accepts none.
+It also finds a misplaced bracket when the numbers of brackets are equal, but only if a definition then starts in a place
+where Blood accepts none, such as the arguments of an attribute, or if no definition comes after the code. Other
+misplaced brackets can give no message and a wrong finding. For example, `f(x)` without its `(` reads as the name `fx`.
 
 - A definition or a dependency that a word in the hidden part can use gets no finding. Other findings stay.
 - `fix` changes no files, and `mutation` stops, until you correct the mistake.

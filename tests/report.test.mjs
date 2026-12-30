@@ -1419,3 +1419,52 @@ test("fix keeps the code that a broken attribute or raw string hides", (t) => {
     ["nothing uses function `app.lost`", undefined],
   ]);
 });
+
+test("an attribute that goes on past a definition gives a parse-error", (t) => {
+  const { run, write } = project(t);
+  write("main.blood", "namespace app\npub fn main() { keep() run() }\n");
+  write("help.blood", "namespace app\npub fn keep() {}\npub fn help() -> u64 { 1 }\n");
+  const nested = "a definition starts inside another one";
+  const check = (code, line, cause) => {
+    write("x.blood", "namespace app\npub fn run() {}\n" + code);
+    const lines = run(1, "-fcompact").split("\n");
+    assert.ok(
+      lines.some((l) => l.startsWith(`x.blood:${line}: parse-error: ${cause}`)),
+      code + lines,
+    );
+    assert.ok(!lines.some((l) => l.includes("app.help")), code + lines);
+    assert.deepEqual(JSON.parse(run(0, "fix", "--dry-run", "-fjson")).plan.files, [], code);
+  };
+  // The attribute can end before a later definition, or hide the rest of the file.
+  for (const rest of ["priv fn dead() {}\n", ""]) {
+    for (const definition of [
+      "fn a() { let _ = help() }",
+      "pub fn a() { let _ = help() }",
+      "priv fn a() { let _ = help() }",
+      "@inline pub fn a() { let _ = help() }",
+      "pub linear struct A { n: u64 = help() }",
+      "pub const A: u64 = help()",
+      "priv type A = u64 where help() == 1",
+      "priv shareable extern service A { fn a() -> u64 { help() } }",
+      "impl<T: Show> Show for Vec<T> { fn show(x: Vec<T>) -> u64 { help() } }",
+      'test "a" { assert help() == 1 }',
+    ]) {
+      check(`@budget(max_steps: 3\n${definition}\n)\n${rest}`, 4, nested);
+      check(`@budget(max_steps: 3 ${definition}\n)\n${rest}`, 3, nested);
+    }
+  }
+  // An operation can have an attribute too.
+  check(
+    "impl Show for A {\n    @budget(max_steps: 3\n    fn show(a: A) { let _ = help() }\n    )\n}\n",
+    5,
+    nested,
+  );
+  // Blood refuses an attribute without a definition.
+  check("@budget(max_steps: help())\n", 3, "no definition comes after this code");
+  // Words in an argument are not definitions.
+  write(
+    "x.blood",
+    'namespace app\n@deriver(gen, outputs: ["struct {T}W", "impl Show for {T}W"])\n@budget(\n    max_steps: 3\n)\npub fn run() { let _ = help() }\n',
+  );
+  assert.equal(run(0, "-fcompact"), "");
+});

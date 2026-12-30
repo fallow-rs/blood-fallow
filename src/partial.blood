@@ -84,28 +84,35 @@ priv fn is_generic(source: str, tokens: [fallow.lex.Token], i: u64) -> bool {
 pub fn nested(source: str, tokens: [fallow.lex.Token], items: Vec<fallow.syntax.Item>) -> Option<Inside> {
     let covered: u64 = 0
     for item in items {
-        // Only `namespace` lines are outside the items, and these have no brackets.
-        for i in covered..item.start { if fallow.syntax.bracket(source, tokens[i]) != 0 { return .Some(Inside { start: i, line: tokens[i].line, cause: NESTED }) } }
+        if loose(source, tokens, covered, item.start, NESTED) is .Some(found) { return .Some(found) }
         covered = item.end
         if misplaced(source, tokens, item) is .Some(found) { return .Some(found) }
+    }
+    loose(source, tokens, covered, tokens.len(), "no definition comes after this code, so a bracket is missing or misplaced")
+}
+
+/// The first bracket in `from..to`, which no item has. Only `namespace` lines are outside the items, and these have no
+/// brackets. An attribute that goes on to the end of the file is here too, with the definitions that it hides.
+priv fn loose(source: str, tokens: [fallow.lex.Token], from: u64, to: u64, cause: str) -> Option<Inside> {
+    for i in from..to {
+        if in_attribute(source, tokens, i) is .Some(line) { return .Some(Inside { start: i, line, cause: NESTED }) }
+        if fallow.syntax.bracket(source, tokens[i]) != 0 { return .Some(Inside { start: i, line: tokens[i].line, cause: cause.clone() }) }
+    }
+    .None
+}
+
+/// The line of the first definition in the brackets of the attribute at `at`. An attribute without its `)` goes on to a
+/// later `)`. Blood has no attribute with a definition in it.
+priv fn in_attribute(source: str, tokens: [fallow.lex.Token], at: u64) -> Option<u64> {
+    if fallow.syntax.word_at(source, tokens, at) != "@" { return .None }
+    for i in at + 1..fallow.syntax.attr_end(source, tokens, at) {
+        if !tokens[i].inner && fallow.syntax.word_at(source, tokens, i - 1) != "." && is_definition(source, tokens, i) { return .Some(tokens[i].line) }
     }
     .None
 }
 
 priv fn misplaced(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item) -> Option<Inside> {
-    // An attribute without its `)` goes on to a later `)`, and can hide a definition.
-    let k = item.start
-    while k < item.name_at {
-        if fallow.syntax.word_at(source, tokens, k) != "@" {
-            k += 1
-            continue
-        }
-        let end = fallow.syntax.attr_end(source, tokens, k)
-        for i in k + 1..end {
-            if tokens[i].nl && is_definition(source, tokens, i) && i + 1 < end && (tokens[i + 1].kind is .Word | .Text) { return .Some(Inside { start: k, line: tokens[i].line, cause: NESTED }) }
-        }
-        k = end
-    }
+    for k in item.start..item.name_at { if in_attribute(source, tokens, k) is .Some(line) { return .Some(Inside { start: k, line, cause: NESTED }) } }
     let owner = has_operations(item.kind)
     let open: Vec<u8> = []
     let i = item.name_at
@@ -116,6 +123,7 @@ priv fn misplaced(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.I
             continue
         }
         if fallow.syntax.word_at(source, tokens, i) == "@" {
+            if in_attribute(source, tokens, i) is .Some(line) { return .Some(Inside { start: item.start, line, cause: NESTED }) }
             i = fallow.syntax.attr_end(source, tokens, i)
             continue
         }
