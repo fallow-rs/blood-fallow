@@ -56,8 +56,9 @@ priv fn is_other(line: str) -> bool {
         "FNL" => (fields.len() == 2 || fields.len() == 3) && !fields.any({ f => !is_count(f) })
         "FNA" => fields.len() > 2 && is_count(fields[0]) && is_count(fields[1])
         "BA" => fields.len() == 2 && is_count(fields[0]) && is_count(fields[1])
-        // A branch has a number, or an expression that can have commas.
-        "BRDA" => fields.len() > 3 && is_count(fields[0]) && !fields.any({ f => is_joined(f) }) && (fields[fields.len() - 1].trim() == "-" || is_count(fields[fields.len() - 1]))
+        // The line, the block, a number or an expression that can have commas, and the count. Only a field after these can
+        // be from another record.
+        "BRDA" => fields.len() > 3 && is_count(fields[0]) && !has_control(line) && !fields[3..fields.len()].any({ f => is_joined(f) }) && (fields[fields.len() - 1].trim() == "-" || is_count(fields[fields.len() - 1]))
         _ => false
     }
 }
@@ -67,9 +68,15 @@ priv fn is_joined(field: str) -> bool {
     let end = field.find(":") ?? { return false }
     for name in ["DA", "SF", "LF", "LH", "BRDA", "BRF", "BRH"] {
         if end < name.len() || !field[0..end].ends_with(name) { continue }
-        let before = field[0..end - name.len()].clone().replace("\u{feff}", "")
+        let before = std.text.from_utf8_lossy([c for c in std.bytes.of_str(field[0..end - name.len()].clone()) if c < 0x80])
         if before == "-" || is_count(before) { return true }
     }
+    false
+}
+
+/// Whether the record has a control character, which can be in the place of a line break.
+priv fn has_control(line: str) -> bool {
+    for i in 0..line.len() { if (line.byte(i) < ' ' && line.byte(i) != '\t') || line.byte(i) == 0x7F { return true } }
     false
 }
 

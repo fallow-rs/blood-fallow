@@ -42,11 +42,26 @@ struct Remote { uri: str }
 
 priv fn local_path(uri: str) -> str fails { Remote } { fallow.rpc.file_path(uri) ?? { fail Remote { uri: uri.clone() } } }
 
-/// The first workspace folder, then the older root fields. `.None` when the client has no folder open.
+/// The first workspace folder, then the older root fields. `.None` when the client has no folder open. Fails for a value
+/// that is not a folder, because the current folder can be another project.
 priv fn client_root(params: std.json.Value) -> Option<str> fails { Remote } {
-    if params.get_view("workspaceFolders") is .Some(folders) && folders.at_view(0) is .Some(first) && fallow.rpc.text_field(first, "uri") is .Some(uri) { return .Some(local_path(uri)?) }
-    if fallow.rpc.text_field(params, "rootUri") is .Some(uri) { return .Some(local_path(uri)?) }
-    fallow.rpc.text_field(params, "rootPath")
+    if params.get_view("workspaceFolders") is .Some(folders) && !(folders is .Null) {
+        if !(folders is .List { .. }) { fail Remote { uri: std.json.encode(folders) } }
+        if folders.at_view(0) is .Some(first) {
+            let .Some(uri) = root_field(first, "uri")? else { fail Remote { uri: std.json.encode(first) } }
+            return .Some(local_path(uri)?)
+        }
+    }
+    if root_field(params, "rootUri")? is .Some(uri) { return .Some(local_path(uri)?) }
+    root_field(params, "rootPath")?
+}
+
+/// The text of a field, `.None` when it is absent or `null`.
+priv fn root_field(v: std.json.Value, key: str) -> Option<str> fails { Remote } {
+    let .Some(value) = v.get_view(key) else { return .None }
+    if value is .Null { return .None }
+    let .Some(text) = value.as_str() else { fail Remote { uri: std.json.encode(value) } }
+    .Some(text)
 }
 
 priv fn capabilities() -> str {

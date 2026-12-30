@@ -65,6 +65,7 @@ pub fn help(reason: str) -> str {
         "incomplete_analysis" => "A file has a parse error, or a file or folder is not readable, so the analysis can miss a use. Correct the error first."
         "still_referenced" => "Code that stays names this definition. Remove that code first."
         "named_in_text" => "A raw string has code that names it. The first text of the string can miss its last `#`. Read the string, then edit by hand."
+        "visible_in_workspace" => "Another package of the workspace can use this definition, because it is not `priv`. Run `fix` with `--root` at the workspace."
         "used_by_grant" => "A grant names this dependency. Run `blood pkg remove <name>`, which also changes the grants."
         "gives_capabilities" => "The entry has more than a name and a source, and another dependency can need its capabilities. Edit it by hand."
         "explicit_batches" => "The manifest has `batches`, so a file name does not show which code is a test. Move the entry by hand."
@@ -434,6 +435,8 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         let files = restore(project, sources, g, wanted, mine)?
         if size > 0 { layouts(files, facts, g, wanted, mut doomed) }
         for id in 0..size { if wanted[id] && doomed.reasons[id].is_empty() && is_quoted(facts, fallow.graph.last_name(g.defs[id].path)) { doomed.reasons[id] = "named_in_text" } }
+        // From the folder of a member, the graph does not have the callers in the other packages.
+        if !project.prefix.is_empty() { for id in 0..size { if wanted[id] && !(g.defs[id].visibility is .Priv) { doomed.reasons[id] = "visible_in_workspace" } } }
         let drafts = plan_sources(files, facts, g, mine, wanted, mut doomed)
         reasons = plan_manifests(project, facts, mine, mut drafts)
         definition_reasons(sources, facts, g, wanted, doomed, mut reasons)

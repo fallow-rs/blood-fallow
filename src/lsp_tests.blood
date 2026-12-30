@@ -169,6 +169,23 @@ test "a project folder that is not on this machine stops the start" {
     }
 }
 
+test "a project folder with a wrong type stops the start" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        for fields in ["\"rootUri\":42", "\"rootUri\":[]", "\"rootUri\":null,\"rootPath\":true", "\"workspaceFolders\":\"file:///p\"", "\"workspaceFolders\":[{\"uri\":false}]", "\"workspaceFolders\":[{}]", "\"workspaceFolders\":[null]"] {
+            let input = full("").replace(frame(START), frame(START.replace("\"rootUri\":\"file:///p\"", fields)))
+            let m = session([], input, 1)?
+            assert get(m[0], "error.code").as_i64() == .Some(-32803)
+            assert !m.any({ v => text(v, "method") == "textDocument/publishDiagnostics" })
+            assert text(session(["-r/p"], input, 0)?[1], "params.uri") == "file:///p/a%20b.blood"
+        }
+        for fields in ["\"rootUri\":null", "\"workspaceFolders\":null", "\"workspaceFolders\":[],\"rootUri\":\"file:///p\""] {
+            let input = full("").replace(frame(START), frame(START.replace("\"rootUri\":\"file:///p\"", fields)))
+            assert get(session([], input, 0)?[0], "error.code").as_i64().is_none()
+        }
+    }
+}
+
 test "the root on the command line has priority" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         fixture()?
