@@ -23,7 +23,7 @@ priv const TYPES: str = """
     fn pair() -> Pair { Pair { file: make(), list: [make()], sock: Sock { n: 1 } } }
     fn slot() -> Slot { .Used(make()) }
     fn both() -> (Sock, File) { (Sock { n: 1 }, make()) }
-    fn same<T>(move x: T) -> T { x }
+    fn same<T>(n: u64, move x: T) -> T { x }
     pub struct Bad {}
 
     """
@@ -89,8 +89,8 @@ test "the written type of a parameter or a field decides the method" {
 
 /// The source does not show these types, or a rule for them would need the whole compiler.
 priv const OPEN: [str; 4] = [
-    "same(make()).close()"
-    "let f = same(make())\n f.close()"
+    "same(0, make()).close()"
+    "let f = same(0, make())\n f.close()"
     "let g = { f: File => f }\n g(make()).close()"
     "missing().close()"
 ]
@@ -99,7 +99,7 @@ test "a call with an unknown receiver keeps each method with the name alive" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         for code in OPEN { assert "$code: ${unused("pub fn main() -> u64 {\n $code\n}\n")?}" == "$code: " }
         // The type parameter has the name of a type.
-        let generic = "fn run<File: Shut>(f: File) -> u64 { f.close() }\npub trait Shut { fn close(x: Self) -> u64 }\npub fn main() -> u64 { run(same(1)) }\n"
+        let generic = "fn run<File: Shut>(f: File) -> u64 { f.close() }\npub trait Shut { fn close(x: Self) -> u64 }\npub fn main() -> u64 { run(same(0, 1)) }\n"
         assert unused(generic)? == ""
     }
 }

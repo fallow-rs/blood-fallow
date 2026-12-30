@@ -1,0 +1,167 @@
+/// Types that only another definition shows: the result of a generic function, the parameter of a closure, and the items of a
+/// list. `blood lint --dead` gives the same dead methods for each program in `FOUND`.
+namespace fallow.receiver.types.tests
+
+priv const TYPES: str = r#"
+pub struct File { pub n: u64 }
+pub struct Sock { pub n: u64 }
+pub struct Hold<T> { pub item: T, pub n: u64 = 0 }
+pub enum Slot<T> { Free, Used(T), Named { item: T, sock: Sock } }
+type Port = u64 where self <= 100
+pub fn File.close(f: File) -> u64 { f.n }
+pub fn Sock.close(s: Sock) -> u64 { s.n }
+pub fn Port.close(p: Port) -> u64 { 1 }
+pub fn File.view(f: File) -> File { File { n: f.n } }
+pub fn File.each(f: File, run: (File) -> u64) -> u64 { run(f) }
+pub fn Hold.get<T: std.Clone>(h: Hold<T>) -> T { h.item.clone() }
+fn make() -> File { File { n: 1 } }
+fn sock() -> Sock { Sock { n: 1 } }
+fn port() -> Port { 4 }
+fn maybe() -> Option<File> { .Some(make()) }
+fn hold<T>(move x: T) -> Hold<T> { Hold { item: x } }
+fn slot<T>(move x: T) -> Slot<T> { .Named { item: x, sock: sock() } }
+fn same<T>(move x: T) -> T { x }
+fn last<T>(n: u64, move x: T) -> T { x }
+fn twice<T>(move a: T, move b: T) -> T { b }
+fn with<A, B>(move x: A, run: (A) -> B) -> B { run(x) }
+fn both<A, B>(move x: A, move y: B, run: (A, B) -> u64) -> u64 { run(x, y) }
+fn go(n: u64 = 1, m: u64 = 2, run: (File) -> u64) -> u64 { run(make()) + n + m }
+pub enum Odd { Broken { file: File }, Other }
+fn bad(n: u64) -> u64 fails { File } { if n > 9 { fail make() }
+ n }
+fn worse(n: u64) -> u64 fails { Odd, Sock } { if n > 9 { fail Odd.Broken { file: make() } }
+ if n > 8 { fail sock() }
+ n }
+"#
+
+/// The messages for the program with `code`.
+priv fn findings(code: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+    std.sys.write_text("/p/a.blood", "namespace app\n$TYPES\n$code")?
+    let c = fallow.config.load("/p", "")?
+    let input = fallow.analysis.open("/p", c, ["dead-code"], false, [], [], false)?
+    let r = fallow.analysis.evaluate(input, c, ["dead-code"], false, [], [])
+    std.text.join([f.message.clone() for f in r.findings], "\n")
+}
+
+/// The methods `close` that are dead when `code` is the only code that calls one.
+priv fn unused(code: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    let all = findings("pub fn main() -> u64 {\n $code\n}\n")?
+    let out = [line.split("`")[1].replace("app.", "") for line in all.split("\n") if line.contains(".close`")]
+    out.sort()
+    std.text.join(out, " ")
+}
+
+/// Each of these calls `File.close` only.
+priv const FOUND: [str; 33] = [
+    "same(make()).close()"
+    "let f = same(make())\n f.close()"
+    "last<File>(1, make()).close()"
+    "hold(make()).item.close()"
+    "hold(make()).get().close()"
+    "hold(hold(make())).get().get().close()"
+    "let .Some(f) = same(maybe()) else { return 0 }\n f.close()"
+    "match slot(make()) { .Named { item, .. } => item.close(), .Used(f) => f.close(), .Free => 0 }"
+    "with(make(), { f => f.close() })"
+    "with(make()) { f => f.close() }"
+    "with(make(), |f| f.close())"
+    "with(make(), |f| -> u64 { f.close() })"
+    "make().each { f => f.close() }"
+    "make().each(|f| f.close())"
+    "go { f => f.close() }"
+    "go(3) { f => f.close() }"
+    "let v: Vec<File> = [make()]\n v.fold(0u64, { n, f => n + f.close() })"
+    "let v: Vec<File> = [make()]\n v.filter({ f => f.n > 0 })[0].close()"
+    "let v = [make(), make()]\n v[0].close() + v.len()"
+    "let n: u64 = 0\n for f in [make()] { n += f.close() }\n n"
+    "let m: Map<str, File> = Map.new()\n m.insert(\"a\", make())\n if m.get_cloned(\"a\") is .Some(f) { f.close() } else { 0 }"
+    "make().view().close()"
+    "let x = maybe()\n if move x is .Some(f) { f.close() } else { 0 }"
+    "let s = sock()\n let b = maybe() is .Some(s) && s.close() == 1 || s.n == 1\n if b { 1 } else { s.n }"
+    "let v: Vec<File> = [make()]\n let n: u64 = 0\n while true {\n  let f = v.pop() ?? break\n  n += f.close()\n }\n n"
+    "let scope = maybe()\n let quote = sock()\n if scope is .Some(_) && quote.n > 0 { }\n match scope { .Some(f) => f.close(), .None => 0 }"
+    "let n = match maybe() { .Some(f) => f.n, .None => 0 }\n {\n  let f = make()\n  n += f.close()\n }\n n"
+    "bad(1) catch { e => e.close() }"
+    "try { bad(1)? + 1 } catch { e => e.close() }"
+    "match try bad(1) { .Ok(n) => n, .Err(e) => e.close() }"
+    "worse(1) catch { Odd.Broken { file } => file.close(), Odd.Other => 1, Sock { n } => n }"
+    "let f = {\n  let n = 1u64\n  let _ = n\n  make()\n }\n f.close()"
+    "let (f, s) = if sock().n > 1 { (make(), sock()) } else {\n  let s = sock()\n  (make(), s)\n }\n f.close() + s.n"
+]
+
+test "a generic function, a closure and a list show the type of a value" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for code in FOUND { assert "$code: ${unused(code)?}" == "$code: Port.close Sock.close" }
+    }
+}
+
+/// The type is in a later argument, a number can have a type with a rule, or a line break separates the arguments.
+priv const UNKNOWN: [str; 8] = [
+    "worse(1) catch { Odd.Broken { .. } | Odd.Other => 1, e => e.close() }"
+    "both(sock(), make()) { s, f => s.n + f.close() }"
+    "port().close()"
+    "same(port()).close()"
+    "twice(7, port()).close()"
+    "let n = 7\n twice(n, port()).close()"
+    "let p = [port(), 5]\n p[1].close()"
+    "with(\n make()\n { f => f.close() }\n )"
+]
+
+test "a type that only the compiler can find keeps each method alive" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for code in UNKNOWN { assert "$code: ${unused(code)?}" == "$code: " }
+    }
+}
+
+/// The code of a call, and the method that it uses.
+priv const SCOPES: [(str, str); 3] = [
+    ("let f = sock()\n if maybe() is .Some(f) && f.n > 1 { 1 } else { f.n }", "File.close Port.close Sock.close")
+    ("let f = sock()\n let g = maybe()\n if (g is .Some(f) && f.close() > 0) && f.n > 1 { 1 } else { 2 }", "Port.close Sock.close")
+    ("let f = make()\n {\n  let f = sock()\n  let _ = f.n\n }\n f.close()", "Port.close Sock.close")
+]
+
+test "a name from a condition has its type only in the rest of the condition" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for (code, dead) in SCOPES { assert "$code: ${unused(code)?}" == "$code: $dead" }
+    }
+}
+
+/// Programs with more definitions. `blood lint --dead` calls none of their functions `keep` dead.
+priv const KEPT: [str; 7] = [
+    "fn File.keep(f: File) -> u64 { f.n }\npub fn main() -> u64 {\n { [make()] }[0].keep()\n}"
+    "fn File.keep(f: File) -> u64 { f.n }\npub fn main() -> u64 {\n let v: Vec<File> = [make()]\n v.filter { f => f.n > 0 }[0].keep()\n}"
+    "fn File.keep(f: File) -> u64 { f.n }\nfn two<T, U>(n: u64) -> u64 { n }\npub fn main() -> u64 {\n let f = sock()\n with(make(), |f| two<File, Sock>(f.keep())) + f.n\n}"
+    "fn File.keep(f: File) -> u64 { f.n }\nfn two<T, U>(n: u64) -> u64 { n }\npub fn main() -> u64 {\n let (n, s, f) = (two<File, Sock>(1), sock(), make())\n n + s.n + f.keep()\n}"
+    "fn Port.keep(p: Port) -> u64 { 1 }\npub fn main() -> u64 {\n let n = 1\n let _: Port = n\n n.keep()\n}"
+    "fn Port.keep(p: Port) -> u64 { 1 }\npub fn main() -> u64 {\n let a = 1\n let n = a + 1\n let _: Port = n\n n.keep()\n}"
+    "fn File.keep(f: File) -> u64 { f.n }\npub fn main() -> u64 {\n let f: (File) = make()\n f.keep()\n}"
+]
+
+test "a form that looks like a list, a tuple or a number keeps the method alive" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for code in KEPT { assert "$code: ${findings(code)?.contains(".keep`")}" == "$code: false" }
+    }
+}
+
+test "a chain of calls that repeats a type stays small" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let grow = std.text.join([".grow()" for _ in 0..20], "")
+        let code = "fn Hold.grow<T>(h: Hold<T>) -> Hold<(T, T, T, T)> { missing() }\nfn Hold.keep<T>(h: Hold<T>) -> u64 { h.n }\npub fn main() -> u64 {\n hold(1u64)$grow.keep()\n}"
+        assert !findings(code)?.contains(".keep`")
+    }
+}
+
+test "code that ends inside a condition gives a report" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for end in ["|", "||", "&&", "is", "is .Some(f) &&", "{", "(", "["] {
+            let _ = findings("pub fn main() requires maybe() is .Some(f) && true $end")?
+        }
+    }
+}
+
+test "the table of std is sorted" {
+    assert fallow.standard.shape("std.text.split") == "Vec<str>"
+    assert fallow.standard.shape("std.text.spli") == ""
+    assert fallow.standard.shape("") == ""
+}

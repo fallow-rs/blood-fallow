@@ -355,9 +355,19 @@ priv fn choose(g: Graph, package: u64, ns: str, value: [u8], from: u64, mut owne
         n <= from || match found {
             .Type(path) => g.is_method_of(id, path)
             .Outside(name) => has_type_name(g.defs[id].path, name)
+            .Builtin => is_builtin_method(g.defs[id].path)
             .Nowhere => false
         }
     }
+}
+
+/// Whether the function can be a method of a number, an array or a tuple. The names of these types in `std`, such as
+/// `std.u64` and `std.simd.u32x4`, have small letters, except for `Vec` and `Array`.
+priv fn is_builtin_method(path: str) -> bool {
+    let at = last_dot(path)
+    if at < 2 { return true }
+    let own = last_name(path[0..at - 1])
+    !fallow.syntax.is_upper(own) || own == "Vec" || own == "Array"
 }
 
 /// Whether the path of a method, such as `app.File.close`, has the type `name`, here `File`. Each method with a common

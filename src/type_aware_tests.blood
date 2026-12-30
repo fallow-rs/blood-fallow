@@ -13,16 +13,16 @@ priv const TYPED_CODE: str = """
     priv fn only_sock(n: u64) -> u64 { n }
     pub fn File.peek(f: File) -> u64 { f.n }
     pub fn Sock.peek(s: Sock) -> u64 { s.n }
-    priv fn same<T>(move x: T) -> T { x }
+    priv fn same<T>(n: u64, move x: T) -> T { x }
     pub fn main() -> u8 {
-        let f = same(File { n: 1 })
+        let f = same(0, File { n: 1 })
         let s = Sock { n: 2 }
         if f.close() + s.n > 9 { 1 } else { 0 }
     }
 
     """
 
-priv const TYPED_TESTS: str = "namespace app\ntest \"t\" { assert same(Sock { n: 1 }).peek() == 1 }\n"
+priv const TYPED_TESTS: str = "namespace app\ntest \"t\" { assert same(0, Sock { n: 1 }).peek() == 1 }\n"
 
 /// The JSON report of `dead-code`, with the exit code 0.
 priv fn typed_json(dir: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
@@ -173,8 +173,8 @@ test "health does not give a method the test of another type" {
         let dir = temp.path()
         health_write(dir, [
             ("package.blood", TYPED_APP)
-            ("a.blood", "namespace app\npub struct A { pub n: u8 }\npub struct B { pub n: u8 }\npub fn A.size(a: A) -> u8 { a.n }\npub fn B.size(b: B) -> u8 { b.n }\npriv fn same<T>(move x: T) -> T { x }\npub fn main() -> u8 { same(B { n: 1 }).size() }\n")
-            ("a_tests.blood", "namespace app\ntest \"t\" { assert same(A { n: 7 }).size() == 7 }\n")
+            ("a.blood", "namespace app\npub struct A { pub n: u8 }\npub struct B { pub n: u8 }\npub fn A.size(a: A) -> u8 { a.n }\npub fn B.size(b: B) -> u8 { b.n }\npriv fn same<T>(n: u64, move x: T) -> T { x }\npub fn main() -> u8 { same(0, B { n: 1 }).size() }\n")
+            ("a_tests.blood", "namespace app\ntest \"t\" { assert same(0, A { n: 7 }).size() == 7 }\n")
         ])?
         let (names, _) = run(parse(["health", "-r", dir.clone(), "--complexity", "--max-crap", "1", "--report-only"])?)?
         let (types, _) = run(parse(["health", "-r", dir.clone(), "--complexity", "--max-crap", "1", "--report-only", "--type-aware"])?)?
