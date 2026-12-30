@@ -188,20 +188,24 @@ priv fn gaps(g: fallow.graph.Graph, reach: fallow.dead.Reach, files: Vec<Scored>
     let live = Vec.filled<bool>(files.len(), false)
     let covered = Vec.filled<bool>(files.len(), false)
     let exports = Vec.filled<u64>(files.len(), 0)
+    // Damaged code can have the same name twice on one line.
+    let seen: Set<str> = Set.new()
     for id in 0..g.defs.len() {
         let d = g.defs[id]
-        if is_test(d) || hidden[d.file] { continue }
+        // A file without a complete function has nothing to run.
+        if is_test(d) || hidden[d.file] || files[d.file].score.function_count == 0 { continue }
         if reach.by_tests[id] { covered[d.file] = true }
         if !reach.live[id] { continue }
         live[d.file] = true
         if !(d.kind is .Fn) || d.visibility is .Priv { continue }
+        if !seen.insert("${d.file}:${d.line}:${d.path}") { continue }
         exports[d.file] += 1
         if !reach.by_tests[id] {
             out.exports.push(UntestedExport { path: files[d.file].score.path.clone(), export_name: d.path.clone(), line: d.line })
         }
     }
     for i in 0..files.len() {
-        if !live[i] || files[i].score.function_count == 0 { continue }
+        if !live[i] { continue }
         out.summary.runtime_files += 1
         if covered[i] { out.summary.covered_files += 1 } else { out.files.push(UntestedFile { path: files[i].score.path.clone(), value_export_count: exports[i] }) }
     }

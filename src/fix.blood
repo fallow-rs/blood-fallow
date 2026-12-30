@@ -66,7 +66,7 @@ pub fn help(reason: str) -> str {
         "still_referenced" => "Code that stays names this definition. Remove that code first."
         "named_in_text" => "A raw string has code that names it. The first text of the string can miss its last `#`. Read the string, then edit by hand."
         "visible_in_workspace" => "Another package of a workspace can use this definition, because it is not `priv`, or can need this suppression. In the folder of a member, run `fix` with `--root` at the workspace. With more than one workspace, edit by hand."
-        "other_files_in_workspace" => "Two workspaces have this package, and its patterns can select other files in each of them. Edit it by hand."
+        "other_files_in_workspace" => "Two workspaces have this package, and it can have other files or other dependencies in each of them. Edit it by hand."
         "unknown_dependency" => "The project does not have the code of this dependency, so its namespaces are not known. In the folder of a member, run `fix` with `--root` at the workspace."
         "used_by_grant" => "A grant names this dependency. Run `blood pkg remove <name>`, which also changes the grants."
         "gives_capabilities" => "The entry has more than a name and a source, and another dependency can need its capabilities. Edit it by hand."
@@ -401,8 +401,8 @@ priv fn plan_manifests(p: fallow.project.Project, outside: fallow.project.Outsid
                     reasons.insert("${f.id}:${d.line}", "named_in_text")
                     break
                 }
-                let local = d.origin is .Path || d.origin is .Workspace || (d.origin is .Member && (outside.shared[n] || !k.dir.is_empty()))
-                let unseen = if outside.other_files[n] { "other_files_in_workspace" } else if local && d.package(p.packages).is_none() { "unknown_dependency" } else { "" }
+                let local = d.origin is .Path || d.origin is .Workspace || (d.origin is .Member && (outside.shared[n] || k.has_workspace()))
+                let unseen = if outside.other_files[n] || (local && outside.elsewhere[n]) { "other_files_in_workspace" } else if local && d.package(p.packages).is_none() { "unknown_dependency" } else { "" }
                 if !unseen.is_empty() {
                     reasons.insert("${f.id}:${d.line}", unseen)
                     break
@@ -428,6 +428,17 @@ priv fn definition_reasons(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.
         let rule = if d.visibility is .Priv { "dead-private" } else { "dead-public" }
         out.insert("${fallow.finding.id_of(rule, "${d.path}@${sources[d.file].path}")}:${d.line}", doomed.reasons[id].clone())
     }
+}
+
+/// Whether the edits remove the suppression at `place`, for example with the definition below it.
+priv fn is_cut(d: Drafts, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, place: fallow.finding.Place) -> bool {
+    for i in 0..sources.len() {
+        if sources[i].path != place.path { continue }
+        for s in facts[i].suppressions {
+            if s.line == place.line && d.files.any({ f => f.path == place.path && f.edits.any({ e => e.start <= s.from && s.to <= e.end }) }) { return true }
+        }
+    }
+    false
 }
 
 /// Plans the edits for `findings`. The other findings of the project stay as they are.
@@ -463,7 +474,7 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         definition_reasons(sources, facts, g, wanted, doomed, mut reasons)
         for f in mine {
             if f.rule != "stale-suppression" { continue }
-            let why = drafts.failed.get_cloned(f.place.path) ?? if kept.contains(f.place.path) { "visible_in_workspace" } else { "" }
+            let why = drafts.failed.get_cloned(f.place.path) ?? if kept.contains(f.place.path) && !is_cut(drafts, sources, facts, f.place) { "visible_in_workspace" } else { "" }
             reasons.insert("${f.id}:${f.place.line}", why)
         }
         let prose: Set<str> = Set.new()

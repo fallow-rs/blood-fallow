@@ -73,7 +73,7 @@ priv fn has_members(doc: std.json.Value, full: std.json.Value) -> bool {
 /// Whether the scores are in their ranges. The text of a report has no place for other numbers.
 /// `files` is the number of files in the project, or `.None` in a report without a summary.
 pub fn View.is_valid(v: View, files: Option<u64>) -> bool {
-    if files is .Some(n) && (v.gaps.summary.runtime_files > n || v.coverage.files_matched > n) { return false }
+    if files is .Some(n) && (v.gaps.summary.runtime_files > n || v.coverage.files_matched > n || v.files.len() > n || v.hot.hotspots.len() > n || v.plan.targets.len() > n) { return false }
     for f in v.files {
         if !in_range(f.maintainability_index, 100.0) || !in_range(f.dead_code_ratio, 1.0) { return false }
         if !in_range(f.complexity_density, LARGEST) || !in_range(f.crap_max, LARGEST) { return false }

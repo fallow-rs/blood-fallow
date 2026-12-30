@@ -36,15 +36,15 @@
   The same applies to a package name with a wrong character, a path in `src`, `unloaded` or `batches` outside the
   package, a grant with fewer than two names, and a pattern that does not start with the folder of the source files. It
   also applies to a dependency, member or package that occurs twice, two grants for one package, a `src` folder in
-  another package, a symbolic link in `src`, and a package without source files or batches. `doctor`, `mutation` and
-  each command at the workspace also stop for a member without a `package.blood`.
+  another package, a symbolic link in `src`, a manifest that is a symbolic link, and a package without source files or
+  batches. `doctor`, `mutation` and each command at the workspace also stop for a member without a `package.blood`.
 - `fix` in the folder of a workspace member now keeps each definition that is not `priv`, because another package can
   use it. Run `fix` with `--root` at the workspace to remove such a definition. `fix` also keeps it in a package that
   two workspaces have. When the patterns of such a package can select other files, `fix` does not edit the package. In
-  all these packages, `fix` also keeps each suppression.
+  all these packages, `fix` also keeps each suppression of the code that stays.
 - `fix` now keeps a dependency on a local package when the project does not have the code of that package. Before, it
-  could remove a dependency whose namespace has another name. `fix` also adds no second `test_deps` field when the first
-  one is in parentheses.
+  could remove a dependency whose namespace has another name. It also keeps such a dependency when two workspaces have
+  the package. `fix` also adds no second `test_deps` field when the first one is in parentheses.
 - A pattern in `unloaded` or `batches` can now start with the name of the folder of the package when no workspace has
   the package, as in Blood. Before, the analysis read other files than Blood, and `fix` could remove code in use.
 - `fix` now keeps a definition with a `fallow-ignore-file` comment in it, because the other code of the file can need

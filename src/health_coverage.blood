@@ -26,7 +26,12 @@ pub fn Lines.percent(c: Lines, path: str, from: u64, to: u64) -> Option<f64> {
     .Some(ran.to_f64() / seen.len().to_f64() * 100.0)
 }
 
-priv fn number(text: str) -> Option<u64> { (try std.num.parse_u64(text.trim())).ok() }
+/// A number with only digits. The compiler also reads forms such as `+2`, which LCOV does not have.
+priv fn number(text: str) -> Option<u64> {
+    let n = text.trim()
+    for i in 0..n.len() { if !is_digit(n.byte(i)) { return .None } }
+    (try std.num.parse_u64(n)).ok()
+}
 
 /// Whether a number of hits is more than zero, `.None` when it is not a number. LCOV can write `1.5` or `2e+20`.
 priv fn has_run(text: str) -> Option<bool> {
@@ -92,18 +97,19 @@ priv fn is_other(line: str) -> bool {
 /// Whether the text is the number of a branch block, with an `e` for an exception.
 priv fn is_block(text: str) -> bool { is_count(if text.starts_with("e") { text[1..text.len()].clone() } else { text.clone() }) }
 
-/// Whether a branch record has the name of a record with measured lines in it. That can be the text of an expression, or
-/// the next record without the line break before it.
+/// Whether a branch record or a path has the name of a record with measured lines in it. That can be the text of an
+/// expression, or the next record without the line break before it.
 priv fn is_doubtful(line: str) -> bool {
-    if !line.starts_with("BRDA:") || line.split(",").len() < 5 { return false }
-    // A line number starts with a digit, and no path starts with a quote, as in `x == "SF:"`.
-    for at in "BRDA:".len()..line.len() {
+    let source = line.starts_with("SF:")
+    if !source && (!line.starts_with("BRDA:") || line.split(",").len() < 5) { return false }
+    // A line number starts with a digit or a sign, and no path starts with a quote, as in `x == "SF:"`.
+    for at in "SF:".len()..line.len() {
         if line.byte(at) != 'D' && line.byte(at) != 'S' { continue }
         let rest = line[at..line.len()]
-        if !rest.starts_with("DA:") && !rest.starts_with("SF:") { continue }
+        if !rest.starts_with("DA:") && (source || !rest.starts_with("SF:")) { continue }
         let value = rest["DA:".len()..rest.len()].trim()
         if value.is_empty() { continue }
-        if if rest.starts_with("DA:") { is_digit(value.byte(0)) } else { value.byte(0) != '"' && value.byte(0) != '\'' } { return true }
+        if if rest.starts_with("DA:") { is_digit(value.byte(0)) || value.byte(0) == '+' || value.byte(0) == '-' } else { value.byte(0) != '"' && value.byte(0) != '\'' } { return true }
     }
     false
 }

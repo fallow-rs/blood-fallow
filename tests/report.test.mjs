@@ -1734,6 +1734,10 @@ test("fix adds no second list of test dependencies", (t) => {
   const dep = 'Dep { name: "csv", source: .Blood }';
   for (const lists of [`deps: [${dep}], test_deps: ([])`, `deps: ([${dep}])`])
     assert.equal(apply(lists), manifest(lists));
+  // An empty list in parentheses does not stop an edit of the other list.
+  write("main.blood", clean);
+  assert.ok(apply(`deps: [${dep}], test_deps: ([])`).includes("deps: [], test_deps: ([])"));
+  write("main.blood", clean + 'test "uses" { csv.x() }\n');
   const raw = apply(`r#deps: [${dep}], r#test_deps: []`);
   assert.ok(raw.includes(`r#test_deps: [${dep}]`), raw);
 });
@@ -1796,7 +1800,23 @@ test("a branch expression can have the name of a coverage record", (t) => {
   coverage(0, 'é("SF:", value)');
   coverage(0, 'f("DA:word", value)');
   coverage(2, "x,1DA:3");
+  coverage(2, "x,1DA:+3");
   coverage(2, "x,1,SF:other.blood");
+});
+
+test("a coverage path cannot hide the next record", { skip: process.platform === "win32" }, (t) => {
+  const { cwd, run, write } = project(t);
+  for (const [status, path, lines] of [
+    [2, "main.blood", "DA:2,0\nLF:1"],
+    [0, "main.blood", "\nDA:2,0\nLF:1"],
+    [0, "aDA:1.blood", "\nDA:2,0\nLF:1"],
+  ]) {
+    write("main.blood", clean);
+    write(path, clean);
+    write("lcov.info", `SF:${path}${lines}\nend_of_record\nSF:main.blood\nDA:2,1\nLF:1\n`);
+    run(status, "health", "--coverage=lcov.info");
+    if (path !== "main.blood") rmSync(join(cwd, path));
+  }
 });
 
 test("a coverage checksum cannot hide the next record", (t) => {
@@ -1937,6 +1957,93 @@ test("a folder or a source file with the name workspace.blood is no workspace", 
   rmSync(join(cwd, "workspace.blood"), { recursive: true });
   write("workspace.blood", 'namespace x\npub struct Workspace { a: str }\nconst A: str = "app"\n');
   assert.equal(apply(), clean);
+});
+
+test("fix keeps a dependency that another workspace resolves to other code", (t) => {
+  const { cwd, read, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("workspace.blood", 'Workspace { members: ["dev/app", "one", "two"] }');
+  write("dev/workspace.blood", 'Workspace { members: ["app", "one", "two"] }');
+  const manifest =
+    'Package { name: "app", entry: "app.main", deps: [Dep { name: "one" }, Dep { name: "two" }] }';
+  write("dev/app/package.blood", manifest);
+  write("dev/app/main.blood", "namespace app\npub fn main() { maths.used() }\n");
+  for (const dir of ["one", "two", "dev/one", "dev/two"]) {
+    write(`${dir}/package.blood`, `Package { name: "${dir.replace("dev/", "")}" }`);
+    const used = dir === "one" || dir === "dev/two";
+    write(
+      `${dir}/lib.blood`,
+      used ? "namespace maths\npub fn used() {}\n" : "namespace other\npub fn f() {}\n",
+    );
+  }
+  const apply = (root) => {
+    write("plan.json", run(0, "fix", "--dry-run", `--root=${root}`, "-fjson"));
+    run(0, "fix", `--root=${root}`, "--plan=plan.json");
+    return read("dev/app/package.blood");
+  };
+  for (const root of [".", "dev", "dev/app"]) assert.equal(apply(root), manifest, root);
+  rmSync(join(cwd, "dev/workspace.blood"));
+  assert.doesNotMatch(apply("."), /two/);
+});
+
+test("a manifest that is a link stops the run", { skip: process.platform === "win32" }, (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "main.blood"));
+  write("package.blood", 'Package { name: "app", entry: "app.main", src: "src" }');
+  write("src/main.blood", clean + "pub fn used() {}\n");
+  write("lib/package.blood", 'Package { name: "lib", deps: [Dep { name: "app" }] }');
+  write("lib/lib.blood", "namespace lib\npub fn f() { app.used() }\n");
+  const link = (path) => {
+    renameSync(join(cwd, path), join(cwd, `${path}.real`));
+    symlinkSync(basename(path) + ".real", join(cwd, path));
+  };
+  const restore = (path) => renameSync(join(cwd, `${path}.real`), join(cwd, path));
+  for (const [members, path, root] of [
+    ['".", "lib"', "workspace.blood", "."],
+    ['".", "lib"', "workspace.blood", "lib"],
+    ['".", "lib"', "lib/package.blood", "."],
+    ['".", "*"', "lib/package.blood", "."],
+  ]) {
+    write("workspace.blood", `Workspace { members: [${members}] }`);
+    run(0, "doctor", `--root=${root}`);
+    link(path);
+    run(2, "doctor", `--root=${root}`);
+    run(2, "mutation", "--all", "--plan", `--root=${root}`);
+    run(2, "fix", "--dry-run", `--root=${root}`);
+    restore(path);
+  }
+  // Blood does not read a manifest outside the source files that is not in the workspace.
+  write("workspace.blood", 'Workspace { members: ["."] }');
+  link("lib/package.blood");
+  run(0, "doctor");
+});
+
+test("report reads the coverage gaps of a file with a mistake", (t) => {
+  const { cwd, run, write } = project(t);
+  for (const code of ["pub fn f() {\n", "pub fn f() {} pub fn f() {}\n"]) {
+    write("main.blood", `namespace app\n${code}`);
+    const args = ["health", "--coverage-gaps", "-fjson"];
+    const { status, stdout } = spawnSync(binary, args, { cwd, encoding: "utf8" });
+    assert.notEqual(status, 2);
+    write("saved.json", stdout);
+    run(0, "report", "--from", "saved.json");
+  }
+});
+
+test("fix tells that a suppression goes with its definition", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("workspace.blood", 'Workspace { members: ["app"] }');
+  write("app/package.blood", 'Package { name: "app", entry: "app.main" }');
+  const comment = "// fallow-ignore-next-line complexity\n";
+  write("app/main.blood", `${clean}${comment}priv fn gone() {}\n${comment}pub fn kept() {}\n`);
+  const { fixes } = JSON.parse(run(0, "fix", "--dry-run", "--root=app", "-fjson"));
+  assert.deepEqual(
+    fixes.filter((f) => f.rule === "stale-suppression").map((f) => f.skip_reason),
+    [undefined, "visible_in_workspace"],
+  );
 });
 
 test("two grants for one package stop the run", (t) => {

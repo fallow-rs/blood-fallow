@@ -226,11 +226,12 @@ priv fn draft(k: fallow.project.Package, l: fallow.lex.Lexed, gone: Vec<bool>, m
     let prod_gone: Vec<bool> = []
     for i in 0..k.deps.len() { if k.deps[i].in_test { test_gone.push(gone[i]) } else { prod_gone.push(gone[i]) } }
     if deps is .Some(list) {
-        if list.odd || list.deps.len() != prod_gone.len() || !remove(k.source, l, list, prod_gone, mut out) { return .None }
+        if prod_gone.contains(true) && (list.odd || list.deps.len() != prod_gone.len() || !remove(k.source, l, list, prod_gone, mut out)) { return .None }
         if tests.is_none() && !going.is_empty() && !new_field(k.source, l, list, going, mut out) { return .None }
     }
     if tests is .Some(list) {
-        if list.odd || list.deps.len() != test_gone.len() || !remove(k.source, l, list, test_gone, mut out) { return .None }
+        let same = going.is_empty() && !test_gone.contains(true)
+        if !same && (list.odd || list.deps.len() != test_gone.len() || !remove(k.source, l, list, test_gone, mut out)) { return .None }
         if !going.is_empty() && !add(k.source, l, list, test_gone, going, mut out) { return .None }
     }
     fallow.edit.settle(move out)

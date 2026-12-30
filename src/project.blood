@@ -339,6 +339,9 @@ priv fn strings(source: str, tokens: [fallow.lex.Token], field: str) -> Vec<str>
     out
 }
 
+/// Whether the package can depend on other members of a workspace.
+pub fn Package.has_workspace(p: Package) -> bool { p.alone.is_empty() }
+
 /// Whether a pattern of the manifest has the path. Without a workspace, a pattern can start with the name of the folder
 /// of the package, but not after a `./`.
 priv fn Package.has(p: Package, pattern: str, path: str) -> bool {
@@ -874,6 +877,8 @@ pub fn is_workspace(path: str) -> bool needs { std.sys.Fs } { is_manifest(std.sy
 priv fn outer(root: str) -> Option<str> needs { std.sys.Fs } fails { Problem } {
     for file in above(root) {
         let stat = std.sys.Fs.stat(file) ?? { continue }
+        // The folder has no link in its path, so another path shows that the file is a link.
+        if (std.sys.Fs.resolve(file) ?? file.clone()) != file { fail linked_manifest(file) }
         // Blood reads each such file, so also a source file must be text.
         if !(stat.kind is .Dir) && is_manifest(read(file)?) { return .Some(file.clone()) }
     }
@@ -932,6 +937,8 @@ priv fn prefix(root: str) -> str needs { std.sys.Fs } fails { Problem } {
 pub struct Outside {
     /// For each package, whether a package outside the project can use it.
     pub shared: Vec<bool>
+    /// For each package, whether Blood can find it from another workspace, which can have other packages.
+    pub elsewhere: Vec<bool>
     /// For each package, whether Blood can load other files of it there. A pattern starts at the workspace.
     pub other_files: Vec<bool>
     /// The names in the grants of these workspaces.
@@ -941,22 +948,21 @@ pub struct Outside {
 /// Workspaces can overlap, so another workspace above or below the root of the project can also have a package of it.
 pub fn Project.outside(p: Project) -> Outside needs { std.sys.Fs } fails { Problem } {
     let root = absolute(p.root)?
-    let out = Outside { shared: [!p.prefix.is_empty() for _ in p.packages], other_files: [false for _ in p.packages], granted: p.granted.clone() }
+    let out = Outside { shared: [!p.prefix.is_empty() for _ in p.packages], elsewhere: [false for _ in p.packages], other_files: [], granted: p.granted.clone() }
     let seen: Set<str> = Set.new()
     for i in 0..p.packages.len() {
         let dir = join(root, p.packages[i].dir)
         let files = above(dir)
         files.push(join(dir, "workspace.blood"))
-        let patterns = !p.packages[i].patterns().is_empty()
         let own = join(p.prefix, p.packages[i].dir)
         // Blood can also run in the folder of the package, and it can find another workspace from there, or none.
-        if patterns && dir != root { out.other_files[i] = (prefix(dir) ?? "\0") != own }
+        if dir != root { out.elsewhere[i] = (prefix(dir) ?? "\0") != own }
         for file in files {
             if file == join(root, "workspace.blood") || !(std.sys.Fs.exists(file) ?? true) || is_folder(file) { continue }
             let source = std.sys.Fs.read_text(file) ?? {
                 // Without its text, the workspace can have each package below it.
                 out.shared[i] = true
-                out.other_files[i] = patterns
+                out.elsewhere[i] = true
                 continue
             }
             let tokens = fallow.lex.lex(source).tokens
@@ -966,9 +972,10 @@ pub fn Project.outside(p: Project) -> Outside needs { std.sys.Fs } fails { Probl
             let place = if file == join(dir, "workspace.blood") { "" } else { std.path.relative(std.path.parent(file) ?? "/", dir) }
             if !is_member(if clear { strings(source, tokens, "members") } else { texts.clone() }, place, true) { continue }
             out.shared[i] = true
-            if patterns && place != own { out.other_files[i] = true }
+            if place != own { out.elsewhere[i] = true }
             if seen.insert(file.clone()) { for name in if clear { strings(source, tokens, "grants") } else { texts } { out.granted.push(name.clone()) } }
         }
+        out.other_files.push(out.elsewhere[i] && !p.packages[i].patterns().is_empty())
     }
     out
 }
@@ -1127,12 +1134,16 @@ priv fn nothing_found(message: str, unread: Vec<Unread>) -> Problem {
     Problem { message: "$message${std.text.join(causes, "")}" }
 }
 
+priv fn linked_manifest(path: str) -> Problem { Problem { message: "$path is a symbolic link, which Blood does not load", manifest: true } }
+
 pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem } {
     let unread: Vec<Unread> = []
     let paths = walk(root, mut unread)?
     let _ = absolute(root)?
     let members: Option<Vec<str>> = .None
     let granted: Vec<str> = []
+    // Blood does not load a project with such a link, also when the source files are in another folder.
+    if unread.any({ u => u.path == "workspace.blood" }) { fail linked_manifest(join(root, "workspace.blood")) }
     let own = paths.contains("workspace.blood")
     // In a member of a workspace around it, a file with this name can be a source file.
     if own && !is_manifest(read(join(root, "workspace.blood"))?) && !prefix(root)?.is_empty() { own = false }
@@ -1141,8 +1152,11 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
         let tokens = fallow.lex.lex(source).tokens
         let list = strings(source, tokens, "members")
         check_members(root, list, .Some(paths.clone()))?
-        members = .Some(list)
         granted = strings(source, tokens, "grants")
+        for u in unread {
+            if u.path.ends_with("/package.blood") && is_member(list, u.path[0..u.path.len() - "/package.blood".len()].clone(), true) { fail linked_manifest(join(root, u.path)) }
+        }
+        members = .Some(list)
     }
     let packages: Vec<Package> = []
     // A folder with its own manifest that is not a member keeps its files out of the report.
