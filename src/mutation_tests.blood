@@ -240,16 +240,18 @@ test "only a listed project uses the workspace around it" {
 /// Why Blood refuses the workspace around `root`, or `""`.
 priv fn workspace_mistake(root: str) -> str needs { std.sys.Fs } {
     try {
-        fallow.mutation.run.check_workspace(root)?
+        let _ = fallow.project.Project.open(root)?
         ""
     } catch {
         fallow.project.Problem { message, .. } => message.clone()
     }
 }
 
-test "mutation stops for a damaged workspace, also when the list does not name the project" {
+test "a project does not open below a damaged workspace, also when the list does not name the project" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/w/other")?
+        std.sys.write_text("/w/other/package.blood", "Package { name: \"other\" }")?
+        std.sys.write_text("/w/other/a.blood", "namespace other\n")?
         for good in ["Workspace { members: [\"libs/*\"] }", "namespace workspace\n", ""] {
             std.sys.write_text("/w/workspace.blood", good)?
             assert workspace_mistake("/w/other").is_empty()

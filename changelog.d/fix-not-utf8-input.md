@@ -8,17 +8,18 @@
 - `audit` no longer stops with exit code 2 when a manifest of the base version is not UTF-8 text. It now treats this as
   any other mistake in a manifest there. It also no longer reports an old finding as new when the file is not UTF-8 text
   in the base version.
-- `mutation` now stops when a `workspace.blood` in a folder above the project is not UTF-8 text or has a mistake,
-  because Blood refuses such a project. Before, it could test the project on its own and pass. It also stops when it
-  cannot read a source file that Blood loads, also when that file gets no mutants or is in another member.
+- Each analysis now stops with exit code 2 when a `workspace.blood` in a folder above the project is not UTF-8 text or
+  has a mistake, because Blood refuses such a project. Before, `mutation` could test the project on its own and pass.
+- `mutation` now stops when it cannot read a source file that Blood loads, also when that file gets no mutants or is in
+  another member.
 - `mutation` now names on stderr each file and folder that the copy for the tests leaves out because its name is not
   UTF-8 text. It gives this message, and the message about a symbolic link, also with `--quiet`.
 - `health` and `mutation` no longer give the Git history of a file with a name that is not UTF-8 text to another file.
 - `health` now refuses an LCOV `DA` record with more than three fields, a record with a name that LCOV does not have,
   and a file name with a NUL byte. Before, such damage could give a better coverage.
-- `watch` now sees a change to the set of files that it cannot read.
+- `watch` now sees a change to the set of files that it cannot read, and to a `workspace.blood` above the project.
 - `report` now refuses a saved report when its exit code does not agree with its gates, when a gate does not agree with
-  the findings, when an object has a member twice, or when a health number is absent or out of range.
+  the findings, when an object has a member twice, or when a number in the tables of `health` is absent or out of range.
 - A rule that occurs twice in the configuration, and a field that occurs twice in a manifest, now give exit code 2.
   Before, only one of the two was used without a message.
 - A manifest now stops the run when a field that the analyses read has a value that Blood refuses, for example

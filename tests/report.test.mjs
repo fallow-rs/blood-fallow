@@ -933,7 +933,20 @@ test("report refuses gates that its findings contradict, and repeated members", 
   Object.assign(hidden.gate_outcomes.health, { status: "pass", observed: 0 });
   replay(2, JSON.stringify(hidden));
   write("blood-fallow.json", "{}");
-  replay(0, run(1, "health", "--max-crap=1", "--top=0", "--fail-on-findings", "-fjson"));
+  write("main.blood", problem + "pub fn more() {}\n");
+  const all = run(1, "health", "--max-crap=1", "--top=0", "--fail-on-findings", "-fjson");
+  replay(0, all);
+  // A gate counts all findings or only the errors, but not one of the warnings.
+  const some = JSON.parse(all);
+  assert.ok(some.gate_outcomes.health.observed > 1);
+  some.gate_outcomes.health.observed = 1;
+  replay(2, JSON.stringify(some));
+  // The sum of these numbers does not fit in 64 bits.
+  const large = all
+    .replace(/"total_issues":\d+/, '"total_issues":18446744073709551615')
+    .replaceAll(/"observed":\d+/g, '"observed":9223372036854775808')
+    .replaceAll('"status":"pass"', '"status":"fail"');
+  replay(2, large);
   replay(0, run(1, "health", "--max-crap=1", "--fail-on-findings", "-fjson"));
 });
 
@@ -955,6 +968,7 @@ test("report refuses each health number that has no text", (t) => {
   replay(2, (saved) => (saved.targets[0].priority = -1));
   replay(2, (saved) => (saved.targets[0].efficiency = 101));
   replay(2, (saved) => (saved.coverage_gaps.summary.file_coverage_pct = 105));
+  replay(2, (saved) => (saved.coverage_gaps.summary.file_coverage_pct = 99));
   replay(2, (saved) => (saved.file_scores[0].complexity_density = 1e18));
   // The decoder has a default for these members, but the schema needs them.
   replay(2, (saved) => delete saved.coverage_gaps.summary.file_coverage_pct);
@@ -1024,6 +1038,61 @@ test("doctor and mutation read all files that Blood loads for a member", (t) => 
   both(0);
 });
 
+/// A member with a pattern that starts at the workspace. Without the workspace, it selects the other file.
+function member(t) {
+  const made = project(t);
+  const { cwd, write } = made;
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("ws/workspace.blood", 'Workspace { members: ["app"] }');
+  write(
+    "ws/app/package.blood",
+    'Package { name: "app", entry: "app.main", unloaded: ["app/fixture.blood"] }',
+  );
+  write("ws/app/main.blood", clean);
+  write("ws/app/fixture.blood", "namespace app\n");
+  return made;
+}
+
+test("audit reads the workspace of a member also in the base version", (t) => {
+  const { cwd, run, write } = member(t);
+  write("ws/app/app/fixture.blood", "namespace app\npriv fn lost() {}\n");
+  // The workspace is in the repository, at its top, and around it.
+  for (const repository of [".", "ws", "ws/app"]) {
+    const top = join(cwd, repository);
+    git(top, "init", "-q", "-b", "main");
+    git(top, "add", ".");
+    git(top, "commit", "-q", "-m", "one");
+    const text = run(0, "audit", "--base=HEAD", "--root=ws/app", "-fjson");
+    assert.equal(JSON.parse(text).total_issues, 0, repository);
+    rmSync(join(top, ".git"), { recursive: true });
+  }
+});
+
+test("a damaged workspace around a member stops each analysis", (t) => {
+  const { run, write } = member(t);
+  run(0, "fix", "--dry-run", "--root=ws/app");
+  write("ws/workspace.blood", Buffer.from('Workspace { members: ["app"] }\xff', "latin1"));
+  for (const args of [["fix", "--dry-run"], ["dead-code"], ["doctor"], ["mutation", "--plan"]])
+    run(2, ...args, "--root=ws/app");
+});
+
+test("a manifest pattern does not select a name that is not UTF-8", { skip: onlyUtf8 }, (t) => {
+  const { cwd, run, write } = project(t);
+  const exclude = (name) => {
+    const batch = `Batch { name: "m", include: ["*.blood"], exclude: ["${name}"] }`;
+    write("package.blood", `Package { name: "app", batches: [${batch}] }`);
+  };
+  write("main.blood", clean);
+  write("a\ufffd.blood", "namespace app\n");
+  writeFileSync(bytes(cwd, "a\xff.blood"), "namespace app\n");
+  exclude("a\ufffd.blood");
+  run(2, "doctor");
+  assert.match(run(1, "dead-code", "-fcompact"), /parse-error/);
+  exclude("a*.blood");
+  run(0, "doctor");
+});
+
 test("a manifest field with the wrong shape stops the run", (t) => {
   const { run, write } = project(t);
   const parse = (manifest) => {
@@ -1042,6 +1111,8 @@ test("a manifest field with the wrong shape stops the run", (t) => {
     ['batches: [Batch { name: "a", include: "x" }]', "`include` must be a list of strings"],
     ['batches: [Batch { name: "a", marks: .Test }]', "`marks` must be a list of marks"],
     ['batches: [Batch { include: ["x"] }]', "`Batch` needs a field `name`"],
+    ['batches: [Batch { name: "a", marks: [.Test, false] }]', "`marks` must be a list of marks"],
+    ['deps: [Dep { name: "a", source: .Workspace {} }]', "`.Workspace` has no fields"],
     ["grants: [Grant {}]", "`Grant` needs a field `via`"],
     ["grants: [Grant { via: 1 }]", "`via` must be a list of strings"],
     ['deps: [Dep { name: "a", source: . }]', "`source` must be a source"],
@@ -1064,6 +1135,8 @@ test("a manifest field with the wrong shape stops the run", (t) => {
     'entry: "app.go\\x6ee"',
     'entry: r"app.gone"',
     'entry: "app.gone"\ndeps: [Dep { name: "lib", source: .\nPath { path: "../lib" } }]',
+    'entry: "app.gone"\ndeps: [.Dep { name: "lib", source: DepSource.Path { path: "../lib" } }]',
+    'entry: "app.gone"\ndeps: [Dep { name: "lib", source: DepSource.Workspace }]',
   ]) {
     write("package.blood", `Package {\nname: "app"\n${entry}\n}`);
     assert.doesNotMatch(run(0, "fix", "--dry-run"), /app\.gone/);
@@ -1091,22 +1164,28 @@ test("doctor finds the CI file when it is not UTF-8 text", (t) => {
   assert.equal(checks.find((c) => c.name === "CI").status, "ok");
 });
 
+/// Starts `watch`, and returns a function that waits for a report.
+function watched(t, cwd, root) {
+  const args = ["watch", "-fcompact", "--output-file=out.txt", "--root", root];
+  const child = spawn(binary, args, { cwd });
+  t.after(() => child.kill());
+  const file = join(cwd, "out.txt");
+  return async (matches) => {
+    for (let i = 0; i < 400; i++) {
+      if (existsSync(file) && matches(readFileSync(file, "utf8"))) return;
+      await new Promise((wake) => setTimeout(wake, 25));
+    }
+    assert.fail("no new report");
+  };
+}
+
 test(
   "watch sees a new source file with a name that is not UTF-8",
   { skip: onlyUtf8 },
   async (t) => {
     const { cwd, write } = project(t);
     write("main.blood", clean);
-    const child = spawn(binary, ["watch", "-fcompact", "--output-file=out.txt"], { cwd });
-    t.after(() => child.kill());
-    const until = async (matches) => {
-      for (let i = 0; i < 400; i++) {
-        if (existsSync(join(cwd, "out.txt")) && matches(readFileSync(join(cwd, "out.txt"), "utf8")))
-          return;
-        await new Promise((wake) => setTimeout(wake, 25));
-      }
-      assert.fail("no new report");
-    };
+    const until = watched(t, cwd, ".");
     await until((text) => !text.includes("parse-error"));
     writeFileSync(bytes(cwd, "bad\xff.blood"), "namespace app\n");
     await until((text) => text.includes("parse-error"));
@@ -1114,6 +1193,16 @@ test(
     await until((text) => !text.includes("parse-error"));
   },
 );
+
+test("watch sees a change of the workspace around a member", async (t) => {
+  const { cwd, write } = member(t);
+  write("ws/app/fixture.blood", "namespace app\n)\n");
+  const until = watched(t, cwd, "ws/app");
+  await until((text) => !text.includes("parse-error"));
+  // Blood reads a project outside the list on its own, so the pattern then selects no file.
+  write("ws/workspace.blood", 'Workspace { members: ["lib"] }');
+  await until((text) => text.includes("parse-error"));
+});
 
 test("mcp answers a last message without a line break or tells that it is cut off", (t) => {
   const { spawned } = project(t);

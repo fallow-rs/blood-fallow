@@ -170,11 +170,17 @@ test "LCOV data is exact, and a name keeps its spaces" {
     }
     // Damage before the name of a record does not hide the record. Other records and comments have no lines.
     for damage in ["\0", "\u{feff}", " \u{200b}", "x"] {
-        for record in ["DA:3,0", "SF:b.blood", "SF:b\0.blood", "A:3,0"] {
+        for record in ["DA:3,0", "SF:b.blood"] {
             let bad: Option<fallow.health.coverage.Lines> = try fallow.health.coverage.parse("SF:a.blood\nDA:2,1\n$damage$record\n", "/p")
             assert bad.is_none()
         }
     }
+    for record in ["SF:b\0.blood", "A:3,0", "D:3,0", ":3,0"] {
+        let bad: Option<fallow.health.coverage.Lines> = try fallow.health.coverage.parse("SF:a.blood\nDA:2,1\n$record\n", "/p")
+        assert bad.is_none()
+    }
+    // Blood and LLVM accept this name.
+    assert fallow.health.coverage.parse("SF:a\u{feff}b.blood\nDA:2,1\n", "/p")?.has("a\u{feff}b.blood")
     let other = fallow.health.coverage.parse("TN:\n# a comment: x\nSF:a.blood\nVER:1\nFN:1,2,f\nFNDA:1,f\nBRDA:1,0,0,-\nMCDC:1,2,t,0,0,a\nDA:1,1,abc\nLF:1\nend_of_record\n", "/p")?
     assert other.percent("a.blood", 1, 1) == .Some(100.0)
 }

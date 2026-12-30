@@ -51,19 +51,6 @@ struct Baseline { evaluated: str, test_seconds: u64 }
 
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
 
-/// Fails when the nearest `workspace.blood` above the project has a mistake. Blood then refuses the project, also when the
-/// list does not name it, but the copy for the tests could leave that file out.
-pub fn check_workspace(root: str) needs { std.sys.Fs } fails { fallow.project.Problem } {
-    let dir = root.clone()
-    loop {
-        let file = fallow.project.join(dir, "workspace.blood")
-        if std.sys.Fs.exists(file) ?? false { return fallow.project.check_workspace(file)? }
-        let up = std.path.parent(dir) ?? { return }
-        if up == dir || up.is_empty() { return }
-        dir = up
-    }
-}
-
 priv fn is_below(path: str, dir: str) -> bool { path == dir || path.starts_with(if dir.ends_with("/") { dir.clone() } else { "$dir/" }) }
 
 /// A repository folder can point back to the real checkout, so a test must not find it.

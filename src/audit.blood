@@ -34,16 +34,37 @@ priv fn run_git(root: str, args: Vec<str>, env: Option<Vec<str>>) -> str needs {
 }
 
 /// Writes the files of `commit` below `dir` and returns the folder that agrees with `root`. `git archive` is not
-/// correct here, because it leaves out each file with the attribute `export-ignore`.
-priv fn extract(root: str, commit: str, dir: str) -> str needs { std.sys.Process, std.sys.Env } fails { fallow.project.Problem } {
+/// correct here, because it leaves out each file with the attribute `export-ignore`. The manifest of the workspace around
+/// `root` also goes there, because the patterns of a member start at its folder.
+priv fn extract(root: str, commit: str, dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { fallow.project.Problem, std.sys.IoError } {
     let env = ["$name=$value" for (name, value) in std.sys.Env.vars() if name != "GIT_INDEX_FILE"]
     env.push("GIT_INDEX_FILE=$dir/index")
     // A split index would write a file to the repository.
     let _ = run_git(root, ["-c", "core.splitIndex=false", "read-tree", commit.clone()], .Some(env.clone()))?
-    // In a subfolder, Git writes only that folder, but with the paths from the top of the repository.
-    let _ = run_git(root, ["-c", "core.splitIndex=false", "checkout-index", "--all", "--prefix=$dir/tree/"], .Some(env))?
     let below = git_output(root, ["rev-parse", "--show-prefix"])?
-    fallow.project.join("$dir/tree", if below.ends_with("/\n") { below[0..below.len() - 2].clone() } else { "" })
+    let inner = if below.ends_with("/\n") { below[0..below.len() - 2].clone() } else { "" }
+    let tree = "$dir/tree"
+    let full = std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() })?
+    let base = fallow.project.workspace(full)
+    let up = if inner.is_empty() { 0 } else { inner.split("/").len() }
+    let depth = if full == base { 0 } else { std.path.relative(base, full).split("/").len() }
+    if depth > up {
+        // The workspace is around the repository, for example with a submodule, so Git does not have its manifest.
+        let parts = std.path.relative(base, full).split("/")
+        std.sys.Fs.make_dir_all(tree)?
+        let _ = std.sys.Fs.copy_file_with(fallow.project.join(base, "workspace.blood"), "$tree/workspace.blood", std.sys.CopyOptions {})?
+        for i in 0..depth - up { tree = "$tree/${parts[i]}" }
+    }
+    // In a subfolder, Git writes only that folder, but with the paths from the top of the repository.
+    let _ = run_git(root, ["-c", "core.splitIndex=false", "checkout-index", "--all", "--prefix=$tree/"], .Some(env.clone()))?
+    let step = ""
+    for _ in 0..up {
+        step.push("../")
+        let file = "${step}workspace.blood"
+        if run_git(root, ["ls-files", "--", file.clone()], .Some(env.clone()))?.is_empty() { continue }
+        let _ = run_git(root, ["-c", "core.splitIndex=false", "checkout-index", "--prefix=$tree/", "--", file], .Some(env.clone()))?
+    }
+    fallow.project.join(tree, inner)
 }
 
 /// The last common commit of HEAD and `base`. The usual failures have a cause that Git does not name.

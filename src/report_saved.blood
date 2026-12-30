@@ -79,19 +79,23 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
             place: row.location.clone(), related: row.related_locations.clone(), action: ""
         })
     }
-    // A gate counts the errors, or all findings with `--fail-on-findings`. `--top` can leave out some of them.
+    // Each gate counts its errors, or all gates count all findings with `--fail-on-findings`. `--top` can leave out
+    // findings, so only the sum is always exact.
     let hidden = saved.total_issues - list.len()
-    let sum: u64 = 0
+    let left = saved.total_issues
+    let (strict, all) = (true, true)
     for check in saved.gate_outcomes.keys_view() {
         let .Some(gate) = saved.gate_outcomes.get_view(check) else { fail invalid() }
         let (bad, every) = shown.get_cloned(check) ?? (0, 0)
-        if gate.observed < bad || gate.observed > every + hidden { fail invalid() }
-        if hidden == 0 && gate.observed != bad && gate.observed != every { fail invalid() }
-        sum += gate.observed
+        if gate.observed < bad || gate.observed > every + hidden || gate.observed > left { fail invalid() }
+        left -= gate.observed
+        if hidden == 0 && gate.observed != bad { strict = false }
+        if gate.observed < every || (hidden == 0 && gate.observed != every) { all = false }
     }
     for check in shown.keys_view() { if !saved.gate_outcomes.contains(check) { fail invalid() } }
-    let least = if saved.summary is .Some(s) { s.errors } else { errors(list) }
-    if sum < least || sum > saved.total_issues { fail invalid() }
+    if left > 0 { all = false }
+    if saved.summary is .Some(s) && saved.total_issues - left != s.errors { strict = false }
+    if !strict && !all { fail invalid() }
     if saved.summary is .Some(s) {
         let visible = errors(list)
         if s.errors < visible || s.errors - visible > saved.total_issues - list.len() { fail invalid() }

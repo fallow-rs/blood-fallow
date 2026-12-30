@@ -18,6 +18,8 @@ priv fn snapshot(o: Options) -> Vec<(str, Option<std.sys.Stat>)> needs { std.sys
         if o.baseline_set { paths.push(o.baseline.clone()) }
         else if !c.baseline.is_empty() { paths.push(from_root(o.root, c.baseline)) }
     }
+    // A workspace above the project decides which files its patterns select.
+    if (try std.sys.Fs.resolve(o.root)).ok() is .Some(full) { for file in fallow.project.above(full) { paths.push(file.clone()) } }
     let out: Vec<(str, Option<std.sys.Stat>)> = []
     for path in paths { out.push((path.clone(), (try std.sys.Fs.stat(path)).ok())) }
     for u in unread { out.push((u.failure(), .None)) }

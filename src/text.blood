@@ -40,6 +40,29 @@ pub fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.
 /// Reads a file that can have bytes that are not UTF-8. Each of them becomes a replacement character.
 pub fn read_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
 
+/// The text with a NUL for each byte that is not UTF-8.
+pub fn with_nul(bytes: [u8]) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < bytes.len() {
+        let end = bytes.len()
+        // The longest part that is text. A name is short.
+        while end > from && (try std.text.from_utf8_slice(bytes[from..end])).is_err() { end -= 1 }
+        out.push(std.text.from_utf8_slice(bytes[from..end]) ?? "")
+        if end < bytes.len() { out.push("\0") }
+        from = end + 1
+    }
+    out
+}
+
+test "only a damaged byte becomes a NUL" {
+    let bytes: Vec<u8> = std.bytes.of_str("a\u{fffd}")
+    bytes.push(0xff)
+    bytes.push('b')
+    bytes.push(0xc3)
+    assert with_nul(bytes) == "a\u{fffd}\0b\0" && with_nul(std.bytes.of_str("é")) == "é"
+}
+
 /// The output of a command whose fields end with a NUL. A field that is not UTF-8 becomes empty, because its lossy text can
 /// be the name of another file.
 pub fn fields(bytes: [u8]) -> str {
