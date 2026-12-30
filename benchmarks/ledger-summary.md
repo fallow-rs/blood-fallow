@@ -2,7 +2,7 @@
 
 # blood-fallow quality ledger
 
-Measured on 2026-12-30 with `blood-fallow` 0.1.0 (`1d3509fd1de2`) and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
+Measured on 2026-12-30 with `blood-fallow` 0.1.0 (`64c13a28cb1a`) and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
 See `docs/ledger.md` for the method, corpus split, and oracle matching rules.
 
 ## Compiler-judged dead code (precision and recall)
@@ -46,7 +46,7 @@ Held-out missed dead items by kind: fn (28), struct (7), const (3), enum (1), se
 
 ## Dead code with `--type-aware`
 
-Measured on 2026-12-30 with `blood-fallow` commit `1d3509fd1de2` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
+Measured on 2026-12-30 with `blood-fallow` commit `64c13a28cb1a` and `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` on `linux-x64`.
 The Blood compiler resolves the method calls here, so the oracle is not independent for those calls.
 The entry points and the reachability rules are those of blood-fallow.
 
