@@ -7,6 +7,19 @@ priv fn git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { 
 /// The output of Git with its spaces, because a file name can start with one.
 pub fn git_output(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { fallow.project.Problem } { run_git(root, args, .None)? }
 
+/// The fields of `git .. -z`. A name that is not UTF-8 becomes empty.
+pub fn git_fields(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { fallow.project.Problem } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = root.clone()
+    cmd.args = args.clone()
+    let out = try { std.sys.run_bytes(cmd, 0)? } catch {
+        std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot run git: ${kind.message()}" }
+    }
+    if out.truncated { fail fallow.project.Problem { message: "git ${std.text.join(args, " ")} has too much output" } }
+    if !(out.status is .Code(0)) { fail fallow.project.Problem { message: "git ${std.text.join(args, " ")} failed: ${std.text.from_utf8_lossy(out.stderr).trim().replace("\n", "; ")}" } }
+    fallow.text.fields(out.stdout)
+}
+
 /// `env` replaces the environment of this process.
 priv fn run_git(root: str, args: Vec<str>, env: Option<Vec<str>>) -> str needs { std.sys.Process } fails { fallow.project.Problem } {
     let cmd = std.sys.command("git")
@@ -21,16 +34,40 @@ priv fn run_git(root: str, args: Vec<str>, env: Option<Vec<str>>) -> str needs {
 }
 
 /// Writes the files of `commit` below `dir` and returns the folder that agrees with `root`. `git archive` is not
-/// correct here, because it leaves out each file with the attribute `export-ignore`.
-priv fn extract(root: str, commit: str, dir: str) -> str needs { std.sys.Process, std.sys.Env } fails { fallow.project.Problem } {
+/// correct here, because it leaves out each file with the attribute `export-ignore`. The manifest of the workspace around
+/// `root` also goes there, because the patterns of a member start at its folder.
+priv fn extract(root: str, commit: str, dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { fallow.project.Problem, std.sys.IoError } {
     let env = ["$name=$value" for (name, value) in std.sys.Env.vars() if name != "GIT_INDEX_FILE"]
     env.push("GIT_INDEX_FILE=$dir/index")
     // A split index would write a file to the repository.
     let _ = run_git(root, ["-c", "core.splitIndex=false", "read-tree", commit.clone()], .Some(env.clone()))?
-    // In a subfolder, Git writes only that folder, but with the paths from the top of the repository.
-    let _ = run_git(root, ["-c", "core.splitIndex=false", "checkout-index", "--all", "--prefix=$dir/tree/"], .Some(env))?
     let below = git_output(root, ["rev-parse", "--show-prefix"])?
-    fallow.project.join("$dir/tree", if below.ends_with("/\n") { below[0..below.len() - 2].clone() } else { "" })
+    let inner = if below.ends_with("/\n") { below[0..below.len() - 2].clone() } else { "" }
+    let tree = "$dir/tree"
+    let full = std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() })?
+    let base = fallow.project.workspace(full)
+    let up = if inner.is_empty() { 0 } else { inner.split("/").len() }
+    let depth = if full == base { 0 } else { std.path.relative(base, full).split("/").len() }
+    // A pattern in the manifest can start with the name of the folder, so the copy has the same name.
+    if depth == 0 && up == 0 { tree = fallow.project.join(tree, std.path.file_name(full) ?? "") }
+    if depth > up {
+        // The workspace is around the repository, for example with a submodule, so Git does not have its manifest.
+        let parts = std.path.relative(base, full).split("/")
+        std.sys.Fs.make_dir_all(tree)?
+        let _ = std.sys.Fs.copy_file_with(fallow.project.join(base, "workspace.blood"), "$tree/workspace.blood", std.sys.CopyOptions {})?
+        for i in 0..depth - up { tree = "$tree/${parts[i]}" }
+    }
+    // In a subfolder, Git writes only that folder, but with the paths from the top of the repository.
+    let _ = run_git(root, ["-c", "core.splitIndex=false", "checkout-index", "--all", "--prefix=$tree/"], .Some(env.clone()))?
+    let step = ""
+    for _ in 0..up {
+        step.push("../")
+        let file = "${step}workspace.blood"
+        // Git also lists the files in a folder with this name.
+        if run_git(root, ["ls-files", "--", file.clone()], .Some(env.clone()))?.trim() != file { continue }
+        let _ = run_git(root, ["-c", "core.splitIndex=false", "checkout-index", "--prefix=$tree/", "--", file], .Some(env.clone()))?
+    }
+    fallow.project.join(tree, inner)
 }
 
 /// The last common commit of HEAD and `base`. The usual failures have a cause that Git does not name.
@@ -52,7 +89,9 @@ pub fn merge_base(root: str, base: str) -> str needs { std.sys.Process } fails {
 priv fn has_project(tree: str) -> bool needs { std.sys.Fs } fails { fallow.project.Problem } {
     let paths = fallow.project.walk(tree, mut [])?
     let manifest = paths.contains("package.blood") || paths.contains("workspace.blood")
-    manifest && paths.any({ path => path != "workspace.blood" && path != "package.blood" && !path.ends_with("/package.blood") })
+    // In a member, a file with this name can be a source file.
+    let own = fallow.project.is_workspace(fallow.project.join(tree, "workspace.blood"))
+    manifest && paths.any({ path => !(own && path == "workspace.blood") && path != "package.blood" && !path.ends_with("/package.blood") })
 }
 
 /// The base version of the project.
@@ -92,7 +131,7 @@ priv fn undecided(root: str, input: Option<fallow.analysis.Input>, current: Vec<
         let global = f.rule == "circular-dependency" || f.rule == "boundary-violation" || f.rule == "stale-suppression" || f.rule.ends_with("-dependency")
         if !open && !global && !paths.contains(f.symbol) && !(f.symbol.is_empty() && files.contains(path)) { continue }
         // A name that the base version of the file does not have is new.
-        let text = std.sys.Fs.read_text(fallow.project.join(root, path)) ?? {
+        let text = fallow.text.read_lossy(fallow.project.join(root, path)) ?? {
             if folders.any({ d => path.starts_with(d) }) || hidden.contains(path) { out.push(f.id.clone()) }
             continue
         }
@@ -152,6 +191,8 @@ pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<
     }
     try {
         std.sys.Fs.make_dir_all(tree)?
+        // It ends the search for a workspace, so a file in the folder of the system for temporary files has no effect.
+        std.sys.write_text("$dir/workspace.blood", "Workspace { members: [] }\n")?
         // Git runs in `root`, so a relative TMPDIR would give another folder.
         let place = std.sys.Fs.resolve(dir)?
         let base_root = extract(root, commit, place)?

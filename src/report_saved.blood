@@ -49,16 +49,20 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
         if saved.kind != "health" { fail invalid() }
         if saved.summary is .Some(s) && s.top.is_none() { fail invalid() }
     }
+    let failed = false
     for key in saved.gate_outcomes.keys_view() {
         let .Some(gate) = saved.gate_outcomes.get_view(key) else { fail invalid() }
         let status = if gate.observed == 0 { "pass" } else { "fail" }
         if gate.status != status || gate.threshold != 0 { fail invalid() }
+        if gate.enforced && gate.observed > 0 { failed = true }
     }
+    if failed != (saved.exit_code == 1) { fail invalid() }
     for check in saved.checks {
         if !names.contains(check) || !saved.gate_outcomes.contains(check) { fail invalid() }
     }
     let rules = fallow.finding.rules()
     let list: Vec<fallow.finding.Finding> = []
+    let shown: Map<str, (u64, u64)> = Map.new()
     for row in saved.findings {
         if !rules.any({ r => r.name == row.rule && r.check == row.check }) { fail invalid() }
         if row.check == "security" && saved.kind != "security" { fail invalid() }
@@ -68,16 +72,52 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
             _ => fail invalid()
         }
         if row.location.line == 0 || row.location.end_line < row.location.line { fail invalid() }
+        let (bad, every) = shown.get_cloned(row.check) ?? (0, 0)
+        let _ = shown.insert(row.check.clone(), (bad + if severity is .Error { 1 } else { 0 }, every + 1))
         list.push(fallow.finding.Finding {
             id: row.id.clone(), rule: row.rule.clone(), severity, message: row.message.clone()
             place: row.location.clone(), related: row.related_locations.clone(), action: ""
         })
     }
+    // Each gate counts its errors, or all gates count all findings with `--fail-on-findings`. `--top` can leave out
+    // findings of `health`, so only the sum is always exact.
+    let hidden = saved.total_issues - list.len()
+    let left = saved.total_issues
+    let (strict, all) = (true, true)
+    for check in saved.gate_outcomes.keys_view() {
+        let .Some(gate) = saved.gate_outcomes.get_view(check) else { fail invalid() }
+        let (bad, every) = shown.get_cloned(check) ?? (0, 0)
+        let unseen = if check == "health" { hidden } else { 0 }
+        if gate.observed < bad || gate.observed > every + unseen || gate.observed > left { fail invalid() }
+        left -= gate.observed
+        if gate.observed - bad > unseen { strict = false }
+        if gate.observed < every || (unseen == 0 && gate.observed != every) { all = false }
+    }
+    for check in shown.keys_view() { if !saved.gate_outcomes.contains(check) { fail invalid() } }
+    if left > 0 { all = false }
+    if saved.summary is .Some(s) && saved.total_issues - left != s.errors { strict = false }
+    if !strict && !all { fail invalid() }
     if saved.summary is .Some(s) {
         let visible = errors(list)
         if s.errors < visible || s.errors - visible > saved.total_issues - list.len() { fail invalid() }
     }
     list
+}
+
+/// Whether an object in the report has a member twice. The decoder would use only one of them.
+priv fn has_repeated(doc: std.json.Value) -> bool {
+    match doc {
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() { if !seen.insert(keys[i].clone()) || has_repeated(values[i]) { return true } }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() { if has_repeated(items[i]) { return true } }
+            false
+        }
+        _ => false
+    }
 }
 
 /// Move common actions to the rule table. Keep exceptions on the finding itself.
@@ -171,6 +211,7 @@ pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs 
         std.Malformed { .. } => fail fallow.project.Problem { message: "$path is not UTF-8 text" }
     }
     try {
+        if has_repeated(std.json.Value.parse(text)?) { fail invalid() }
         let full = if std.json.Cursor.new(text).get_field("_meta")?.is_some() { actions(text, true)? } else { text }
         let saved = std.json.decode<Saved>(full)?
         let list = restore_rows(saved)?
@@ -186,6 +227,7 @@ pub fn replay(path: str, format: Format, files: Output, all: bool) -> str needs 
         c.prefix = files.prefix.clone() ?? prefix(saved.report_path_prefix)?
         let top: Option<u64> = if c.summary is .Some(s) { s.top } else { .None }
         let sections = fallow.health.view.restore(doc, top)?
+        if sections is .Some(v) && !v.is_valid(if c.summary is .Some(s) { .Some(s.files) } else { .None }) { fail invalid() }
         // The output flags select the layout even when the saved report has indentation.
         let json = if format is .Json || !files.json.is_empty() { "${with_prefix(std.json.Value.parse(full)?, files.prefix).encode()}\n" } else { "" }
         emit(c, list, sections, format, files, all, json)?

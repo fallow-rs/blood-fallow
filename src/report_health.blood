@@ -1,9 +1,21 @@
 namespace fallow.health.view
 
+/// The sections with a table of the same name in the report.
+priv const TABLES: [str; 4] = ["file_scores", "hotspots", "targets", "coverage_gaps"]
+
+priv fn absent(name: str) -> std.json.Bad { std.json.Bad { at: 0, expected: name.clone(), found: .Missing } }
+
 /// Restore only the tables that the saved run selected. No Git or project reads.
 pub fn restore(doc: std.json.Cursor, top: Option<u64>) -> Option<View> fails { std.json.Bad } {
-    let .Some(keys) = doc.get_field("sections")? else { return .None }
+    let .Some(keys) = doc.get_field("sections")? else {
+        // Without the list, the tables would get no check.
+        if doc.field("kind")?.decode<str>()? == "health" { fail absent("sections") }
+        for name in TABLES { if doc.get_field(name)?.is_some() { fail absent("sections") } }
+        return .None
+    }
     let sections = keys.decode<Vec<str>>()?
+    for name in TABLES { if !sections.contains(name) && doc.get_field(name)?.is_some() { fail absent(name) } }
+    if sections.contains("score") != doc.get_field("health")?.is_some() { fail absent("score") }
     let files: Vec<fallow.health.files.FileScore> = []
     let gaps = fallow.health.files.Gaps {}
     let hot = fallow.health.churn.Ranking {
@@ -17,16 +29,85 @@ pub fn restore(doc: std.json.Cursor, top: Option<u64>) -> Option<View> fails { s
         targets: []
         thresholds: fallow.health.targets.Thresholds { fan_in_p95: 0, fan_in_p75: 0, fan_in_p25: 0, fan_out_p95: 0, fan_out_p90: 0 }
     }
-    if sections.contains("file_scores") { files = doc.field("file_scores")?.decode<Vec<fallow.health.files.FileScore>>()? }
+    if sections.contains("file_scores") { files = complete<Vec<fallow.health.files.FileScore>>(doc.field("file_scores")?)? }
     if sections.contains("hotspots") {
-        hot.hotspots = doc.field("hotspots")?.decode<Vec<fallow.health.churn.Hotspot>>()?
-        hot.summary = doc.field("hotspot_summary")?.decode<fallow.health.churn.Summary>()?
+        hot.hotspots = complete<Vec<fallow.health.churn.Hotspot>>(doc.field("hotspots")?)?
+        hot.summary = complete<fallow.health.churn.Summary>(doc.field("hotspot_summary")?)?
     }
     if sections.contains("targets") {
-        plan.targets = doc.field("targets")?.decode<Vec<fallow.health.targets.Target>>()?
-        plan.thresholds = doc.field("target_thresholds")?.decode<fallow.health.targets.Thresholds>()?
+        plan.targets = complete<Vec<fallow.health.targets.Target>>(doc.field("targets")?)?
+        plan.thresholds = complete<fallow.health.targets.Thresholds>(doc.field("target_thresholds")?)?
     }
-    if sections.contains("coverage_gaps") { gaps = doc.field("coverage_gaps")?.decode<fallow.health.files.Gaps>()? }
-    let coverage = doc.field("coverage")?.decode<fallow.health.files.CoverageInput>()?
+    if sections.contains("coverage_gaps") { gaps = complete<fallow.health.files.Gaps>(doc.field("coverage_gaps")?)? }
+    let coverage = complete<fallow.health.files.CoverageInput>(doc.field("coverage")?)?
     .Some(View { sections, top, findings: [], metrics: Map.new(), files, hot, plan, gaps, coverage })
 }
+
+/// Decodes a value that has each member. The decoder accepts an absent member with a default, for example 100 percent, but
+/// the schema does not.
+priv fn complete<T: std.Json>(doc: std.json.Cursor) -> T fails { std.json.Bad } {
+    let out = doc.decode<T>()?
+    if !has_members(doc.decode<std.json.Value>()?, std.json.Value.parse(std.json.encode(out))?) { fail std.json.Bad { at: 0, expected: "each member", found: .Missing } }
+    out
+}
+
+priv fn has_members(doc: std.json.Value, full: std.json.Value) -> bool {
+    match full {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(v) = doc.get_view(keys[i]) else { return false }
+                if !has_members(v.to_owned(), values[i]) { return false }
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(v) = doc.at_view(i) else { return false }
+                if !has_members(v.to_owned(), items[i]) { return false }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Whether the scores are in their ranges. The text of a report has no place for other numbers.
+/// `files` is the number of files in the project, or `.None` in a report without a summary.
+pub fn View.is_valid(v: View, files: Option<u64>) -> bool {
+    if files is .Some(n) && (v.gaps.summary.runtime_files > n || v.coverage.files_matched > n || v.files.len() > n || v.hot.hotspots.len() > n || v.plan.targets.len() > n) { return false }
+    for f in v.files {
+        if !in_range(f.maintainability_index, 100.0) || !in_range(f.dead_code_ratio, 1.0) { return false }
+        if !in_range(f.complexity_density, LARGEST) || !in_range(f.crap_max, LARGEST) { return false }
+    }
+    for h in v.hot.hotspots {
+        if !in_range(h.score, 100.0) || !in_range(h.weighted_commits, LARGEST) || !in_range(h.complexity_density, LARGEST) { return false }
+    }
+    for t in v.plan.targets { if !in_range(t.priority, 100.0) || !in_range(t.efficiency, 100.0) { return false } }
+    if v.plan.targets.any({ t => t.factors.any({ f => !in_range(f.value, if f.metric == "dead_code_ratio" { 1.0 } else if f.metric == "hotspot_score" { 100.0 } else { LARGEST }) || !in_range(f.threshold, LARGEST) }) }) { return false }
+    if v.coverage.files_matched > v.coverage.files_total || v.gaps.exports.any({ e => e.line == 0 }) { return false }
+    // A file has one row in each of these tables.
+    let rows: Set<str> = Set.new()
+    for f in v.files { if !rows.insert("files:${f.path}") { return false } }
+    for h in v.hot.hotspots { if !rows.insert("hotspots:${h.path}") { return false } }
+    for t in v.plan.targets { if !rows.insert("targets:${t.path}") { return false } }
+    // Without its name in the list, the numbers of a section would get no check.
+    if v.sections.any({ s => !fallow.health.view.SECTIONS.any({ x => x == s }) }) { return false }
+    let gaps = v.gaps.summary
+    if !v.sections.contains("coverage_gaps") { return true }
+    if gaps.covered_files > gaps.runtime_files || gaps.untested_files != gaps.runtime_files - gaps.covered_files { return false }
+    let untested: Set<str> = Set.new()
+    for f in v.gaps.files { if !untested.insert(f.path.clone()) { return false } }
+    let exports: Map<str, u64> = Map.new()
+    for e in v.gaps.exports { if !rows.insert("exports:${e.line}:${e.export_name}:${e.path}") { return false } }
+    for e in v.gaps.exports { exports.insert(e.path.clone(), (exports.get_cloned(e.path) ?? 0) + 1) }
+    // Each export of a file without a test is in the list.
+    if v.gaps.files.any({ f => f.value_export_count != (exports.get_cloned(f.path) ?? 0) }) { return false }
+    let covered: Set<str> = Set.new()
+    for e in v.gaps.exports { if !untested.contains(e.path) { covered.insert(e.path.clone()) } }
+    if covered.len() > gaps.covered_files { return false }
+    gaps.untested_files == v.gaps.files.len() && gaps.untested_exports == v.gaps.exports.len() && gaps.file_coverage_pct == fallow.health.number.percent(gaps.covered_files, gaps.runtime_files)
+}
+
+/// The text of a number is from an integer with more digits, which must fit in 64 bits.
+priv const LARGEST: f64 = 1_000_000_000_000_000.0
+
+priv fn in_range(n: f64, most: f64) -> bool { std.f64.is_finite(n) && n >= 0.0 && n <= most }

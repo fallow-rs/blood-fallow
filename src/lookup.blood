@@ -294,7 +294,7 @@ priv fn dependency(input: fallow.analysis.Input, name: str, json: bool) -> str f
         for d in p.deps {
             if d.name != name { continue }
             declarations.push("${fallow.project.join(p.dir, "package.blood")}:${d.line}")
-            if d.git { warning = "Git packages can use different namespaces. The list of uses can be incomplete." }
+            if d.origin is .Git { warning = "Git packages can use different namespaces. The list of uses can be incomplete." }
         }
     }
     let builtin = name == "std"

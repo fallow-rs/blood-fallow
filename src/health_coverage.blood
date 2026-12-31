@@ -5,11 +5,41 @@ namespace fallow.health.coverage
 struct Line { line: u64, ran: bool }
 
 /// The measured lines of each file. The key is the path from the project root.
-pub struct Lines { files: Map<str, Vec<Line>>, pub total: u64 }
+/// `names` has the paths as the report has them, and `root` is the absolute path of the project.
+pub struct Lines { files: Map<str, Vec<Line>>, pub total: u64, names: Vec<str>, root: str }
 
-pub fn Lines.none() -> Lines { Lines { files: Map.new(), total: 0 } }
+pub fn Lines.none() -> Lines { Lines { files: Map.new(), total: 0, names: [], root: "" } }
 
 pub fn Lines.has(c: Lines, path: str) -> bool { c.files.contains(path) }
+
+/// The names of the records in an LCOV report.
+priv const RECORDS: [str; 21] = ["TN:", "SF:", "VER:", "FN:", "FNDA:", "FNL:", "FNA:", "FNF:", "FNH:", "BA:", "BRDA:", "BRF:", "BRH:", "MCDC:", "MCF:", "MCH:", "DA:", "LF:", "LH:", "end_of_record", "#"]
+
+/// The first path of the report that is a file of the project and the next record, without the line break between them.
+pub fn Lines.joined(c: Lines, own: Set<str>) -> Option<str> needs { std.sys.Fs } {
+    let below = if c.root.ends_with("/") { c.root.clone() } else { "${c.root}/" }
+    for name in c.names {
+        // With a `..` folder, the path has no changes here, because it could remove the name of the file.
+        let whole = if !name.replace("\\", "/").split("/").contains("..") { local(real(name), c.root) } else if name.starts_with(below) { name[below.len()..name.len()].clone() } else { name.clone() }
+        if own.contains(whole) { continue }
+        for at in 1..name.len() {
+            let first = name.byte(at)
+            // One other character can also be in the place of the line break.
+            if !((first >= 'A' && first <= 'Z') || first == 'e' || first == '#') { continue }
+            let rest = name[at..name.len()]
+            if RECORDS.any({ r => rest.starts_with(r) }) && [at, at - 1].any({ end => own.contains(local(real(before(name, end)), c.root)) }) { return .Some(name.clone()) }
+        }
+    }
+    .None
+}
+
+/// The text before `at` without the characters that can be in the place of a line break. Those that are not ASCII, such
+/// as U+2028, also go. A record and the name of a source file end with ASCII.
+priv fn before(text: str, at: u64) -> str {
+    let end = at
+    while end > 0 && (text.byte(end - 1) <= ' ' || text.byte(end - 1) >= 0x7F) { end -= 1 }
+    text[0..end].clone()
+}
 
 /// The share of the measured lines in `from..=to` that ran, in percent and not rounded. `.None` when the report has
 /// no line there.
@@ -26,19 +56,136 @@ pub fn Lines.percent(c: Lines, path: str, from: u64, to: u64) -> Option<f64> {
     .Some(ran.to_f64() / seen.len().to_f64() * 100.0)
 }
 
-priv fn number(text: str) -> Option<u64> { (try std.num.parse_u64(text.trim())).ok() }
+/// A number with only digits. The compiler also reads forms such as `+2`, which LCOV does not have.
+priv fn number(text: str) -> Option<u64> {
+    let n = text.trim()
+    for i in 0..n.len() { if !is_digit(n.byte(i)) { return .None } }
+    (try std.num.parse_u64(n)).ok()
+}
+
+/// Whether a number of hits is more than zero, `.None` when it is not a number. LCOV can write `1.5` or `2e+20`.
+priv fn has_run(text: str) -> Option<bool> {
+    let n = text.trim()
+    let minus = n.starts_with("-")
+    let i: u64 = if minus { 1 } else { 0 }
+    let from = i
+    let above = false
+    let digits: u64 = 0
+    while i < n.len() && (is_digit(n.byte(i)) || (n.byte(i) == '.' && i > from && !n[from..i].contains("."))) {
+        if n.byte(i) != '.' { digits += 1 }
+        if n.byte(i) >= '1' { above = true }
+        i += 1
+    }
+    if digits == 0 || n.byte(i - 1) == '.' { return .None }
+    if i < n.len() {
+        if n.byte(i) != 'e' && n.byte(i) != 'E' { return .None }
+        i += 1
+        if i < n.len() && (n.byte(i) == '+' || n.byte(i) == '-') { i += 1 }
+        if i == n.len() { return .None }
+        while i < n.len() { if is_digit(n.byte(i)) { i += 1 } else { return .None } }
+    }
+    .Some(above && !minus)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
 /// `line,hits` with an optional checksum. Some tools write a negative number of hits for a counter
 /// that overflowed.
 priv fn data(text: str) -> Option<Line> {
     let parts = text.split(",")
-    if parts.len() < 2 { return .None }
+    if parts.len() < 2 || parts.len() > 3 { return .None }
     let .Some(line) = number(parts[0]) else { return .None }
     if line == 0 { return .None }
-    let hits = parts[1].trim()
-    if hits.starts_with("-") { return if number(hits.replace("-", "")).is_some() && !hits[1..hits.len()].contains("-") { .Some(Line { line, ran: false }) } else { .None } }
-    let .Some(n) = number(hits) else { return .None }
-    .Some(Line { line, ran: n > 0 })
+    let .Some(ran) = has_run(parts[1]) else { return .None }
+    // Without its line break, the next record would be a part of the checksum.
+    if parts.len() == 3 && (parts[2].contains(":") || has_control(parts[2])) { return .None }
+    .Some(Line { line, ran })
+}
+
+/// Whether the line is a comment or a record that the metrics do not need. A damaged `DA` has another name. A damaged
+/// number can hide the `DA` after it on the same line.
+priv fn is_other(line: str) -> bool {
+    if line.starts_with("#") { return true }
+    let end = line.find(":") ?? { return false }
+    let fields = line[end + 1..line.len()].clone().split(",")
+    match line[0..end] {
+        "TN" | "VER" => true
+        "FNF" | "FNH" | "BRF" | "BRH" | "MCF" | "MCH" | "LF" | "LH" => fields.len() == 1 && is_count(fields[0])
+        "FN" => fields.len() > 1 && is_count(fields[0])
+        "FNDA" => fields.len() > 1 && has_run(fields[0]).is_some()
+        // The line, the size of the group, the sense, the count, the index and an expression.
+        "MCDC" => fields.len() > 5 && is_count(fields[0]) && is_block(fields[1]) && (fields[2] == "t" || fields[2] == "f") && has_run(fields[3]).is_some() && is_count(fields[4])
+        "FNL" => (fields.len() == 2 || fields.len() == 3) && !fields.any({ f => !is_count(f) })
+        "FNA" => fields.len() > 2 && is_count(fields[0]) && has_run(fields[1]).is_some()
+        "BA" => fields.len() == 2 && is_count(fields[0]) && is_count(fields[1])
+        // The line, the block, a number or an expression that can have commas, and the count.
+        "BRDA" => fields.len() > 3 && is_count(fields[0]) && is_block(fields[1]) && !has_control(line) && (fields[fields.len() - 1].trim() == "-" || has_run(fields[fields.len() - 1]).is_some())
+        _ => false
+    }
+}
+
+/// Whether the text is the number of a branch block, with an `e` for an exception.
+priv fn is_block(text: str) -> bool { is_count(if text.starts_with("e") { text[1..text.len()].clone() } else { text.clone() }) }
+
+/// Whether a branch record has the name of a record with measured lines in it. That can be the text of an expression, or
+/// the next record without the line break before it.
+priv fn is_doubtful(line: str) -> bool {
+    if !line.starts_with("BRDA:") || line.split(",").len() < 5 { return false }
+    // A comma is after a line number, and no path starts with a quote, as in `x == "SF:"`.
+    for at in "BRDA:".len()..line.len() {
+        if line.byte(at) != 'D' && line.byte(at) != 'S' { continue }
+        let rest = line[at..line.len()]
+        if !rest.starts_with("DA:") && !rest.starts_with("SF:") { continue }
+        let value = rest["DA:".len()..rest.len()].trim()
+        if value.is_empty() { continue }
+        if if rest.starts_with("DA:") { value.contains(",") && is_count(value.split(",")[0].replace("+", "")) } else { value.byte(0) != '"' && value.byte(0) != '\'' } { return true }
+    }
+    false
+}
+
+/// The record without the text in its string and character literals, as in `f("DA:2,0")`.
+priv fn plain(line: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < line.len() {
+        let end = literal_end(line, i)
+        if end > i {
+            out.push("\"\"")
+            i = end
+        } else {
+            let from = i
+            i += 1
+            while i < line.len() && line.byte(i) != '"' && line.byte(i) != '\'' { i += 1 }
+            out.push(line[from..i])
+        }
+    }
+    out
+}
+
+/// The end of the literal that starts at `from`, or `from` when no closed literal starts there.
+priv fn literal_end(line: str, from: u64) -> u64 {
+    let quote = line.byte(from)
+    if quote != '"' && quote != '\'' { return from }
+    let i = from + 1
+    while i < line.len() {
+        if line.byte(i) == quote { return i + 1 }
+        i += if line.byte(i) == '\\' { 2 } else { 1 }
+        // A character literal has one character. Another `'` is not a quote, as in a lifetime.
+        if quote == '\'' { return if i < line.len() && line.byte(i) == quote { i + 1 } else { from } }
+    }
+    from
+}
+
+/// Whether the record has a control character, which can be in the place of a line break.
+priv fn has_control(line: str) -> bool {
+    for i in 0..line.len() { if (line.byte(i) < ' ' && line.byte(i) != '\t') || line.byte(i) == 0x7F { return true } }
+    false
+}
+
+/// Whether the text is a number, which some tools write with a `-` after an overflow.
+priv fn is_count(text: str) -> bool {
+    let n = text.trim()
+    number(if n.starts_with("-") { n[1..n.len()].clone() } else { n.clone() }).is_some()
 }
 
 /// The path from the project root. `root` is the absolute path of the project.
@@ -48,20 +195,44 @@ priv fn local(path: str, root: str) -> str {
     if clean.starts_with(below) { clean[below.len()..clean.len()].clone() } else { clean }
 }
 
+priv fn agrees(stated: Vec<u64>, count: u64) -> bool { !stated.is_empty() && !stated.any({ n => n != count }) }
+
 /// Reads the text of a report. The failure is the number of the first line that is not LCOV.
 pub fn parse(text: str, root: str) -> Lines fails { Bad } {
     let out = Lines.none()
+    out.root = root.clone()
     let path = ""
     let n: u64 = 0
+    // The measured lines of the current file and their number in each `LF`. With a doubtful record, these must agree.
+    // When only a literal makes the record doubtful, the report can also have no `LF`.
+    let measured: Set<u64> = Set.new()
+    let stated: Vec<u64> = []
+    let doubt: Option<u64> = .None
+    let quoted: Option<u64> = .None
     for raw in text.lines() {
         n += 1
         let line = raw.trim()
+        // A NUL in the place of a line break would hide the next record.
+        if raw.contains("\0") { fail Bad { line: n } }
+        if raw.starts_with("SF:") || line == "end_of_record" {
+            if doubt is .Some(at) && !agrees(stated, measured.len()) { fail Bad { line: at } }
+            if quoted is .Some(at) && !stated.is_empty() && !agrees(stated, measured.len()) { fail Bad { line: at } }
+            measured = Set.new()
+            stated = []
+            doubt = .None
+            quoted = .None
+        }
+        if is_doubtful(line) {
+            if is_doubtful(plain(line)) { doubt = .Some(doubt ?? n) } else { quoted = .Some(quoted ?? n) }
+        }
+        if line.starts_with("LF:") { stated.push(number(line[3..line.len()].clone()) ?? { fail Bad { line: n } }) }
         if raw.starts_with("SF:") {
             // A space can be part of the name. Only the end of a Windows line is not.
             let name = if raw.ends_with("\r") { raw[3..raw.len() - 1].clone() } else { raw[3..raw.len()].clone() }
             if name.trim().is_empty() { fail Bad { line: n } }
             path = local(name, root)
             if !out.files.contains(path) { out.files.insert(path.clone(), []) }
+            out.names.push(name.clone())
         } else if line == "end_of_record" {
             path = ""
         } else if line.starts_with("DA:") {
@@ -69,11 +240,14 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
             if path.is_empty() { fail Bad { line: n } }
             let known = out.files.remove(path) ?? []
             known.push(d)
+            let _ = measured.insert(d.line)
             out.files.insert(path.clone(), known)
-        } else if !line.is_empty() && !line.contains(":") {
+        } else if !line.is_empty() && !is_other(line) {
             fail Bad { line: n }
         }
     }
+    if doubt is .Some(at) && !agrees(stated, measured.len()) { fail Bad { line: at } }
+    if quoted is .Some(at) && !stated.is_empty() && !agrees(stated, measured.len()) { fail Bad { line: at } }
     if out.files.len() == 0 { fail Bad { line: 1 } }
     out.total = out.files.len()
     out
@@ -81,6 +255,11 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
 
 @derive(Copy, Eq, Show)
 pub struct Bad { pub line: u64 }
+
+/// The absolute path without symbolic links, or the path itself.
+priv fn real(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { std.sys.Fs.resolve(path) ?? path.clone() } else { path.clone() }
+}
 
 pub fn load(path: str, root: str) -> Lines needs { std.sys.Fs } fails { fallow.project.Problem } {
     let absolute = (try std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() })).ok() ?? root.clone()
@@ -92,10 +271,9 @@ pub fn load(path: str, root: str) -> Lines needs { std.sys.Fs } fails { fallow.p
         Bad { line } => fail fallow.project.Problem { message: "$path:$line is not an LCOV coverage report" }
     }
     // The report can name the project through a symbolic link.
-    let out = Lines { files: Map.new(), total: lines.total }
+    let out = Lines { files: Map.new(), total: lines.total, names: lines.names.clone(), root: absolute.clone() }
     lines.files.for_each { name, found =>
-        let real = if name.starts_with("/") { (try std.sys.Fs.resolve(name)).ok() ?? name.clone() } else { name.clone() }
-        let key = local(real, absolute)
+        let key = local(real(name), absolute)
         let known = out.files.remove(key) ?? []
         for l in found { known.push(l) }
         out.files.insert(key, known)

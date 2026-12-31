@@ -137,6 +137,7 @@ test "a tool cannot get options and reports its errors" {
             ("guard", "{\"files\":[]}"), ("guard", "{\"files\":[1]}"), ("guard", "{}"), ("trace", "{}"), ("trace", "{\"symbol\":1}")
             ("trace", "{\"symbol\":\"a\",\"root\":\"/\"}"), ("check", "{\"analysis\":\"security\"}"), ("security", "{\"candidates\":1}")
             ("explain", "{\"rules\":[\"nothing\"]}"), ("trace", "{\"symbol\":\"nothing\"}"), ("inspect", "[]"), ("flags", "{\"a\":\"b\"}")
+            ("trace", "{\"from,to\":\"a\"}"), ("check", "{\"\":\"a\"}"), ("flags", "{\"\":\"a\"}")
         ] {
             let m = session(tool(name, input), 0)?
             assert get(m[0], "result.isError").as_bool() == .Some(true)

@@ -118,9 +118,16 @@ priv fn discovery(root: str) -> Check needs { std.sys.Fs } {
     }
     for u in p.unread { return check("project", "error", u.failure()) }
     for f in p.files {
-        let _ = try { fallow.facts.source(root, f)? } catch { u => return check("project", "error", u.failure()) }
+        // Blood reads no other file.
+        if !p.loads(f.path, f.package) { continue }
+        let source = try { fallow.facts.source(root, f)? } catch { u => return check("project", "error", u.failure()) }
+        if source.malformed is .Some(line) { return check("project", "error", "${f.path}:$line: the file is not UTF-8 text on this line") }
     }
-    let file = if std.sys.Fs.exists(fallow.project.join(root, "workspace.blood")) ?? false { "workspace.blood" } else { "package.blood" }
+    let full = std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() }) ?? { return check("project", "error", "cannot resolve `$root`") }
+    try { fallow.facts.check_workspace(full, false)? } catch {
+        fallow.project.Problem { message } => return check("project", "error", message)
+    }
+    let file = if p.prefix.is_empty() && p.packages.any({ k => k.has_workspace() }) { "workspace.blood" } else { "package.blood" }
     check("project", "ok", "$file, packages: ${p.packages.len()}, source files: ${p.files.len()}")
 }
 
@@ -170,7 +177,7 @@ priv fn ci(root: str) -> Check needs { std.sys.Fs } {
         }
     }
     for path in paths {
-        let text = std.sys.Fs.read_text(path) ?? { continue }
+        let text = fallow.text.read_lossy(path) ?? { continue }
         if text.contains("blood-fallow") { return check("CI", "ok", path.clone()) }
     }
     check("CI", "info", "no blood-fallow reference in GitHub Actions or GitLab CI")

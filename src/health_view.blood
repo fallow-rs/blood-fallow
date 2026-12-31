@@ -2,7 +2,7 @@
 namespace fallow.health.view
 
 /// The sections in the order of the report.
-priv const SECTIONS: [str; 6] = ["score", "complexity", "file_scores", "hotspots", "targets", "coverage_gaps"]
+pub const SECTIONS: [str; 6] = ["score", "complexity", "file_scores", "hotspots", "targets", "coverage_gaps"]
 /// The rules that report a function.
 priv const FUNCTION_RULES: [str; 3] = ["large-function", "complexity", "high-crap-score"]
 /// The rows of a list in the human format, without `--all` or `--top`.

@@ -81,6 +81,10 @@ priv fn check_settings(text: str, source: str) fails { fallow.project.Problem, s
     let doc = std.json.Value.parse(text)?
     let known = std.json.Value.parse(std.json.encode(Config {}))?
     check_names(doc, known, source)?
+    if doc.get_view("rules") is .Some(rules) && rules.to_owned() is .Object { keys, .. } {
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() { if !seen.insert(keys[i].clone()) { fail fallow.project.Problem { message: "$source: the rule `${keys[i]}` occurs twice" } } }
+    }
     for section in ["health", "duplication"] {
         if doc.get_view(section) is .Some(part) && known.get_view(section) is .Some(names) {
             check_names(part.to_owned(), names.to_owned(), "$source: $section")?

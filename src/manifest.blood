@@ -26,8 +26,9 @@ priv fn find_list(k: fallow.project.Package, tokens: [fallow.lex.Token], field: 
     let depth: i64 = 0
     for i in 0..tokens.len() {
         depth += fallow.syntax.bracket(tokens[i])
-        if depth != 1 || fallow.syntax.word_at(source, tokens, i) != field || fallow.syntax.word_at(source, tokens, i + 1) != ":" { continue }
-        if fallow.syntax.word_at(source, tokens, i + 2) != "[" { return .None }
+        if depth != 1 || fallow.project.field_at(source, tokens, i) != field { continue }
+        // The list can be in parentheses.
+        if fallow.syntax.word_at(source, tokens, i + 2) != "[" { return .Some(List { inner: fallow.edit.Span { lo: tokens[i].hi, hi: tokens[i].hi }, field: tokens[i].lo, deps: [], odd: true }) }
         let end = fallow.syntax.skip_brackets(tokens, i + 2)
         let inner = fallow.edit.Span { lo: tokens[i + 2].hi, hi: tokens[end - 1].lo }
         let deps = [d.clone() for d in k.deps if d.lo >= inner.lo && d.hi <= inner.hi]
@@ -225,11 +226,12 @@ priv fn draft(k: fallow.project.Package, l: fallow.lex.Lexed, gone: Vec<bool>, m
     let prod_gone: Vec<bool> = []
     for i in 0..k.deps.len() { if k.deps[i].in_test { test_gone.push(gone[i]) } else { prod_gone.push(gone[i]) } }
     if deps is .Some(list) {
-        if list.odd || list.deps.len() != prod_gone.len() || !remove(k.source, l, list, prod_gone, mut out) { return .None }
+        if prod_gone.contains(true) && (list.odd || list.deps.len() != prod_gone.len() || !remove(k.source, l, list, prod_gone, mut out)) { return .None }
         if tests.is_none() && !going.is_empty() && !new_field(k.source, l, list, going, mut out) { return .None }
     }
     if tests is .Some(list) {
-        if list.odd || list.deps.len() != test_gone.len() || !remove(k.source, l, list, test_gone, mut out) { return .None }
+        let same = going.is_empty() && !test_gone.contains(true)
+        if !same && (list.odd || list.deps.len() != test_gone.len() || !remove(k.source, l, list, test_gone, mut out)) { return .None }
         if !going.is_empty() && !add(k.source, l, list, test_gone, going, mut out) { return .None }
     }
     fallow.edit.settle(move out)

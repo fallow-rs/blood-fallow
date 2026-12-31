@@ -2,5 +2,11 @@
 namespace fallow
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } { cli.command(std.os.args()) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The lossy text of a path can name another file.
+        for raw in std.os.args_bytes() {
+            if (try std.text.from_utf8_slice(raw.view_range(0, raw.len()))).is_err() { return cli.refuse(std.os.args(), "an argument is not UTF-8 text; rename the file or folder that it names") }
+        }
+        cli.command(std.os.args())
+    }
 }

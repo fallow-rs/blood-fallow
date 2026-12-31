@@ -92,6 +92,8 @@ pub fn arguments(tool: str, input: std.json.Value) -> Vec<str> fails { Invalid }
     }
     let values: Vec<str> = []
     for key in given {
+        // Such a key could look like no key or like two keys in the match below.
+        if key.is_empty() || key.contains(",") { fail Invalid { message: "`$tool` does not accept the argument `$key`" } }
         let .Some(text) = fallow.rpc.text_field(input, key) else { fail Invalid { message: "`$key` must be a string" } }
         values.push(operand(key, text)?)
     }

@@ -65,6 +65,9 @@ pub fn help(reason: str) -> str {
         "incomplete_analysis" => "A file has a parse error, or a file or folder is not readable, so the analysis can miss a use. Correct the error first."
         "still_referenced" => "Code that stays names this definition. Remove that code first."
         "named_in_text" => "A raw string has code that names it. The first text of the string can miss its last `#`. Read the string, then edit by hand."
+        "visible_in_workspace" => "Another package of a workspace can use this definition, because it is not `priv`, or can need this suppression. In the folder of a member, run `fix` with `--root` at the workspace. With more than one workspace, edit by hand."
+        "other_files_in_workspace" => "Two workspaces have this package, and it can have other files or other dependencies in each of them. Edit it by hand."
+        "unknown_dependency" => "The project does not have the code of this dependency, so its namespaces are not known. In the folder of a member, run `fix` with `--root` at the workspace."
         "used_by_grant" => "A grant names this dependency. Run `blood pkg remove <name>`, which also changes the grants."
         "gives_capabilities" => "The entry has more than a name and a source, and another dependency can need its capabilities. Edit it by hand."
         "explicit_batches" => "The manifest has `batches`, so a file name does not show which code is a test. Move the entry by hand."
@@ -353,7 +356,7 @@ priv fn restore(project: fallow.project.Project, sources: Vec<fallow.facts.Sourc
     out
 }
 
-priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, wanted: Vec<bool>, mut doomed: Doomed) {
+priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, findings: Vec<fallow.finding.Finding>, wanted: Vec<bool>, mut doomed: Doomed) {
     let base: u64 = 0
     for f in 0..sources.len() {
         let items = facts[f].items
@@ -368,9 +371,14 @@ priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts
         }
         if !near { continue }
         let l = fallow.lex.lex(sources[f].text)
+        let stale = stale_names(findings, facts[f], sources[f].path)
         for n in 0..items.len() {
             let candidate = wanted[from + n] || items[n].kind is .Impl
-            if candidate && item_lines(sources[f], l, items[n]).is_none() { doomed.reasons[from + n] = "no_safe_edit" }
+            if !candidate { continue }
+            let lines = item_lines(sources[f], l, items[n])
+            // A suppression for the whole file is also necessary for the code that stays.
+            let safe = if lines is .Some(s) { !facts[f].suppressions.any({ x => x.target == 0 && !stale.contains("${x.rule}:${x.line}") && x.from >= s.lo && x.to <= s.hi }) } else { false }
+            if !safe { doomed.reasons[from + n] = "no_safe_edit" }
         }
     }
 }
@@ -379,9 +387,10 @@ priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts
 priv fn is_quoted(facts: Vec<fallow.facts.Facts>, name: str) -> bool { facts.any({ f => f.quoted.contains(fallow.graph.hash_name(name)) }) }
 
 /// Plans the dependency edits. Returns the reason for each finding, by id.
-priv fn plan_manifests(p: fallow.project.Project, facts: Vec<fallow.facts.Facts>, findings: Vec<fallow.finding.Finding>, mut out: Drafts) -> Map<str, str> {
+priv fn plan_manifests(p: fallow.project.Project, outside: fallow.project.Outside, facts: Vec<fallow.facts.Facts>, findings: Vec<fallow.finding.Finding>, mut out: Drafts) -> Map<str, str> {
     let reasons: Map<str, str> = Map.new()
-    for k in p.packages {
+    for n in 0..p.packages.len() {
+        let k = p.packages[n]
         let path = fallow.project.join(k.dir, "package.blood")
         let ids: Vec<str> = []
         let changes: Vec<fallow.manifest.Change> = []
@@ -393,13 +402,19 @@ priv fn plan_manifests(p: fallow.project.Project, facts: Vec<fallow.facts.Facts>
                     reasons.insert("${f.id}:${d.line}", "named_in_text")
                     break
                 }
+                let local = d.origin is .Path || d.origin is .Workspace || (d.origin is .Member && (outside.shared[n] || k.has_workspace()))
+                let unseen = if outside.other_files[n] || (local && outside.elsewhere[n]) { "other_files_in_workspace" } else if local && d.package(p.packages).is_none() { "unknown_dependency" } else { "" }
+                if !unseen.is_empty() {
+                    reasons.insert("${f.id}:${d.line}", unseen)
+                    break
+                }
                 changes.push(fallow.manifest.Change { name: d.name.clone(), line: d.line, to_tests: f.rule == "test-only-dependency" })
                 ids.push(f.id.clone())
                 break
             }
         }
         if changes.is_empty() { continue }
-        let planned = fallow.manifest.plan(k, p.granted, changes)
+        let planned = fallow.manifest.plan(k, outside.granted, changes)
         for i in 0..ids.len() { reasons.insert("${ids[i]}:${changes[i].line}", planned.skips[i].clone()) }
         put(mut out, path, k.source, planned.edits.clone())
     }
@@ -414,6 +429,17 @@ priv fn definition_reasons(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.
         let rule = if d.visibility is .Priv { "dead-private" } else { "dead-public" }
         out.insert("${fallow.finding.id_of(rule, "${d.path}@${sources[d.file].path}")}:${d.line}", doomed.reasons[id].clone())
     }
+}
+
+/// Whether the edits remove the suppression at `place`, for example with the definition below it.
+priv fn is_cut(d: Drafts, sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, place: fallow.finding.Place) -> bool {
+    for i in 0..sources.len() {
+        if sources[i].path != place.path { continue }
+        for s in facts[i].suppressions {
+            if s.line == place.line && d.files.any({ f => f.path == place.path && f.edits.any({ e => e.start <= s.from && s.to <= e.end }) }) { return true }
+        }
+    }
+    false
 }
 
 /// Plans the edits for `findings`. The other findings of the project stay as they are.
@@ -432,13 +458,26 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         let doomed = Doomed { flags: Vec.filled<bool>(size, false), reasons: ["" for _ in 0..size] }
         select(sources, g, mine, at, mut wanted)
         let files = restore(project, sources, g, wanted, mine)?
-        if size > 0 { layouts(files, facts, g, wanted, mut doomed) }
+        let outside = project.outside()?
+        // A finding in another workspace can need a suppression that is not necessary here.
+        let kept: Set<str> = Set.new()
+        for f in project.files { if outside.shared[f.package] { kept.insert(f.path.clone()) } }
+        let selected = [f.clone() for f in mine if f.rule != "stale-suppression" || !kept.contains(f.place.path)]
+        if size > 0 { layouts(files, facts, g, selected, wanted, mut doomed) }
         for id in 0..size { if wanted[id] && doomed.reasons[id].is_empty() && is_quoted(facts, fallow.graph.last_name(g.defs[id].path)) { doomed.reasons[id] = "named_in_text" } }
-        let drafts = plan_sources(files, facts, g, mine, wanted, mut doomed)
-        reasons = plan_manifests(project, facts, mine, mut drafts)
+        // The graph has only the callers in the packages of the project.
+        for id in 0..size {
+            if !wanted[id] { continue }
+            let package = project.files[g.defs[id].file].package
+            if outside.other_files[package] { doomed.reasons[id] = "other_files_in_workspace" } else if outside.shared[package] && !(g.defs[id].visibility is .Priv) { doomed.reasons[id] = "visible_in_workspace" }
+        }
+        let drafts = plan_sources(files, facts, g, selected, wanted, mut doomed)
+        reasons = plan_manifests(project, outside, facts, mine, mut drafts)
         definition_reasons(sources, facts, g, wanted, doomed, mut reasons)
         for f in mine {
-            if f.rule == "stale-suppression" { reasons.insert("${f.id}:${f.place.line}", drafts.failed.get_cloned(f.place.path) ?? "") }
+            if f.rule != "stale-suppression" { continue }
+            let why = drafts.failed.get_cloned(f.place.path) ?? if kept.contains(f.place.path) && !is_cut(drafts, sources, facts, f.place) { "visible_in_workspace" } else { "" }
+            reasons.insert("${f.id}:${f.place.line}", why)
         }
         let prose: Set<str> = Set.new()
         for i in 0..sources.len() {

@@ -231,8 +231,36 @@ test "only a listed project uses the workspace around it" {
         std.sys.Fs.make_dir_all("/w/libs/a")?
         std.sys.Fs.make_dir_all("/w/other")?
         std.sys.write_text("/w/workspace.blood", "Workspace { members: [\"libs/*\"] }")?
-        assert fallow.mutation.run.workspace("/w/libs/a") == "/w"
-        assert fallow.mutation.run.workspace("/w/other") == "/w/other"
-        assert fallow.mutation.run.workspace("/w") == "/w"
+        assert fallow.project.workspace("/w/libs/a") == "/w"
+        assert fallow.project.workspace("/w/other") == "/w/other"
+        assert fallow.project.workspace("/w") == "/w"
+    }
+}
+
+/// Why Blood refuses the workspace around `root`, or `""`.
+priv fn workspace_mistake(root: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = fallow.project.Project.open(root)?
+        ""
+    } catch {
+        fallow.project.Problem { message, .. } => message.clone()
+    }
+}
+
+test "a project does not open below a damaged workspace, also when the list does not name the project" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/other")?
+        std.sys.write_text("/w/other/package.blood", "Package { name: \"other\" }")?
+        std.sys.write_text("/w/other/a.blood", "namespace other\n")?
+        for good in ["Workspace { members: [\"libs/*\"] }", "namespace workspace\n", ""] {
+            std.sys.write_text("/w/workspace.blood", good)?
+            assert workspace_mistake("/w/other").is_empty()
+        }
+        std.sys.write_text("/w/workspace.blood", "Workspace { members: [\"b\" }")?
+        assert workspace_mistake("/w/other").contains("/w/workspace.blood:1: ")
+        let latin: Vec<u8> = std.bytes.of_str("Workspace { members: [\"b\"] } // ")
+        latin.push(0xe9)
+        std.sys.Fs.write("/w/workspace.blood", latin)?
+        assert workspace_mistake("/w/other") == "/w/workspace.blood is not UTF-8 text"
     }
 }

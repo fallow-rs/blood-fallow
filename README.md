@@ -123,11 +123,11 @@ blood-fallow watch --only-analyses dead-code -f compact
   Press Ctrl+C to stop continuous checks.
 
 Exit code 0 means success. Exit code 1 means that an enforced gate failed.
-Exit code 2 means invalid input or an execution error.
+Exit code 2 means invalid input or an execution error. An argument that is not UTF-8 text is invalid input.
 The exit code stays the same when a program such as `head` stops reading the output.
 Errors fail a gate by default. A source file or folder that the system refuses to read gives a `parse-error` finding and
-a message on stderr. The same applies to a symbolic link and to a source name that is not UTF-8, because Blood does not
-load them.
+a message on stderr. The same applies to a symbolic link and to a source name that is not UTF-8, because Blood refuses
+them. A name that is not UTF-8 gives no finding when `unloaded` or `batches` leaves the file out.
 The other files still get their checks, but the gate fails, also with a baseline and in `audit`.
 The report then leaves out what the missing code could make wrong: definitions that it could use, dependencies, and
 comments without a finding. Correct the permissions, or add the path to `ignore` to accept this. `mutation` stops
@@ -211,7 +211,7 @@ UTF-8 text, or when it is a link to a file outside the project. The output gives
 
 `doctor` reads local files and checks for an executable `blood` on `PATH`. It also tells if `blood-fallow` is not on
 `PATH`, because the hooks start it by name.
-It checks the root, package or workspace, config, hooks and CI files, and that it can read each source file.
+It checks the root, package or workspace, config, hooks and CI files, and that each source file that Blood loads is UTF-8 text.
 It accepts `human` and `json`. A broken project, invalid config or missing tool returns 2.
 The config, hooks and CI files are optional.
 
@@ -417,6 +417,13 @@ blood-fallow fix --plan plan.json                   # apply only the reviewed pr
 - A finding without a safe edit has a `skip_reason` in the preview. Examples are code that a kept
   definition still names, a file with a parse error in the project, a generated file, and a
   dependency that a grant names.
+- In the folder of a workspace member, `fix` removes only `priv` definitions, because another package can use the
+  others. Use `--root` with the folder of the workspace to remove those too. The same applies to a package that two
+  workspaces have. Edit its other definitions by hand. `fix` also keeps each suppression of the code that stays
+  in these packages, because a finding of the workspace can need it.
+- In a workspace, `fix` keeps a dependency on another member when the project does not have the code of that member, or
+  when two workspaces have the package with the dependency. The same applies to a dependency with a `.Path` source. A package of the Blood release has a known namespace, so `fix` can
+  remove or move it.
 - After you confirm, `fix` checks the project again. If the edits are not the same, it changes no files.
 - `fix` reads each edited text again before it writes. All other code must be the same, or the file
   stays as it is. It does not run the compiler, so run `blood check` and `blood test` after it.
@@ -511,7 +518,7 @@ gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=`
 }
 ```
 
-A setting with an unknown name stops the run with exit code 2. The key `$schema` is permitted.
+A setting with an unknown name, or a rule that occurs twice, stops the run with exit code 2. The key `$schema` is permitted.
 `baseline` names a file from `--save-baseline`. Its path and the path in `health.coverage` start at the
 project root, unless they are absolute.
 
@@ -563,7 +570,10 @@ that function are unknown, so the results can leave out findings, but they give 
 the function and its file. Functions that come first in the file use the steps first.
 
 A byte that is not UTF-8 text also gives a `parse-error` finding, because Blood refuses such a file. A mistake in
-`package.blood` or `workspace.blood` stops the run with exit code 2.
+`package.blood` or `workspace.blood` stops the run with exit code 2. This check reads only the fields that the analyses
+use. Run `blood check` to find other mistakes there, such as a field with an unknown name. In the folder of a workspace
+member, only `doctor`, `mutation` and `--type-aware` also read the other members, so only they find a member that is
+absent.
 
 ## Limits
 

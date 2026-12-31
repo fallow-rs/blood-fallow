@@ -512,24 +512,16 @@ struct Cap { word: str, line: u64 }
 
 /// The value of a manifest field, as a token range.
 priv fn field(source: str, tokens: [fallow.lex.Token], name: str) -> Option<fallow.syntax.Span> {
-    let depth: i64 = 0
-    for i in 0..tokens.len() {
-        depth += fallow.syntax.bracket(tokens[i])
-        if depth != 1 || at(source, tokens, i) != name || at(source, tokens, i + 1) != ":" { continue }
-        let from = i + 2
-        let k = from
-        while k < tokens.len() && fallow.syntax.bracket(tokens[k]) == 0 && tokens[k].line == tokens[from].line { k += 1 }
-        let end = if k < tokens.len() && fallow.syntax.bracket(tokens[k]) == 1 { fallow.syntax.skip_brackets(tokens, k) } else { k }
-        return .Some(fallow.syntax.Span { start: from, end })
-    }
-    .None
+    let .Some((start, end)) = fallow.project.value(source, tokens, name) else { return .None }
+    .Some(fallow.syntax.Span { start, end })
 }
 
+/// The capabilities in a part of a manifest. Blood also accepts `Fs` for `.Fs`.
 priv fn caps(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> Vec<Cap> {
     let out: Vec<Cap> = []
     for i in from..to {
         let w = at(source, tokens, i)
-        if before(source, tokens, i) == "." && mask(w) != 0 { out.push(Cap { word: w.to_owned(), line: tokens[i].line }) }
+        if mask(w) != 0 { out.push(Cap { word: w.to_owned(), line: tokens[i].line }) }
     }
     out
 }
@@ -569,8 +561,7 @@ priv fn package_use(p: fallow.project.Project, own: Vec<Use>, start: u64) -> Use
                 }
             }
             // The compiler refuses a fetched package that needs more than its `caps` and `grants`.
-            let text = k.source[d.lo..d.hi]
-            if !known && (!(d.git || text.contains(".Blood")) || !p.granted.is_empty()) { out.live = ALL }
+            if !known && (!(d.origin is .Blood || d.origin is .Git) || !p.granted.is_empty()) { out.live = ALL }
         }
     }
     out
