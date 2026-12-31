@@ -11,6 +11,28 @@ pub fn Lines.none() -> Lines { Lines { files: Map.new(), total: 0 } }
 
 pub fn Lines.has(c: Lines, path: str) -> bool { c.files.contains(path) }
 
+/// The names of the records in an LCOV report.
+priv const RECORDS: [str; 21] = ["TN:", "SF:", "VER:", "FN:", "FNDA:", "FNL:", "FNA:", "FNF:", "FNH:", "BA:", "BRDA:", "BRF:", "BRH:", "MCDC:", "MCF:", "MCH:", "DA:", "LF:", "LH:", "end_of_record", "#"]
+
+/// The first path of the report that is a file of the project and the next record, without the line break between them.
+pub fn Lines.joined(c: Lines, own: Set<str>) -> Option<str> {
+    for name in c.files.keys() {
+        if own.contains(name) { continue }
+        let end: u64 = 0
+        for at in 0..name.len() {
+            // A control character can be in the place of the line break.
+            if name.byte(at) <= ' ' || name.byte(at) == 0x7F { continue }
+            let first = name.byte(at)
+            if ((first >= 'A' && first <= 'Z') || first == 'e' || first == '#') && end > 0 {
+                let rest = name[at..name.len()]
+                if RECORDS.any({ r => rest.starts_with(r) }) && own.contains(name[0..end].clone()) { return .Some(name.clone()) }
+            }
+            end = at + 1
+        }
+    }
+    .None
+}
+
 /// The share of the measured lines in `from..=to` that ran, in percent and not rounded. `.None` when the report has
 /// no line there.
 pub fn Lines.percent(c: Lines, path: str, from: u64, to: u64) -> Option<f64> {
@@ -97,19 +119,18 @@ priv fn is_other(line: str) -> bool {
 /// Whether the text is the number of a branch block, with an `e` for an exception.
 priv fn is_block(text: str) -> bool { is_count(if text.starts_with("e") { text[1..text.len()].clone() } else { text.clone() }) }
 
-/// Whether a branch record or a path has the name of a record with measured lines in it. That can be the text of an
-/// expression, or the next record without the line break before it.
+/// Whether a branch record has the name of a record with measured lines in it. That can be the text of an expression, or
+/// the next record without the line break before it.
 priv fn is_doubtful(line: str) -> bool {
-    let source = line.starts_with("SF:")
-    if !source && (!line.starts_with("BRDA:") || line.split(",").len() < 5) { return false }
-    // A line number starts with a digit or a sign, and no path starts with a quote, as in `x == "SF:"`.
-    for at in "SF:".len()..line.len() {
+    if !line.starts_with("BRDA:") || line.split(",").len() < 5 { return false }
+    // A comma is after a line number, and no path starts with a quote, as in `x == "SF:"`.
+    for at in "BRDA:".len()..line.len() {
         if line.byte(at) != 'D' && line.byte(at) != 'S' { continue }
         let rest = line[at..line.len()]
-        if !rest.starts_with("DA:") && (source || !rest.starts_with("SF:")) { continue }
+        if !rest.starts_with("DA:") && !rest.starts_with("SF:") { continue }
         let value = rest["DA:".len()..rest.len()].trim()
         if value.is_empty() { continue }
-        if if rest.starts_with("DA:") { is_digit(value.byte(0)) || value.byte(0) == '+' || value.byte(0) == '-' } else { value.byte(0) != '"' && value.byte(0) != '\'' } { return true }
+        if if rest.starts_with("DA:") { value.contains(",") && is_count(value.split(",")[0].replace("+", "")) } else { value.byte(0) != '"' && value.byte(0) != '\'' } { return true }
     }
     false
 }

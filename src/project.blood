@@ -59,6 +59,8 @@ pub struct Unread {
     pub path: str
     pub reason: str
     pub folder: bool
+    /// The path is a symbolic link. Blood refuses it also when a pattern leaves it out.
+    pub link: bool = false
     /// The package that loads the path, or `.None` when a folder can have a package of its own.
     pub package: Option<u64> = .None
     /// The path that Blood compares with the patterns, or `""` when it is `path`. A name that is not UTF-8 has escapes there.
@@ -69,6 +71,9 @@ pub struct Unread {
 pub fn Unread.failure(u: Unread) -> str {
     if u.folder { "cannot list the folder ${u.path}: ${u.reason}" } else { "cannot read the file ${u.path}: ${u.reason}" }
 }
+
+/// Whether Blood can take the path for the folder of a member.
+priv fn Unread.can_be_member(u: Unread) -> bool { u.folder || u.link }
 
 pub struct Project {
     pub root: str
@@ -1040,7 +1045,7 @@ priv fn add_hidden(root: str, dir: str, mut seen: Set<str>, mut out: Vec<str>, m
     let failed: Vec<Unread> = []
     // The walk below starts in the folder, so it would not see a link in the path to it.
     if link_in(root, dir) is .Some(path) {
-        failed.push(Unread { path, reason: "it is a symbolic link, which Blood does not load", folder: true })
+        failed.push(Unread { path, reason: "it is a symbolic link, which Blood does not load", folder: true, link: true })
     } else {
         for path in walk_below(root, dir, mut failed)? { if !known.contains(path) { out.push(path.clone()) } }
     }
@@ -1085,8 +1090,7 @@ priv fn walk_below(root: str, start: str, mut unread: Vec<Unread>) -> Vec<str> n
             if e.name.starts_with(".") { continue }
             let path = join(dir, e.name)
             if e.kind is .Symlink {
-                let folder = links_folder(join(root, path))
-                if folder || stem(e.name).is_some() { unread.push(Unread { path: path.clone(), reason: "it is a symbolic link, which Blood does not load", folder }) }
+                unread.push(Unread { path: path.clone(), reason: "it is a symbolic link, which Blood does not load", folder: links_folder(join(root, path)), link: true })
             }
             if e.kind is .Dir { open.push(path) } else if e.kind is .File && stem(e.name).is_some() { out.push(path) }
         }
@@ -1119,12 +1123,15 @@ priv fn can_have_member(patterns: Vec<str>, dir: str) -> bool {
     is_member(patterns, dir, true) || patterns.any({ p => std.path.normalize(p).starts_with("$dir/") })
 }
 
-/// Whether the package loads source files from `dir`, a folder that is not in another package.
-priv fn Package.loads_from(p: Package, dir: str, prefix: str, folder: bool) -> bool {
+/// Whether Blood searches `dir` for source files of the package. The folder is not in another package.
+priv fn Package.searches(p: Package, dir: str) -> bool {
     let src = join(p.dir, p.src)
     if !src.is_empty() && !"$dir/".starts_with("$src/") && !src.starts_with("$dir/") { return false }
-    if dir.len() > src.len() && is_hidden(if src.is_empty() { dir.clone() } else { dir[src.len() + 1..dir.len()].clone() }) { return false }
-    let place = join(prefix, dir)
+    !(dir.len() > src.len() && is_hidden(if src.is_empty() { dir.clone() } else { dir[src.len() + 1..dir.len()].clone() }))
+}
+
+/// Whether no pattern of the package leaves out `place`, a path from the workspace.
+priv fn Package.selects(p: Package, place: str, folder: bool) -> bool {
     !p.unloaded.any({ g => p.has(g, place) || (folder && p.has(g, "$place/")) })
 }
 
@@ -1227,16 +1234,16 @@ pub fn Project.open(root: str) -> Project needs { std.sys.Fs } fails { Problem }
     }
     if files.is_empty() && !left_out { fail nothing_found("no package in $root has a source file", unread) }
     unread.retain { u =>
-        if u.folder && members is .Some(m) && can_have_member(m, u.path) { return true }
+        if u.can_be_member() && members is .Some(m) && can_have_member(m, u.path) { return true }
         let .Some(i) = owner(packages, "${u.path}/") else { return false }
         // As for the files above: a package can be in a folder of another package that is not a member.
         let p = packages[i].dir.len()
         if outside.any({ o => o.len() > p + 1 && "${u.path}/".starts_with(o) }) { return false }
         let path = if u.exact.is_empty() { u.path } else { u.exact }
-        packages[i].loads_from(path, prefix, u.folder) && (u.folder || packages[i].loads(join(prefix, path)))
+        packages[i].searches(path) && (u.link || (packages[i].selects(join(prefix, path), u.folder) && (u.folder || packages[i].loads(join(prefix, path)))))
     }
     for i in 0..unread.len() {
-        if unread[i].folder && members is .Some(m) && can_have_member(m, unread[i].path) { continue }
+        if unread[i].can_be_member() && members is .Some(m) && can_have_member(m, unread[i].path) { continue }
         unread[i].package = owner(packages, "${unread[i].path}/")
     }
     for i in 0..packages.len() {

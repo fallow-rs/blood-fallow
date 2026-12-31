@@ -353,10 +353,10 @@ test("a saved baseline cannot replace source, a manifest, settings or a link", (
   write("cov.info", "SF:main.blood\nDA:2,1\nend_of_record\n");
   write("blood-fallow.json", '{"health":{"coverage":"cov.info"},"baseline":"base.json"}');
   write("other.json", "keep");
-  symlinkSync("other.json", join(cwd, "link.json"));
+  symlinkSync("other.json", join(cwd, ".link.json"));
   const files = ["main.blood", "package.blood", "blood-fallow.json", "cov.info", "other.json"];
   const before = files.map(read);
-  for (const file of ["main.blood", "package.blood", "blood-fallow.json", "cov.info", "link.json"])
+  for (const file of ["main.blood", "package.blood", "blood-fallow.json", "cov.info", ".link.json"])
     run(2, "--no-baseline", "--save-baseline", file);
   assert.deepEqual(files.map(read), before);
   run(1, "--save-baseline", "base.json");
@@ -760,6 +760,7 @@ test("a link or a name that Blood does not load is a problem and hides no use", 
     ["file.blood", "main.blood", "src/file.blood"],
     ["none.blood", "nothing", "src/none.blood"],
     ["dir", "", "src/dir/"],
+    ["notes.txt", "main.blood", "src/notes.txt"],
   ];
   for (const [name, target, path] of links) {
     symlinkSync(join(other.cwd, target), join(cwd, "src", name));
@@ -770,8 +771,8 @@ test("a link or a name that Blood does not load is a problem and hides no use", 
     );
     rmSync(join(cwd, "src", name));
   }
-  // A link to another file type is no source.
-  symlinkSync("main.blood", join(cwd, "src/notes.txt"));
+  // Blood does not search a hidden name.
+  symlinkSync("main.blood", join(cwd, "src/.notes.txt"));
   assert.match(run(1, "-fcompact"), /dead-private/);
 });
 
@@ -1799,6 +1800,7 @@ test("a branch expression can have the name of a coverage record", (t) => {
   coverage(0, 'f("DA:", value)');
   coverage(0, 'é("SF:", value)');
   coverage(0, 'f("DA:word", value)');
+  coverage(0, 'f("DA:2", value)');
   coverage(2, "x,1DA:3");
   coverage(2, "x,1DA:+3");
   coverage(2, "x,1,SF:other.blood");
@@ -1807,9 +1809,13 @@ test("a branch expression can have the name of a coverage record", (t) => {
 test("a coverage path cannot hide the next record", { skip: process.platform === "win32" }, (t) => {
   const { cwd, run, write } = project(t);
   for (const [status, path, lines] of [
-    [2, "main.blood", "DA:2,0\nLF:1"],
-    [0, "main.blood", "\nDA:2,0\nLF:1"],
-    [0, "aDA:1.blood", "\nDA:2,0\nLF:1"],
+    [2, "main.blood", "DA:2,0"],
+    [2, "main.blood", "FN:2,main\nDA:2,0\nLF:1"],
+    [2, "main.blood", "BRDA:2,0,0,1\nDA:2,0\nLF:1"],
+    [2, "main.blood", "end_of_record\nSF:main.blood\nDA:2,1"],
+    [0, "main.blood", "\nDA:2,0"],
+    [0, "main.blood.old", "\nDA:2,0"],
+    [0, "aDA:1.blood", "\nDA:2,0"],
   ]) {
     write("main.blood", clean);
     write(path, clean);
@@ -1938,6 +1944,12 @@ test("fix keeps a suppression for the whole file", (t) => {
   };
   assert.equal(apply("fallow-ignore-file dead-public"), true);
   assert.equal(apply("Only text."), false);
+  // A stale comment goes with the definition in one run.
+  const gone = "priv fn gone() {\n    // fallow-ignore-file complexity\n}\n";
+  write("main.blood", clean + gone);
+  write("plan.json", run(0, "fix", "--dry-run", "-fjson"));
+  run(0, "fix", "--plan=plan.json");
+  assert.equal(read("main.blood"), clean);
 });
 
 test("a folder or a source file with the name workspace.blood is no workspace", (t) => {
@@ -2017,6 +2029,33 @@ test("a manifest that is a link stops the run", { skip: process.platform === "wi
   write("workspace.blood", 'Workspace { members: ["."] }');
   link("lib/package.blood");
   run(0, "doctor");
+});
+
+test("each link that Blood refuses stops the run", { skip: process.platform === "win32" }, (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "main.blood"));
+  write("src/main.blood", clean);
+  write("other/file.txt", "text");
+  const cases = (manifest, workspace, bad, good) => {
+    write("package.blood", `Package { name: "app", src: "src"${manifest} }`);
+    if (workspace) write("workspace.blood", `Workspace { members: [".", "${workspace}"] }`);
+    for (const target of ["missing", "other/file.txt", "other"])
+      for (const [status, paths] of [
+        [2, bad],
+        [0, good],
+      ])
+        for (const path of paths) {
+          mkdirSync(dirname(join(cwd, path)), { recursive: true });
+          symlinkSync(join(cwd, target), join(cwd, path));
+          run(status, "doctor");
+          run(status, "mutation", "--all", "--plan");
+          rmSync(join(cwd, path));
+        }
+  };
+  cases("", "", ["src/lib", "src/a/N.md"], ["lib", "src/.lib"]);
+  cases(', unloaded: ["src/lib"]', "", ["src/lib"], ["lib"]);
+  cases("", "*", ["lib", "n.blood"], [".lib", "q/lib"]);
+  cases("", "pkg/*", ["pkg/lib"], ["lib"]);
 });
 
 test("report reads the coverage gaps of a file with a mistake", (t) => {

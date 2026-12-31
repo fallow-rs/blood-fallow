@@ -256,7 +256,10 @@ pub fn report(root: str, sources: Vec<fallow.facts.Source>, path: str, complete:
     if path.is_empty() { return Measured { lines: fallow.health.coverage.Lines.none(), input: CoverageInput {} } }
     let lines = fallow.health.coverage.load(path, root)?
     let matched: u64 = 0
+    let own: Set<str> = Set.new()
+    for s in sources { own.insert(s.path.clone()) }
     for s in sources { if lines.has(s.path) { matched += 1 } }
+    if lines.joined(own) is .Some(name) { fail fallow.project.Problem { message: "the coverage report $path has the next record in the path `${fallow.text.line(name)}`; it lost a line break" } }
     if matched == 0 && complete { fail fallow.project.Problem { message: "the coverage report $path has no file of this project" } }
     let input = CoverageInput { source: "lcov", files_matched: matched, files_total: lines.total }
     Measured { lines, input }

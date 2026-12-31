@@ -421,8 +421,8 @@ blood-fallow fix --plan plan.json                   # apply only the reviewed pr
   others. Use `--root` with the folder of the workspace to remove those too. The same applies to a package that two
   workspaces have. Edit its other definitions by hand. `fix` also keeps each suppression of the code that stays
   in these packages, because a finding of the workspace can need it.
-- `fix` keeps a dependency on a local package when the project does not have the code of that package, or when two
-  workspaces have the package with the dependency. A package of the Blood release has a known namespace, so `fix` can
+- In a workspace, `fix` keeps a dependency on another member when the project does not have the code of that member, or
+  when two workspaces have the package with the dependency. The same applies to a dependency with a `.Path` source. A package of the Blood release has a known namespace, so `fix` can
   remove or move it.
 - After you confirm, `fix` checks the project again. If the edits are not the same, it changes no files.
 - `fix` reads each edited text again before it writes. All other code must be the same, or the file

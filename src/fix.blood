@@ -356,7 +356,7 @@ priv fn restore(project: fallow.project.Project, sources: Vec<fallow.facts.Sourc
     out
 }
 
-priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, wanted: Vec<bool>, mut doomed: Doomed) {
+priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts>, g: fallow.graph.Graph, findings: Vec<fallow.finding.Finding>, wanted: Vec<bool>, mut doomed: Doomed) {
     let base: u64 = 0
     for f in 0..sources.len() {
         let items = facts[f].items
@@ -371,12 +371,13 @@ priv fn layouts(sources: Vec<fallow.facts.Source>, facts: Vec<fallow.facts.Facts
         }
         if !near { continue }
         let l = fallow.lex.lex(sources[f].text)
+        let stale = stale_names(findings, facts[f], sources[f].path)
         for n in 0..items.len() {
             let candidate = wanted[from + n] || items[n].kind is .Impl
             if !candidate { continue }
             let lines = item_lines(sources[f], l, items[n])
             // A suppression for the whole file is also necessary for the code that stays.
-            let safe = if lines is .Some(s) { !facts[f].suppressions.any({ x => x.target == 0 && x.from >= s.lo && x.to <= s.hi }) } else { false }
+            let safe = if lines is .Some(s) { !facts[f].suppressions.any({ x => x.target == 0 && !stale.contains("${x.rule}:${x.line}") && x.from >= s.lo && x.to <= s.hi }) } else { false }
             if !safe { doomed.reasons[from + n] = "no_safe_edit" }
         }
     }
@@ -457,19 +458,20 @@ pub fn plan(project: fallow.project.Project, sources: Vec<fallow.facts.Source>, 
         let doomed = Doomed { flags: Vec.filled<bool>(size, false), reasons: ["" for _ in 0..size] }
         select(sources, g, mine, at, mut wanted)
         let files = restore(project, sources, g, wanted, mine)?
-        if size > 0 { layouts(files, facts, g, wanted, mut doomed) }
+        let outside = project.outside()?
+        // A finding in another workspace can need a suppression that is not necessary here.
+        let kept: Set<str> = Set.new()
+        for f in project.files { if outside.shared[f.package] { kept.insert(f.path.clone()) } }
+        let selected = [f.clone() for f in mine if f.rule != "stale-suppression" || !kept.contains(f.place.path)]
+        if size > 0 { layouts(files, facts, g, selected, wanted, mut doomed) }
         for id in 0..size { if wanted[id] && doomed.reasons[id].is_empty() && is_quoted(facts, fallow.graph.last_name(g.defs[id].path)) { doomed.reasons[id] = "named_in_text" } }
         // The graph has only the callers in the packages of the project.
-        let outside = project.outside()?
         for id in 0..size {
             if !wanted[id] { continue }
             let package = project.files[g.defs[id].file].package
             if outside.other_files[package] { doomed.reasons[id] = "other_files_in_workspace" } else if outside.shared[package] && !(g.defs[id].visibility is .Priv) { doomed.reasons[id] = "visible_in_workspace" }
         }
-        // A finding in another workspace can need a suppression that is not necessary here.
-        let kept: Set<str> = Set.new()
-        for f in project.files { if outside.shared[f.package] { kept.insert(f.path.clone()) } }
-        let drafts = plan_sources(files, facts, g, [f.clone() for f in mine if f.rule != "stale-suppression" || !kept.contains(f.place.path)], wanted, mut doomed)
+        let drafts = plan_sources(files, facts, g, selected, wanted, mut doomed)
         reasons = plan_manifests(project, outside, facts, mine, mut drafts)
         definition_reasons(sources, facts, g, wanted, doomed, mut reasons)
         for f in mine {
