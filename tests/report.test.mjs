@@ -1802,6 +1802,10 @@ test("a branch expression can have the name of a coverage record", (t) => {
   coverage(0, 'f("DA:word", value)');
   coverage(0, 'f("DA:2", value)');
   coverage(0, 'f("DA:2,0")');
+  coverage(2, "0,0BRF:1BRH:0DA:2");
+  coverage(2, "0,0\\nDA:2");
+  coverage(2, "0,0, DA:2");
+  coverage(2, "c == '\"',1DA:2");
   coverage(2, "x,1\u2028DA:3");
   coverage(2, "x,1DA:3");
   coverage(2, "x,1DA:+3");
@@ -1822,6 +1826,8 @@ test("a coverage path cannot hide the next record", { skip: process.platform ===
     [0, "main.blood", "\nDA:2,0"],
     [0, "main.blood.old", "\nDA:2,0"],
     [0, "aDA:1.blood", "\nDA:2,0"],
+    [0, "main.blood#test.blood", "\nDA:2,0"],
+    [0, "./main.blood#test.blood", "\nDA:2,0"],
   ]) {
     write("main.blood", clean);
     write(path, clean);
@@ -2080,15 +2086,22 @@ test(
   "a link in the path to a hidden member stops the run",
   { skip: process.platform === "win32" },
   (t) => {
-    const { cwd, run, write } = project(t);
+    const { cwd, read, run, write } = project(t);
     rmSync(join(cwd, "main.blood"));
     write("package.blood", 'Package { name: "app", src: "src" }');
-    write("src/main.blood", clean);
+    const code = clean + "pub fn used() {}\n";
+    write("src/main.blood", code);
+    write(".libs/x/lib/package.blood", 'Package { name: "lib", deps: [Dep { name: "app" }] }');
+    write(".libs/x/lib/lib.blood", "namespace lib\npub fn f() { app.used() }\n");
     write("workspace.blood", 'Workspace { members: [".", ".libs/x/*"] }');
     run(0, "doctor");
+    renameSync(join(cwd, ".libs"), join(cwd, ".moved"));
     symlinkSync("missing", join(cwd, ".libs"));
     run(2, "doctor");
     run(2, "mutation", "--all", "--plan");
+    write("plan.json", run(0, "fix", "--dry-run", "-fjson"));
+    run(0, "fix", "--plan=plan.json");
+    assert.equal(read("src/main.blood"), code);
   },
 );
 

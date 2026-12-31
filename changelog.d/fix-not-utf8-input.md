@@ -49,7 +49,7 @@
 - A pattern in `unloaded` or `batches` can now start with the name of the folder of the package when no workspace has
   the package, as in Blood. Before, the analysis read other files than Blood, and `fix` could remove code in use.
 - `fix` now keeps a definition with a `fallow-ignore-file` comment in it, because the other code of the file can need
-  the comment. It removes both when the comment is stale and the run selects `stale-suppression`.
+  the comment. It removes both when the comment is stale and the run selects the rules of both.
 - The analysis now tells of each symbolic link that Blood refuses, also a link without a target, a link to another file
   type, and a link that `unloaded` names. Before, `fix` could remove code that a member behind such a link uses.
 - `lsp` now refuses a project folder that is not text, for example `"rootUri": 42`. Before, it analyzed the current

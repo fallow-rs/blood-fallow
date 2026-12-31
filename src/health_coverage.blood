@@ -19,8 +19,9 @@ priv const RECORDS: [str; 21] = ["TN:", "SF:", "VER:", "FN:", "FNDA:", "FNL:", "
 pub fn Lines.joined(c: Lines, own: Set<str>) -> Option<str> needs { std.sys.Fs } {
     let below = if c.root.ends_with("/") { c.root.clone() } else { "${c.root}/" }
     for name in c.names {
-        // The path has no changes here, because `..` in the next record could remove the name of the file.
-        if own.contains(if name.starts_with(below) { name[below.len()..name.len()].clone() } else { name.clone() }) { continue }
+        // With `..`, the path has no changes here, because a `..` in the next record could remove the name of the file.
+        let whole = if !name.contains("..") { local(real(name), c.root) } else if name.starts_with(below) { name[below.len()..name.len()].clone() } else { name.clone() }
+        if own.contains(whole) { continue }
         for at in 1..name.len() {
             let first = name.byte(at)
             // One other character can also be in the place of the line break.
@@ -130,14 +131,14 @@ priv fn is_block(text: str) -> bool { is_count(if text.starts_with("e") { text[1
 /// the next record without the line break before it.
 priv fn is_doubtful(line: str) -> bool {
     if !line.starts_with("BRDA:") || line.split(",").len() < 5 { return false }
-    // The text before the name must be a complete record, also when one other character is in the place of the line break.
+    // A name between two quotes is the text of an expression, as in `f("DA:2,0")`.
     // A comma is after a line number, and no path starts with a quote, as in `x == "SF:"`.
     for at in "BRDA:".len()..line.len() {
         if line.byte(at) != 'D' && line.byte(at) != 'S' { continue }
         let rest = line[at..line.len()]
         if !rest.starts_with("DA:") && !rest.starts_with("SF:") { continue }
         let value = rest["DA:".len()..rest.len()].trim()
-        if value.is_empty() || ![at, at - 1].any({ end => is_other(before(line, end)) }) { continue }
+        if value.is_empty() || (line[0..at].clone().split("\"").len() % 2 == 0 && rest.contains("\"")) { continue }
         if if rest.starts_with("DA:") { value.contains(",") && is_count(value.split(",")[0].replace("+", "")) } else { value.byte(0) != '"' && value.byte(0) != '\'' } { return true }
     }
     false
