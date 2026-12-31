@@ -1793,8 +1793,8 @@ test("fix keeps a suppression that another workspace can need", (t) => {
 
 test("a branch expression can have the name of a coverage record", (t) => {
   const { run, write } = project(t);
-  const coverage = (status, expression) => {
-    write("lcov.info", `SF:main.blood\nDA:2,1\nBRDA:2,0,${expression},0\nend_of_record\n`);
+  const coverage = (status, expression, total = "") => {
+    write("lcov.info", `SF:main.blood\nDA:2,1\nBRDA:2,0,${expression},0\n${total}end_of_record\n`);
     run(status, "health", "--coverage=lcov.info");
   };
   coverage(0, 'f("DA:", value)');
@@ -1806,6 +1806,13 @@ test("a branch expression can have the name of a coverage record", (t) => {
   coverage(2, "0,0\\nDA:2");
   coverage(2, "0,0, DA:2");
   coverage(2, "c == '\"',1DA:2");
+  // Each second branch has a quote that could close a literal of the first.
+  coverage(2, `x == "a\\"",0DA:3,0BRDA:2,0,x == "a"`);
+  coverage(2, `c == '"',0DA:3,0BRDA:2,0,c == '"'`);
+  coverage(2, `c == '\\'',0DA:3,0BRDA:2,0,c == '\\''`);
+  coverage(2, 'x == "a,0DA:3,0BRDA:2,0,x == "a"', "LF:2\n");
+  coverage(0, 'x == "\\"DA:2,0"');
+  coverage(0, 'x == "\\"DA:2,0"', "LF:1\n");
   coverage(2, "x,1\u2028DA:3");
   coverage(2, "x,1DA:3");
   coverage(2, "x,1DA:+3");
@@ -1828,9 +1835,10 @@ test("a coverage path cannot hide the next record", { skip: process.platform ===
     [0, "aDA:1.blood", "\nDA:2,0"],
     [0, "main.blood#test.blood", "\nDA:2,0"],
     [0, "./main.blood#test.blood", "\nDA:2,0"],
+    [0, "./main.blood#test..blood", "\nDA:2,0"],
   ]) {
     write("main.blood", clean);
-    write(path, clean);
+    if (path !== "main.blood") write(path, "namespace other\npub fn other() {}\n");
     write("lcov.info", `SF:${path}${lines}\nend_of_record\nSF:main.blood\nDA:2,1\nLF:1\n`);
     run(status, "health", "--coverage=lcov.info");
     if (path !== "main.blood") rmSync(join(cwd, path));

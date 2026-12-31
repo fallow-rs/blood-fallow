@@ -19,8 +19,8 @@ priv const RECORDS: [str; 21] = ["TN:", "SF:", "VER:", "FN:", "FNDA:", "FNL:", "
 pub fn Lines.joined(c: Lines, own: Set<str>) -> Option<str> needs { std.sys.Fs } {
     let below = if c.root.ends_with("/") { c.root.clone() } else { "${c.root}/" }
     for name in c.names {
-        // With `..`, the path has no changes here, because a `..` in the next record could remove the name of the file.
-        let whole = if !name.contains("..") { local(real(name), c.root) } else if name.starts_with(below) { name[below.len()..name.len()].clone() } else { name.clone() }
+        // With a `..` folder, the path has no changes here, because it could remove the name of the file.
+        let whole = if !name.replace("\\", "/").split("/").contains("..") { local(real(name), c.root) } else if name.starts_with(below) { name[below.len()..name.len()].clone() } else { name.clone() }
         if own.contains(whole) { continue }
         for at in 1..name.len() {
             let first = name.byte(at)
@@ -131,17 +131,49 @@ priv fn is_block(text: str) -> bool { is_count(if text.starts_with("e") { text[1
 /// the next record without the line break before it.
 priv fn is_doubtful(line: str) -> bool {
     if !line.starts_with("BRDA:") || line.split(",").len() < 5 { return false }
-    // A name between two quotes is the text of an expression, as in `f("DA:2,0")`.
     // A comma is after a line number, and no path starts with a quote, as in `x == "SF:"`.
     for at in "BRDA:".len()..line.len() {
         if line.byte(at) != 'D' && line.byte(at) != 'S' { continue }
         let rest = line[at..line.len()]
         if !rest.starts_with("DA:") && !rest.starts_with("SF:") { continue }
         let value = rest["DA:".len()..rest.len()].trim()
-        if value.is_empty() || (line[0..at].clone().split("\"").len() % 2 == 0 && rest.contains("\"")) { continue }
+        if value.is_empty() { continue }
         if if rest.starts_with("DA:") { value.contains(",") && is_count(value.split(",")[0].replace("+", "")) } else { value.byte(0) != '"' && value.byte(0) != '\'' } { return true }
     }
     false
+}
+
+/// The record without the text in its string and character literals, as in `f("DA:2,0")`.
+priv fn plain(line: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < line.len() {
+        let end = literal_end(line, i)
+        if end > i {
+            out.push("\"\"")
+            i = end
+        } else {
+            let from = i
+            i += 1
+            while i < line.len() && line.byte(i) != '"' && line.byte(i) != '\'' { i += 1 }
+            out.push(line[from..i])
+        }
+    }
+    out
+}
+
+/// The end of the literal that starts at `from`, or `from` when no closed literal starts there.
+priv fn literal_end(line: str, from: u64) -> u64 {
+    let quote = line.byte(from)
+    if quote != '"' && quote != '\'' { return from }
+    let i = from + 1
+    while i < line.len() {
+        if line.byte(i) == quote { return i + 1 }
+        i += if line.byte(i) == '\\' { 2 } else { 1 }
+        // A character literal has one character. Another `'` is not a quote, as in a lifetime.
+        if quote == '\'' { return if i < line.len() && line.byte(i) == quote { i + 1 } else { from } }
+    }
+    from
 }
 
 /// Whether the record has a control character, which can be in the place of a line break.
@@ -172,9 +204,11 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
     let path = ""
     let n: u64 = 0
     // The measured lines of the current file and their number in each `LF`. With a doubtful record, these must agree.
+    // When only a literal makes the record doubtful, the report can also have no `LF`.
     let measured: Set<u64> = Set.new()
     let stated: Vec<u64> = []
     let doubt: Option<u64> = .None
+    let quoted: Option<u64> = .None
     for raw in text.lines() {
         n += 1
         let line = raw.trim()
@@ -182,11 +216,15 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
         if raw.contains("\0") { fail Bad { line: n } }
         if raw.starts_with("SF:") || line == "end_of_record" {
             if doubt is .Some(at) && !agrees(stated, measured.len()) { fail Bad { line: at } }
+            if quoted is .Some(at) && !stated.is_empty() && !agrees(stated, measured.len()) { fail Bad { line: at } }
             measured = Set.new()
             stated = []
             doubt = .None
+            quoted = .None
         }
-        if doubt.is_none() && is_doubtful(line) { doubt = .Some(n) }
+        if is_doubtful(line) {
+            if is_doubtful(plain(line)) { doubt = .Some(doubt ?? n) } else { quoted = .Some(quoted ?? n) }
+        }
         if line.starts_with("LF:") { stated.push(number(line[3..line.len()].clone()) ?? { fail Bad { line: n } }) }
         if raw.starts_with("SF:") {
             // A space can be part of the name. Only the end of a Windows line is not.
@@ -209,6 +247,7 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
         }
     }
     if doubt is .Some(at) && !agrees(stated, measured.len()) { fail Bad { line: at } }
+    if quoted is .Some(at) && !stated.is_empty() && !agrees(stated, measured.len()) { fail Bad { line: at } }
     if out.files.len() == 0 { fail Bad { line: 1 } }
     out.total = out.files.len()
     out
