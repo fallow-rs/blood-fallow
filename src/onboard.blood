@@ -127,7 +127,7 @@ priv fn discovery(root: str) -> Check needs { std.sys.Fs } {
     try { fallow.facts.check_workspace(full, false)? } catch {
         fallow.project.Problem { message } => return check("project", "error", message)
     }
-    let file = if fallow.project.is_workspace(fallow.project.join(root, "workspace.blood")) { "workspace.blood" } else { "package.blood" }
+    let file = if p.prefix.is_empty() && p.packages.any({ k => k.has_workspace() }) { "workspace.blood" } else { "package.blood" }
     check("project", "ok", "$file, packages: ${p.packages.len()}, source files: ${p.files.len()}")
 }
 

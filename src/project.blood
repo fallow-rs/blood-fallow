@@ -459,7 +459,7 @@ pub fn Package.parse(source: str, dir: str) -> Package {
     deps(source, l.tokens, "deps", false, dir, mut list)
     deps(source, l.tokens, "test_deps", true, dir, mut list)
     Package {
-        name: first(strings(source, l.tokens, "name")), dir: dir.clone(), entry: first(strings(source, l.tokens, "entry")).replace("r#", "")
+        name: first(strings(source, l.tokens, "name")), dir: dir.clone(), entry: first(strings(source, l.tokens, "entry")).trim().replace("r#", "")
         deps: list, src: std.path.normalize(first(strings(source, l.tokens, "src"))), unloaded: strings(source, l.tokens, "unloaded")
         source: source.clone(), granted: strings(source, l.tokens, "grants"), batches: has_items(source, l.tokens, "batches")
     }
@@ -1039,12 +1039,15 @@ priv fn manifest_strings(path: str, field: str) -> Vec<str> needs { std.sys.Fs }
 /// Adds the files of a hidden folder that `out` does not have.
 priv fn add_hidden(root: str, dir: str, mut seen: Set<str>, mut out: Vec<str>, mut unread: Vec<Unread>) needs { std.sys.Fs } fails { Problem } {
     let full = join(root, dir)
-    if !seen.insert(dir.clone()) || !(std.sys.Fs.exists(full) ?? false) { return }
+    if !seen.insert(dir.clone()) { return }
+    // A link without a target hides the folder.
+    let link = link_in(root, dir)
+    if link.is_none() && !(std.sys.Fs.exists(full) ?? false) { return }
     let known: Set<str> = Set.new()
     for path in out { known.insert(path.clone()) }
     let failed: Vec<Unread> = []
     // The walk below starts in the folder, so it would not see a link in the path to it.
-    if link_in(root, dir) is .Some(path) {
+    if link is .Some(path) {
         failed.push(Unread { path, reason: "it is a symbolic link, which Blood does not load", folder: true, link: true })
     } else {
         for path in walk_below(root, dir, mut failed)? { if !known.contains(path) { out.push(path.clone()) } }

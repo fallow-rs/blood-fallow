@@ -572,7 +572,8 @@ the function and its file. Functions that come first in the file use the steps f
 A byte that is not UTF-8 text also gives a `parse-error` finding, because Blood refuses such a file. A mistake in
 `package.blood` or `workspace.blood` stops the run with exit code 2. This check reads only the fields that the analyses
 use. Run `blood check` to find other mistakes there, such as a field with an unknown name. In the folder of a workspace
-member, only `doctor` and `mutation` also read the other members, so only they find a member that is absent.
+member, only `doctor`, `mutation` and `--type-aware` also read the other members, so only they find a member that is
+absent.
 
 ## Limits
 

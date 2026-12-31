@@ -1801,6 +1801,8 @@ test("a branch expression can have the name of a coverage record", (t) => {
   coverage(0, 'é("SF:", value)');
   coverage(0, 'f("DA:word", value)');
   coverage(0, 'f("DA:2", value)');
+  coverage(0, 'f("DA:2,0")');
+  coverage(2, "x,1\u2028DA:3");
   coverage(2, "x,1DA:3");
   coverage(2, "x,1DA:+3");
   coverage(2, "x,1,SF:other.blood");
@@ -1813,6 +1815,10 @@ test("a coverage path cannot hide the next record", { skip: process.platform ===
     [2, "main.blood", "FN:2,main\nDA:2,0\nLF:1"],
     [2, "main.blood", "BRDA:2,0,0,1\nDA:2,0\nLF:1"],
     [2, "main.blood", "end_of_record\nSF:main.blood\nDA:2,1"],
+    [2, "main.blood", 'BRDA:2,0,path == "dir/../x",1\nDA:2,0\nLF:1'],
+    [2, "main.blood", "\u2028DA:2,0"],
+    [2, "main.blood", ",DA:2,0"],
+    [2, "main.blood", "\u0085\ufeffDA:2,0"],
     [0, "main.blood", "\nDA:2,0"],
     [0, "main.blood.old", "\nDA:2,0"],
     [0, "aDA:1.blood", "\nDA:2,0"],
@@ -2056,6 +2062,48 @@ test("each link that Blood refuses stops the run", { skip: process.platform === 
   cases(', unloaded: ["src/lib"]', "", ["src/lib"], ["lib"]);
   cases("", "*", ["lib", "n.blood"], [".lib", "q/lib"]);
   cases("", "pkg/*", ["pkg/lib"], ["lib"]);
+});
+
+test("fix keeps an entry point with spaces around its name", (t) => {
+  const { read, run, write } = project(t);
+  const code = clean + "pub fn start() {}\n";
+  write("main.blood", code);
+  for (const entry of ['"""\n    app.start\n  """', '" app.start "', '"\\tapp.start\\n"']) {
+    write("package.blood", `Package { name: "app", entry: ${entry} }`);
+    write("plan.json", run(0, "fix", "--dry-run", "-fjson"));
+    run(0, "fix", "--plan=plan.json");
+    assert.match(read("main.blood"), /pub fn start/, entry);
+  }
+});
+
+test(
+  "a link in the path to a hidden member stops the run",
+  { skip: process.platform === "win32" },
+  (t) => {
+    const { cwd, run, write } = project(t);
+    rmSync(join(cwd, "main.blood"));
+    write("package.blood", 'Package { name: "app", src: "src" }');
+    write("src/main.blood", clean);
+    write("workspace.blood", 'Workspace { members: [".", ".libs/x/*"] }');
+    run(0, "doctor");
+    symlinkSync("missing", join(cwd, ".libs"));
+    run(2, "doctor");
+    run(2, "mutation", "--all", "--plan");
+  },
+);
+
+test("doctor names the workspace manifest with each spelling", (t) => {
+  const { cwd, run, write } = project(t);
+  rmSync(join(cwd, "package.blood"));
+  rmSync(join(cwd, "main.blood"));
+  write("app/package.blood", 'Package { name: "app" }');
+  write("app/main.blood", clean);
+  for (const name of ["Workspace", "r#Workspace"]) {
+    write("workspace.blood", `${name} { members: ["app"] }`);
+    assert.match(run(0, "doctor"), /workspace\.blood, packages: 1/);
+  }
+  write("workspace.blood", 'Workspace { members: ["app"] }');
+  assert.match(run(0, "doctor", "--root=app"), /package\.blood, packages: 1/);
 });
 
 test("report reads the coverage gaps of a file with a mistake", (t) => {

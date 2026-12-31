@@ -5,9 +5,10 @@ namespace fallow.health.coverage
 struct Line { line: u64, ran: bool }
 
 /// The measured lines of each file. The key is the path from the project root.
-pub struct Lines { files: Map<str, Vec<Line>>, pub total: u64 }
+/// `names` has the paths as the report has them, and `root` is the absolute path of the project.
+pub struct Lines { files: Map<str, Vec<Line>>, pub total: u64, names: Vec<str>, root: str }
 
-pub fn Lines.none() -> Lines { Lines { files: Map.new(), total: 0 } }
+pub fn Lines.none() -> Lines { Lines { files: Map.new(), total: 0, names: [], root: "" } }
 
 pub fn Lines.has(c: Lines, path: str) -> bool { c.files.contains(path) }
 
@@ -15,22 +16,28 @@ pub fn Lines.has(c: Lines, path: str) -> bool { c.files.contains(path) }
 priv const RECORDS: [str; 21] = ["TN:", "SF:", "VER:", "FN:", "FNDA:", "FNL:", "FNA:", "FNF:", "FNH:", "BA:", "BRDA:", "BRF:", "BRH:", "MCDC:", "MCF:", "MCH:", "DA:", "LF:", "LH:", "end_of_record", "#"]
 
 /// The first path of the report that is a file of the project and the next record, without the line break between them.
-pub fn Lines.joined(c: Lines, own: Set<str>) -> Option<str> {
-    for name in c.files.keys() {
-        if own.contains(name) { continue }
-        let end: u64 = 0
-        for at in 0..name.len() {
-            // A control character can be in the place of the line break.
-            if name.byte(at) <= ' ' || name.byte(at) == 0x7F { continue }
+pub fn Lines.joined(c: Lines, own: Set<str>) -> Option<str> needs { std.sys.Fs } {
+    let below = if c.root.ends_with("/") { c.root.clone() } else { "${c.root}/" }
+    for name in c.names {
+        // The path has no changes here, because `..` in the next record could remove the name of the file.
+        if own.contains(if name.starts_with(below) { name[below.len()..name.len()].clone() } else { name.clone() }) { continue }
+        for at in 1..name.len() {
             let first = name.byte(at)
-            if ((first >= 'A' && first <= 'Z') || first == 'e' || first == '#') && end > 0 {
-                let rest = name[at..name.len()]
-                if RECORDS.any({ r => rest.starts_with(r) }) && own.contains(name[0..end].clone()) { return .Some(name.clone()) }
-            }
-            end = at + 1
+            // One other character can also be in the place of the line break.
+            if !((first >= 'A' && first <= 'Z') || first == 'e' || first == '#') { continue }
+            let rest = name[at..name.len()]
+            if RECORDS.any({ r => rest.starts_with(r) }) && [at, at - 1].any({ end => own.contains(local(real(before(name, end)), c.root)) }) { return .Some(name.clone()) }
         }
     }
     .None
+}
+
+/// The text before `at` without the characters that can be in the place of a line break. Those that are not ASCII, such
+/// as U+2028, also go. A record and the name of a source file end with ASCII.
+priv fn before(text: str, at: u64) -> str {
+    let end = at
+    while end > 0 && (text.byte(end - 1) <= ' ' || text.byte(end - 1) >= 0x7F) { end -= 1 }
+    text[0..end].clone()
 }
 
 /// The share of the measured lines in `from..=to` that ran, in percent and not rounded. `.None` when the report has
@@ -123,13 +130,14 @@ priv fn is_block(text: str) -> bool { is_count(if text.starts_with("e") { text[1
 /// the next record without the line break before it.
 priv fn is_doubtful(line: str) -> bool {
     if !line.starts_with("BRDA:") || line.split(",").len() < 5 { return false }
+    // The text before the name must be a complete record, also when one other character is in the place of the line break.
     // A comma is after a line number, and no path starts with a quote, as in `x == "SF:"`.
     for at in "BRDA:".len()..line.len() {
         if line.byte(at) != 'D' && line.byte(at) != 'S' { continue }
         let rest = line[at..line.len()]
         if !rest.starts_with("DA:") && !rest.starts_with("SF:") { continue }
         let value = rest["DA:".len()..rest.len()].trim()
-        if value.is_empty() { continue }
+        if value.is_empty() || ![at, at - 1].any({ end => is_other(before(line, end)) }) { continue }
         if if rest.starts_with("DA:") { value.contains(",") && is_count(value.split(",")[0].replace("+", "")) } else { value.byte(0) != '"' && value.byte(0) != '\'' } { return true }
     }
     false
@@ -159,6 +167,7 @@ priv fn agrees(stated: Vec<u64>, count: u64) -> bool { !stated.is_empty() && !st
 /// Reads the text of a report. The failure is the number of the first line that is not LCOV.
 pub fn parse(text: str, root: str) -> Lines fails { Bad } {
     let out = Lines.none()
+    out.root = root.clone()
     let path = ""
     let n: u64 = 0
     // The measured lines of the current file and their number in each `LF`. With a doubtful record, these must agree.
@@ -184,6 +193,7 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
             if name.trim().is_empty() { fail Bad { line: n } }
             path = local(name, root)
             if !out.files.contains(path) { out.files.insert(path.clone(), []) }
+            out.names.push(name.clone())
         } else if line == "end_of_record" {
             path = ""
         } else if line.starts_with("DA:") {
@@ -206,6 +216,11 @@ pub fn parse(text: str, root: str) -> Lines fails { Bad } {
 @derive(Copy, Eq, Show)
 pub struct Bad { pub line: u64 }
 
+/// The absolute path without symbolic links, or the path itself.
+priv fn real(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { std.sys.Fs.resolve(path) ?? path.clone() } else { path.clone() }
+}
+
 pub fn load(path: str, root: str) -> Lines needs { std.sys.Fs } fails { fallow.project.Problem } {
     let absolute = (try std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() })).ok() ?? root.clone()
     let text = try { fallow.text.read(path)? } catch {
@@ -216,10 +231,9 @@ pub fn load(path: str, root: str) -> Lines needs { std.sys.Fs } fails { fallow.p
         Bad { line } => fail fallow.project.Problem { message: "$path:$line is not an LCOV coverage report" }
     }
     // The report can name the project through a symbolic link.
-    let out = Lines { files: Map.new(), total: lines.total }
+    let out = Lines { files: Map.new(), total: lines.total, names: lines.names.clone(), root: absolute.clone() }
     lines.files.for_each { name, found =>
-        let real = if name.starts_with("/") { (try std.sys.Fs.resolve(name)).ok() ?? name.clone() } else { name.clone() }
-        let key = local(real, absolute)
+        let key = local(real(name), absolute)
         let known = out.files.remove(key) ?? []
         for l in found { known.push(l) }
         out.files.insert(key, known)
