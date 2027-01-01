@@ -131,6 +131,18 @@ pub fn reason_text(reason: str) -> str {
 /// One function with a body. `open` and `close` are the token indexes of its braces.
 pub struct Body { pub name: str, pub targets: Vec<str>, pub line: u64, pub end_line: u64, pub head: u64, pub open: u64, pub close: u64, pub returns: bool, pub exact: bool }
 
+/// Byte range and test target metadata for one function body in a source file.
+pub struct FunctionBody {
+    pub name: str
+    pub targets: Vec<str>
+    /// Byte offset directly after the opening `{` of the body.
+    pub body_lo: u64
+    /// Byte offset of the closing `}` of the body.
+    pub body_hi: u64
+    /// Byte offset after the opening `{` for an operation in a block, or `0`.
+    pub enter: u64
+}
+
 /// The function that gets mutants, and the mutants up to now.
 /// `seen` counts the equal changes of a function, which need different ids.
 pub struct Site { pub path: str, pub source: str, pub tokens: Vec<fallow.lex.Token>, pub body: Body, pub out: Vec<Mutant>, pub seen: Map<str, u64>, pub enabled: Set<str> }
@@ -679,6 +691,25 @@ pub fn plan(path: str, source: str, wanted: (u64, u64) -> bool, enabled: Set<str
     let Site { out, .. } = move s
     out.sort_by { a, b => if a.lo != b.lo { a.lo.cmp(b.lo) } else if a.hi != b.hi { a.hi.cmp(b.hi) } else { a.operator.cmp(b.operator) } }
     (out, functions)
+}
+
+/// Returns the function bodies in `source` with their byte spans and test targets.
+pub fn function_bodies(path: str, source: str) -> Vec<FunctionBody> {
+    let lexed = fallow.lex.lex(source)
+    let namespaces: Vec<str> = []
+    let items = fallow.syntax.items(source, lexed.tokens, mut namespaces)
+    let out: Vec<FunctionBody> = []
+    for item in items {
+        for b in bodies(source, lexed.tokens, item, path) {
+            let body_lo = lexed.tokens[b.open].hi
+            let body_hi = lexed.tokens[b.close].lo
+            out.push(FunctionBody {
+                name: b.name.clone(), targets: b.targets.clone(), body_lo, body_hi
+                enter: if b.exact { 0 } else { body_lo }
+            })
+        }
+    }
+    out
 }
 
 /// The source with the mutant.

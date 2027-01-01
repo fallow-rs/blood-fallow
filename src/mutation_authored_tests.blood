@@ -1,0 +1,373 @@
+/// Unit tests for authored mutants (`--mutants FILE`), scope rules, saved queries, and execution.
+namespace fallow.cli
+
+priv const AUTHORED_SRC: str = """
+    namespace app
+
+    const LIMIT: u64 = 18
+
+    pub fn main() {}
+
+    pub fn adult(age: u64) -> bool {
+        age >= LIMIT
+    }
+
+    pub fn repeat_tag(n: u64) -> u64 {
+        let a = n + 1
+        let b = n + 1
+        a + b
+    }
+
+    pub struct Boxed { pub v: u64 }
+
+    impl Boxed {
+        pub fn bump(self) -> u64 { self.v + 10 }
+    }
+
+    """
+
+priv fn write_authored_project() needs { std.sys.Fs } fails { std.sys.IoError } {
+    health_write("/p", [
+        ("package.blood", MUTATION_APP)
+        ("blood-fallow.json", "{\"ignore\":[\"src/ignored.blood\"]}")
+    ])?
+    health_write("/p/src", [
+        ("a.blood", AUTHORED_SRC)
+        ("a_tests.blood", "namespace app\ntest \"t\" { assert adult(18) }\n")
+        ("ignored.blood", "namespace app.ig\npub fn f(x: u64) -> bool { x > 0 }\n")
+    ])?
+}
+
+test "authored mutants reject whole-document schema, id, find/replace, hash, and path errors" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        write_authored_project()?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/outside/secret.blood", "namespace s\npub fn s() {}\n")?
+        std.sys.Fs.make_dir_all("/p/adir")?
+
+        let long_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert long_id.len() == 65
+        let bad_cases: Vec<(str, str)> = [
+            ("not json", "not valid JSON")
+            ("{}", "JSON array")
+            ("[\"x\"]", "JSON object")
+            ("[{\"id\":\"ok\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\",\"extra\":1}]", "unknown member")
+            ("[{\"id\":\"a\",\"id\":\"b\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"}]", "duplicate member")
+            ("[{\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"}]", "missing required `id`")
+            ("[{\"id\":\"\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"}]", "must match")
+            ("[{\"id\":\"bad id\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"}]", "must match")
+            ("[{\"id\":\"$long_id\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"}]", "must match")
+            ("[{\"id\":\"dup\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"},{\"id\":\"dup\",\"source\":\"src/a.blood\",\"find\":\"self.v + 10\",\"replace\":\"self.v + 11\"}]", "duplicate `id`")
+            ("[{\"id\":\"ok\",\"source\":\"src/a.blood\",\"find\":\"\",\"replace\":\"x\"}]", "`find` must not be empty")
+            ("[{\"id\":\"ok\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\"}]", "missing required `replace`")
+            ("[{\"id\":\"ok\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age >= LIMIT\"}]", "must differ from `find`")
+            ("[{\"id\":\"ok\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\",\"intent\":42}]", "`intent` must be a string")
+            ("[{\"id\":\"ok\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\",\"author\":true}]", "`author` must be a string")
+            ("[{\"id\":\"ok\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\",\"source_hash\":\"short\"}]", "32 lowercase")
+            ("[{\"id\":\"ok\",\"source\":\"src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\",\"source_hash\":\"0123456789ABCDEF0123456789abcdef\"}]", "32 lowercase")
+            ("[{\"id\":\"ok\",\"source\":\"/p/src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"}]", "relative path")
+            ("[{\"id\":\"ok\",\"source\":\"src/../src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"}]", "must not contain `..`")
+            ("[{\"id\":\"ok\",\"source\":\"src\\\\a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"}]", "separators")
+            ("[{\"id\":\"ok\",\"source\":\"./src/a.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"}]", "clean relative path")
+            ("[{\"id\":\"ok\",\"source\":\"src/a_tests.blood\",\"find\":\"adult(18)\",\"replace\":\"adult(17)\"}]", "production source file")
+            ("[{\"id\":\"ok\",\"source\":\"src/ignored.blood\",\"find\":\"x > 0\",\"replace\":\"x >= 0\"}]", "production source file")
+            ("[{\"id\":\"ok\",\"source\":\"src/missing.blood\",\"find\":\"x\",\"replace\":\"y\"}]", "production source file")
+            ("[{\"id\":\"ok\",\"source\":\"package.blood\",\"find\":\"app\",\"replace\":\"other\"}]", "production source file")
+        ]
+        for (body, want) in bad_cases {
+            std.sys.write_text("/p/m.json", body)?
+            let msg = mutation_problem("/p", ["--plan", "--mutants", "m.json"])?
+            if !msg.contains(want) { std.r#test.fail_msg("case `$body`: expected `$want`, got `$msg`") }
+        }
+        assert mutation_problem("/p", ["--plan", "--mutants", "no-such-file.json"])?.contains("cannot read")
+        assert mutation_problem("/p", ["--plan", "--mutants", "adir"])?.contains("regular file")
+        assert mutation_problem("/p", ["tasks", "--mutants", "m.json"])?.contains("does not apply")
+        assert mutation_problem("/p", ["inspect", "abcdef12", "--mutants", "m.json"])?.contains("does not apply")
+        assert command(["health", "--root", "/p", "--mutants", "m.json"]) == 2
+        // Duplicate --mutants is rejected.
+        assert mutation_problem("/p", ["--plan", "--mutants", "m.json", "--mutants", "m.json"])?.contains("more than once")
+        // Operator filters have no effect in authored-only mode.
+        std.sys.write_text("/p/m.json", "[]")?
+        assert mutation_problem("/p", ["--plan", "--mutants", "m.json", "--operators", "default"])?.contains("authored-only")
+        assert mutation_problem("/p", ["--plan", "--mutants", "m.json", "--exclude-operators", "unary-operator"])?.contains("authored-only")
+        // Output file cannot overwrite --mutants input.
+        assert command(["mutation", "--root", "/p", "--plan", "--mutants", "m.json", "-o", "/p/m.json"]) == 2
+        // Verify symlink guards directly through authored.load (outside project root and alias inside root).
+        std.sys.Fs.symlink("/outside/secret.blood", "/p/src/escape.blood")?
+        std.sys.Fs.symlink("/p/src/a.blood", "/p/src/alias.blood")?
+        std.sys.write_text("/p/sym.json", "[{\"id\":\"ok\",\"source\":\"src/escape.blood\",\"find\":\"s()\",\"replace\":\"t()\"}]")?
+        let sym_err = try {
+            let _ = fallow.mutation.authored.load("/p", "sym.json", ["src/a.blood", "src/escape.blood"])?
+            ""
+        } catch { fallow.project.Problem { message } => message }
+        assert sym_err.contains("outside the project root")
+        std.sys.write_text("/p/alias.json", "[{\"id\":\"ok\",\"source\":\"src/alias.blood\",\"find\":\"age >= LIMIT\",\"replace\":\"age > LIMIT\"}]")?
+        let alias_err = try {
+            let _ = fallow.mutation.authored.load("/p", "alias.json", ["src/a.blood", "src/alias.blood"])?
+            ""
+        } catch { fallow.project.Problem { message } => message }
+        assert alias_err.contains("production source file")
+    }
+}
+
+test "authored mutants resolve applied and not_applied entries, respect scope modes, and match deterministic ids" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        write_authored_project()?
+        let good_hash = fallow.mutation.cache.digest(AUTHORED_SRC)
+        let bad_hash = "00000000000000000000000000000000"
+        let doc = """
+            [
+              {"id":"adult-boundary","source":"src/a.blood","find":"age >= LIMIT","replace":"age > LIMIT","intent":"limit itself counts as adult","author":"agent","source_hash":"$good_hash"},
+              {"id":"impl-bump","source":"src/a.blood","find":"self.v + 10","replace":"","author":"reviewer"},
+              {"id":"stale-hash","source":"src/a.blood","find":"age >= LIMIT","replace":"age < LIMIT","source_hash":"$bad_hash"},
+              {"id":"missing-text","source":"src/a.blood","find":"never_appears()","replace":"other()"},
+              {"id":"ambiguous-text","source":"src/a.blood","find":"n + 1","replace":"n + 2"},
+              {"id":"outside-const","source":"src/a.blood","find":"LIMIT: u64 = 18","replace":"LIMIT: u64 = 19"}
+            ]
+            """
+        std.sys.write_text("/p/mutants.json", doc)?
+
+        // Authored-only scope (no paths, no --all, no --base): does not require Git and plans no automated mutants.
+        let (json, code) = mutation_run("/p", ["--plan", "--mutants", "mutants.json", "-f", "json"])?
+        assert code == 0
+        let plan = std.json.Value.parse(json)?
+        assert plan.get("kind")?.as_str() == .Some("mutation-plan")
+        assert plan.get("scope")?.get("mode")?.as_str() == .Some("authored")
+        assert plan.get("scope")?.get("functions")?.as_u64() == .Some(2)
+        assert plan.get("mutants")?.len() == 0
+        assert plan.get("counts")?.get("total")?.as_u64() == .Some(0)
+
+        let authored = plan.get("authored")?
+        assert authored.len() == 6
+        let e0 = authored.at(0)?
+        let expected_id = fallow.finding.fingerprint(["authored", "adult-boundary", "src/a.blood", "age >= LIMIT", "age > LIMIT"])
+        assert e0.get("id")?.as_str() == .Some("adult-boundary")
+        assert e0.get("mutant_id")?.as_str() == .Some(expected_id)
+        assert e0.get("file")?.as_str() == .Some("src/a.blood")
+        assert e0.get("operator")?.as_str() == .Some("authored")
+        assert e0.get("function")?.as_str() == .Some("app.adult")
+        assert e0.get("line")?.as_u64() == .Some(8)
+        assert e0.get("column")?.as_u64() == .Some(5)
+        assert e0.get("find")?.as_str() == .Some("age >= LIMIT")
+        assert e0.get("replace")?.as_str() == .Some("age > LIMIT")
+        assert e0.get("intent")?.as_str() == .Some("limit itself counts as adult")
+        assert e0.get("author")?.as_str() == .Some("agent")
+        assert e0.get("disposition")?.as_str() == .Some("planned")
+
+        // Empty replacement inside impl method works.
+        let e1 = authored.at(1)?
+        assert e1.get("id")?.as_str() == .Some("impl-bump")
+        assert e1.get("function")?.as_str() == .Some("app.Boxed.bump")
+        assert e1.get("replace")?.as_str() == .Some("")
+        assert e1.get("disposition")?.as_str() == .Some("planned")
+
+        // Per-entry not_applied reasons.
+        assert authored.at(2)?.get("status")?.as_str() == .Some("not_applied")
+        assert authored.at(2)?.get("reason")?.as_str() == .Some("hash-mismatch")
+        assert authored.at(3)?.get("status")?.as_str() == .Some("not_applied")
+        assert authored.at(3)?.get("reason")?.as_str() == .Some("find-missing")
+        assert authored.at(4)?.get("status")?.as_str() == .Some("not_applied")
+        assert authored.at(4)?.get("reason")?.as_str() == .Some("find-ambiguous")
+        assert authored.at(5)?.get("status")?.as_str() == .Some("not_applied")
+        assert authored.at(5)?.get("reason")?.as_str() == .Some("outside-function")
+
+        // --max-mutants caps applied authored entries cleanly.
+        let (capped_json, _) = mutation_run("/p", ["--plan", "--mutants", "mutants.json", "--max-mutants", "1", "-f", "json"])?
+        let capped = std.json.Value.parse(capped_json)?
+        assert capped.get("authored")?.at(0)?.get("disposition")?.as_str() == .Some("planned")
+        assert capped.get("authored")?.at(1)?.get("disposition")?.as_str() == .Some("pending")
+        assert capped.get("authored")?.at(2)?.get("status")?.as_str() == .Some("not_applied")
+
+        // Combined with --all: both generated and authored mutants are planned.
+        let (both_json, _) = mutation_run("/p", ["--plan", "--all", "--mutants", "mutants.json", "-f", "json"])?
+        let both = std.json.Value.parse(both_json)?
+        assert both.get("scope")?.get("mode")?.as_str() == .Some("all")
+        assert both.get("mutants")?.len() > 0
+        assert both.get("authored")?.len() == 6
+
+        // Human output includes authored section, metadata, and not_applied reasons.
+        let (human, hcode) = mutation_run("/p", ["--plan", "--mutants", "mutants.json"])?
+        assert hcode == 0
+        assert human.contains("authored mutants: 2 mutants in 2 functions")
+        assert human.contains("[adult-boundary]") && human.contains("intent: limit itself counts as adult") && human.contains("author: agent")
+        assert human.contains("not_applied: hash-mismatch") && human.contains("not_applied: outside-function")
+
+        // Empty array is valid and yields an empty authored list.
+        std.sys.write_text("/p/empty.json", "[]")?
+        let (empty_json, ecode) = mutation_run("/p", ["--plan", "--mutants", "empty.json", "-f", "json"])?
+        assert ecode == 0
+        let empty = std.json.Value.parse(empty_json)?
+        assert empty.get("scope")?.get("mode")?.as_str() == .Some("authored")
+        assert empty.get("authored")?.len() == 0
+    }
+}
+
+test "mutation tasks and inspect surface authored mutants and relocate them without --mutants" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        write_authored_project()?
+        let digest = fallow.mutation.cache.digest(AUTHORED_SRC)
+        let (plan_json, _) = mutation_run("/p", ["--plan", "--all", "-f", "json"])?
+        let plan = std.json.Value.parse(plan_json)?
+        let auto_m = plan.get("mutants")?.at(0)?
+        let auto_id = auto_m.get("mutant_id")?.as_str() ?? ""
+        let auto_line = auto_m.get("line")?.as_u64() ?? 0
+        let auto_col = auto_m.get("column")?.as_u64() ?? 0
+        let auto_lo = auto_m.get("span")?.at(0)?.as_u64() ?? 0
+        let auto_hi = auto_m.get("span")?.at(1)?.as_u64() ?? 0
+        let auto_op = auto_m.get("operator")?.as_str() ?? ""
+        let auto_fn = auto_m.get("function")?.as_str() ?? ""
+        let auto_orig = auto_m.get("original")?.as_str() ?? ""
+        let auto_repl = auto_m.get("replacement")?.as_str() ?? ""
+        let auto_diff = auto_m.get("diff")?.as_str() ?? ""
+
+        let find = "age >= LIMIT"
+        let lo = AUTHORED_SRC.find(find) ?? 0
+        let hi = lo + find.len()
+        let authored_mid = fallow.finding.fingerprint(["authored", "adult-boundary", "src/a.blood", find.clone(), "age > LIMIT"])
+        let killed_mid = fallow.finding.fingerprint(["authored", "impl-bump", "src/a.blood", "self.v + 10", "self.v + 11"])
+        let not_app_mid = fallow.finding.fingerprint(["authored", "bad-find", "src/a.blood", "missing()", "other()"])
+
+        let saved = """
+            {${fallow.report.HEADER},"kind":"mutation","exit_code":1,
+             "scope":{"mode":"all","base":"","commit":"","paths":[],"functions":3},
+             "completion":"complete","files":{"src/a.blood":"$digest"},
+             "summary":{"counts":{"total":1,"killed":0,"timeout":0,"survived":1,"no_coverage":0,"compile_error":0,"runtime_error":0,"pending":0},"score":0.0,"coverage":1.0},
+             "mutants":[{"mutant_id":${std.json.encode(auto_id)},"file":"src/a.blood","line":$auto_line,"column":$auto_col,"span":[$auto_lo,$auto_hi],"operator":${std.json.encode(auto_op)},"function":${std.json.encode(auto_fn)},"original":${std.json.encode(auto_orig)},"replacement":${std.json.encode(auto_repl)},"diff":${std.json.encode(auto_diff)},"status":"survived","tests":1,"covering_tests":["app.t"]}],
+             "authored":[
+               {"id":"adult-boundary","mutant_id":${std.json.encode(authored_mid)},"file":"src/a.blood","line":8,"column":5,"span":[$lo,$hi],"operator":"authored","function":"app.adult","original":"age >= LIMIT","replacement":"age > LIMIT","find":"age >= LIMIT","replace":"age > LIMIT","diff":"@@ -8,1 +8,1 @@\\n-    age >= LIMIT\\n+    age > LIMIT\\n","intent":"limit itself counts as adult","author":"agent","status":"survived","tests":2,"covering_tests":["app.t"]},
+               {"id":"impl-bump","mutant_id":${std.json.encode(killed_mid)},"file":"src/a.blood","line":20,"column":32,"span":[0,0],"operator":"authored","function":"app.Boxed.bump","original":"self.v + 10","replacement":"self.v + 11","find":"self.v + 10","replace":"self.v + 11","diff":"","status":"killed","tests":1,"killed_by":"app.t_bump"},
+               {"id":"bad-find","mutant_id":${std.json.encode(not_app_mid)},"file":"src/a.blood","operator":"authored","find":"missing()","replace":"other()","status":"not_applied","reason":"find-missing","tests":0}
+             ],
+             "gate_outcomes":{"mutation-survivors":{"status":"fail","enforced":true,"observed":1,"threshold":0},"mutation-authored-survivors":{"status":"fail","enforced":true,"observed":1,"threshold":0}}}
+            """
+        std.sys.Fs.make_dir_all("/p/.blood-fallow/cache/mutation")?
+        std.sys.write_text("/p/.blood-fallow/cache/mutation/last.json", saved)?
+
+        // Authored open mutant sorts first (rank 0) ahead of automated mutants and includes intent/author.
+        let (tasks_json, tcode) = mutation_run("/p", ["tasks", "-f", "json"])?
+        assert tcode == 0
+        let tasks = std.json.Value.parse(tasks_json)?
+        assert tasks.get("summary")?.get("tasks")?.as_u64() == .Some(2)
+        let first = tasks.get("tasks")?.at(0)?
+        assert first.get("operator")?.as_str() == .Some("authored")
+        assert first.get("authored_id")?.as_str() == .Some("adult-boundary")
+        assert first.get("mutant_id")?.as_str() == .Some(authored_mid.clone())
+        assert first.get("state")?.as_str() == .Some("fresh")
+        assert first.get("intent")?.as_str() == .Some("limit itself counts as adult")
+        assert first.get("author")?.as_str() == .Some("agent")
+        assert first.get("context")?.get("original_lines")?.len() == 1
+
+        let (tasks_human, _) = mutation_run("/p", ["tasks"])?
+        assert tasks_human.contains("authored (adult-boundary)")
+        assert tasks_human.contains("intent: limit itself counts as adult")
+        assert tasks_human.contains("author: agent")
+
+        // mutation inspect resolves authored mutant by unique 6-char prefix, including not_applied and killed entries.
+        let (insp_json, icode) = mutation_run("/p", ["inspect", authored_mid[0..6].clone(), "-f", "json"])?
+        assert icode == 0
+        let insp = std.json.Value.parse(insp_json)?
+        assert insp.get("authored_id")?.as_str() == .Some("adult-boundary")
+        assert insp.get("operator")?.as_str() == .Some("authored")
+        assert insp.get("intent")?.as_str() == .Some("limit itself counts as adult")
+        assert insp.get("author")?.as_str() == .Some("agent")
+        assert insp.get("state")?.as_str() == .Some("fresh")
+
+        let (na_json, ncode) = mutation_run("/p", ["inspect", not_app_mid[0..6].clone(), "-f", "json"])?
+        assert ncode == 0
+        let na = std.json.Value.parse(na_json)?
+        assert na.get("status")?.as_str() == .Some("not_applied")
+        assert na.get("reason")?.as_str() == .Some("find-missing")
+        assert na.get("state")?.as_str() == .Some("stale")
+        assert na.get("stale_reason")?.as_str() == .Some("not-applied")
+        let (na_human, nhcode) = mutation_run("/p", ["inspect", not_app_mid[0..6].clone()])?
+        assert nhcode == 0
+        assert na_human.contains("status: not_applied\n") && !na_human.contains("stale:")
+        assert na_human.contains("location: src/a.blood\n") && !na_human.contains(":0:0")
+
+        // Relocate authored mutant after shifting lines and renaming its enclosing function.
+        let moved = "// line 1\n// line 2\n${AUTHORED_SRC.replace("pub fn adult(", "pub fn is_adult(")}"
+        std.sys.write_text("/p/src/a.blood", moved)?
+        let (reloc_json, _) = mutation_run("/p", ["tasks", "-f", "json"])?
+        let reloc_task = std.json.Value.parse(reloc_json)?.get("tasks")?.at(0)?
+        assert reloc_task.get("operator")?.as_str() == .Some("authored")
+        assert reloc_task.get("state")?.as_str() == .Some("relocated")
+        assert reloc_task.get("line")?.as_u64() == .Some(10)
+        assert reloc_task.get("function")?.as_str() == .Some("app.is_adult")
+
+        // Stale when the find text becomes duplicated or disappears.
+        std.sys.write_text("/p/src/a.blood", "namespace app\npub fn main() {}\npub fn f(age: u64) -> bool { (age >= LIMIT) && (age >= LIMIT) }\n")?
+        let (dup_json, _) = mutation_run("/p", ["inspect", authored_mid.clone(), "-f", "json"])?
+        let dup = std.json.Value.parse(dup_json)?
+        assert dup.get("state")?.as_str() == .Some("stale")
+        assert dup.get("stale_reason")?.as_str() == .Some("mutant-gone")
+    }
+}
+
+test "authored mutants run through the real lab and save into last.json without distorting automated score" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-authored")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let code = """
+            namespace app
+            pub fn main() {}
+            pub fn adult(age: u64) -> bool { age >= 18 }
+            pub fn bonus(x: u64) -> u64 { x + 5 }
+            """
+        let tests = """
+            namespace app
+            test "adult rejects child" { assert !adult(10) }
+            test "bonus adds five" { assert bonus(2) == 7 }
+            """
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", code), ("a_tests.blood", tests)])?
+        let mutants = """
+            [
+              {"id":"adult-boundary","source":"a.blood","find":"age >= 18","replace":"age > 18","intent":"18 must count as adult","author":"agent"},
+              {"id":"bonus-wrong","source":"a.blood","find":"x + 5","replace":"x + 6","intent":"bonus must add 5"},
+              {"id":"missing-snippet","source":"a.blood","find":"not_in_file","replace":"other"}
+            ]
+            """
+        std.sys.write_text("$dir/mutants.json", mutants)?
+
+        // Authored-only run: adult-boundary survives (exit 1), bonus-wrong is killed, missing-snippet is not_applied.
+        let (json, exit_code) = mutation_run(dir, ["--mutants", "mutants.json", "-f", "json"])?
+        assert exit_code == 1
+        let doc = std.json.Value.parse(json)?
+        assert doc.get("scope")?.get("mode")?.as_str() == .Some("authored")
+        assert doc.get("summary")?.get("counts")?.get("total")?.as_u64() == .Some(0)
+        assert doc.get("summary")?.get("score")?.is_null()
+        assert doc.get("mutants")?.len() == 0
+        assert doc.get("gate_outcomes")?.get("mutation-survivors")?.get("status")?.as_str() == .Some("pass")
+        assert doc.get("gate_outcomes")?.get("mutation-authored-survivors")?.get("status")?.as_str() == .Some("fail")
+        assert doc.get("gate_outcomes")?.get("mutation-authored-survivors")?.get("observed")?.as_u64() == .Some(1)
+
+        let authored = doc.get("authored")?
+        assert authored.len() == 3
+        assert authored.at(0)?.get("status")?.as_str() == .Some("survived")
+        assert authored.at(0)?.get("covering_tests")?.at(0)?.as_str() == .Some("app.adult rejects child")
+        assert authored.at(1)?.get("status")?.as_str() == .Some("killed")
+        assert authored.at(1)?.get("killed_by")?.as_str() == .Some("app.bonus adds five")
+        assert authored.at(2)?.get("status")?.as_str() == .Some("not_applied")
+        assert authored.at(2)?.get("reason")?.as_str() == .Some("find-missing")
+
+        // Saved last.json works directly with mutation tasks and mutation inspect (no --mutants needed).
+        let (tasks_json, tcode) = mutation_run(dir, ["tasks", "-f", "json"])?
+        assert tcode == 0
+        let tasks = std.json.Value.parse(tasks_json)?
+        assert tasks.get("summary")?.get("tasks")?.as_u64() == .Some(1)
+        let mid = tasks.get("tasks")?.at(0)?.get("mutant_id")?.as_str() ?? ""
+        assert tasks.get("tasks")?.at(0)?.get("authored_id")?.as_str() == .Some("adult-boundary")
+        assert tasks.get("tasks")?.at(0)?.get("state")?.as_str() == .Some("fresh")
+
+        let (insp_json, icode) = mutation_run(dir, ["inspect", mid[0..6].clone(), "-f", "json"])?
+        assert icode == 0
+        let insp = std.json.Value.parse(insp_json)?
+        assert insp.get("authored_id")?.as_str() == .Some("adult-boundary")
+        assert insp.get("intent")?.as_str() == .Some("18 must count as adult")
+        assert insp.get("state")?.as_str() == .Some("fresh")
+
+        // --report-only keeps observed failure but returns exit 0.
+        let (_, ro_code) = mutation_run(dir, ["--mutants", "mutants.json", "--report-only", "-f", "json"])?
+        assert ro_code == 0
+    }
+}

@@ -125,3 +125,11 @@ blood-fallow mutation inspect <mutant-id> --format json --quiet
 ```
 
 5. Pass `--report <file>` to `mutation tasks` or `mutation inspect` when reading a saved report from another path. To mutate a path literally named `tasks` or `inspect`, pass `./tasks` or `./inspect`. Add or strengthen tests to kill surviving mutants, then re-run step 2.
+
+6. To plan or run hand-authored mutants from a JSON array file (`id`, `source`, `find`, `replace`, optional `intent`, `author`, `source_hash`), pass `--mutants <file>`:
+
+```bash
+blood-fallow mutation --plan --mutants mutants.json --format json --quiet
+```
+
+With no path, no `--all`, and no `--changed-since`, `--mutants <file>` plans or runs only the authored mutants (`scope.mode: "authored"`). Combine it with paths, `--all`, or `--changed-since` to include both generated and authored mutants. Authored mutants appear in `authored[]` outside `summary`, and `mutation tasks` and `mutation inspect` read them from the saved report without `--mutants`.

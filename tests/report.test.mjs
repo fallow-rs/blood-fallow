@@ -3687,3 +3687,164 @@ test("mutation tasks, mutation inspect, and MCP tools read saved reports without
   run(2, "mutation", "tasks", "-o", ".blood-fallow/cache/mutation/last.json");
   assert.ok(read(".blood-fallow/cache/mutation/last.json").includes(relMutant.mutant_id));
 });
+
+test("mutation --mutants validates, plans, runs authored mutants, and feeds tasks/inspect/MCP", (t) => {
+  const { cwd, write, run, spawned } = project(t);
+  const src = [
+    "namespace app",
+    "const LIMIT: u64 = 18",
+    "pub fn main() {}",
+    "pub fn adult(age: u64) -> bool {",
+    "    age >= LIMIT",
+    "}",
+    "pub fn bonus(x: u64) -> u64 {",
+    "    x + 5",
+    "}",
+    "",
+  ].join("\n");
+  const testSrc = [
+    "namespace app",
+    'test "adult rejects child" { assert !adult(10) }',
+    'test "bonus adds five" { assert bonus(2) == 7 }',
+    "",
+  ].join("\n");
+  write("main.blood", src);
+  write("main_tests.blood", testSrc);
+  write("blood-fallow.json", JSON.stringify({ ignore: ["ignored.blood"] }));
+  write("ignored.blood", "namespace app.ig\npub fn f(x: u64) -> bool { x > 0 }\n");
+
+  // Whole-document errors: >16 MiB file, unknown member, test file, ignored file, traversal.
+  const oversize = join(cwd, "huge.json");
+  writeFileSync(oversize, Buffer.alloc(16 * 1024 * 1024 + 1, 0x20));
+  run(2, "mutation", "--plan", "--mutants", "huge.json", "-fjson", "-q");
+  rmSync(oversize);
+
+  for (const bad of [
+    JSON.stringify([
+      {
+        id: "ok",
+        source: "main.blood",
+        find: "age >= LIMIT",
+        replace: "age > LIMIT",
+        extra: true,
+      },
+    ]),
+    JSON.stringify([
+      { id: "ok", source: "main_tests.blood", find: "adult(10)", replace: "adult(11)" },
+    ]),
+    JSON.stringify([{ id: "ok", source: "ignored.blood", find: "x > 0", replace: "x >= 0" }]),
+    JSON.stringify([
+      { id: "ok", source: "../main.blood", find: "age >= LIMIT", replace: "age > LIMIT" },
+    ]),
+  ]) {
+    write("bad.json", bad);
+    run(2, "mutation", "--plan", "--mutants", "bad.json", "-fjson", "-q");
+  }
+
+  const mutants = [
+    {
+      id: "adult-boundary",
+      source: "main.blood",
+      find: "age >= LIMIT",
+      replace: "age > LIMIT",
+      intent: "the limit itself must count as adult",
+      author: "agent",
+    },
+    {
+      id: "bonus-wrong",
+      source: "main.blood",
+      find: "x + 5",
+      replace: "x + 6",
+      intent: "bonus must add 5",
+    },
+    {
+      id: "outside-const",
+      source: "main.blood",
+      find: "LIMIT: u64 = 18",
+      replace: "LIMIT: u64 = 19",
+    },
+    {
+      id: "missing-snippet",
+      source: "main.blood",
+      find: "does_not_exist()",
+      replace: "other()",
+    },
+  ];
+  write("mutants.json", JSON.stringify(mutants));
+
+  // Protect --mutants input from being overwritten by -o.
+  run(2, "mutation", "--plan", "--mutants", "mutants.json", "-o", "mutants.json");
+
+  // Plan-only authored scope and MCP parity.
+  const plan = JSON.parse(
+    run(0, "mutation", "--plan", "--mutants", "mutants.json", "-fjson", "-q"),
+  );
+  assert.equal(plan.kind, "mutation-plan");
+  assert.equal(plan.scope.mode, "authored");
+  assert.equal(plan.mutants.length, 0);
+  assert.equal(plan.authored.length, 4);
+  assert.equal(plan.authored[0].disposition, "planned");
+  assert.equal(plan.authored[2].status, "not_applied");
+  assert.equal(plan.authored[2].reason, "outside-function");
+  assert.equal(plan.authored[3].status, "not_applied");
+  assert.equal(plan.authored[3].reason, "find-missing");
+
+  const mcpPlanInput =
+    [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "mutation", arguments: { mutants: "mutants.json" } },
+      },
+    ]
+      .map((m) => JSON.stringify(m))
+      .join("\n") + "\n";
+  const mcpPlanOut = spawned(0, ["mcp", "--root", cwd], { input: mcpPlanInput })
+    .stdout.trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(mcpPlanOut[1].result.structuredContent, plan);
+
+  // Live run against tests: surviving authored mutant fails gate (exit 1), automated summary stays empty.
+  const report = JSON.parse(run(1, "mutation", "--mutants", "mutants.json", "-fjson", "-q"));
+  assert.equal(report.kind, "mutation");
+  assert.equal(report.scope.mode, "authored");
+  assert.equal(report.summary.counts.total, 0);
+  assert.equal(report.summary.score, null);
+  assert.equal(report.gate_outcomes["mutation-survivors"].status, "pass");
+  assert.equal(report.gate_outcomes["mutation-authored-survivors"].status, "fail");
+  assert.equal(report.gate_outcomes["mutation-authored-survivors"].observed, 1);
+  assert.equal(report.authored[0].status, "survived");
+  assert.equal(report.authored[1].status, "killed");
+  assert.equal(report.authored[2].status, "not_applied");
+  assert.equal(report.authored[3].status, "not_applied");
+
+  // --report-only returns exit 0 while keeping gate observations.
+  const reportOnly = JSON.parse(
+    run(0, "mutation", "--mutants", "mutants.json", "--report-only", "-fjson", "-q"),
+  );
+  assert.equal(reportOnly.gate_outcomes["mutation-authored-survivors"].enforced, false);
+
+  // Saved last.json powers mutation tasks and mutation inspect without --mutants.
+  const tasks = JSON.parse(run(0, "mutation", "tasks", "-fjson", "-q"));
+  assert.equal(tasks.summary.tasks, 1);
+  assert.equal(tasks.tasks[0].operator, "authored");
+  assert.equal(tasks.tasks[0].authored_id, "adult-boundary");
+  assert.equal(tasks.tasks[0].intent, "the limit itself must count as adult");
+  assert.equal(tasks.tasks[0].author, "agent");
+  assert.equal(tasks.tasks[0].state, "fresh");
+
+  const prefix = tasks.tasks[0].mutant_id.slice(0, 6);
+  const inspected = JSON.parse(run(0, "mutation", "inspect", prefix, "-fjson", "-q"));
+  assert.equal(inspected.authored_id, "adult-boundary");
+  assert.equal(inspected.state, "fresh");
+
+  // Shift file lines: authored mutant relocates cleanly without needing mutants.json.
+  rmSync(join(cwd, "mutants.json"));
+  write("main.blood", "// shifted line 1\n// shifted line 2\n" + src);
+  const relocated = JSON.parse(run(0, "mutation", "tasks", "-fjson", "-q"));
+  assert.equal(relocated.tasks[0].state, "relocated");
+  assert.equal(relocated.tasks[0].line, 7);
+});

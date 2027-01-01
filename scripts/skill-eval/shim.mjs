@@ -37,6 +37,7 @@ const VALUE_FLAGS = new Set([
   "--min-commits",
   "--max-mutants",
   "--mutant-time-cap",
+  "--mutants",
   "--report",
   "--file",
   "--symbol",

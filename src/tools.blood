@@ -189,6 +189,7 @@ priv fn mutation_plan_tool() -> Tool {
             opt("skipped", .Flag, "--skipped", "Include equivalent skipped mutants.")
             opt("operators", .Texts, "--operators", "Run only these mutation operators or groups (default, opt-in, all).")
             opt("exclude_operators", .Texts, "--exclude-operators", "Exclude these mutation operators or groups.")
+            opt("mutants", .Text, "--mutants", "JSON file of authored mutants to plan.")
         ]
     }
 }

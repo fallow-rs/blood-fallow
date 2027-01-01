@@ -31,6 +31,28 @@ struct SavedMutant {
 }
 
 @derive(std.Json)
+struct SavedAuthored {
+    id: str
+    mutant_id: str
+    file: str
+    line: u64 = 0
+    column: u64 = 0
+    span: Vec<u64> = []
+    operator: str
+    function: str = ""
+    find: str
+    replace: str
+    diff: str = ""
+    intent: str = ""
+    author: str = ""
+    status: str
+    tests: u64 = 0
+    killed_by: str = ""
+    reason: str = ""
+    covering_tests: Vec<str> = []
+}
+
+@derive(std.Json)
 struct SavedReport {
     protocol_version: u64
     schema_version: u64
@@ -40,6 +62,28 @@ struct SavedReport {
     scope: SavedScope
     files: Map<str, str> = Map.new()
     mutants: Vec<SavedMutant>
+    authored: Vec<SavedAuthored> = []
+}
+
+struct SavedEntry {
+    authored_id: str
+    mutant_id: str
+    file: str
+    line: u64
+    column: u64
+    span: Vec<u64>
+    operator: str
+    function: str
+    original: str
+    replacement: str
+    diff: str
+    intent: str
+    author: str
+    status: str
+    tests: u64
+    killed_by: str
+    reason: str
+    covering_tests: Vec<str>
 }
 
 @derive(std.Json)
@@ -58,6 +102,7 @@ struct Context {
 struct TasksSummary { tasks: u64, survived: u64, no_coverage: u64, stale: u64 }
 
 struct TaskItem {
+    authored_id: str
     mutant_id: str
     status: str
     state: str
@@ -69,6 +114,8 @@ struct TaskItem {
     function: str
     original: str
     replacement: str
+    intent: str
+    author: str
     context: Option<Context>
     tests: u64
     covering_tests: Vec<str>
@@ -83,11 +130,12 @@ struct FileCache {
     root_resolved: str
     files: Map<str, FileContent>
     planned: Map<str, Map<str, fallow.mutation.Mutant>>
+    bodies: Map<str, Vec<fallow.mutation.FunctionBody>>
 }
 
 enum Freshness {
     Fresh(Context)
-    Relocated(u64, u64, Vec<u64>, str, Context)
+    Relocated(u64, u64, Vec<u64>, str, str, Context)
     Stale(str)
 }
 
@@ -99,7 +147,7 @@ priv fn is_valid_status(status: str) -> bool {
 }
 
 priv fn is_valid_operator(op: str) -> bool {
-    for known in fallow.mutation.OPERATORS { if known == op { return true } }
+    for known in fallow.mutation.catalog() { if known.name == op { return true } }
     false
 }
 
@@ -213,12 +261,54 @@ priv fn load_report(root: str, report_arg: str) -> (SavedReport, str) needs { st
             fail problem("$shown has unknown operator `${m.operator}` for mutant `${m.mutant_id}`")
         }
     }
+    for a in saved.authored {
+        if a.operator != "authored" {
+            fail problem("$shown has invalid operator `${a.operator}` for authored mutant `${a.mutant_id}`")
+        }
+        if !is_valid_status(a.status) && a.status != "not_applied" {
+            fail problem("$shown has invalid status `${a.status}` for authored mutant `${a.mutant_id}`")
+        }
+        if a.find.is_empty() {
+            fail problem("$shown has an empty `find` for authored mutant `${a.mutant_id}`")
+        }
+        if a.status != "not_applied" && (a.span.len() != 2 || a.span[0] > a.span[1]) {
+            fail problem("$shown has an invalid span for authored mutant `${a.mutant_id}`")
+        }
+    }
     (saved, shown)
+}
+
+priv fn mutant_as_entry(m: SavedMutant) -> SavedEntry {
+    SavedEntry {
+        authored_id: "", mutant_id: m.mutant_id.clone(), file: m.file.clone(), line: m.line, column: m.column
+        span: m.span.clone(), operator: m.operator.clone(), function: m.function.clone()
+        original: m.original.clone(), replacement: m.replacement.clone(), diff: m.diff.clone()
+        intent: "", author: "", status: m.status.clone(), tests: m.tests
+        killed_by: m.killed_by.clone(), reason: m.reason.clone(), covering_tests: m.covering_tests.clone()
+    }
+}
+
+priv fn authored_as_entry(a: SavedAuthored) -> SavedEntry {
+    let span: Vec<u64> = if a.span.len() == 2 { a.span.clone() } else { [0, 0] }
+    SavedEntry {
+        authored_id: a.id.clone(), mutant_id: a.mutant_id.clone(), file: a.file.clone(), line: a.line, column: a.column
+        span, operator: a.operator.clone(), function: a.function.clone()
+        original: a.find.clone(), replacement: a.replace.clone(), diff: a.diff.clone()
+        intent: a.intent.clone(), author: a.author.clone(), status: a.status.clone(), tests: a.tests
+        killed_by: a.killed_by.clone(), reason: a.reason.clone(), covering_tests: a.covering_tests.clone()
+    }
+}
+
+priv fn all_entries(saved: SavedReport) -> Vec<SavedEntry> {
+    let out: Vec<SavedEntry> = []
+    for m in saved.mutants { out.push(mutant_as_entry(m)) }
+    for a in saved.authored { out.push(authored_as_entry(a)) }
+    out
 }
 
 priv fn FileCache.new(root: str) -> FileCache needs { std.sys.Fs } fails { fallow.project.Problem } {
     let root_resolved = std.sys.Fs.resolve(root) ?? { fail problem("cannot resolve `$root`") }
-    FileCache { root_resolved, files: Map.new(), planned: Map.new() }
+    FileCache { root_resolved, files: Map.new(), planned: Map.new(), bodies: Map.new() }
 }
 
 priv fn FileCache.load(mut c: FileCache, file: str) -> FileContent needs { std.sys.Fs } fails { fallow.project.Problem } {
@@ -272,6 +362,13 @@ priv fn FileCache.mutant_by_id(mut c: FileCache, file: str, text: str, id: str) 
     if c.planned.get_view(file) is .Some(by_id) { by_id.get_cloned(id) } else { .None }
 }
 
+priv fn FileCache.bodies_of(mut c: FileCache, file: str, text: str) -> Vec<fallow.mutation.FunctionBody> {
+    if c.bodies.get_cloned(file) is .Some(cached) { return cached }
+    let found = fallow.mutation.function_bodies(file, text)
+    c.bodies.insert(file.clone(), found.clone())
+    found
+}
+
 priv fn split_lines(text: str) -> Vec<str> {
     if text.is_empty() { return [] }
     let out: Vec<str> = []
@@ -298,17 +395,32 @@ priv fn build_context(source: str, all: Vec<str>, lo: u64, hi: u64, replacement:
     Context { start_line: before_start + 1, before, original_lines, mutated_lines, after }
 }
 
-priv fn resolve_mutant(m: SavedMutant, saved: SavedReport, mut cache: FileCache) -> Freshness needs { std.sys.Fs } fails { fallow.project.Problem } {
+priv fn resolve_entry(m: SavedEntry, saved: SavedReport, mut cache: FileCache) -> Freshness needs { std.sys.Fs } fails { fallow.project.Problem } {
     let content = cache.load(m.file)?
     let .Present(text, digest, lines) = content else { return .Stale("file-missing") }
+    if m.status == "not_applied" { return .Stale("not-applied") }
     if saved.files.get_view(m.file) is .Some(expected) && expected == digest {
         let (lo, hi) = (m.span[0], m.span[1])
         if lo <= hi && hi <= text.len() && text.is_char_boundary(lo) && text.is_char_boundary(hi) && text[lo..hi] == m.original {
             return .Fresh(build_context(text, lines, lo, hi, m.replacement))
         }
     }
+    if m.operator == "authored" {
+        let bodies = cache.bodies_of(m.file, text)
+        match fallow.mutation.authored.locate(text, m.original, bodies) {
+            .Found(lo, hi, line, column, body) => {
+                let curr = fallow.mutation.Mutant {
+                    id: m.mutant_id.clone(), operator: "authored", path: m.file.clone(), function: body.name.clone()
+                    targets: [], line, column, lo, hi
+                    original: m.original.clone(), replacement: m.replacement.clone(), skip_reason: "", enter: 0
+                }
+                return .Relocated(line, column, [lo, hi], body.name, curr.diff(text), build_context(text, lines, lo, hi, m.replacement))
+            }
+            _ => return .Stale("mutant-gone")
+        }
+    }
     if cache.mutant_by_id(m.file, text, m.mutant_id) is .Some(curr) {
-        return .Relocated(curr.line, curr.column, [curr.lo, curr.hi], curr.diff(text), build_context(text, lines, curr.lo, curr.hi, curr.replacement))
+        return .Relocated(curr.line, curr.column, [curr.lo, curr.hi], curr.function.clone(), curr.diff(text), build_context(text, lines, curr.lo, curr.hi, curr.replacement))
     }
     .Stale("mutant-gone")
 }
@@ -339,9 +451,13 @@ priv fn render_context_human(mut out: str, ctx: Context) {
 }
 
 priv fn encode_task_json(t: TaskItem) -> str {
-    let out = "{\"mutant_id\":${std.json.encode(t.mutant_id)},\"status\":${std.json.encode(t.status)},\"state\":${std.json.encode(t.state)}"
+    let out = "{\"mutant_id\":${std.json.encode(t.mutant_id)}"
+    if !t.authored_id.is_empty() { out.push(",\"authored_id\":${std.json.encode(t.authored_id)}") }
+    out.push(",\"status\":${std.json.encode(t.status)},\"state\":${std.json.encode(t.state)}")
     if !t.stale_reason.is_empty() { out.push(",\"stale_reason\":${std.json.encode(t.stale_reason)}") }
     out.push(",\"file\":${std.json.encode(t.file)},\"line\":${t.line},\"column\":${t.column},\"operator\":${std.json.encode(t.operator)},\"function\":${std.json.encode(t.function)},\"original\":${std.json.encode(t.original)},\"replacement\":${std.json.encode(t.replacement)}")
+    if !t.intent.is_empty() { out.push(",\"intent\":${std.json.encode(t.intent)}") }
+    if !t.author.is_empty() { out.push(",\"author\":${std.json.encode(t.author)}") }
     if t.context is .Some(ctx) { out.push(",\"context\":${std.json.encode(ctx)}") }
     out.push(",\"tests\":${t.tests},\"covering_tests\":${std.json.encode(t.covering_tests)}}")
     out
@@ -366,7 +482,10 @@ priv fn tasks_human(report: ReportRef, summary: TasksSummary, items: Vec<TaskIte
     for i in 0..items.len() {
         let t = items[i]
         let state_label = if t.stale_reason.is_empty() { t.state.clone() } else { "${t.state}: ${t.stale_reason}" }
-        out.push("\n[${i + 1}/${items.len()}] ${fallow.text.line(t.status)} (${fallow.text.line(state_label)})  ${fallow.text.line(t.file)}:${t.line}:${t.column}  ${fallow.text.line(t.operator)} in ${fallow.text.line(t.function)}  [${fallow.text.line(short_id(t.mutant_id))}]\n")
+        let authored_tag = if t.authored_id.is_empty() { "" } else { " (${fallow.text.line(t.authored_id)})" }
+        out.push("\n[${i + 1}/${items.len()}] ${fallow.text.line(t.status)} (${fallow.text.line(state_label)})  ${fallow.text.line(t.file)}:${t.line}:${t.column}  ${fallow.text.line(t.operator)}$authored_tag in ${fallow.text.line(t.function)}  [${fallow.text.line(short_id(t.mutant_id))}]\n")
+        if !t.intent.is_empty() { out.push("  intent: ${fallow.text.line(t.intent)}\n") }
+        if !t.author.is_empty() { out.push("  author: ${fallow.text.line(t.author)}\n") }
         if t.state == "relocated" {
             out.push("  note: file changed since the run; verdict may be out of date\n")
         }
@@ -388,30 +507,33 @@ pub fn tasks(root: str, report_arg: str, json: bool) -> str needs { std.sys.Fs }
     let cache = FileCache.new(root)?
     let items: Vec<TaskItem> = []
     let (survived, no_coverage, stale) = (0u64, 0u64, 0u64)
-    for m in saved.mutants {
+    for m in all_entries(saved) {
         if m.status != "survived" && m.status != "no_coverage" { continue }
         if m.status == "survived" { survived += 1 } else { no_coverage += 1 }
-        match resolve_mutant(m, saved, mut cache)? {
+        match resolve_entry(m, saved, mut cache)? {
             .Fresh(ctx) => {
                 items.push(TaskItem {
-                    mutant_id: m.mutant_id.clone(), status: m.status.clone(), state: "fresh", stale_reason: ""
+                    authored_id: m.authored_id.clone(), mutant_id: m.mutant_id.clone(), status: m.status.clone(), state: "fresh", stale_reason: ""
                     file: m.file.clone(), line: m.line, column: m.column, operator: m.operator.clone(), function: m.function.clone()
-                    original: m.original.clone(), replacement: m.replacement.clone(), context: .Some(ctx), tests: m.tests, covering_tests: m.covering_tests.clone()
+                    original: m.original.clone(), replacement: m.replacement.clone(), intent: m.intent.clone(), author: m.author.clone()
+                    context: .Some(ctx), tests: m.tests, covering_tests: m.covering_tests.clone()
                 })
             }
-            .Relocated(line, column, _, _, ctx) => {
+            .Relocated(line, column, _, function, _, ctx) => {
                 items.push(TaskItem {
-                    mutant_id: m.mutant_id.clone(), status: m.status.clone(), state: "relocated", stale_reason: ""
-                    file: m.file.clone(), line, column, operator: m.operator.clone(), function: m.function.clone()
-                    original: m.original.clone(), replacement: m.replacement.clone(), context: .Some(ctx), tests: m.tests, covering_tests: m.covering_tests.clone()
+                    authored_id: m.authored_id.clone(), mutant_id: m.mutant_id.clone(), status: m.status.clone(), state: "relocated", stale_reason: ""
+                    file: m.file.clone(), line, column, operator: m.operator.clone(), function
+                    original: m.original.clone(), replacement: m.replacement.clone(), intent: m.intent.clone(), author: m.author.clone()
+                    context: .Some(ctx), tests: m.tests, covering_tests: m.covering_tests.clone()
                 })
             }
             .Stale(reason) => {
                 stale += 1
                 items.push(TaskItem {
-                    mutant_id: m.mutant_id.clone(), status: m.status.clone(), state: "stale", stale_reason: reason
+                    authored_id: m.authored_id.clone(), mutant_id: m.mutant_id.clone(), status: m.status.clone(), state: "stale", stale_reason: reason
                     file: m.file.clone(), line: m.line, column: m.column, operator: m.operator.clone(), function: m.function.clone()
-                    original: m.original.clone(), replacement: m.replacement.clone(), context: .None, tests: m.tests, covering_tests: m.covering_tests.clone()
+                    original: m.original.clone(), replacement: m.replacement.clone(), intent: m.intent.clone(), author: m.author.clone()
+                    context: .None, tests: m.tests, covering_tests: m.covering_tests.clone()
                 })
             }
         }
@@ -429,22 +551,22 @@ pub fn tasks(root: str, report_arg: str, json: bool) -> str needs { std.sys.Fs }
     if json { tasks_json(report, summary, items) } else { tasks_human(report, summary, items) }
 }
 
-priv fn select_mutant(mutants: Vec<SavedMutant>, query: str, shown: str) -> SavedMutant fails { fallow.project.Problem } {
+priv fn select_entry(entries: Vec<SavedEntry>, query: str, shown: str) -> SavedEntry fails { fallow.project.Problem } {
     if query.is_empty() { fail problem("`mutation inspect` needs a mutant id or prefix") }
-    for m in mutants { if m.mutant_id == query { return m.clone() } }
+    for m in entries { if m.mutant_id == query { return m.clone() } }
     if query.len() < MIN_PREFIX {
-        let matches = [m.mutant_id.clone() for m in mutants if m.mutant_id.starts_with(query)]
+        let matches = [m.mutant_id.clone() for m in entries if m.mutant_id.starts_with(query)]
         let hint = if matches.is_empty() { "" } else { "; matching ids: ${std.text.join(matches, ", ")}" }
         fail problem("mutant id prefix `$query` must be at least $MIN_PREFIX characters$hint")
     }
-    let matches: Vec<SavedMutant> = [m.clone() for m in mutants if m.mutant_id.starts_with(query)]
+    let matches: Vec<SavedEntry> = [m.clone() for m in entries if m.mutant_id.starts_with(query)]
     if matches.len() == 1 { return matches[0].clone() }
     if matches.len() > 1 {
         let ids = [m.mutant_id.clone() for m in matches]
         fail problem("mutant id prefix `$query` is ambiguous; matching ids: ${std.text.join(ids, ", ")}")
     }
     let shared = safe_prefix(query, 4)
-    let near = if shared.is_empty() { [] } else { [m.mutant_id.clone() for m in mutants if m.mutant_id.starts_with(shared)] }
+    let near = if shared.is_empty() { [] } else { [m.mutant_id.clone() for m in entries if m.mutant_id.starts_with(shared)] }
     let hint = if near.is_empty() { "" } else { "; matching prefix `$shared`: ${std.text.join(near, ", ")}" }
     fail problem("no mutant matches `$query` in $shown$hint")
 }
@@ -452,30 +574,48 @@ priv fn select_mutant(mutants: Vec<SavedMutant>, query: str, shown: str) -> Save
 /// Shows full details and source context for one mutant from a saved mutation report.
 pub fn inspect(root: str, report_arg: str, query: str, json: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
     let (saved, shown) = load_report(root, report_arg)?
-    let m = select_mutant(saved.mutants, query, shown)?
+    let m = select_entry(all_entries(saved), query, shown)?
     let cache = FileCache.new(root)?
-    let freshness = resolve_mutant(m, saved, mut cache)?
-    let (state, stale_reason, line, column, span, diff, ctx): (str, str, u64, u64, Vec<u64>, str, Option<Context>) = match freshness {
-        .Fresh(c) => ("fresh", "", m.line, m.column, m.span.clone(), m.diff.clone(), .Some(c))
-        .Relocated(l, col, sp, d, c) => ("relocated", "", l, col, sp, d, .Some(c))
-        .Stale(reason) => ("stale", reason, m.line, m.column, m.span.clone(), "", .None)
+    let freshness = resolve_entry(m, saved, mut cache)?
+    let (state, stale_reason, line, column, span, function, diff, ctx): (str, str, u64, u64, Vec<u64>, str, str, Option<Context>) = match freshness {
+        .Fresh(c) => ("fresh", "", m.line, m.column, m.span.clone(), m.function.clone(), m.diff.clone(), .Some(c))
+        .Relocated(l, col, sp, func, d, c) => ("relocated", "", l, col, sp, func, d, .Some(c))
+        .Stale(reason) => ("stale", reason, m.line, m.column, m.span.clone(), m.function.clone(), "", .None)
     }
     let report = ReportRef { path: shown, completion: saved.completion.clone(), scope: saved.scope.clone() }
     if json {
-        let out = "{${fallow.report.HEADER},\"kind\":\"mutation-inspect\",\"exit_code\":0,\"report\":${std.json.encode(report)},\"mutant_id\":${std.json.encode(m.mutant_id)},\"state\":${std.json.encode(state)}"
+        let out = "{${fallow.report.HEADER},\"kind\":\"mutation-inspect\",\"exit_code\":0,\"report\":${std.json.encode(report)},\"mutant_id\":${std.json.encode(m.mutant_id)}"
+        if !m.authored_id.is_empty() { out.push(",\"authored_id\":${std.json.encode(m.authored_id)}") }
+        out.push(",\"state\":${std.json.encode(state)}")
         if !stale_reason.is_empty() { out.push(",\"stale_reason\":${std.json.encode(stale_reason)}") }
         out.push(",\"status\":${std.json.encode(m.status)}")
         if !m.killed_by.is_empty() { out.push(",\"killed_by\":${std.json.encode(m.killed_by)}") }
         if !m.reason.is_empty() { out.push(",\"reason\":${std.json.encode(m.reason)}") }
-        out.push(",\"file\":${std.json.encode(m.file)},\"line\":$line,\"column\":$column,\"span\":${std.json.encode(span)},\"operator\":${std.json.encode(m.operator)},\"function\":${std.json.encode(m.function)},\"original\":${std.json.encode(m.original)},\"replacement\":${std.json.encode(m.replacement)},\"diff\":${std.json.encode(diff)},\"tests\":${m.tests},\"covering_tests\":${std.json.encode(m.covering_tests)}")
+        out.push(",\"file\":${std.json.encode(m.file)},\"line\":$line,\"column\":$column,\"span\":${std.json.encode(span)},\"operator\":${std.json.encode(m.operator)},\"function\":${std.json.encode(function)},\"original\":${std.json.encode(m.original)},\"replacement\":${std.json.encode(m.replacement)},\"diff\":${std.json.encode(diff)}")
+        if !m.intent.is_empty() { out.push(",\"intent\":${std.json.encode(m.intent)}") }
+        if !m.author.is_empty() { out.push(",\"author\":${std.json.encode(m.author)}") }
+        out.push(",\"tests\":${m.tests},\"covering_tests\":${std.json.encode(m.covering_tests)}")
         if ctx is .Some(c) { out.push(",\"context\":${std.json.encode(c)}") }
         out.push("}\n")
         return out
     }
     let state_label = if stale_reason.is_empty() { state.clone() } else { "$state: $stale_reason" }
-    let out = "blood-fallow mutation inspect\nreport: ${fallow.text.line(report.path)} (${fallow.text.line(report.completion)})\nmutant: ${fallow.text.line(m.mutant_id)}\nstatus: ${fallow.text.line(m.status)} (${fallow.text.line(state_label)})\n"
+    let out = "blood-fallow mutation inspect\nreport: ${fallow.text.line(report.path)} (${fallow.text.line(report.completion)})\nmutant: ${fallow.text.line(m.mutant_id)}\n"
+    if !m.authored_id.is_empty() { out.push("authored id: ${fallow.text.line(m.authored_id)}\n") }
+    if m.status == "not_applied" && stale_reason == "not-applied" {
+        out.push("status: not_applied\n")
+    } else {
+        out.push("status: ${fallow.text.line(m.status)} (${fallow.text.line(state_label)})\n")
+    }
     if state == "relocated" { out.push("note: file changed since the run; verdict may be out of date\n") }
-    out.push("location: ${fallow.text.line(m.file)}:$line:$column in ${fallow.text.line(m.function)}\noperator: ${fallow.text.line(m.operator)}\n")
+    if line == 0 && function.is_empty() {
+        out.push("location: ${fallow.text.line(m.file)}\n")
+    } else {
+        out.push("location: ${fallow.text.line(m.file)}:$line:$column in ${fallow.text.line(function)}\n")
+    }
+    out.push("operator: ${fallow.text.line(m.operator)}\n")
+    if !m.intent.is_empty() { out.push("intent: ${fallow.text.line(m.intent)}\n") }
+    if !m.author.is_empty() { out.push("author: ${fallow.text.line(m.author)}\n") }
     if !m.killed_by.is_empty() { out.push("killed by: ${fallow.text.line(m.killed_by)}\n") }
     if !m.reason.is_empty() { out.push("reason: ${fallow.text.line(m.reason)}\n") }
     if !m.covering_tests.is_empty() {

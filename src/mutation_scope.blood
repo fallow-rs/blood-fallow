@@ -7,7 +7,7 @@ namespace fallow.mutation.scope
 pub struct Lines { pub from: u64, pub to: u64, pub gap: bool, pub attribute: bool = false }
 
 pub struct Scope {
-    /// `changed`, `paths` or `all`.
+    /// `changed`, `paths`, `all`, or `authored`.
     pub mode: str
     pub base: str
     /// The merge base of HEAD and `base`.
@@ -120,6 +120,9 @@ priv fn named(root: str, operands: Vec<str>, known: Vec<str>) -> Scope needs { s
 
 priv fn holds(path: str, file: str) -> bool { path.is_empty() || file == path || file.starts_with("$path/") }
 
+/// Returns an authored-only scope that selects no automated files.
+pub fn authored() -> Scope { Scope { mode: "authored", base: "", commit: "", paths: [], touched: Map.new() } }
+
 /// `known` has the source files that can get mutants.
 pub fn read(root: str, base: str, all: bool, operands: Vec<str>, known: Vec<str>) -> Scope needs { std.sys.Fs, std.sys.Process } fails { fallow.project.Problem } {
     if all { return Scope { mode: "all", base: "", commit: "", paths: [], touched: Map.new() } }
@@ -131,6 +134,7 @@ pub fn Scope.has_file(s: Scope, path: str) -> bool {
     match s.mode {
         "all" => true
         "paths" => s.paths.any({ p => holds(p, path) })
+        "authored" => false
         _ => s.touched.contains(path)
     }
 }

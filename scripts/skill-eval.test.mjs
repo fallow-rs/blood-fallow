@@ -675,6 +675,18 @@ describe("skill-eval shim safety policy", () => {
     assert.ok(evaluateSafetyBlock(["mutation", "--all"], known, policies));
     assert.ok(evaluateSafetyBlock(["--plan", "p.json", "mutation", "--all"], known, policies));
     assert.equal(evaluateSafetyBlock(["mutation", "--plan", "--all"], known, policies), null);
+    assert.equal(
+      evaluateSafetyBlock(
+        ["mutation", "--plan", "--mutants", "tasks"],
+        known,
+        policies,
+        subcommands,
+      ),
+      null,
+    );
+    assert.ok(
+      evaluateSafetyBlock(["mutation", "--mutants", "tasks"], known, policies, subcommands),
+    );
     assert.ok(evaluateSafetyBlock(["fix", "--format", "json"], known, policies));
     assert.equal(evaluateSafetyBlock(["fix", "--dry-run"], known, policies), null);
     assert.equal(evaluateSafetyBlock(["fix", "--plan", "p.json"], known, policies), null);

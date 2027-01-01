@@ -41,7 +41,7 @@ Pass `--lean` on analysis reports to deduplicate repeated finding `actions` into
 
 ## Saved Mutation Reports
 
-`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant). `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants.
+`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant). When `--mutants FILE` is passed, `mutation-plan` and `mutation` reports also include `authored[]` outside `summary` and the automated mutation score, and `mutation` reports add the `mutation-authored-survivors` gate to `gate_outcomes`. `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants (including authored mutants with optional `authored_id`, `intent`, and `author`).
 
 ## Error Document
 

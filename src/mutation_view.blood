@@ -8,6 +8,7 @@ pub struct Options {
     pub skipped: bool = false
     pub no_cache: bool = false
     pub report: str = ""
+    pub mutants: str = ""
     max_mutants: u64 = std.u64.MAX
     /// Seconds.
     time_cap: u64 = 180
@@ -36,7 +37,15 @@ pub struct Request {
     pub quiet: bool
 }
 
-struct Plan { scope: fallow.mutation.scope.Scope, functions: u64, mutants: Vec<fallow.mutation.Mutant>, skipped: Vec<fallow.mutation.Mutant>, sources: Map<str, str> }
+struct Plan {
+    scope: fallow.mutation.scope.Scope
+    functions: u64
+    mutants: Vec<fallow.mutation.Mutant>
+    skipped: Vec<fallow.mutation.Mutant>
+    authored: Vec<fallow.mutation.authored.Entry>
+    has_authored: bool
+    sources: Map<str, str>
+}
 
 @derive(std.Json)
 struct ScopeJson { mode: str, base: str, commit: str, paths: Vec<str>, functions: u64 }
@@ -83,7 +92,7 @@ pub fn flag_kind(flag: str, for_mutation: bool) -> Option<FlagKind> {
     match flag {
         "--plan" if for_mutation => .Some(.Bool)
         "--skipped" | "--no-cache" => .Some(.Bool)
-        "--max-mutants" | "--mutant-time-cap" | "--report" | "--operators" | "--exclude-operators" => .Some(.Value)
+        "--max-mutants" | "--mutant-time-cap" | "--report" | "--operators" | "--exclude-operators" | "--mutants" => .Some(.Value)
         _ => .None
     }
 }
@@ -133,6 +142,10 @@ pub fn Options.set(mut o: Options, flag: str, value: str) fails { fallow.project
         o.exclude_operators = fallow.mutation.parse_operator_list(flag, value)?
         return
     }
+    if flag == "--mutants" {
+        o.mutants = value.clone()
+        return
+    }
     if flag == "--mutant-time-cap" {
         o.time_cap = seconds(value) ?? { fail problem("`$flag` needs a duration such as 90s, 10m or 1h (at most 24h), got `$value`") }
         return
@@ -147,6 +160,10 @@ priv fn check(o: Options, r: Request) fails { fallow.project.Problem } {
     if o.no_cache && o.plan { fail problem("`--no-cache` cannot be combined with `--plan`") }
     if r.all && r.base_set { fail problem("`--all` and `--changed-since` cannot be combined") }
     if !r.paths.is_empty() && (r.all || r.base_set) { fail problem("paths cannot be combined with `--all` or `--changed-since`") }
+    let authored_only = !o.mutants.is_empty() && !r.all && !r.base_set && r.paths.is_empty()
+    if authored_only && (o.operators_set || !o.exclude_operators.is_empty()) {
+        fail problem("`--operators` and `--exclude-operators` have no effect in authored-only mode; pass a path, `--all`, or `--changed-since` to also run generated mutants")
+    }
 }
 
 priv fn plan(o: Options, r: Request, c: fallow.config.Config) -> Plan needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
@@ -158,24 +175,43 @@ priv fn plan(o: Options, r: Request, c: fallow.config.Config) -> Plan needs { st
     fallow.facts.check_workspace(full, true)?
     let loaded = [input.project.loads(s.path, s.package) for s in input.sources]
     let known: Vec<str> = [s.path.clone() for s in input.sources if !s.in_test && !c.ignore.any({ g => fallow.project.glob(g, s.path) })]
-    let scope = fallow.mutation.scope.read(r.root, r.base, r.all, r.paths, known)?
+    let has_authored = !o.mutants.is_empty()
+    let authored_specs: Vec<fallow.mutation.authored.Spec> = if has_authored { fallow.mutation.authored.load(r.root, o.mutants, known)? } else { [] }
+    let authored_files: Set<str> = Set.new()
+    for spec in authored_specs { let _ = authored_files.insert(spec.source.clone()) }
+    let authored_only = has_authored && !r.all && !r.base_set && r.paths.is_empty()
+    let scope = if authored_only { fallow.mutation.scope.authored() } else { fallow.mutation.scope.read(r.root, r.base, r.all, r.paths, known)? }
     let wanted: Set<str> = Set.new()
     for path in known { let _ = wanted.insert(path.clone()) }
-    let out = Plan { scope, functions: 0, mutants: [], skipped: [], sources: Map.new() }
+    let out = Plan { scope, functions: 0, mutants: [], skipped: [], authored: [], has_authored, sources: Map.new() }
     let failures = [f.failure for f in input.facts]
     let i: u64 = 0
     for s in move input.sources {
         let failure = failures[i]
         i += 1
-        if !loaded[i - 1] && (!s.intact || failure.is_some()) { continue }
+        let need_authored = authored_files.contains(s.path)
+        if !loaded[i - 1] && !need_authored && (!s.intact || failure.is_some()) { continue }
         // Blood needs each file that it loads for the tests, also a file that gets no mutants.
         if !s.intact { fail problem("${s.path} is not UTF-8 text") }
         if failure is .Some(line) { fail problem("cannot read ${s.path}:$line; run `blood check` and correct the syntax error") }
-        if !wanted.contains(s.path) || !out.scope.has_file(s.path) { continue }
-        let (list, functions) = fallow.mutation.plan(s.path, s.text, { first, last => out.scope.selects(s.path, first, last) }, enabled)
-        out.functions += functions
-        for m in move list { if m.skip_reason.is_empty() { out.mutants.push(m) } else { out.skipped.push(m) } }
+        let selected = wanted.contains(s.path) && out.scope.has_file(s.path)
+        if !selected && !need_authored { continue }
+        if selected {
+            let (list, functions) = fallow.mutation.plan(s.path, s.text, { first, last => out.scope.selects(s.path, first, last) }, enabled)
+            out.functions += functions
+            for m in move list { if m.skip_reason.is_empty() { out.mutants.push(m) } else { out.skipped.push(m) } }
+        }
         out.sources.insert(s.path, s.text)
+    }
+    if has_authored {
+        out.authored = fallow.mutation.authored.resolve(authored_specs, out.sources)
+        if authored_only {
+            let seen_fns: Set<str> = Set.new()
+            for e in out.authored {
+                if e.resolution is .Applied(m) { let _ = seen_fns.insert("${m.path}\0${m.function}") }
+            }
+            out.functions = seen_fns.len()
+        }
     }
     out
 }
@@ -211,13 +247,61 @@ priv fn by_reason(p: Plan) -> Map<str, u64> {
     out
 }
 
+priv fn applied_authored_count(authored: Vec<fallow.mutation.authored.Entry>) -> u64 {
+    let n: u64 = 0
+    for e in authored { if e.resolution is .Applied(_) { n += 1 } }
+    n
+}
+
+priv fn push_authored_plan(mut out: str, sources: Map<str, str>, e: fallow.mutation.authored.Entry, disposition: str) {
+    out.push("{\"id\":${std.json.encode(e.id)},\"mutant_id\":${std.json.encode(e.mutant_id)},\"file\":${std.json.encode(e.source)}")
+    match e.resolution {
+        .Applied(m) => {
+            out.push(",\"line\":${m.line},\"column\":${m.column},\"span\":[${m.lo},${m.hi}],\"operator\":\"authored\",\"function\":${std.json.encode(m.function)},\"original\":${std.json.encode(m.original)},\"replacement\":${std.json.encode(m.replacement)},\"find\":${std.json.encode(e.find)},\"replace\":${std.json.encode(e.replace)},\"diff\":${std.json.encode(diff(sources, m))}")
+            if !e.intent.is_empty() { out.push(",\"intent\":${std.json.encode(e.intent)}") }
+            if !e.author.is_empty() { out.push(",\"author\":${std.json.encode(e.author)}") }
+            out.push(",\"disposition\":${std.json.encode(disposition)}}")
+        }
+        .NotApplied(reason) => {
+            out.push(",\"operator\":\"authored\",\"find\":${std.json.encode(e.find)},\"replace\":${std.json.encode(e.replace)}")
+            if !e.intent.is_empty() { out.push(",\"intent\":${std.json.encode(e.intent)}") }
+            if !e.author.is_empty() { out.push(",\"author\":${std.json.encode(e.author)}") }
+            out.push(",\"status\":\"not_applied\",\"reason\":${std.json.encode(reason)}}")
+        }
+    }
+}
+
+priv fn push_authored_run(mut out: str, sources: Map<str, str>, e: fallow.mutation.authored.Entry, outcome: Option<fallow.mutation.run.Outcome>) {
+    out.push("{\"id\":${std.json.encode(e.id)},\"mutant_id\":${std.json.encode(e.mutant_id)},\"file\":${std.json.encode(e.source)}")
+    match e.resolution {
+        .Applied(m) => {
+            let r = outcome ?? fallow.mutation.run.Outcome { status: "pending", detail: "max-mutants", tests: 0 }
+            out.push(",\"line\":${m.line},\"column\":${m.column},\"span\":[${m.lo},${m.hi}],\"operator\":\"authored\",\"function\":${std.json.encode(m.function)},\"original\":${std.json.encode(m.original)},\"replacement\":${std.json.encode(m.replacement)},\"find\":${std.json.encode(e.find)},\"replace\":${std.json.encode(e.replace)},\"diff\":${std.json.encode(diff(sources, m))}")
+            if !e.intent.is_empty() { out.push(",\"intent\":${std.json.encode(e.intent)}") }
+            if !e.author.is_empty() { out.push(",\"author\":${std.json.encode(e.author)}") }
+            let key = match r.status { "killed" | "timeout" => "killed_by", _ => "reason" }
+            let detail = if r.detail.is_empty() { "" } else { ",\"$key\":${std.json.encode(r.detail)}" }
+            let covering = if r.status == "survived" || r.status == "no_coverage" { ",\"covering_tests\":${std.json.encode(r.covering_tests)}" } else { "" }
+            out.push(",\"status\":${std.json.encode(r.status)},\"tests\":${r.tests}$detail$covering}")
+        }
+        .NotApplied(reason) => {
+            out.push(",\"operator\":\"authored\",\"find\":${std.json.encode(e.find)},\"replace\":${std.json.encode(e.replace)}")
+            if !e.intent.is_empty() { out.push(",\"intent\":${std.json.encode(e.intent)}") }
+            if !e.author.is_empty() { out.push(",\"author\":${std.json.encode(e.author)}") }
+            out.push(",\"status\":\"not_applied\",\"reason\":${std.json.encode(reason)},\"tests\":0}")
+        }
+    }
+}
+
 /// Drops each mutant after its text, so the memory does not hold all of them two times.
 priv fn plan_json(move p: Plan, o: Options) -> str {
-    let count = std.num.min(o.max_mutants, p.mutants.len())
+    let authored_applied = applied_authored_count(p.authored)
+    let authored_budget = std.num.min(o.max_mutants, authored_applied)
+    let count = std.num.min(o.max_mutants - authored_budget, p.mutants.len())
     let counts = Planned { total: p.mutants.len(), planned: count, pending: p.mutants.len() - count, skipped: p.skipped.len(), skipped_by_reason: by_reason(p) }
     let out = envelope(p, "mutation-plan", 0)
     out.push("\"counts\":${std.json.encode(counts)},\"mutants\":[")
-    let Plan { mutants, skipped, sources, .. } = move p
+    let Plan { mutants, skipped, authored, has_authored, sources, .. } = move p
     let i: u64 = 0
     for m in move mutants {
         if i > 0 { out.push(",") }
@@ -225,6 +309,22 @@ priv fn plan_json(move p: Plan, o: Options) -> str {
         i += 1
     }
     out.push("]")
+    if has_authored {
+        out.push(",\"authored\":[")
+        let seen_applied: u64 = 0
+        for idx in 0..authored.len() {
+            if idx > 0 { out.push(",") }
+            let disp = if authored[idx].resolution is .Applied(_) {
+                let d = if seen_applied < authored_budget { "planned" } else { "pending" }
+                seen_applied += 1
+                d
+            } else {
+                ""
+            }
+            push_authored_plan(mut out, sources, authored[idx], disp)
+        }
+        out.push("]")
+    }
     if o.skipped {
         out.push(",\"skipped\":[")
         for i in 0..skipped.len() {
@@ -244,9 +344,11 @@ priv fn title(p: Plan) -> str {
     let what = match s.mode {
         "all" => "all code"
         "paths" => std.text.join([if q.is_empty() { "." } else { q.clone() } for q in s.paths], ", ")
+        "authored" => "authored mutants"
         _ => "functions changed since ${s.base}"
     }
-    "${fallow.text.line(what)}: ${plural(p.mutants.len(), "mutant")} in ${plural(p.functions, "function")}"
+    let total = if s.mode == "authored" { applied_authored_count(p.authored) } else { p.mutants.len() }
+    "${fallow.text.line(what)}: ${plural(total, "mutant")} in ${plural(p.functions, "function")}"
 }
 
 priv fn row(m: fallow.mutation.Mutant) -> str { "  ${fallow.text.line(m.path)}:${m.line}:${m.column}  ${m.operator} in ${m.function}" }
@@ -258,12 +360,38 @@ priv fn change(sources: Map<str, str>, m: fallow.mutation.Mutant) -> str {
     out
 }
 
+priv fn authored_meta_human(mut out: str, e: fallow.mutation.authored.Entry) {
+    if !e.intent.is_empty() { out.push("    intent: ${fallow.text.line(e.intent)}\n") }
+    if !e.author.is_empty() { out.push("    author: ${fallow.text.line(e.author)}\n") }
+}
+
 priv fn plan_human(move p: Plan, o: Options) -> str {
     let out = "blood-fallow mutation plan, no tests ran\n${title(p)}\n"
-    let count = std.num.min(o.max_mutants, p.mutants.len())
-    let rest = p.mutants.len() - count
+    let authored_applied = applied_authored_count(p.authored)
+    let authored_budget = std.num.min(o.max_mutants, authored_applied)
+    let count = std.num.min(o.max_mutants - authored_budget, p.mutants.len())
+    let rest = (authored_applied - authored_budget) + (p.mutants.len() - count)
     let counts = by_reason(p)
-    let Plan { mutants, skipped, sources, .. } = move p
+    let Plan { mutants, skipped, authored, has_authored, sources, .. } = move p
+    if has_authored {
+        out.push("\nauthored (${authored.len()})\n")
+        let seen_applied: u64 = 0
+        for e in authored {
+            match e.resolution {
+                .Applied(m) => {
+                    let tag = if seen_applied < authored_budget { "" } else { " (pending)" }
+                    seen_applied += 1
+                    out.push("  [${fallow.text.line(e.id)}] ${fallow.text.line(m.path)}:${m.line}:${m.column}  authored in ${fallow.text.line(m.function)}$tag\n")
+                    authored_meta_human(mut out, e)
+                    out.push(change(sources, m))
+                }
+                .NotApplied(reason) => {
+                    out.push("  [${fallow.text.line(e.id)}] ${fallow.text.line(e.source)}  not_applied: ${fallow.text.line(reason)}\n")
+                    authored_meta_human(mut out, e)
+                }
+            }
+        }
+    }
     if count > 0 { out.push("\nplanned ($count)\n") }
     mutants.truncate(count)
     for m in move mutants { out.push("${row(m)}\n${change(sources, m)}") }
@@ -313,11 +441,17 @@ priv fn file_digests(p: Plan) -> Map<str, str> {
             out.insert(m.path.clone(), fallow.mutation.cache.digest(src))
         }
     }
+    for e in p.authored {
+        if out.contains(e.source) { continue }
+        if p.sources.get_view(e.source) is .Some(src) {
+            out.insert(e.source.clone(), fallow.mutation.cache.digest(src))
+        }
+    }
     out
 }
 
-priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary, files: Map<str, str>, enforced: bool, code: u8) -> str {
-    let completion = if s.counts.pending == 0 { "complete" } else { "partial" }
+priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary, authored_survived: u64, authored_pending: u64, files: Map<str, str>, enforced: bool, code: u8) -> str {
+    let completion = if s.counts.pending == 0 && authored_pending == 0 { "complete" } else { "partial" }
     let out = envelope(p, "mutation", code)
     out.push("\"completion\":\"$completion\",\"files\":${std.json.encode(files)},\"summary\":${std.json.encode(s)},\"mutants\":[")
     for i in 0..results.len() {
@@ -328,14 +462,65 @@ priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary,
         let covering = if r.status == "survived" || r.status == "no_coverage" { ",\"covering_tests\":${std.json.encode(r.covering_tests)}" } else { "" }
         push_mutant(mut out, p.sources, p.mutants[i], ",\"status\":\"${r.status}\",\"tests\":${r.tests}$detail$covering")
     }
+    out.push("]")
+    if p.has_authored {
+        out.push(",\"authored\":[")
+        for i in 0..p.authored.len() {
+            if i > 0 { out.push(",") }
+            push_authored_run(mut out, p.sources, p.authored[i], authored_outcomes.get_cloned(i))
+        }
+        out.push("]")
+    }
     let n = s.counts.survived
-    let gate = "{\"mutation-survivors\":{\"status\":\"${if n == 0 { "pass" } else { "fail" }}\",\"enforced\":$enforced,\"observed\":$n,\"threshold\":0}}"
-    out.push("],\"gate_outcomes\":$gate}\n")
+    let auto_gate = "\"mutation-survivors\":{\"status\":\"${if n == 0 { "pass" } else { "fail" }}\",\"enforced\":$enforced,\"observed\":$n,\"threshold\":0}"
+    let authored_gate = if p.has_authored { ",\"mutation-authored-survivors\":{\"status\":\"${if authored_survived == 0 { "pass" } else { "fail" }}\",\"enforced\":$enforced,\"observed\":$authored_survived,\"threshold\":0}" } else { "" }
+    out.push(",\"gate_outcomes\":{$auto_gate$authored_gate}}\n")
     out
 }
 
-priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary) -> str {
+priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary) -> str {
     let out = "blood-fallow mutation\n${title(p)}\n"
+    if p.has_authored {
+        let (a_killed, a_timeout, a_survived, a_no_cov, a_compile, a_err, a_pending, a_not_applied) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let first_authored = true
+        for i in 0..p.authored.len() {
+            let e = p.authored[i]
+            match e.resolution {
+                .Applied(m) => {
+                    let r = authored_outcomes.get_cloned(i) ?? fallow.mutation.run.Outcome { status: "pending", detail: "max-mutants", tests: 0 }
+                    match r.status {
+                        "killed" => a_killed += 1
+                        "timeout" => a_timeout += 1
+                        "survived" => a_survived += 1
+                        "no_coverage" => a_no_cov += 1
+                        "compile_error" => a_compile += 1
+                        "pending" => a_pending += 1
+                        _ => a_err += 1
+                    }
+                    if r.status == "survived" || r.status == "no_coverage" || r.status == "compile_error" || r.status == "runtime_error" || r.status == "pending" {
+                        if first_authored { out.push("\nauthored\n") }
+                        first_authored = false
+                        let detail = if r.detail.is_empty() { "" } else { ": ${fallow.text.line(r.detail)}" }
+                        out.push("  [${fallow.text.line(e.id)}] ${r.status}  ${fallow.text.line(m.path)}:${m.line}:${m.column}  authored in ${fallow.text.line(m.function)}$detail\n")
+                        authored_meta_human(mut out, e)
+                        if r.status == "survived" { out.push(change(p.sources, m)) }
+                    }
+                }
+                .NotApplied(reason) => {
+                    a_not_applied += 1
+                    if first_authored { out.push("\nauthored\n") }
+                    first_authored = false
+                    out.push("  [${fallow.text.line(e.id)}] not_applied: ${fallow.text.line(reason)}  ${fallow.text.line(e.source)}\n")
+                    authored_meta_human(mut out, e)
+                }
+            }
+        }
+        out.push("\nauthored: $a_killed killed, $a_timeout timed out, $a_survived survived, $a_no_cov not covered, $a_compile did not compile")
+        if a_not_applied > 0 { out.push(", $a_not_applied not applied") }
+        if a_err > 0 { out.push(", ${plural(a_err, "error")}") }
+        if a_pending > 0 { out.push(", $a_pending not tested") }
+        out.push("\n")
+    }
     let groups: Vec<(str, str)> = [
         ("survived", "survived: the tests pass with the change")
         ("no_coverage", "no coverage: no test reaches the function")
@@ -353,12 +538,14 @@ priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary
             out.push("${row(p.mutants[i])}$detail\n${if status == "survived" { change(p.sources, p.mutants[i]) } else { "" }}")
         }
     }
-    let c = s.counts
-    out.push("\n${c.killed} killed, ${c.timeout} timed out, ${c.survived} survived, ${c.no_coverage} not covered, ${c.compile_error} did not compile")
-    if c.runtime_error > 0 { out.push(", ${plural(c.runtime_error, "error")}") }
-    if c.pending > 0 { out.push(", ${c.pending} not tested") }
-    if s.score is .Some(score) { out.push("\nmutation score: ${fallow.health.decimal(fallow.health.number.round(score * 1000.0, 0).to_u64())}%") }
-    out.push("\n")
+    if p.scope.mode != "authored" {
+        let c = s.counts
+        out.push("\n${c.killed} killed, ${c.timeout} timed out, ${c.survived} survived, ${c.no_coverage} not covered, ${c.compile_error} did not compile")
+        if c.runtime_error > 0 { out.push(", ${plural(c.runtime_error, "error")}") }
+        if c.pending > 0 { out.push(", ${c.pending} not tested") }
+        if s.score is .Some(score) { out.push("\nmutation score: ${fallow.health.decimal(fallow.health.number.round(score * 1000.0, 0).to_u64())}%") }
+        out.push("\n")
+    }
     out
 }
 
@@ -378,14 +565,46 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? { fail problem("cannot watch for signals") }
     defer std.sys.Signals.close(move signals) ?? {}
     let p = plan(o, r, c)?
-    let results: Vec<fallow.mutation.run.Outcome> = if p.mutants.is_empty() { [] } else { fallow.mutation.run.run(r.root, p.mutants, p.sources, o.max_mutants, o.time_cap, r.quiet, signals)? }
+    let run_list: Vec<fallow.mutation.Mutant> = []
+    let applied_positions: Vec<u64> = []
+    for i in 0..p.authored.len() {
+        if p.authored[i].resolution is .Applied(m) {
+            run_list.push(m.clone())
+            applied_positions.push(i)
+        }
+    }
+    let authored_count = run_list.len()
+    if p.has_authored && !p.authored.is_empty() && authored_count == 0 && !r.quiet {
+        fallow.text.say("blood-fallow: none of the ${p.authored.len()} authored mutants in ${fallow.text.line(o.mutants)} applied; check authored[].reason")
+    }
+    for m in p.mutants { run_list.push(m.clone()) }
+    let all_results: Vec<fallow.mutation.run.Outcome> = if run_list.is_empty() { [] } else { fallow.mutation.run.run(r.root, run_list, p.sources, o.max_mutants, o.time_cap, r.quiet, signals)? }
+    let authored_outcomes: Map<u64, fallow.mutation.run.Outcome> = Map.new()
+    let authored_survived: u64 = 0
+    let authored_pending: u64 = 0
+    let has_authored_scored = false
+    let has_authored_err = false
+    for k in 0..authored_count {
+        let res = all_results[k]
+        authored_outcomes.insert(applied_positions[k], res.clone())
+        if res.status == "survived" { authored_survived += 1 }
+        if res.status == "pending" { authored_pending += 1 }
+        if res.status == "killed" || res.status == "timeout" || res.status == "survived" { has_authored_scored = true }
+        if res.status == "runtime_error" { has_authored_err = true }
+    }
+    let results: Vec<fallow.mutation.run.Outcome> = [all_results[i].clone() for i in authored_count..all_results.len()]
     let s = summarize(results)
-    // Without one test result, the run says nothing about the tests.
+    // Without one test result in either group, the run says nothing about those tests.
     if s.counts.runtime_error > 0 && s.score.is_none() {
         for x in results { if x.status == "runtime_error" { fail problem("no mutant has a test result: ${x.detail}") } }
     }
-    let code: u8 = if r.enforced && s.counts.survived > 0 { 1 } else { 0 }
-    let json = if r.json || !o.no_cache { run_json(p, results, s, file_digests(p), r.enforced, code) } else { "" }
+    if has_authored_err && !has_authored_scored {
+        for k in 0..authored_count {
+            if all_results[k].status == "runtime_error" { fail problem("no authored mutant has a test result: ${all_results[k].detail}") }
+        }
+    }
+    let code: u8 = if r.enforced && (s.counts.survived > 0 || authored_survived > 0) { 1 } else { 0 }
+    let json = if r.json || !o.no_cache { run_json(p, results, authored_outcomes, s, authored_survived, authored_pending, file_digests(p), r.enforced, code) } else { "" }
     if !o.no_cache { fallow.mutation.cache.save_last(r.root, json) }
-    (if r.json { json } else { run_human(p, results, s) }, code)
+    (if r.json { json } else { run_human(p, results, authored_outcomes, s) }, code)
 }

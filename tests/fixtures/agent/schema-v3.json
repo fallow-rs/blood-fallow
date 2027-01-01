@@ -249,6 +249,7 @@
     "--exclude-operators",
     "--report",
     "--no-cache",
+    "--mutants",
     "--guide",
     "--agents",
     "--hooks",
@@ -1127,6 +1128,15 @@
         "mutation"
       ],
       "description": "Do not save .blood-fallow/cache/mutation/last.json."
+    },
+    {
+      "name": "--mutants",
+      "aliases": [],
+      "value": "FILE",
+      "commands": [
+        "mutation"
+      ],
+      "description": "JSON file of authored mutants to plan or run."
     },
     {
       "name": "--guide",
@@ -2309,6 +2319,10 @@
               "type": "string"
             },
             "description": "Exclude these mutation operators or groups."
+          },
+          "mutants": {
+            "type": "string",
+            "description": "JSON file of authored mutants to plan."
           }
         },
         "additionalProperties": false
@@ -3898,7 +3912,8 @@
           "enum": [
             "changed",
             "paths",
-            "all"
+            "all",
+            "authored"
           ]
         },
         "base": {
@@ -3995,6 +4010,139 @@
         "type": "string"
       }
     },
+    "authored_mutant": {
+      "type": "object",
+      "required": [
+        "id",
+        "mutant_id",
+        "file",
+        "operator",
+        "find",
+        "replace"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "mutant_id": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "$ref": "#/$defs/count"
+        },
+        "column": {
+          "$ref": "#/$defs/count"
+        },
+        "span": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/count"
+          }
+        },
+        "operator": {
+          "const": "authored"
+        },
+        "function": {
+          "type": "string"
+        },
+        "original": {
+          "type": "string"
+        },
+        "replacement": {
+          "type": "string"
+        },
+        "find": {
+          "type": "string",
+          "minLength": 1
+        },
+        "replace": {
+          "type": "string"
+        },
+        "diff": {
+          "type": "string"
+        },
+        "intent": {
+          "type": "string"
+        },
+        "author": {
+          "type": "string"
+        },
+        "disposition": {
+          "enum": [
+            "planned",
+            "pending"
+          ]
+        },
+        "status": {
+          "enum": [
+            "killed",
+            "timeout",
+            "survived",
+            "no_coverage",
+            "compile_error",
+            "runtime_error",
+            "pending",
+            "not_applied"
+          ]
+        },
+        "tests": {
+          "$ref": "#/$defs/count"
+        },
+        "killed_by": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "covering_tests": {
+          "$ref": "#/$defs/strings"
+        }
+      },
+      "if": {
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "const": "not_applied"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "enum": [
+              "hash-mismatch",
+              "find-missing",
+              "find-ambiguous",
+              "outside-function"
+            ]
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "line",
+          "column",
+          "span",
+          "function",
+          "original",
+          "replacement",
+          "diff"
+        ]
+      }
+    },
     "mutation-plan": {
       "required": [
         "kind",
@@ -4045,6 +4193,38 @@
                 "required": [
                   "disposition"
                 ]
+              }
+            ]
+          }
+        },
+        "authored": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/authored_mutant"
+              },
+              {
+                "if": {
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "const": "not_applied"
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "reason"
+                  ]
+                },
+                "else": {
+                  "required": [
+                    "disposition"
+                  ]
+                }
               }
             ]
           }
@@ -4161,6 +4341,22 @@
             ]
           }
         },
+        "authored": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/authored_mutant"
+              },
+              {
+                "required": [
+                  "status",
+                  "tests"
+                ]
+              }
+            ]
+          }
+        },
         "gate_outcomes": {
           "type": "object",
           "required": [
@@ -4244,6 +4440,9 @@
         "mutant_id": {
           "type": "string"
         },
+        "authored_id": {
+          "type": "string"
+        },
         "status": {
           "enum": [
             "survived",
@@ -4284,7 +4483,8 @@
             "logical-operator",
             "unary-operator",
             "range-boundary",
-            "return-value"
+            "return-value",
+            "authored"
           ]
         },
         "function": {
@@ -4294,6 +4494,12 @@
           "type": "string"
         },
         "replacement": {
+          "type": "string"
+        },
+        "intent": {
+          "type": "string"
+        },
+        "author": {
           "type": "string"
         },
         "context": {
@@ -4407,6 +4613,9 @@
         "mutant_id": {
           "type": "string"
         },
+        "authored_id": {
+          "type": "string"
+        },
         "state": {
           "enum": [
             "fresh",
@@ -4417,7 +4626,8 @@
         "stale_reason": {
           "enum": [
             "file-missing",
-            "mutant-gone"
+            "mutant-gone",
+            "not-applied"
           ]
         },
         "status": {
@@ -4428,7 +4638,8 @@
             "no_coverage",
             "compile_error",
             "runtime_error",
-            "pending"
+            "pending",
+            "not_applied"
           ]
         },
         "killed_by": {
@@ -4466,7 +4677,8 @@
             "logical-operator",
             "unary-operator",
             "range-boundary",
-            "return-value"
+            "return-value",
+            "authored"
           ]
         },
         "function": {
@@ -4479,6 +4691,12 @@
           "type": "string"
         },
         "diff": {
+          "type": "string"
+        },
+        "intent": {
+          "type": "string"
+        },
+        "author": {
           "type": "string"
         },
         "tests": {

@@ -454,6 +454,7 @@ blood-fallow mutation --plan --skipped        # also show the equivalent mutants
 blood-fallow mutation --base main             # test the functions that your branch changes
 blood-fallow mutation src/lex.blood           # test some files or folders
 blood-fallow mutation --all --max-mutants 50  # test all production code, at most 50 mutants
+blood-fallow mutation --mutants mutants.json  # test hand-authored mutants only
 blood-fallow mutation tasks                   # list surviving and uncovered mutants from the last run
 blood-fallow mutation inspect <mutant-id>     # inspect one mutant by full ID or unique prefix (>= 6 chars)
 ```
@@ -467,6 +468,7 @@ blood-fallow mutation inspect <mutant-id>     # inspect one mutant by full ID or
 | `--all` | takes all functions of production code |
 | `--max-mutants <N>` | tests only the first N mutants |
 | `--mutant-time-cap <TIME>` | stops a mutant after this time, for example `90s` or `10m` (default `3m`) |
+| `--mutants <FILE>` | reads a JSON array of authored mutants (`id`, `source`, `find`, `replace`, optional `intent`, `author`, `source_hash`) |
 | `--no-cache` | skips saving `.blood-fallow/cache/mutation/last.json` |
 | `--report <FILE>` | saved mutation JSON report for `mutation tasks` and `mutation inspect` |
 | `--report-only` | keeps exit code 0 when mutants survive |
@@ -513,7 +515,8 @@ gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=`
   whether a test calls the operation. If not, the status is `no_coverage`.
 - Every non-`--plan` mutation run writes `.blood-fallow/cache/mutation/last.json` atomically and creates `.blood-fallow/.gitignore` on the first write. Pass `--no-cache` to skip writing the cache.
 - The `mutation` JSON report includes `files` (32-hex BLAKE3 digests of mutated files) and `covering_tests` (up to 5 nearest reaching test names for each `survived` mutant, and an empty list for `no_coverage` mutants).
-- `mutation tasks` and `mutation inspect <mutant-id>` are read-only queries over `last.json` (or `--report FILE`). They report whether each mutant is `fresh`, `relocated`, or `stale` (`file-missing` or `mutant-gone`) and never execute project tests. To pass a file or folder literally named `tasks` or `inspect` as a scope path, write `./tasks` or `./inspect`.
+- `mutation tasks` and `mutation inspect <mutant-id>` are read-only queries over `last.json` (or `--report FILE`). They report whether each mutant is `fresh`, `relocated`, or `stale` (`file-missing`, `mutant-gone`, or `not-applied`) and never execute project tests. To pass a file or folder literally named `tasks` or `inspect` as a scope path, write `./tasks` or `./inspect`.
+- `--mutants <FILE>` runs authored mutants from a JSON array (up to 16 MiB). Each entry requires `id` (`[A-Za-z0-9._-]{1,64}`), project-relative production `source`, non-empty `find`, and a differing `replace`, with optional `intent`, `author`, and 32-hex `source_hash`. With no paths, no `--all`, and no `--changed-since`, it runs only the authored mutants (`scope.mode: "authored"`). Authored mutants appear in `authored[]` outside `summary` and the automated mutation score, with per-entry `not_applied` reasons (`hash-mismatch`, `find-missing`, `find-ambiguous`, `outside-function`) and a `mutation-authored-survivors` gate. `mutation tasks` and `mutation inspect` read authored mutants directly from the saved report without `--mutants`.
 - If the manifest has `batches`, the files of a batch with the mark `.Test` get no mutants.
 
 ## Configure

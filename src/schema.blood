@@ -294,7 +294,7 @@ priv fn plan_defs() -> str {
     let reasons = std.json.encode([r.clone() for r in fallow.mutation.REASONS])
     """
     "mutation_scope":{"type":"object","required":["mode","base","commit","paths","functions"],"properties":{
-      "mode":{"enum":["changed","paths","all"]},"base":{"type":"string"},"commit":{"type":"string"},
+      "mode":{"enum":["changed","paths","all","authored"]},"base":{"type":"string"},"commit":{"type":"string"},
       "paths":{"$$ref":"#/$$defs/strings"},"functions":{"$$ref":"#/$$defs/count"}
     }},
     "ratio":{"type":["number","null"],"minimum":0,"maximum":1},
@@ -306,12 +306,45 @@ priv fn plan_defs() -> str {
         "tests":{"$$ref":"#/$$defs/count"},
         "covering_tests":{"$$ref":"#/$$defs/strings"}},
       "additionalProperties":{"type":"string"}},
+    "authored_mutant":{"type":"object","required":["id","mutant_id","file","operator","find","replace"],"additionalProperties":false,
+      "properties":{
+        "id":{"type":"string","minLength":1,"maxLength":64},
+        "mutant_id":{"type":"string"},
+        "file":{"type":"string"},
+        "line":{"$$ref":"#/$$defs/count"},
+        "column":{"$$ref":"#/$$defs/count"},
+        "span":{"type":"array","minItems":2,"maxItems":2,"items":{"$$ref":"#/$$defs/count"}},
+        "operator":{"const":"authored"},
+        "function":{"type":"string"},
+        "original":{"type":"string"},
+        "replacement":{"type":"string"},
+        "find":{"type":"string","minLength":1},
+        "replace":{"type":"string"},
+        "diff":{"type":"string"},
+        "intent":{"type":"string"},
+        "author":{"type":"string"},
+        "disposition":{"enum":["planned","pending"]},
+        "status":{"enum":["killed","timeout","survived","no_coverage","compile_error","runtime_error","pending","not_applied"]},
+        "tests":{"$$ref":"#/$$defs/count"},
+        "killed_by":{"type":"string"},
+        "reason":{"type":"string"},
+        "covering_tests":{"$$ref":"#/$$defs/strings"}
+      },
+      "if":{"required":["status"],"properties":{"status":{"const":"not_applied"}}},
+      "then":{"required":["reason"],"properties":{"reason":{"enum":["hash-mismatch","find-missing","find-ambiguous","outside-function"]}}},
+      "else":{"required":["line","column","span","function","original","replacement","diff"]}},
     "mutation-plan":{"required":["kind","exit_code","scope","counts","mutants"],"properties":{
       "kind":{"const":"mutation-plan"},"exit_code":{"const":0},"scope":{"$$ref":"#/$$defs/mutation_scope"},
       "counts":{"type":"object","required":["total","planned","pending","skipped","skipped_by_reason"],
         "properties":{"skipped_by_reason":{"type":"object","additionalProperties":{"$$ref":"#/$$defs/count"}}},
         "additionalProperties":{"$$ref":"#/$$defs/count"}},
       "mutants":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/mutant"},{"required":["disposition"]}]}},
+      "authored":{"type":"array","items":{"allOf":[
+        {"$$ref":"#/$$defs/authored_mutant"},
+        {"if":{"required":["status"],"properties":{"status":{"const":"not_applied"}}},
+         "then":{"required":["reason"]},
+         "else":{"required":["disposition"]}}
+      ]}},
       "skipped":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/mutant"},{"required":["reason"],"properties":{"reason":{"enum":$reasons}}}]}}
     }}
     """
@@ -328,13 +361,16 @@ priv fn run_defs() -> str {
           "required":["total","killed","timeout","survived","no_coverage","compile_error","runtime_error","pending"]},
         "score":{"$$ref":"#/$$defs/ratio"},"coverage":{"$$ref":"#/$$defs/ratio"}}},
       "mutants":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/mutant"},{"required":["status","tests"]}]}},
+      "authored":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/authored_mutant"},{"required":["status","tests"]}]}},
       "gate_outcomes":{"type":"object","required":["mutation-survivors"],"additionalProperties":{"$$ref":"#/$$defs/gate"}}
     }}
     """
 }
 
 priv fn saved_defs() -> str {
-    let operators = std.json.encode([o.clone() for o in fallow.mutation.OPERATORS])
+    let saved_ops = [o.name.clone() for o in fallow.mutation.catalog()]
+    saved_ops.push("authored")
+    let operators = std.json.encode(saved_ops)
     """
     "mutation_context":{"type":"object","required":["start_line","before","original_lines","mutated_lines","after"],"additionalProperties":false,"properties":{
       "start_line":{"$$ref":"#/$$defs/count"},
@@ -353,6 +389,7 @@ priv fn saved_defs() -> str {
       "additionalProperties":false,
       "properties":{
         "mutant_id":{"type":"string"},
+        "authored_id":{"type":"string"},
         "status":{"enum":["survived","no_coverage"]},
         "state":{"enum":["fresh","relocated","stale"]},
         "stale_reason":{"enum":["file-missing","mutant-gone"]},
@@ -363,6 +400,8 @@ priv fn saved_defs() -> str {
         "function":{"type":"string"},
         "original":{"type":"string"},
         "replacement":{"type":"string"},
+        "intent":{"type":"string"},
+        "author":{"type":"string"},
         "context":{"$$ref":"#/$$defs/mutation_context"},
         "tests":{"$$ref":"#/$$defs/count"},
         "covering_tests":{"$$ref":"#/$$defs/strings"}
@@ -383,9 +422,10 @@ priv fn saved_defs() -> str {
       "kind":{"const":"mutation-inspect"},"exit_code":{"const":0},
       "report":{"$$ref":"#/$$defs/mutation_report_ref"},
       "mutant_id":{"type":"string"},
+      "authored_id":{"type":"string"},
       "state":{"enum":["fresh","relocated","stale"]},
-      "stale_reason":{"enum":["file-missing","mutant-gone"]},
-      "status":{"enum":["killed","timeout","survived","no_coverage","compile_error","runtime_error","pending"]},
+      "stale_reason":{"enum":["file-missing","mutant-gone","not-applied"]},
+      "status":{"enum":["killed","timeout","survived","no_coverage","compile_error","runtime_error","pending","not_applied"]},
       "killed_by":{"type":"string"},
       "reason":{"type":"string"},
       "file":{"type":"string"},
@@ -397,6 +437,8 @@ priv fn saved_defs() -> str {
       "original":{"type":"string"},
       "replacement":{"type":"string"},
       "diff":{"type":"string"},
+      "intent":{"type":"string"},
+      "author":{"type":"string"},
       "tests":{"$$ref":"#/$$defs/count"},
       "covering_tests":{"$$ref":"#/$$defs/strings"},
       "context":{"$$ref":"#/$$defs/mutation_context"}
