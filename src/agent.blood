@@ -1,0 +1,100 @@
+/// Single source of truth for agent CLI guidance, exit codes, rule groups, and task matrix.
+namespace fallow.agent
+
+pub const EXIT_CODES: [(str, str); 3] = [
+    ("0", "pass")
+    ("1", "gate failed")
+    ("2", "invalid input or execution error")
+]
+
+pub const RULE_GROUPS: [(str, str); 3] = [
+    ("unused-deps", "unused-dependency")
+    ("misplaced-deps", "test-only-dependency")
+    ("suppressions", "stale-suppression")
+]
+
+@derive(std.Json)
+pub struct Task {
+    pub task: str
+    pub mcp_tool: str
+    pub cli: str
+    pub note: str
+}
+
+priv fn task(task: str, mcp_tool: str, cli: str, note: str) -> Task {
+    Task { task: task.clone(), mcp_tool: mcp_tool.clone(), cli: cli.clone(), note: note.clone() }
+}
+
+/// Recommended tasks for coding agents, paired with their MCP tool and CLI command.
+pub fn tasks() -> Vec<Task> {
+    [
+        task("Run all default analyses without failing the exit code", "analyze", "blood-fallow --format json --quiet --report-only", "Covers dead-code, architecture, duplication, and health.")
+        task("Audit findings introduced on the current branch", "audit", "blood-fallow audit --base origin/main --format json --quiet --report-only", "Compares against the merge base with the base ref.")
+        task("Trace callers, callees, namespace paths, dependencies, or clones", "trace", "blood-fallow trace SYMBOL --format json --quiet", "Also supports --path FROM TO, --dependency NAME, and duplication --trace ID.")
+        task("Inspect definitions, references, complexity, and findings of a file or symbol", "inspect", "blood-fallow inspect --file PATH --format json --quiet", "Use --symbol SYMBOL to inspect one definition.")
+        task("Check architecture boundary rules before editing files", "guard", "blood-fallow guard FILE... --format json --quiet", "Reports active rules and violations for the listed files.")
+        task("Explain rules and their recommended fixes", "explain", "blood-fallow explain RULE... --format json --quiet", "Reads no project files.")
+        task("Scan for security candidates", "security", "blood-fallow security --format json --quiet --report-only", "Pass --candidates for lower-confidence rules; a person must verify each finding.")
+        task("List environment variables, fixed switches, and feature flags", "flags", "blood-fallow flags --format json --quiet", "Shows reachability and dead branches for each switch.")
+        task("Preview autofix edits without modifying source files", "fix_preview", "blood-fallow fix --dry-run --format json --quiet", "Returns the edit plan and plan_id required before applying edits.")
+        task("Apply a reviewed autofix plan", "fix_apply", "blood-fallow fix --plan FILE --format json --quiet", "Requires the exact plan_id from fix_preview in MCP or a saved preview file on CLI.")
+        task("Plan mutation tests without running the test suite", "mutation", "blood-fallow mutation --plan --format json --quiet", "Always runs with --plan in MCP; ask a person before running mutants against tests.")
+        task("Check project layout, configuration, hooks, CI, and Blood toolchain", "doctor", "blood-fallow doctor --format json --quiet", "Returns exit code 2 when any check reports status error.")
+    ]
+}
+
+/// Safety rules for coding agents that invoke blood-fallow.
+pub fn rules() -> Vec<str> {
+    [
+        "Pass --format json --quiet when running blood-fallow from a script or shell command."
+        "Use --report-only when you want findings and gate verdicts with exit code 0."
+        "Preview edits with fix_preview (or fix --dry-run --format json) before calling fix_apply (or fix --plan FILE)."
+        "Pass the exact plan_id from fix_preview to fix_apply with the same rule filters."
+        "Run blood check and blood test after fix_apply, because autofix edits tokens without compiling."
+        "Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite."
+        "Ask a person before running init, setup, or mutation without --plan."
+        "Never run watch, lsp, or mcp inside a one-shot shell command."
+    ]
+}
+
+/// Expands a rule group or normalized rule name into concrete rule identifiers.
+pub fn expand_rule(raw: str) -> Vec<str> fails { fallow.project.Problem } {
+    let trimmed = raw.trim()
+    let stripped = if trimmed.starts_with("fallow/") { trimmed[7..trimmed.len()].clone() } else { trimmed.clone() }
+    let name = stripped.replace("_", "-")
+    for (group, members) in RULE_GROUPS {
+        if group == name { return [m.clone() for m in members.split(",")] }
+    }
+    let known = fallow.finding.rules()
+    if !known.any({ r => r.name == name }) { fail fallow.project.Problem { message: "there is no rule `$trimmed`" } }
+    [name]
+}
+
+/// Encodes `EXIT_CODES` as a JSON object mapping exit code strings to descriptions.
+pub fn exit_codes_json() -> str {
+    let entries = ["${std.json.encode(code)}:${std.json.encode(meaning)}" for (code, meaning) in EXIT_CODES]
+    "{${std.text.join(entries, ",")}}"
+}
+
+/// Encodes `RULE_GROUPS` as a JSON object mapping group names to rule name lists.
+pub fn rule_groups_json() -> str {
+    let entries = ["${std.json.encode(group)}:${std.json.encode([m.clone() for m in members.split(",")])}" for (group, members) in RULE_GROUPS]
+    "{${std.text.join(entries, ",")}}"
+}
+
+/// Renders the AGENTS.md coding-agent contract from the canonical catalogs.
+pub fn guide() -> str {
+    let out = "# Blood project checks\n\n"
+    out.push("Use `blood-fallow` through its MCP server or CLI with `--format json --quiet`.\n\n")
+    out.push("## Safety rules\n\n")
+    for rule in rules() { out.push("- $rule\n") }
+    out.push("\n## Task matrix\n\n")
+    out.push("| Task | MCP tool | CLI |\n")
+    out.push("| --- | --- | --- |\n")
+    for t in tasks() { out.push("| ${t.task} | `${t.mcp_tool}` | `${t.cli}` |\n") }
+    out.push("\n## Exit codes\n\n")
+    for (code, meaning) in EXIT_CODES { out.push("- `$code`: $meaning\n") }
+    out.push("\n## Rule groups\n\n")
+    for (group, members) in RULE_GROUPS { out.push("- `$group`: `$members`\n") }
+    out
+}

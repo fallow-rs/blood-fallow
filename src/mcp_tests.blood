@@ -20,6 +20,18 @@ priv fn cli(args: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.tasks.Task
     }
 }
 
+priv fn session_with_path(input: str, path: str, expected: u8) -> Vec<std.json.Value> needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.json.Bad } {
+    let text = provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("PATH", path)
+        std.sys.Stdio.Capture.feed_text(input)
+        assert fallow.cli.command(["mcp", "-r/p"]) == expected
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    let out: Vec<std.json.Value> = []
+    for line in text.lines() { out.push(std.json.Value.parse(line)?) }
+    out
+}
+
 priv fn get(v: std.json.Value, path: str) -> std.json.Value {
     let out = v.clone()
     for key in path.split(".") {
@@ -42,29 +54,79 @@ priv fn fixture() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("/p/b.blood", "namespace app.b\npub fn go() {}\n")?
 }
 
-test "initialize, ping, notifications and tools/list follow the protocol" {
+test "initialize, ping, notifications, tools/list, and resources follow the protocol" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let input = request(1, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}")
         input.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n\n")
         input.push(request(2, "ping", "{}"))
         input.push(request(3, "tools/list", "{}"))
         input.push(request(4, "initialize", "{\"protocolVersion\":\"1999-01-01\"}"))
-        input.push(request(5, "resources/list", "{}"))
+        input.push(request(5, "prompts/list", "{}"))
         input.push("{\n[]\n")
         let m = session(input, 0)?
         assert m.len() == 7
         assert text(m[0], "result.protocolVersion") == "2025-06-18"
         assert text(m[0], "result.serverInfo.name") == "blood-fallow"
         assert get(m[0], "result.capabilities.tools").is_object()
+        assert get(m[0], "result.capabilities.resources.subscribe").as_bool() == .Some(false)
+        assert get(m[0], "result.capabilities.resources.listChanged").as_bool() == .Some(false)
+        assert text(m[0], "result.instructions").contains("fix_preview")
         assert get(m[1], "result").is_object() && get(m[1], "id").as_u64() == .Some(2)
         let tools = get(m[2], "result.tools")
         let names = [text(tools, "$i.name") for i in 0..tools.len()]
-        assert names == ["check", "trace", "inspect", "guard", "explain", "security", "flags"]
-        for i in 0..tools.len() { assert text(tools, "$i.inputSchema.type") == "object" }
+        assert names == ["analyze", "audit", "trace", "inspect", "guard", "explain", "security", "flags", "mutation", "fix_preview", "fix_apply", "doctor"]
+        for i in 0..tools.len() {
+            assert text(tools, "$i.inputSchema.type") == "object"
+            assert !text(tools, "$i.title").is_empty()
+            let writes = text(tools, "$i.name") == "fix_apply"
+            assert get(tools, "$i.annotations.readOnlyHint").as_bool() == .Some(!writes)
+            assert get(tools, "$i.annotations.destructiveHint").as_bool() == .Some(writes)
+            assert get(tools, "$i.annotations.idempotentHint").as_bool() == .Some(!writes)
+            assert get(tools, "$i.annotations.openWorldHint").as_bool() == .Some(false)
+        }
         assert text(m[3], "result.protocolVersion") == "2025-11-25"
         assert get(m[4], "error.code").as_i64() == .Some(-32601)
         assert get(m[5], "error.code").as_i64() == .Some(-32700)
         assert get(m[6], "error.code").as_i64() == .Some(-32600)
+    }
+}
+
+test "resources/list, resources/templates/list, and resources/read serve catalog documents" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let input = request(1, "resources/list", "{}")
+        input.push(request(2, "resources/templates/list", "{}"))
+        input.push(request(3, "resources/read", "{\"uri\":\"blood-fallow://schema\"}"))
+        input.push(request(4, "resources/read", "{\"uri\":\"blood-fallow://rules\"}"))
+        input.push(request(5, "resources/read", "{\"uri\":\"blood-fallow://tools\"}"))
+        input.push(request(6, "resources/read", "{\"uri\":\"blood-fallow://tasks\"}"))
+        input.push(request(7, "resources/read", "{\"uri\":\"blood-fallow://explain/dead-public\"}"))
+        input.push(request(8, "resources/read", "{\"uri\":\"blood-fallow://explain/unused-deps\"}"))
+        input.push(request(9, "resources/read", "{\"uri\":\"blood-fallow://unknown\"}"))
+        input.push(request(10, "resources/read", "{\"uri\":\"blood-fallow://explain/no-such-rule\"}"))
+        input.push(request(11, "resources/read", "{}"))
+        let m = session(input, 0)?
+        assert m.len() == 11
+        let list = get(m[0], "result.resources")
+        let uris = [text(list, "$i.uri") for i in 0..list.len()]
+        assert uris == ["blood-fallow://schema", "blood-fallow://rules", "blood-fallow://tools", "blood-fallow://tasks"]
+        let templates = get(m[1], "result.resourceTemplates")
+        assert templates.len() == 1 && text(templates, "0.uriTemplate") == "blood-fallow://explain/{rule}"
+        let schema = std.json.Value.parse(text(m[2], "result.contents.0.text"))?
+        assert text(m[2], "result.contents.0.mimeType") == "application/schema+json"
+        assert text(schema, "manifest_version") == "3"
+        let rules = std.json.Value.parse(text(m[3], "result.contents.0.text"))?
+        assert get(rules, "rules").len() > 0
+        let tools = std.json.Value.parse(text(m[4], "result.contents.0.text"))?
+        assert get(tools, "tools").len() == 12
+        let tasks = std.json.Value.parse(text(m[5], "result.contents.0.text"))?
+        assert get(tasks, "task_matrix").len() > 0 && get(tasks, "agent_rules").len() > 0 && get(tasks, "exit_codes").is_object()
+        let explained = std.json.Value.parse(text(m[6], "result.contents.0.text"))?
+        assert text(explained, "kind") == "explain" && text(explained, "rules.0.rule") == "dead-public"
+        let grouped = std.json.Value.parse(text(m[7], "result.contents.0.text"))?
+        assert text(grouped, "rules.0.rule") == "unused-dependency"
+        assert get(m[8], "error.code").as_i64() == .Some(-32002)
+        assert get(m[9], "error.code").as_i64() == .Some(-32002)
+        assert get(m[10], "error.code").as_i64() == .Some(-32602)
     }
 }
 
@@ -102,10 +164,12 @@ test "only the protocol version 2025-03-26 has batches" {
     }
 }
 
-test "each tool gives the same document as the command line" {
+test "each read tool gives the same document as the command line" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         fixture()?
         let pairs: Vec<(str, str, Vec<str>)> = [
+            ("analyze", "{}", ["--report-only"])
+            ("analyze", "{\"kind\":\"dead-code\",\"only_rules\":[\"dead-private\"]}", ["dead-code", "--report-only", "--only-rules=dead-private"])
             ("check", "{}", ["--report-only"])
             ("check", "{\"analysis\":\"dead-code\"}", ["dead-code", "--report-only"])
             ("trace", "{\"symbol\":\"app.b.go\"}", ["trace", "app.b.go"])
@@ -118,6 +182,9 @@ test "each tool gives the same document as the command line" {
             ("security", "{\"candidates\":true}", ["security", "--candidates", "--report-only"])
             ("security", "{}", ["security", "--report-only"])
             ("flags", "{}", ["flags"])
+            ("mutation", "{\"all\":true}", ["mutation", "--plan", "--all"])
+            ("mutation", "{\"paths\":[\"a.blood\"],\"skipped\":true}", ["mutation", "--plan", "a.blood", "--skipped"])
+            ("fix_preview", "{}", ["fix", "--dry-run"])
         ]
         for (name, input, args) in pairs {
             let m = session(tool(name, input), 0)?
@@ -126,6 +193,63 @@ test "each tool gives the same document as the command line" {
             assert get(m[0], "result.isError").as_bool() == .Some(false)
             assert std.json.Value.parse(text(m[0], "result.content.0.text"))? == want
         }
+    }
+}
+
+test "doctor reports isError false when healthy and isError true on exit code 2" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        // Without `blood` on PATH, doctor exits 2 and MCP reports isError: true.
+        let failed = session(tool("doctor", "{}"), 0)?
+        assert get(failed[0], "result.isError").as_bool() == .Some(true)
+        assert get(failed[0], "result.structuredContent").is_null()
+        let report = std.json.Value.parse(text(failed[0], "result.content.0.text"))?
+        assert text(report, "kind") == "doctor" && get(report, "exit_code").as_u64() == .Some(2)
+
+        // With `blood` on PATH, doctor exits 0 and MCP matches the CLI JSON output.
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.write_text("/bin/blood", "")?
+        let ok = session_with_path(tool("doctor", "{}"), "/bin", 0)?
+        assert get(ok[0], "result.isError").as_bool() == .Some(false)
+        assert text(ok[0], "result.structuredContent.kind") == "doctor"
+        assert get(ok[0], "result.structuredContent.exit_code").as_u64() == .Some(0)
+        assert std.json.Value.parse(text(ok[0], "result.content.0.text"))? == get(ok[0], "result.structuredContent")
+    }
+}
+
+test "fix_preview and fix_apply enforce plan_id, file freshness, and scope" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let before = std.sys.Fs.read_text("/p/a.blood")?
+        let preview = session(tool("fix_preview", "{}"), 0)?
+        assert get(preview[0], "result.isError").as_bool() == .Some(false)
+        let plan_id = text(preview[0], "result.structuredContent.plan_id")
+        assert plan_id.starts_with("sha256:") && plan_id.len() == 71
+        assert std.sys.Fs.read_text("/p/a.blood")? == before
+
+        // Wrong plan_id leaves files untouched.
+        let wrong = session(tool("fix_apply", "{\"plan_id\":\"sha256:0000\"}"), 0)?
+        assert get(wrong[0], "result.isError").as_bool() == .Some(true)
+        assert std.sys.Fs.read_text("/p/a.blood")? == before
+
+        // Different rule filter scope leaves files untouched.
+        let scope = session(tool("fix_apply", "{\"plan_id\":\"$plan_id\",\"only_rules\":[\"dead-private\"]}"), 0)?
+        assert get(scope[0], "result.isError").as_bool() == .Some(true)
+        assert std.sys.Fs.read_text("/p/a.blood")? == before
+
+        // Stale file edit invalidates the preview plan_id.
+        std.sys.write_text("/p/a.blood", "$before// comment\n")?
+        let stale = session(tool("fix_apply", "{\"plan_id\":\"$plan_id\"}"), 0)?
+        assert get(stale[0], "result.isError").as_bool() == .Some(true)
+        assert std.sys.Fs.read_text("/p/a.blood")? == "$before// comment\n"
+
+        // Fresh preview followed by matching fix_apply edits the file.
+        std.sys.write_text("/p/a.blood", before)?
+        let applied = session(tool("fix_apply", "{\"plan_id\":\"$plan_id\"}"), 0)?
+        assert get(applied[0], "result.isError").as_bool() == .Some(false)
+        assert get(applied[0], "result.structuredContent.dry_run").as_bool() == .Some(false)
+        assert get(applied[0], "result.structuredContent.total_fixed").as_u64() == .Some(1)
+        assert !std.sys.Fs.read_text("/p/a.blood")?.contains("lost")
     }
 }
 
@@ -138,6 +262,7 @@ test "a tool cannot get options and reports its errors" {
             ("trace", "{\"symbol\":\"a\",\"root\":\"/\"}"), ("check", "{\"analysis\":\"security\"}"), ("security", "{\"candidates\":1}")
             ("explain", "{\"rules\":[\"nothing\"]}"), ("trace", "{\"symbol\":\"nothing\"}"), ("inspect", "[]"), ("flags", "{\"a\":\"b\"}")
             ("trace", "{\"from,to\":\"a\"}"), ("check", "{\"\":\"a\"}"), ("flags", "{\"\":\"a\"}")
+            ("analyze", "{\"kind\":\"security\"}"), ("fix_apply", "{}")
         ] {
             let m = session(tool(name, input), 0)?
             assert get(m[0], "result.isError").as_bool() == .Some(true)
@@ -145,6 +270,8 @@ test "a tool cannot get options and reports its errors" {
             assert get(m[0], "result.structuredContent").is_null()
         }
         assert !std.sys.Fs.exists("/x")?
-        assert get(session(tool("fix", "{}"), 0)?[0], "error.code").as_i64() == .Some(-32602)
+        for forbidden in ["fix", "watch", "lsp", "mcp", "init", "setup", "report"] {
+            assert get(session(tool(forbidden, "{}"), 0)?[0], "error.code").as_i64() == .Some(-32602)
+        }
     }
 }

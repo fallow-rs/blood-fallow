@@ -6,21 +6,22 @@ pub enum Format { Human, Json, Compact, Github, Sarif, Markdown, Codeclimate, Su
 
 pub const VERSION: str = "0.1.0"
 
+/// Canonical output format names, in the order exposed by the CLI and schema manifest.
+pub const FORMATS: [str; 11] = [
+    "human", "json", "compact", "github-annotations", "sarif", "markdown"
+    "codeclimate", "github-summary", "pr-comment-github", "pr-comment-gitlab", "badge"
+]
+
+priv const FORMAT_VALUES: [Format; 11] = [
+    .Human, .Json, .Compact, .Github, .Sarif, .Markdown
+    .Codeclimate, .Summary, .PrGithub, .PrGitlab, .Badge
+]
+
 pub fn Format.parse(word: str) -> Option<Format> {
-    match word {
-        "human" => .Some(.Human)
-        "json" => .Some(.Json)
-        "compact" => .Some(.Compact)
-        "github-annotations" => .Some(.Github)
-        "sarif" => .Some(.Sarif)
-        "markdown" => .Some(.Markdown)
-        "codeclimate" => .Some(.Codeclimate)
-        "github-summary" => .Some(.Summary)
-        "pr-comment-github" => .Some(.PrGithub)
-        "pr-comment-gitlab" => .Some(.PrGitlab)
-        "badge" => .Some(.Badge)
-        _ => .None
+    for i in 0..FORMATS.len() {
+        if FORMATS[i] == word { return .Some(FORMAT_VALUES[i]) }
     }
+    .None
 }
 
 priv fn quote(s: str) -> str {
@@ -242,17 +243,10 @@ priv fn render(c: Context, list: Vec<fallow.finding.Finding>, sections: Option<f
     }
 }
 
-/// The result of `fix` as JSON. A preview has the byte edits, and `fix --plan` reads them again.
+/// The result of `fix` as JSON. A preview includes `plan_id` and byte edits for approval.
 priv fn fix_json(p: fallow.fix.Plan, dry_run: bool) -> str {
-    let fixes: Vec<str> = []
-    for f in p.fixes {
-        let entry = std.json.encode(f)
-        let state = if !f.skip_reason.is_empty() { ",\"applied\":false,\"skipped\":true,\"help\":${quote(fallow.fix.help(f.skip_reason))}" } else if dry_run { "" } else { ",\"applied\":true" }
-        fixes.push("${entry[0..entry.len() - 1]}$state}")
-    }
-    let count = p.count()
-    let fixed = if dry_run { 0 } else { count }
-    "{$HEADER,\"kind\":\"fix\",\"dry_run\":$dry_run,\"exit_code\":0,\"fixes\":[${std.text.join(fixes, ",")}],\"total_fixed\":$fixed,\"skipped\":${p.fixes.len() - count},\"policy\":${p.policy},\"plan\":{\"files\":${std.json.encode(p.files)}}}\n"
+    let id = if dry_run { ",\"plan_id\":${quote(fallow.fix.plan_id(p))}" } else { "" }
+    "{$HEADER,${fallow.fix.payload_json(p, dry_run)}$id}\n"
 }
 
 priv fn push_lines(mut out: str, mark: str, text: str) {

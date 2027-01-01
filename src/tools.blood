@@ -1,55 +1,306 @@
-/// The operations of the `lsp` and `mcp` servers. Each one is a blood-fallow command, so the servers
-/// give the same answers as the command line.
+/// Typed tool registry for the `lsp` and `mcp` servers. Each tool translates JSON arguments into
+/// a blood-fallow command line, so the servers produce the same results as the CLI.
 namespace fallow.tools
 
-pub struct Tool { pub name: str, pub about: str, pub schema: str }
+@derive(Copy, Eq)
+pub enum Effect { Reads, Writes }
 
-priv const CHECK: str = """
-    {"type":"object","properties":{"analysis":{"type":"string","enum":["dead-code","architecture","duplication","health"],"description":"Run only this analysis"}},"additionalProperties":false}
-    """
+pub enum Kind { Text, Flag, Count, Choice(Vec<str>), Texts }
 
-priv const TRACE: str = """
-    {"type":"object","properties":{"symbol":{"type":"string","description":"Full name, unique suffix or FILE:SYMBOL"},"from":{"type":"string","description":"First namespace of a path"},"to":{"type":"string","description":"Last namespace of a path"},"dependency":{"type":"string","description":"Package name, or std"},"clone":{"type":"string","description":"Clone group, as dup:ID"}},"minProperties":1,"dependentRequired":{"from":["to"],"to":["from"]},"dependentSchemas":{"symbol":{"maxProperties":1},"dependency":{"maxProperties":1},"clone":{"maxProperties":1}},"additionalProperties":false}
-    """
+/// `option` is the CLI option that takes the value. "" means that a form places it.
+pub struct Arg { pub key: str, pub kind: Kind, pub about: str, pub option: str = "" }
 
-priv const INSPECT: str = """
-    {"type":"object","properties":{"file":{"type":"string","description":"Source file"},"symbol":{"type":"string","description":"Full name, unique suffix or FILE:SYMBOL"}},"minProperties":1,"maxProperties":1,"additionalProperties":false}
-    """
+/// One allowed set of placed arguments. A word `{key}` in `argv` is the value of that argument.
+pub struct Form { pub needs: Vec<str>, pub argv: Vec<str> }
 
-priv const GUARD: str = """
-    {"type":"object","properties":{"files":{"type":"array","minItems":1,"items":{"type":"string"},"description":"Source files"}},"required":["files"],"additionalProperties":false}
-    """
+pub struct Tool {
+    pub name: str
+    pub title: str
+    pub about: str
+    pub effect: Effect
+    pub forms: Vec<Form>
+    pub args: Vec<Arg>
+    pub alias: str = ""
+}
 
-priv const EXPLAIN: str = """
-    {"type":"object","properties":{"rules":{"type":"array","minItems":1,"items":{"type":"string"},"description":"Rule names"}},"required":["rules"],"additionalProperties":false}
-    """
+pub struct Call { pub args: Vec<str>, pub approved: Option<str> }
 
-priv const SECURITY: str = """
-    {"type":"object","properties":{"candidates":{"type":"boolean","description":"Also run the rules with lower confidence"}},"additionalProperties":false}
-    """
+pub struct Invalid { pub message: str }
 
-priv const FLAGS: str = """
-    {"type":"object","properties":{},"additionalProperties":false}
-    """
+priv fn placed(key: str, kind: Kind, about: str) -> Arg {
+    Arg { key: key.clone(), kind: kind.clone(), about: about.clone(), option: "" }
+}
 
-pub fn all() -> Vec<Tool> {
+priv fn opt(key: str, kind: Kind, option: str, about: str) -> Arg {
+    Arg { key: key.clone(), kind: kind.clone(), about: about.clone(), option: option.clone() }
+}
+
+priv fn push_all(mut dst: Vec<Arg>, src: Vec<Arg>) {
+    for a in src { dst.push(a.clone()) }
+}
+
+priv fn rule_filter_args() -> Vec<Arg> {
     [
-        Tool { name: "check", about: "Finds dead code, broken boundaries, repeated code and complex functions in the project.", schema: CHECK }
-        Tool { name: "trace", about: "Shows the callers, callees and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group.", schema: TRACE }
-        Tool { name: "inspect", about: "Shows the definitions, references, complexity and findings of a file or a symbol.", schema: INSPECT }
-        Tool { name: "guard", about: "Shows the boundary rules and violations of source files. Use it before an edit.", schema: GUARD }
-        Tool { name: "explain", about: "Explains rules and their fixes.", schema: EXPLAIN }
-        Tool { name: "security", about: "Finds security candidates. A person must verify each one.", schema: SECURITY }
-        Tool { name: "flags", about: "Lists environment variables, fixed switches and flag checks, with their reachability.", schema: FLAGS }
+        opt("only_rules", .Texts, "--only-rules", "Report or fix only these rules or rule groups.")
+        opt("skip_rules", .Texts, "--skip-rules", "Exclude these rules or rule groups.")
     ]
 }
 
-priv fn is_analysis(name: str) -> bool {
-    for a in fallow.analysis.ANALYSES { if a == name { return true } }
-    false
+priv fn analysis_filter_args() -> Vec<Arg> {
+    [
+        opt("only_analyses", .Texts, "--only-analyses", "Run only these analyses.")
+        opt("skip_analyses", .Texts, "--skip-analyses", "Skip these analyses.")
+    ]
 }
 
-pub struct Invalid { pub message: str }
+priv fn duplication_args() -> Vec<Arg> {
+    [
+        opt("mode", .Choice(["exact", "structural", "loose"]), "--mode", "Duplication mode.")
+        opt("min_tokens", .Count, "--min-tokens", "Minimum token count for a clone group.")
+        opt("min_lines", .Count, "--min-lines", "Minimum line count for a clone group.")
+        opt("min_occurrences", .Count, "--min-occurrences", "Minimum copies per clone group.")
+        opt("skip_local", .Flag, "--skip-local", "Show only clone groups that span directories.")
+    ]
+}
+
+priv fn complexity_args() -> Vec<Arg> {
+    [
+        opt("max_cyclomatic", .Count, "--max-cyclomatic", "Maximum cyclomatic complexity before reporting.")
+        opt("max_cognitive", .Count, "--max-cognitive", "Maximum cognitive complexity before reporting.")
+        opt("max_crap", .Count, "--max-crap", "Maximum CRAP score before reporting.")
+    ]
+}
+
+priv fn health_section_args() -> Vec<Arg> {
+    [
+        opt("score", .Flag, "--score", "Show only the project health score.")
+        opt("complexity", .Flag, "--complexity", "Show only function complexity findings.")
+        opt("file_scores", .Flag, "--file-scores", "Show only per-file maintainability scores.")
+        opt("hotspots", .Flag, "--hotspots", "Show only complex files with high Git churn.")
+        opt("targets", .Flag, "--targets", "Show only ranked refactoring targets.")
+        opt("coverage_gaps", .Flag, "--coverage-gaps", "Show only files and exports not reached by tests.")
+        opt("top", .Count, "--top", "Show only the first N items per health section.")
+        opt("sort", .Choice(["cyclomatic", "cognitive", "lines", "severity"]), "--sort", "Sort health complexity findings.")
+        opt("since", .Text, "--since", "Git history window for hotspots, for example 90d or 12m.")
+        opt("min_commits", .Count, "--min-commits", "Minimum commits for a hotspot.")
+    ]
+}
+
+priv fn analyze_tool() -> Tool {
+    let analyses = [a.clone() for a in fallow.analysis.ANALYSES]
+    let args: Vec<Arg> = [placed("kind", .Choice(analyses), "Run only this analysis.")]
+    push_all(mut args, rule_filter_args())
+    push_all(mut args, analysis_filter_args())
+    args.push(opt("type_aware", .Flag, "--type-aware", "Resolve method calls with the Blood compiler."))
+    args.push(opt("near", .Flag, "--near", "Show similar functions as advisory near matches."))
+    push_all(mut args, duplication_args())
+    push_all(mut args, complexity_args())
+    args.push(opt("coverage", .Text, "--coverage", "LCOV coverage report path for CRAP scores."))
+    push_all(mut args, health_section_args())
+    args.push(opt("lean", .Flag, "--lean", "Share repeated actions in _meta.actions."))
+    Tool {
+        name: "analyze", title: "Analyze Blood project"
+        about: "Finds dead code, broken boundaries, repeated code, and complex functions in the project."
+        effect: .Reads
+        forms: [Form { needs: [], argv: ["--report-only"] }, Form { needs: ["kind"], argv: ["{kind}", "--report-only"] }]
+        args, alias: "check"
+    }
+}
+
+priv fn audit_tool() -> Tool {
+    let args: Vec<Arg> = [opt("base", .Text, "--changed-since", "Git base ref to compare against (default: origin/main).")]
+    push_all(mut args, analysis_filter_args())
+    push_all(mut args, duplication_args())
+    push_all(mut args, complexity_args())
+    args.push(opt("near", .Flag, "--near", "Show similar functions as advisory near matches."))
+    args.push(opt("lean", .Flag, "--lean", "Share repeated actions in _meta.actions."))
+    Tool {
+        name: "audit", title: "Audit changes since base ref"
+        about: "Reports findings introduced since a Git base ref."
+        effect: .Reads
+        forms: [Form { needs: [], argv: ["audit", "--report-only"] }]
+        args
+    }
+}
+
+priv fn lookup_tools() -> Vec<Tool> {
+    [
+        Tool {
+            name: "trace", title: "Trace symbol, path, dependency, or clone"
+            about: "Shows the callers, callees, and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group."
+            effect: .Reads
+            forms: [
+                Form { needs: ["symbol"], argv: ["trace", "{symbol}"] }
+                Form { needs: ["from", "to"], argv: ["trace", "--path", "{from}", "{to}"] }
+                Form { needs: ["dependency"], argv: ["trace", "--dependency", "{dependency}"] }
+                Form { needs: ["clone"], argv: ["duplication", "--trace", "{clone}"] }
+            ]
+            args: [
+                placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
+                placed("from", .Text, "First namespace of a path.")
+                placed("to", .Text, "Last namespace of a path.")
+                placed("dependency", .Text, "Package name, or std.")
+                placed("clone", .Text, "Clone group, as dup:ID.")
+            ]
+        }
+        Tool {
+            name: "inspect", title: "Inspect file or symbol"
+            about: "Shows the definitions, references, complexity, and findings of a file or a symbol."
+            effect: .Reads
+            forms: [
+                Form { needs: ["file"], argv: ["inspect", "--file", "{file}"] }
+                Form { needs: ["symbol"], argv: ["inspect", "--symbol", "{symbol}"] }
+            ]
+            args: [
+                placed("file", .Text, "Source file.")
+                placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
+            ]
+        }
+        Tool {
+            name: "guard", title: "Check architecture boundaries for files"
+            about: "Shows the boundary rules and violations of source files. Use it before an edit."
+            effect: .Reads
+            forms: [Form { needs: ["files"], argv: ["guard", "{files}"] }]
+            args: [placed("files", .Texts, "Source files.")]
+        }
+        Tool {
+            name: "explain", title: "Explain rules and fixes"
+            about: "Explains rules and their fixes."
+            effect: .Reads
+            forms: [Form { needs: ["rules"], argv: ["explain", "{rules}"] }]
+            args: [placed("rules", .Texts, "Rule names or rule groups.")]
+        }
+    ]
+}
+
+priv fn extra_tools() -> Vec<Tool> {
+    let sec_args: Vec<Arg> = [opt("candidates", .Flag, "--candidates", "Also run rules with lower confidence.")]
+    push_all(mut sec_args, rule_filter_args())
+    let apply_args: Vec<Arg> = [placed("plan_id", .Text, "Exact plan_id returned by fix_preview.")]
+    push_all(mut apply_args, rule_filter_args())
+    [
+        Tool {
+            name: "security", title: "Find security candidates"
+            about: "Finds security candidates. A person must verify each one."
+            effect: .Reads
+            forms: [Form { needs: [], argv: ["security", "--report-only"] }]
+            args: sec_args
+        }
+        Tool {
+            name: "flags", title: "List feature flags and switches"
+            about: "Lists environment variables, fixed switches, and flag checks, with their reachability."
+            effect: .Reads
+            forms: [Form { needs: [], argv: ["flags"] }]
+            args: []
+        }
+        Tool {
+            name: "mutation", title: "Plan mutation tests"
+            about: "Plans mutation tests without running the test suite."
+            effect: .Reads
+            forms: [
+                Form { needs: [], argv: ["mutation", "--plan"] }
+                Form { needs: ["paths"], argv: ["mutation", "--plan", "{paths}"] }
+            ]
+            args: [
+                placed("paths", .Texts, "Files or folders to plan mutants for.")
+                opt("base", .Text, "--changed-since", "Git base ref for changed functions.")
+                opt("all", .Flag, "--all", "Plan mutants for all production code.")
+                opt("skipped", .Flag, "--skipped", "Include equivalent skipped mutants.")
+            ]
+        }
+        Tool {
+            name: "fix_preview", title: "Preview autofix edits"
+            about: "Previews auto-fixable edits and returns a plan_id without modifying files."
+            effect: .Reads
+            forms: [Form { needs: [], argv: ["fix", "--dry-run"] }]
+            args: rule_filter_args()
+        }
+        Tool {
+            name: "fix_apply", title: "Apply approved autofix plan"
+            about: "Applies the exact autofix plan identified by plan_id from fix_preview."
+            effect: .Writes
+            forms: [Form { needs: ["plan_id"], argv: ["fix"] }]
+            args: apply_args
+        }
+        Tool {
+            name: "doctor", title: "Check project and toolchain setup"
+            about: "Checks the project, configuration, hooks, CI, and Blood toolchain."
+            effect: .Reads
+            forms: [Form { needs: [], argv: ["doctor"] }]
+            args: []
+        }
+    ]
+}
+
+/// All registered tools in deterministic catalog order.
+pub fn all() -> Vec<Tool> {
+    let out: Vec<Tool> = [analyze_tool(), audit_tool()]
+    for t in lookup_tools() { out.push(t.clone()) }
+    for t in extra_tools() { out.push(t.clone()) }
+    out
+}
+
+/// Read-only tools only. LSP exposes these so mutating tools stay MCP-only.
+pub fn reads() -> Vec<Tool> { [t.clone() for t in all() if t.effect is .Reads] }
+
+/// Whether `name` matches a tool's canonical name or alias.
+pub fn matches_name(t: Tool, name: str) -> bool { t.name == name || (!t.alias.is_empty() && t.alias == name) }
+
+/// Finds a tool by canonical name or alias.
+pub fn find(name: str) -> Option<Tool> {
+    for t in all() { if matches_name(t, name) { return .Some(t.clone()) } }
+    .None
+}
+
+/// CLI command summary derived directly from the tool's forms.
+pub fn cli_summary(t: Tool) -> str {
+    let rows: Vec<str> = []
+    for f in t.forms {
+        let base = "blood-fallow ${std.text.join(f.argv, " ")}"
+        rows.push(if f.needs.contains("plan_id") { "$base --plan FILE" } else { base })
+    }
+    std.text.join(rows, " | ")
+}
+
+priv fn property_schema(a: Arg) -> str {
+    let desc = std.json.encode(a.about)
+    let body = match a.kind {
+        .Text => "{\"type\":\"string\",\"description\":$desc}"
+        .Flag => "{\"type\":\"boolean\",\"description\":$desc}"
+        .Count => "{\"type\":\"integer\",\"minimum\":0,\"description\":$desc}"
+        .Choice(values) => "{\"type\":\"string\",\"enum\":${std.json.encode(values)},\"description\":$desc}"
+        .Texts => "{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\"},\"description\":$desc}"
+    }
+    "${std.json.encode(a.key)}:$body"
+}
+
+priv fn form_branch(f: Form, placed_keys: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    if !f.needs.is_empty() { parts.push("\"required\":${std.json.encode(f.needs)}") }
+    let forbidden = [k.clone() for k in placed_keys if !f.needs.contains(k)]
+    if forbidden.len() == 1 {
+        parts.push("\"not\":{\"required\":[${std.json.encode(forbidden[0])}]}")
+    } else if forbidden.len() > 1 {
+        let clauses = ["{\"required\":[${std.json.encode(k)}]}" for k in forbidden]
+        parts.push("\"not\":{\"anyOf\":[${std.text.join(clauses, ",")}]}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Derives a JSON Schema object for the tool's input directly from `t.args` and `t.forms`.
+pub fn input_schema(t: Tool) -> str {
+    let props = [property_schema(a) for a in t.args]
+    let placed_keys = [a.key.clone() for a in t.args if a.option.is_empty()]
+    let constraint = if t.forms.len() == 1 {
+        if t.forms[0].needs.is_empty() { "" } else { ",\"required\":${std.json.encode(t.forms[0].needs)}" }
+    } else if placed_keys.len() <= 1 && t.forms.any({ f => f.needs.is_empty() }) {
+        ""
+    } else {
+        let branches = [form_branch(f, placed_keys) for f in t.forms]
+        ",\"oneOf\":[${std.text.join(branches, ",")}]"
+    }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}}$constraint,\"additionalProperties\":false}"
+}
 
 /// An argument for the command line. A leading `-` would make it an option.
 priv fn operand(key: str, text: str) -> str fails { Invalid } {
@@ -58,62 +309,129 @@ priv fn operand(key: str, text: str) -> str fails { Invalid } {
     fallow.rpc.file_path(text) ?? { fail Invalid { message: "`$key` is not a valid URI of a local file" } }
 }
 
-priv fn list(input: std.json.Value, key: str) -> Vec<str> fails { Invalid } {
-    let .Some(v) = input.get_view(key) else { fail Invalid { message: "`$key` is missing" } }
-    if !v.is_array() || v.len() == 0 { fail Invalid { message: "`$key` must be a list of strings" } }
+priv fn parse_texts(key: str, v: std.json.Value, forbid_comma: bool) -> Vec<str> fails { Invalid } {
+    if !v.is_array() || v.len() == 0 { fail Invalid { message: "`$key` must be a non-empty list of strings" } }
     let out: Vec<str> = []
     for i in 0..v.len() {
         let text: Option<str> = if v.at_view(i) is .Some(item) { item.as_str() } else { .None }
-        let .Some(word) = text else { fail Invalid { message: "`$key` must be a list of strings" } }
-        out.push(operand(key, word)?)
+        let .Some(word) = text else { fail Invalid { message: "`$key` must be a non-empty list of strings" } }
+        let clean = operand(key, word)?
+        if forbid_comma && clean.contains(",") { fail Invalid { message: "`$key` item `$word` cannot contain `,`" } }
+        out.push(clean)
     }
     out
 }
 
-/// The command line for a tool and its JSON arguments.
-pub fn arguments(tool: str, input: std.json.Value) -> Vec<str> fails { Invalid } {
-    let given: Vec<str> = []
-    if input is .Object { keys, .. } {
-        for i in 0..keys.len() { given.push(keys[i].clone()) }
-    } else if !input.is_null() { fail Invalid { message: "the arguments must be an object" } }
-    given.sort()
-    if tool == "guard" || tool == "explain" {
-        let key = if tool == "guard" { "files" } else { "rules" }
-        if given != [key.clone()] { fail Invalid { message: "`$tool` needs only `$key`" } }
-        let out: Vec<str> = [tool.clone()]
-        for word in list(input, key)? { out.push(word.clone()) }
-        return out
+priv fn parse_choice(key: str, v: std.json.Value, choices: Vec<str>) -> str fails { Invalid } {
+    let .Some(text) = v.as_str() else { fail Invalid { message: "`$key` must be a string" } }
+    let clean = operand(key, text)?
+    if !choices.contains(clean) {
+        fail Invalid { message: "there is no `$key` `$clean`; use ${std.text.join(choices, ", ")}" }
     }
-    if tool == "security" {
-        if given.is_empty() { return ["security", "--report-only"] }
-        let choice: Option<bool> = if given == ["candidates"] && input.get_view("candidates") is .Some(v) { v.as_bool() } else { .None }
-        let .Some(on) = choice else { fail Invalid { message: "`security` accepts only the boolean `candidates`" } }
-        return if on { ["security", "--report-only", "--candidates"] } else { ["security", "--report-only"] }
-    }
-    let values: Vec<str> = []
-    for key in given {
-        // Such a key could look like no key or like two keys in the match below.
-        if key.is_empty() || key.contains(",") { fail Invalid { message: "`$tool` does not accept the argument `$key`" } }
-        let .Some(text) = fallow.rpc.text_field(input, key) else { fail Invalid { message: "`$key` must be a string" } }
-        values.push(operand(key, text)?)
-    }
-    let shape = std.text.join(given, ",")
-    match "$tool:$shape" {
-        "check:" => ["--report-only"]
-        "check:analysis" => {
-            if !is_analysis(values[0]) { fail Invalid { message: "there is no analysis `${values[0]}`" } }
-            [values[0].clone(), "--report-only"]
+    clean
+}
+
+priv fn parse_option(a: Arg, v: std.json.Value) -> Option<str> fails { Invalid } {
+    match a.kind {
+        .Flag => {
+            let .Some(on) = v.as_bool() else { fail Invalid { message: "`${a.key}` must be a boolean" } }
+            if on { .Some(a.option.clone()) } else { .None }
         }
-        "trace:symbol" => ["trace", values[0].clone()]
-        "trace:from,to" => ["trace", "--path", values[0].clone(), values[1].clone()]
-        "trace:dependency" => ["trace", "--dependency", values[0].clone()]
-        "trace:clone" => ["duplication", "--trace", values[0].clone()]
-        "inspect:file" => ["inspect", "--file", values[0].clone()]
-        "inspect:symbol" => ["inspect", "--symbol", values[0].clone()]
-        "flags:" => ["flags"]
-        _ => {
-            if !all().any({ t => t.name == tool }) { fail Invalid { message: "there is no tool `$tool`" } }
-            fail Invalid { message: "`$tool` does not accept these arguments: ${if shape.is_empty() { "none" } else { shape }}" }
+        .Count => {
+            let .Some(n) = v.as_u64() else { fail Invalid { message: "`${a.key}` must be a non-negative integer" } }
+            .Some("${a.option}=$n")
+        }
+        .Text => {
+            let .Some(text) = v.as_str() else { fail Invalid { message: "`${a.key}` must be a string" } }
+            .Some("${a.option}=${operand(a.key, text)?}")
+        }
+        .Choice(choices) => .Some("${a.option}=${parse_choice(a.key, v, choices)?}")
+        .Texts => {
+            let items = parse_texts(a.key, v, true)?
+            .Some("${a.option}=${std.text.join(items, ",")}")
         }
     }
+}
+
+priv fn parse_placed(a: Arg, v: std.json.Value) -> Vec<str> fails { Invalid } {
+    match a.kind {
+        .Text => {
+            let .Some(text) = v.as_str() else { fail Invalid { message: "`${a.key}` must be a string" } }
+            [operand(a.key, text)?]
+        }
+        .Choice(choices) => [parse_choice(a.key, v, choices)?]
+        .Texts => parse_texts(a.key, v, false)?
+        _ => fail Invalid { message: "`${a.key}` is not a valid placed argument" }
+    }
+}
+
+priv fn arg_of(t: Tool, key: str) -> Option<Arg> {
+    for a in t.args { if a.key == key { return .Some(a.clone()) } }
+    .None
+}
+
+priv fn extract_entries(tool: str, t: Tool, input: std.json.Value) -> Map<str, std.json.Value> fails { Invalid } {
+    let out: Map<str, std.json.Value> = Map.new()
+    if input.is_null() { return out }
+    let .Object { keys, values } = input else { fail Invalid { message: "the arguments must be an object" } }
+    let legacy_check = !t.alias.is_empty() && tool == t.alias && t.name == "analyze"
+    for i in 0..keys.len() {
+        let raw_key = keys[i]
+        let key = if legacy_check && raw_key == "analysis" { "kind" } else { raw_key.clone() }
+        if out.contains(key) { fail Invalid { message: "duplicate argument `$raw_key`" } }
+        if arg_of(t, key).is_none() {
+            let allowed = [a.key.clone() for a in t.args]
+            if allowed.is_empty() { fail Invalid { message: "`$tool` accepts no arguments, got `$raw_key`" } }
+            fail Invalid { message: "`$tool` does not accept `$raw_key`; allowed: ${std.text.join(allowed, ", ")}" }
+        }
+        out.insert(key, values[i].clone())
+    }
+    out
+}
+
+priv fn match_form(tool: str, t: Tool, placed_keys: Vec<str>) -> Form fails { Invalid } {
+    let sorted = placed_keys.clone()
+    sorted.sort()
+    for f in t.forms {
+        let needs = f.needs.clone()
+        needs.sort()
+        if needs == sorted { return f.clone() }
+    }
+    let given = if sorted.is_empty() { "none" } else { std.text.join(sorted, ", ") }
+    let expected = [if f.needs.is_empty() { "none" } else { std.text.join(f.needs, " + ") } for f in t.forms]
+    fail Invalid { message: "`$tool` does not accept these arguments ($given); expected one of: ${std.text.join(expected, "; ")}" }
+}
+
+/// Validates JSON arguments for a tool and translates them into a CLI `Call`.
+pub fn arguments(tool: str, input: std.json.Value) -> Call fails { Invalid } {
+    let .Some(t) = find(tool) else { fail Invalid { message: "there is no tool `$tool`" } }
+    let entries = extract_entries(tool, t, input)?
+    let placed_keys: Vec<str> = []
+    let placed_vals: Map<str, Vec<str>> = Map.new()
+    let opt_vals: Map<str, str> = Map.new()
+    let approved: Option<str> = .None
+    for a in t.args {
+        let .Some(v) = entries.get_cloned(a.key) else { continue }
+        if a.option.is_empty() {
+            placed_keys.push(a.key.clone())
+            let vals = parse_placed(a, v)?
+            if a.key == "plan_id" { approved = .Some(vals[0].clone()) } else { placed_vals.insert(a.key.clone(), vals) }
+        } else if parse_option(a, v)? is .Some(word) {
+            opt_vals.insert(a.key.clone(), word)
+        }
+    }
+    let form = match_form(tool, t, placed_keys)?
+    let args: Vec<str> = []
+    for word in form.argv {
+        if word.len() > 2 && word.starts_with("{") && word.ends_with("}") {
+            let key = word[1..word.len() - 1]
+            for item in placed_vals.get_cloned(key) ?? [] { args.push(item.clone()) }
+        } else {
+            args.push(word.clone())
+        }
+    }
+    for a in t.args {
+        if !a.option.is_empty() && opt_vals.get_cloned(a.key) is .Some(word) { args.push(word) }
+    }
+    Call { args, approved }
 }

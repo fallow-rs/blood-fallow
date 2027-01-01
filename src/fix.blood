@@ -60,6 +60,24 @@ pub fn Plan.count(p: Plan) -> u64 {
     n
 }
 
+/// The JSON fields of a `fix` result, excluding the protocol header and `plan_id`.
+pub fn payload_json(p: Plan, dry_run: bool) -> str {
+    let fixes: Vec<str> = []
+    for f in p.fixes {
+        let entry = std.json.encode(f)
+        let state = if !f.skip_reason.is_empty() { ",\"applied\":false,\"skipped\":true,\"help\":${std.json.encode(help(f.skip_reason))}" } else if dry_run { "" } else { ",\"applied\":true" }
+        fixes.push("${entry[0..entry.len() - 1]}$state}")
+    }
+    let count = p.count()
+    let fixed = if dry_run { 0 } else { count }
+    "\"kind\":\"fix\",\"dry_run\":$dry_run,\"exit_code\":0,\"fixes\":[${std.text.join(fixes, ",")}],\"total_fixed\":$fixed,\"skipped\":${p.fixes.len() - count},\"policy\":${p.policy},\"plan\":{\"files\":${std.json.encode(p.files)}}"
+}
+
+/// Stable SHA-256 identifier of a preview plan, covering its fixes, policy, and byte edits.
+pub fn plan_id(p: Plan) -> str {
+    "sha256:${fallow.edit.content_hash("{${payload_json(p, true)}}")}"
+}
+
 pub fn help(reason: str) -> str {
     match reason {
         "incomplete_analysis" => "A file has a parse error, or a file or folder is not readable, so the analysis can miss a use. Correct the error first."

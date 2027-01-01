@@ -235,9 +235,10 @@ A hook is inactive if its matcher does not cover shell commands or if `disableAl
   It reads the command from a `PreToolUse` event and never executes it. When it cannot read the event, it does not
   block the command: it exits 1 with a message on stderr.
 
-`schema` always prints JSON. The document contains a CLI manifest and a JSON Schema (draft 2020-12).
-Use `commands`, `global_flags` and `rules` to discover the CLI.
-Validate JSON reports, baseline files and error responses against the whole document.
+`schema` always prints JSON. The document contains a CLI capability manifest (`manifest_version: "3"`)
+and a JSON Schema (draft 2020-12). Use `commands`, `command_details`, `global_flags`, `flags`, `rules`,
+`task_matrix`, `agent_rules`, `mcp_tools`, and `mcp_resources` to discover the CLI and MCP surface.
+Validate JSON reports, baseline files, and error responses against the whole document.
 
 ## Resolve method calls with the compiler
 
@@ -345,8 +346,11 @@ The command accepts `human` and `json`, skips the files in `ignore`, and has no 
 
 ## Editors and coding tools
 
-`blood-fallow lsp` shows findings in an editor. `blood-fallow mcp` gives the analyses to a coding tool.
-Both use the code of the command line. Read [docs/editors.md](docs/editors.md) for VS Code, Neovim and Zed.
+`blood-fallow lsp` shows findings in an editor and exposes read-only `workspace/executeCommand`
+tools. `blood-fallow mcp` exposes analysis, lookup, mutation planning (`--plan`), two-step
+`fix_preview` / `fix_apply` (guarded by `plan_id`), `doctor`, and catalog resources
+(`blood-fallow://schema`, `rules`, `tools`, `tasks`, and `explain/{rule}`).
+Both servers use the code of the command line. Read [docs/editors.md](docs/editors.md) for VS Code, Neovim and Zed.
 
 ## Health sections
 
@@ -407,8 +411,8 @@ blood-fallow fix --dry-run --format json > plan.json
 blood-fallow fix --plan plan.json                   # apply only the reviewed preview
 ```
 
-- `--dry-run` changes no files. The JSON preview has a `fixes` list, and `plan.files` has the byte
-  edits and the SHA-256 hash of each file.
+- `--dry-run` changes no files. The JSON preview has a `plan_id` (`sha256:...`), a `fixes` list,
+  and `plan.files` with byte edits and the SHA-256 hash of each file.
 - `--plan <FILE>` applies a reviewed JSON preview. `--plan -` reads it from stdin. Give the same
   options as for the preview, in the same project folder. When a file changed since the preview, or when the current edits are
   different, the command changes no files and exits 2.

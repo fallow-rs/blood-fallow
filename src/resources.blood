@@ -1,0 +1,121 @@
+/// MCP resources and shared catalog projections. Resources read no project files and run no commands.
+namespace fallow.resources
+
+@derive(std.Json)
+pub struct Resource {
+    pub uri: str
+    pub name: str
+    pub description: str
+    pub mime_type: str
+    pub template: bool
+}
+
+pub struct Content { pub uri: str, pub mime_type: str, pub text: str }
+
+pub struct NotFound { pub message: str }
+
+@derive(std.Json)
+struct RuleRow {
+    id: str
+    analysis: str
+    default_severity: str
+    meaning: str
+    fix: str
+    fixable: bool
+}
+
+priv const EXPLAIN_PREFIX: str = "blood-fallow://explain/"
+
+/// All MCP resources and resource templates in deterministic order.
+pub fn all() -> Vec<Resource> {
+    [
+        Resource {
+            uri: "blood-fallow://schema", name: "schema"
+            description: "Protocol v1 JSON Schema and CLI capability manifest."
+            mime_type: "application/schema+json", template: false
+        }
+        Resource {
+            uri: "blood-fallow://rules", name: "rules"
+            description: "All analysis rules with default severity, meaning, fix guidance, and fixability."
+            mime_type: "application/json", template: false
+        }
+        Resource {
+            uri: "blood-fallow://tools", name: "tools"
+            description: "MCP tool catalog with safety metadata, CLI mapping, and input schemas."
+            mime_type: "application/json", template: false
+        }
+        Resource {
+            uri: "blood-fallow://tasks", name: "tasks"
+            description: "Coding agent task matrix, safety rules, exit codes, and rule groups."
+            mime_type: "application/json", template: false
+        }
+        Resource {
+            uri: "blood-fallow://explain/{rule}", name: "explain"
+            description: "Explanation and fix guidance for a rule or rule group."
+            mime_type: "application/json", template: true
+        }
+    ]
+}
+
+/// Encodes all analysis rules as a JSON array. Shared by `blood-fallow://rules` and `schema`.
+pub fn rules_array_json() -> str {
+    let rows: Vec<RuleRow> = []
+    for r in fallow.finding.rules() {
+        rows.push(RuleRow {
+            id: r.name.clone(), analysis: r.check.clone(), default_severity: fallow.report.level(r.severity)
+            meaning: r.meaning.clone(), fix: r.fix.clone(), fixable: fallow.fix.is_fixable(r.name)
+        })
+    }
+    std.json.encode(rows)
+}
+
+/// Encodes all MCP tool descriptors as a JSON array. Shared by `blood-fallow://tools` and `schema`.
+pub fn mcp_tools_array_json() -> str {
+    let rows: Vec<str> = []
+    for t in fallow.tools.all() {
+        let read_only = t.effect is .Reads
+        let modifies = t.effect is .Writes
+        rows.push("{\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.about)},\"read_only\":$read_only,\"modifies_source\":$modifies,\"cli\":${std.json.encode(fallow.tools.cli_summary(t))},\"input_schema\":${fallow.tools.input_schema(t)}}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn explain_resource(uri: str, encoded_rule: str) -> Content fails { NotFound } {
+    if encoded_rule.is_empty() { fail NotFound { message: "there is no resource `$uri`" } }
+    let decoded = ""
+    try { std.enc.push_percent_decode(mut decoded, encoded_rule)? } catch {
+        std.Malformed { .. } => fail NotFound { message: "there is no resource `$uri`" }
+    }
+    let names = try { fallow.agent.expand_rule(decoded)? } catch {
+        fallow.project.Problem { .. } => fail NotFound { message: "there is no resource `$uri`" }
+    }
+    let known = fallow.finding.rules()
+    let matched: Vec<fallow.finding.Rule> = []
+    for name in names {
+        for r in known {
+            if r.name == name && !matched.any({ m => m.name == r.name }) { matched.push(r.clone()) }
+        }
+    }
+    Content { uri: uri.clone(), mime_type: "application/json", text: fallow.report.explain_json(matched) }
+}
+
+/// Reads one MCP resource by URI. `schema_doc` supplies `blood-fallow://schema` without creating a module cycle.
+pub fn read(uri: str, schema_doc: () -> str) -> Content fails { NotFound } {
+    if uri == "blood-fallow://schema" {
+        return Content { uri: uri.clone(), mime_type: "application/schema+json", text: schema_doc() }
+    }
+    if uri == "blood-fallow://rules" {
+        return Content { uri: uri.clone(), mime_type: "application/json", text: "{\"rules\":${rules_array_json()}}\n" }
+    }
+    if uri == "blood-fallow://tools" {
+        return Content { uri: uri.clone(), mime_type: "application/json", text: "{\"tools\":${mcp_tools_array_json()}}\n" }
+    }
+    if uri == "blood-fallow://tasks" {
+        let body = "{\"task_matrix\":${std.json.encode(fallow.agent.tasks())},\"agent_rules\":${std.json.encode(fallow.agent.rules())},\"exit_codes\":${fallow.agent.exit_codes_json()},\"rule_groups\":${fallow.agent.rule_groups_json()}}\n"
+        return Content { uri: uri.clone(), mime_type: "application/json", text: body }
+    }
+    if uri.starts_with(EXPLAIN_PREFIX) {
+        return explain_resource(uri, uri[EXPLAIN_PREFIX.len()..uri.len()])?
+    }
+    fail NotFound { message: "there is no resource `$uri`" }
+}

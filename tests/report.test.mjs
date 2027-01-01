@@ -3181,3 +3181,155 @@ test("an attribute that goes on past a definition gives a parse-error", (t) => {
   );
   assert.equal(run(0, "-fcompact"), "");
 });
+
+test("schema manifest v3 derives commands, flags, tools, resources, and agent catalogs", (t) => {
+  const { run } = project(t);
+  const schema = JSON.parse(run(0, "schema"));
+  assert.equal(schema.manifest_version, "3");
+  assert.ok(
+    Array.isArray(schema.command_details) &&
+      schema.command_details.length === schema.commands.length,
+  );
+  const fixDetail = schema.command_details.find((c) => c.name === "fix");
+  assert.equal(fixDetail.agent_use, "preview-first");
+  assert.equal(schema.command_details.find((c) => c.name === "mutation").agent_use, "plan-first");
+  assert.equal(schema.command_details.find((c) => c.name === "watch").agent_use, "never");
+  assert.ok(
+    Array.isArray(schema.flags) &&
+      schema.flags.some((f) => f.name === "--root" && f.aliases.includes("-r")),
+  );
+  assert.ok(Array.isArray(schema.task_matrix) && schema.task_matrix.length > 0);
+  assert.ok(Array.isArray(schema.agent_rules) && schema.agent_rules.length > 0);
+  assert.ok(typeof schema.agent_guide === "string" && schema.agent_guide.includes("fix_preview"));
+  assert.equal(schema.mcp_tools.length, 12);
+  assert.equal(schema.mcp_tools.find((x) => x.name === "fix_apply").modifies_source, true);
+  assert.equal(schema.mcp_tools.find((x) => x.name === "fix_preview").read_only, true);
+  assert.equal(schema.mcp_resources.length, 5);
+  assert.equal(schema.$defs.fix.properties.plan_id.type, "string");
+  assert.deepEqual(schema.$defs["agent-setup"].required, [
+    "kind",
+    "exit_code",
+    "mode",
+    "dry_run",
+    "harnesses",
+    "evidence",
+    "steps",
+    "next_actions",
+  ]);
+});
+
+test("mcp server exposes expanded tools, resources, and safe two-step fix_preview/fix_apply", (t) => {
+  const { cwd, read, write, spawned } = project(t);
+  const send = (messages) => {
+    const input = messages.map((m) => JSON.stringify(m)).join("\n") + "\n";
+    const result = spawned(0, ["mcp", "--root", cwd], { input });
+    return result.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+  };
+
+  const responses = send([
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+    { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+    { jsonrpc: "2.0", id: 3, method: "resources/list", params: {} },
+    { jsonrpc: "2.0", id: 4, method: "resources/templates/list", params: {} },
+    { jsonrpc: "2.0", id: 5, method: "resources/read", params: { uri: "blood-fallow://tasks" } },
+    {
+      jsonrpc: "2.0",
+      id: 6,
+      method: "resources/read",
+      params: { uri: "blood-fallow://explain/dead-private" },
+    },
+    { jsonrpc: "2.0", id: 7, method: "resources/read", params: { uri: "blood-fallow://missing" } },
+    {
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "check", arguments: { analysis: "dead-code" } },
+    },
+    {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "mutation", arguments: { all: true } },
+    },
+    {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "fix_preview", arguments: {} },
+    },
+  ]);
+
+  assert.equal(responses[0].result.capabilities.resources.subscribe, false);
+  assert.ok(responses[0].result.instructions.includes("fix_preview"));
+  assert.equal(responses[1].result.tools.length, 12);
+  assert.equal(responses[2].result.resources.length, 4);
+  assert.equal(
+    responses[3].result.resourceTemplates[0].uriTemplate,
+    "blood-fallow://explain/{rule}",
+  );
+  assert.ok(JSON.parse(responses[4].result.contents[0].text).task_matrix.length > 0);
+  assert.equal(JSON.parse(responses[5].result.contents[0].text).rules[0].rule, "dead-private");
+  assert.equal(responses[6].error.code, -32002);
+  assert.equal(responses[7].result.isError, false);
+  assert.equal(responses[7].result.structuredContent.kind, "dead-code");
+  assert.equal(responses[8].result.isError, false);
+  assert.equal(responses[8].result.structuredContent.kind, "mutation-plan");
+
+  const preview = responses[9].result.structuredContent;
+  assert.match(preview.plan_id, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(read("main.blood"), problem);
+
+  const [badId] = send([
+    {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "fix_apply", arguments: { plan_id: "sha256:bad" } },
+    },
+  ]);
+  assert.equal(badId.result.isError, true);
+  assert.equal(read("main.blood"), problem);
+
+  write("main.blood", problem + "// edited\n");
+  const [stale] = send([
+    {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "fix_apply", arguments: { plan_id: preview.plan_id } },
+    },
+  ]);
+  assert.equal(stale.result.isError, true);
+  assert.equal(read("main.blood"), problem + "// edited\n");
+
+  write("main.blood", problem);
+  const [applied] = send([
+    {
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: { name: "fix_apply", arguments: { plan_id: preview.plan_id } },
+    },
+  ]);
+  assert.equal(applied.result.isError, false);
+  assert.equal(applied.result.structuredContent.total_fixed, 1);
+  assert.equal(read("main.blood"), clean);
+
+  const failedDoctor = spawned(0, ["mcp", "--root", cwd], {
+    env: { ...process.env, PATH: "" },
+    input:
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 14,
+        method: "tools/call",
+        params: { name: "doctor", arguments: {} },
+      }) + "\n",
+  });
+  const doctorReply = JSON.parse(failedDoctor.stdout.trim());
+  assert.equal(doctorReply.result.isError, true);
+  assert.equal(doctorReply.result.structuredContent, undefined);
+  assert.equal(JSON.parse(doctorReply.result.content[0].text).exit_code, 2);
+});

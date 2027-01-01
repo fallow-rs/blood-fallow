@@ -1,58 +1,170 @@
-/// Which options each command accepts. An option that cannot change the result of a command is an error, because the
-/// user expects an effect.
+/// Which options each command accepts, and the canonical CLI command and flag catalogs.
+/// An option that cannot change the result of a command is an error, because the user expects an effect.
 namespace fallow.options
 
-struct Row { flags: str, commands: str }
+@derive(std.Json)
+pub struct Command {
+    pub name: str
+    pub usage: str
+    pub summary: str
+    pub agent_use: str
+}
+
+pub struct OptionRow {
+    pub name: str
+    pub aliases: Vec<str>
+    pub value: str
+    pub commands: str
+    pub about: str
+}
+
+priv fn row(name: str, aliases: Vec<str>, value: str, commands: str, about: str) -> OptionRow {
+    OptionRow { name: name.clone(), aliases: aliases.clone(), value: value.clone(), commands: commands.clone(), about: about.clone() }
+}
+
+priv fn OptionRow.matches(r: OptionRow, flag: str) -> bool {
+    r.name == flag || r.aliases.contains(flag)
+}
+
+/// The command names that this option applies to.
+pub fn OptionRow.command_list(r: OptionRow) -> Vec<str> {
+    if r.commands.is_empty() { return [] }
+    [c.clone() for c in r.commands.split(", ")]
+}
+
+/// All CLI commands with usage, summary, and coding-agent policy.
+pub fn commands() -> Vec<Command> {
+    [
+        Command { name: "dead-code", usage: "blood-fallow dead-code [OPTIONS]", summary: "Find unused code, unused files, and dependency hygiene issues.", agent_use: "run" }
+        Command { name: "architecture", usage: "blood-fallow architecture [OPTIONS]", summary: "Find namespace cycles and boundary rule violations.", agent_use: "run" }
+        Command { name: "duplication", usage: "blood-fallow duplication [OPTIONS]", summary: "Find exact, structural, loose, and near code duplication.", agent_use: "run" }
+        Command { name: "health", usage: "blood-fallow health [OPTIONS]", summary: "Measure health score, complexity, file scores, hotspots, targets, and coverage gaps.", agent_use: "run" }
+        Command { name: "combined", usage: "blood-fallow [OPTIONS]", summary: "Run dead-code, architecture, duplication, and health analyses together.", agent_use: "run" }
+        Command { name: "audit", usage: "blood-fallow audit [OPTIONS]", summary: "Report findings introduced since --changed-since or --base.", agent_use: "run" }
+        Command { name: "security", usage: "blood-fallow security [OPTIONS]", summary: "Find security candidates that require human review.", agent_use: "run" }
+        Command { name: "watch", usage: "blood-fallow watch [OPTIONS]", summary: "Repeat analyses when project files change.", agent_use: "never" }
+        Command { name: "report", usage: "blood-fallow report --from FILE [OPTIONS]", summary: "Render a saved JSON report in another format without reading the project.", agent_use: "run" }
+        Command { name: "trace", usage: "blood-fallow trace SYMBOL | --path FROM TO | --dependency NAME", summary: "Trace callers, callees, namespace paths, or dependency uses.", agent_use: "run" }
+        Command { name: "inspect", usage: "blood-fallow inspect --file PATH | --symbol SYMBOL", summary: "Show definitions, references, complexity, and findings for one file or symbol.", agent_use: "run" }
+        Command { name: "guard", usage: "blood-fallow guard FILE...", summary: "Show boundary rules and active violations for source files.", agent_use: "run" }
+        Command { name: "fix", usage: "blood-fallow fix [--dry-run | --plan FILE]", summary: "Remove auto-fixable dead definitions, dependencies, and stale suppressions.", agent_use: "preview-first" }
+        Command { name: "mutation", usage: "blood-fallow mutation [--plan] [PATH...]", summary: "Plan or run mutation tests against the test suite.", agent_use: "plan-first" }
+        Command { name: "flags", usage: "blood-fallow flags [OPTIONS]", summary: "List environment variables, fixed switches, and flag checks with reachability.", agent_use: "run" }
+        Command { name: "lsp", usage: "blood-fallow lsp [OPTIONS]", summary: "Serve an editor over stdin and stdout using the Language Server Protocol.", agent_use: "never" }
+        Command { name: "mcp", usage: "blood-fallow mcp [OPTIONS]", summary: "Serve a coding tool over stdin and stdout using the Model Context Protocol.", agent_use: "never" }
+        Command { name: "explain", usage: "blood-fallow explain RULE...", summary: "Explain one or more rules and their fixes.", agent_use: "run" }
+        Command { name: "init", usage: "blood-fallow init [--guide] [--hooks]", summary: "Create blood-fallow.json with optional AGENTS.md guide and Git hooks.", agent_use: "ask-first" }
+        Command { name: "doctor", usage: "blood-fallow doctor [OPTIONS]", summary: "Check the project, configuration, toolchain, hooks, and CI setup.", agent_use: "run" }
+        Command { name: "setup", usage: "blood-fallow setup hooks [TARGET] [ACTION]", summary: "Install, check, or remove Git, Claude Code, and Codex hooks.", agent_use: "ask-first" }
+        Command { name: "schema", usage: "blood-fallow schema", summary: "Print the protocol v1 JSON Schema and CLI capability manifest.", agent_use: "run" }
+        Command { name: "help", usage: "blood-fallow --help", summary: "Print CLI usage and options.", agent_use: "run" }
+        Command { name: "version", usage: "blood-fallow --version", summary: "Print the blood-fallow version.", agent_use: "run" }
+    ]
+}
+
+/// Subcommand hierarchy as JSON for the schema manifest.
+pub fn subcommands_json() -> str {
+    "{\"setup\":[\"hooks\"],\"setup hooks\":[\"install\",\"status\",\"uninstall\",\"run\"]}"
+}
 
 /// `combined` is a run without a command. A lookup with a target option has a name with that option.
-priv fn table() -> Vec<Row> {
+priv fn core_options(single: str, runs: str, answers: str) -> Vec<OptionRow> {
+    [
+        row("--root", ["-r"], "DIR", "$answers, lsp, mcp, setup hooks run", "Project folder (default: current folder).")
+        row("--config", ["-c"], "FILE", "$runs, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, doctor, lsp, mcp", "Path to a blood-fallow.json configuration file.")
+        row("--quiet", ["-q"], "", "$answers, lsp, mcp", "Suppress progress output.")
+        row("--format", ["-f"], "FORMAT", answers, "Output format.")
+        row("--output-file", ["-o"], "PATH", answers, "Write the primary report to PATH instead of stdout.")
+        row("--pretty", [], "", answers, "Indent JSON output.")
+        row("--json-file", [], "PATH", "$runs, report", "Also write the full JSON report to PATH.")
+        row("--sarif-file", [], "PATH", "$runs, report", "Also write SARIF output to PATH.")
+        row("--report-path-prefix", [], "DIR", "$runs, report", "Project folder relative to the repository root for CI reports.")
+        row("--lean", [], "", "$runs, report", "Share repeated actions in _meta.actions in JSON output.")
+        row("--from", [], "FILE", "report", "Read a saved JSON report file to render in another format.")
+        row("--once", [], "", "watch", "Run watch once and return the gate exit code.")
+        row("--all", [], "", "$runs, report, mutation", "Show every finding in human output, or mutate all production code.")
+        row("--only-analyses", [], "LIST", "combined, audit, watch", "Run only the listed analyses.")
+        row("--skip-analyses", [], "LIST", "combined, audit, watch", "Skip the listed analyses.")
+        row("--only-rules", [], "LIST", "$single, fix", "Report or fix only the listed rules or rule groups.")
+        row("--skip-rules", [], "LIST", "$single, fix", "Exclude the listed rules or rule groups.")
+        row("--changed-since", ["--base"], "REF", "audit, mutation", "Git base ref for audit and mutation (default: origin/main).")
+        row("--save-baseline", [], "FILE", "combined, $single", "Write current findings to a baseline file.")
+        // `audit` compares with the base version and reads no baseline.
+        row("--baseline", [], "FILE", "combined, $single, watch, inspect, guard", "Omit findings present in the baseline file.")
+        row("--no-baseline", [], "", "combined, $single, watch, inspect, guard", "Ignore a baseline configured in blood-fallow.json.")
+        row("--report-only", [], "", "$runs, mutation", "Print findings and gate verdicts with exit code 0.")
+        row("--fail-on-findings", [], "", runs, "Promote warnings and fail the gate on any finding.")
+        row("--ci", [], "", runs, "Equivalent to --format sarif --fail-on-findings --quiet.")
+    ]
+}
+
+priv fn command_options() -> Vec<OptionRow> {
+    let dupes = "combined, duplication, duplication --trace, health, audit, watch, inspect, fix"
+    let health_limits = "combined, health, audit, watch, inspect, fix"
+    [
+        // The health score counts copies. `fix` and `inspect` run all analyses.
+        row("--mode", [], "MODE", dupes, "Duplication mode: exact, structural, or loose.")
+        row("--min-tokens", [], "N", dupes, "Minimum token count for a clone group.")
+        row("--min-lines", [], "N", dupes, "Minimum line count for a clone group.")
+        row("--min-occurrences", [], "N", dupes, "Minimum copies per clone group (default: 2).")
+        row("--skip-local", [], "", dupes, "Report only clone groups that span directories.")
+        row("--near", [], "", "combined, duplication, audit, watch", "Show similar functions as advisory near matches.")
+        row("--type-aware", [], "", "combined, dead-code, health, watch", "Resolve method calls with the Blood compiler.")
+        row("--max-cyclomatic", [], "N", health_limits, "Maximum cyclomatic complexity before reporting.")
+        row("--max-cognitive", [], "N", health_limits, "Maximum cognitive complexity before reporting.")
+        row("--max-crap", [], "N", health_limits, "Maximum CRAP score before reporting (default: 30; 0 disables).")
+        // A coverage report describes the current code and not the base version.
+        row("--coverage", [], "FILE", "combined, health, watch, inspect, fix", "LCOV coverage file for CRAP scores.")
+        row("--score", [], "", "health", "Show only the project health score section.")
+        row("--complexity", [], "", "health", "Show only function complexity findings.")
+        row("--file-scores", [], "", "health", "Show only per-file maintainability scores.")
+        row("--hotspots", [], "", "health", "Show only complex files with high Git churn.")
+        row("--targets", [], "", "health", "Show only ranked refactoring targets.")
+        row("--coverage-gaps", [], "", "health", "Show only production files and exports not reached by tests.")
+        row("--top", [], "N", "health", "Show only the first N functions, files, hotspots, and targets.")
+        row("--sort", [], "KEY", "health", "Sort functions by cyclomatic, cognitive, lines, or severity.")
+        row("--since", [], "WINDOW", "health", "Git history window for hotspots (default: 12m).")
+        row("--min-commits", [], "N", "health", "Minimum commits for a hotspot (default: 3).")
+        row("--candidates", [], "", "security", "Include lower-confidence security candidate rules.")
+        row("--file", [], "PATH", "inspect", "Inspect one source file.")
+        row("--symbol", [], "SYMBOL", "inspect", "Inspect one symbol.")
+        row("--path", [], "FROM TO", "trace, trace --path", "Find the shortest directed path between two namespaces.")
+        row("--dependency", [], "NAME", "trace, trace --dependency", "List declarations and uses of a package.")
+        row("--trace", [], "ID", "duplication, duplication --trace", "Show all locations of a clone group.")
+        row("--dry-run", [], "", "fix", "Preview autofix edits without modifying files.")
+        row("--plan", [], "[FILE]", "fix, mutation", "Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan).")
+        row("--skipped", [], "", "mutation", "Include equivalent skipped mutants in mutation --plan output.")
+        row("--max-mutants", [], "N", "mutation", "Test at most N mutants.")
+        row("--mutant-time-cap", [], "TIME", "mutation", "Maximum time for one mutant (default: 3m).")
+        row("--guide", ["--agents"], "", "init", "Add the coding agent guide to AGENTS.md.")
+        row("--hooks", [], "", "init", "Install the Git pre-commit hook.")
+        row("--target", [], "TARGET", "setup", "Select hook target: git, claude, codex, or all.")
+        row("--status", [], "", "setup", "Show hook status without modifying files.")
+        row("--check", [], "", "setup", "Return exit code 1 if any selected hook is missing or inactive.")
+        row("--remove", [], "", "setup", "Remove recognized blood-fallow hooks.")
+        row("--version", ["-v", "-V"], "", "", "Print the blood-fallow version.")
+        row("--help", ["-h"], "", "", "Print CLI usage and options.")
+    ]
+}
+
+/// Complete CLI option table.
+pub fn table() -> Vec<OptionRow> {
     let single = "dead-code, architecture, duplication, health, security"
     let runs = "combined, $single, audit, watch"
     let lookups = "trace, trace --path, trace --dependency, duplication --trace, inspect, guard"
     let answers = "$runs, report, $lookups, fix, mutation, flags, explain, init, doctor, setup, schema"
-    [
-        Row { flags: "-r, --root", commands: "$answers, lsp, mcp, setup hooks run" }
-        Row { flags: "-c, --config", commands: "$runs, $lookups, fix, mutation, flags, doctor, lsp, mcp" }
-        Row { flags: "-q, --quiet", commands: "$answers, lsp, mcp" }
-        Row { flags: "-f, --format, -o, --output-file, --pretty", commands: answers.clone() }
-        Row { flags: "--json-file, --sarif-file, --report-path-prefix, --lean", commands: "$runs, report" }
-        Row { flags: "--from", commands: "report" }
-        Row { flags: "--once", commands: "watch" }
-        Row { flags: "--all", commands: "$runs, report, mutation" }
-        Row { flags: "--only-analyses, --skip-analyses", commands: "combined, audit, watch" }
-        Row { flags: "--only-rules, --skip-rules", commands: "$single, fix" }
-        Row { flags: "--changed-since, --base", commands: "audit, mutation" }
-        Row { flags: "--save-baseline", commands: "combined, $single" }
-        // `audit` compares with the base version and reads no baseline.
-        Row { flags: "--baseline, --no-baseline", commands: "combined, $single, watch, inspect, guard" }
-        Row { flags: "--report-only", commands: "$runs, mutation" }
-        Row { flags: "--fail-on-findings, --ci", commands: runs.clone() }
-        // The health score counts the copies. `fix` and `inspect` run all analyses.
-        Row { flags: "--mode, --min-tokens, --min-lines, --min-occurrences, --skip-local", commands: "combined, duplication, duplication --trace, health, audit, watch, inspect, fix" }
-        Row { flags: "--near", commands: "combined, duplication, audit, watch" }
-        Row { flags: "--type-aware", commands: "combined, dead-code, health, watch" }
-        Row { flags: "--max-cyclomatic, --max-cognitive, --max-crap", commands: "combined, health, audit, watch, inspect, fix" }
-        // A coverage report describes the current code and not the base version.
-        Row { flags: "--coverage", commands: "combined, health, watch, inspect, fix" }
-        Row { flags: "--score, --complexity, --file-scores, --hotspots, --targets, --coverage-gaps, --top, --sort, --since, --min-commits", commands: "health" }
-        Row { flags: "--candidates", commands: "security" }
-        Row { flags: "--file, --symbol", commands: "inspect" }
-        Row { flags: "--path", commands: "trace, trace --path" }
-        Row { flags: "--dependency", commands: "trace, trace --dependency" }
-        Row { flags: "--trace", commands: "duplication, duplication --trace" }
-        Row { flags: "--dry-run", commands: "fix" }
-        Row { flags: "--plan", commands: "fix, mutation" }
-        Row { flags: "--skipped, --max-mutants, --mutant-time-cap", commands: "mutation" }
-        Row { flags: "--guide, --agents, --hooks", commands: "init" }
-        Row { flags: "--target, --status, --check, --remove", commands: "setup" }
-    ]
+    let out = core_options(single, runs, answers)
+    for r in command_options() { out.push(r.clone()) }
+    out
 }
 
 /// All options of the command line. `--help` and `--version` go before each command.
 pub fn flags() -> Vec<str> {
     let out: Vec<str> = []
-    for row in table() { for flag in row.flags.split(", ") { out.push(flag.clone()) } }
-    for flag in ["-v", "-V", "--version", "-h", "--help"] { out.push(flag.clone()) }
+    for r in table() {
+        for alias in r.aliases { out.push(alias.clone()) }
+        out.push(r.name.clone())
+    }
     out
 }
 
@@ -72,9 +184,10 @@ pub fn check(command: str, given: Vec<str>) fails { fallow.project.Problem } {
     let rows = table()
     if !rows[0].commands.split(", ").contains(command) { return }
     for flag in given {
-        for row in rows {
-            if !row.flags.split(", ").contains(flag) { continue }
-            let commands = row.commands.split(", ")
+        for r in rows {
+            if !r.matches(flag) { continue }
+            if r.commands.is_empty() { continue }
+            let commands = r.command_list()
             if commands.contains(command) { continue }
             fail fallow.project.Problem { message: "`$flag` does not apply to ${shown(command)}; it applies to ${places(commands)}" }
         }
@@ -85,9 +198,9 @@ pub fn check(command: str, given: Vec<str>) fails { fallow.project.Problem } {
 /// run reads or writes a baseline for each selection, so its options always have an effect.
 pub fn check_selection(selected: Vec<str>, given: Vec<str>) fails { fallow.project.Problem } {
     for flag in given {
-        for row in table() {
-            if !row.flags.split(", ").contains(flag) { continue }
-            let commands = row.commands.split(", ")
+        for r in table() {
+            if !r.matches(flag) { continue }
+            let commands = r.command_list()
             let users = [a.clone() for a in fallow.analysis.ANALYSES if commands.contains(a)]
             if flag.ends_with("baseline") || users.is_empty() || users.any({ a => selected.contains(a) }) { continue }
             let names = std.text.join(["`$a`" for a in users], " or ")

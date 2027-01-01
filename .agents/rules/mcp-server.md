@@ -2,16 +2,30 @@
 paths:
   - "src/mcp.blood"
   - "src/mcp_tests.blood"
+  - "src/resources.blood"
   - "src/rpc.blood"
   - "src/tools.blood"
+  - "src/tools_tests.blood"
   - "docs/editors.md"
 ---
 
 # MCP server rules
 
-- Keep `src/mcp.blood` a thin stdio adapter over `src/tools.blood` and shared
-  analysis. Every MCP tool must remain read-only (`readOnlyHint: true`,
-  `openWorldHint: false`).
+- Keep `src/mcp.blood` a thin stdio adapter over `src/tools.blood`,
+  `src/resources.blood`, and shared analysis. Derive tool annotations from
+  `fallow.tools.Effect`: every `Reads` tool sets `readOnlyHint: true`,
+  `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false`.
+- `fix_apply` is the single approved mutating MCP tool (`Effect.Writes`:
+  `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`,
+  `openWorldHint: false`). It must require an exact `plan_id` from
+  `fix_preview`, fail with `isError: true` and modify no files on mismatch, and
+  stay excluded from `src/lsp.blood` (`fallow.tools.reads()`).
+- Keep `mutation` restricted to `--plan` in every MCP form so MCP never runs
+  arbitrary test suites, and keep `watch`, `lsp`, `mcp`, `init`, `setup`, and
+  `report` unreachable from MCP.
+- Serve `resources/list`, `resources/templates/list`, and `resources/read`
+  without reading project files or running commands. Return JSON-RPC error
+  `-32002` for unknown resource URIs.
 - Keep protocol version negotiation explicit (`VERSIONS` in `src/mcp.blood`)
   and allow JSON-RPC batches only for `2025-03-26` (`BATCHES`), never for
   `initialize` or empty batches.
@@ -20,5 +34,5 @@ paths:
 - Return `isError: true` with actionable CLI error text for invalid arguments
   or failed tool runs, and return both `content` and `structuredContent` on
   success.
-- Cover MCP changes in `src/mcp_tests.blood` and update `docs/editors.md` when
-  tool contracts change.
+- Cover MCP changes in `src/mcp_tests.blood` and `src/tools_tests.blood`, and
+  update `docs/editors.md` when tool or resource contracts change.
