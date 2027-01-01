@@ -1,0 +1,99 @@
+# Agent Workflows
+
+Run all commands from the Blood project root (or pass `--root <dir>`). Always pass `--format json --quiet` and inspect the process exit code.
+
+## 1. Pre-Commit Check
+
+Run the combined single-pass check before committing:
+
+```bash
+blood-fallow --format json --quiet
+```
+
+- Exit `0`: no enforced gate failed.
+- Exit `1`: inspect `gate_outcomes` and `findings`, fix introduced issues, and re-run.
+- Exit `2`: inspect `message` in the error JSON document and fix the command or config.
+
+## 2. Pull Request Audit
+
+Scope findings to changes introduced since the base branch:
+
+```bash
+blood-fallow audit --base origin/main --format json --quiet
+```
+
+Use `--only-analyses` to focus on specific checks (for example `--only-analyses dead-code,architecture`). On `audit`, `dead-code` pairs with `architecture` automatically.
+
+## 3. Safe Dead-Code Cleanup (`fix --dry-run` -> `fix --plan`)
+
+1. Inspect candidates first:
+
+```bash
+blood-fallow dead-code --format json --quiet
+```
+
+2. Trace any symbol or dependency before removing it:
+
+```bash
+blood-fallow trace <symbol> --format json --quiet
+blood-fallow trace --dependency <pkg> --format json --quiet
+```
+
+3. Generate a JSON fix preview without touching files:
+
+```bash
+blood-fallow fix --dry-run --format json --quiet > plan.json
+```
+
+4. Present the proposed edits from `plan.json` to the user and wait for explicit approval.
+5. Apply the exact approved plan:
+
+```bash
+blood-fallow fix --plan plan.json --format json --quiet
+```
+
+`fix --plan` verifies file content hashes and policy before writing. If any file changed since preview, re-run step 3.
+
+## 4. Architecture Guard Before Editing
+
+Check which boundary rules apply to target files before modifying namespaces:
+
+```bash
+blood-fallow guard src/foo.blood src/bar.blood --format json --quiet
+```
+
+To find how one namespace reaches another, trace the shortest path:
+
+```bash
+blood-fallow trace --path app.api app.storage --format json --quiet
+```
+
+## 5. Hotspot and Complexity Triage
+
+Rank complex files that change frequently in Git and list refactoring targets:
+
+```bash
+blood-fallow health --hotspots --targets --format json --quiet
+```
+
+Inspect one file in detail (definitions, references, complexity, and findings):
+
+```bash
+blood-fallow inspect --file src/complex.blood --format json --quiet
+```
+
+## 6. Security Review
+
+Run high-confidence security checks first:
+
+```bash
+blood-fallow security --format json --quiet
+```
+
+Include lower-confidence candidates when performing a broader audit:
+
+```bash
+blood-fallow security --candidates --format json --quiet
+```
+
+Every security finding is a local candidate that requires human verification.

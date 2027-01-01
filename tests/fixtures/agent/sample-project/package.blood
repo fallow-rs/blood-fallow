@@ -1,0 +1,7 @@
+Package {
+    name: "sample"
+    version: "0.1.0"
+    src: "src"
+    entry: "sample.main"
+    test_caps: [.Env, .Fs]
+}

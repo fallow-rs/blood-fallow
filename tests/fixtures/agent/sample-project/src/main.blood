@@ -1,0 +1,17 @@
+namespace sample
+
+pub fn add(a: i64, b: i64) -> i64 {
+    if a > 0 { a + b } else { b }
+}
+
+pub fn live_helper() -> i64 {
+    add(1, 2)
+}
+
+priv fn unused_helper() -> i64 {
+    42
+}
+
+pub fn main() -> i64 {
+    live_helper()
+}

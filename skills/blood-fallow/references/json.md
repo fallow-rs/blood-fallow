@@ -1,0 +1,67 @@
+# JSON Protocol v1
+
+Every `--format json` command prints a single JSON object to stdout. Validate output documents against `blood-fallow schema`.
+
+## Shared Protocol Header
+
+Every non-baseline JSON response includes the protocol header:
+
+- `protocol_version`: `1`
+- `schema_version`: `1`
+- `version`: `blood-fallow` semantic version string
+- `language`: `"blood"`
+- `type_aware`: `{ "enabled": false, "version": null }`, `{ "enabled": false, "version": null, "reason": "..." }`, or `{ "enabled": true, "version": "..." }`
+
+## Envelope Fields
+
+- **Standard command documents** add `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `audit`, `security`, `trace`, `inspect-target`, `guard`, `fix`, `mutation-plan`, `mutation`, `flags`, `explain`, `doctor`, `hooks`, `init`).
+- All standard command documents except `explain` also include `exit_code` (`0`, `1`, or `2`).
+- **Error documents** omit `kind` and include `error: true`, `message`, and `exit_code: 2`.
+
+## Gate Outcomes
+
+Analysis reports and mutation runs include `gate_outcomes`:
+
+```json
+{
+  "gate_outcomes": {
+    "dead-code": {
+      "status": "fail",
+      "enforced": true,
+      "observed": 2,
+      "threshold": 0
+    }
+  }
+}
+```
+
+Pass `--report-only` to keep `status` and `observed` while setting `enforced: false` and returning exit code `0`.
+
+Pass `--lean` on analysis reports to deduplicate repeated finding `actions` into `_meta.actions`.
+
+## Error Document
+
+On invalid CLI arguments, invalid configuration, or execution errors, `--format json` emits an error document on stdout and exits `2`:
+
+```json
+{
+  "protocol_version": 1,
+  "schema_version": 1,
+  "version": "0.1.0",
+  "language": "blood",
+  "type_aware": { "enabled": false, "version": null },
+  "error": true,
+  "message": "there is no option `--bogus`; see --help",
+  "exit_code": 2
+}
+```
+
+## Exit Codes
+
+<!-- generated:exit-codes:start -->
+| Exit Code | Meaning |
+| --- | --- |
+| `0` | pass |
+| `1` | gate failed |
+| `2` | invalid input or execution error |
+<!-- generated:exit-codes:end -->
