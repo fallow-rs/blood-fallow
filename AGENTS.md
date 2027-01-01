@@ -85,10 +85,14 @@ recommended option first and mark it as recommended. Ask all open decisions in
 one round. When the client has no question tool, write each question with
 lettered options.
 
-Use the tracked skills under `.agents/skills/`. Codex and other Agent Skills
-hosts read that canonical tree directly. Claude adapters under `.claude/skills/`
-and `.claude/agents/` and Codex agents under `.codex/agents/` are generated and
-must pass `npm run check:agent-adapters`.
+Use the tracked skills under `.agents/skills/`. The canonical end-user skill
+lives under `skills/blood-fallow/` and mirrors into `.agents/skills/blood-fallow/`
+and `.claude/skills/blood-fallow/`. Codex and other Agent Skills hosts read
+`.agents/skills/` directly. Claude adapters under `.claude/skills/` and
+`.claude/agents/` and Codex agents under `.codex/agents/` are generated and
+must pass `npm run check:agent-adapters`. Schema-driven docs, contract parity,
+and offline skill evals must pass `npm run check:agent-docs`,
+`npm run check:contract-surfaces`, and `npm run skill-eval`.
 
 Before editing, check the current branch and worktree. Other agents may be
 working in the same checkout. When an edit fails or a file looks different,

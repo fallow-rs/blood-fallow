@@ -83,13 +83,17 @@ test("runVerification skips platform-specific commands on other platforms", () =
   assert.match(output.join(""), /skipped on darwin \(requires linux\)/u);
 });
 
-test("full mode includes fast checks plus script, Blood, and integration checks", () => {
+test("full mode includes fast checks plus script, Blood, contract, and integration checks", () => {
   const labels = new Set(commandsForMode("full").map((item) => item.label));
   assert.ok(labels.has("Agent adapter drift"));
   assert.ok(labels.has("Hidden Unicode (agent surface)"));
   assert.ok(labels.has("Script and hook tests"));
   assert.ok(labels.has("Blood lint"));
   assert.ok(labels.has("Blood tests"));
+  assert.ok(labels.has("Local release binary"));
+  assert.ok(labels.has("Generated agent docs"));
+  assert.ok(labels.has("Contract surfaces"));
+  assert.ok(labels.has("Offline skill evals"));
   assert.ok(labels.has("Integration script tests"));
 });
 

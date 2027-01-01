@@ -97,6 +97,26 @@ const FULL_ONLY_COMMANDS = [
     args: ["test"],
   },
   {
+    label: "Local release binary",
+    command: "blood",
+    args: ["build", "--release", "-o", "./blood-fallow"],
+  },
+  {
+    label: "Generated agent docs",
+    command: "node",
+    args: ["scripts/generate-agent-docs.mjs", "--check", "--bin", "./blood-fallow"],
+  },
+  {
+    label: "Contract surfaces",
+    command: "node",
+    args: ["scripts/check-contract-surfaces.mjs", "--bin", "./blood-fallow"],
+  },
+  {
+    label: "Offline skill evals",
+    command: "node",
+    args: ["scripts/skill-eval.mjs", "--verify-cases", "--bin", "./blood-fallow"],
+  },
+  {
     label: "Integration script tests",
     command: "bash",
     args: ["tests/integrations.sh"],
@@ -173,7 +193,8 @@ Canonical local repository verification for blood-fallow:
           conflict markers, changelog fragments, ledger check, typos, and
           blood check (default)
   --full  Fast checks plus script/hook tests, scanner self-tests, blood lint,
-          blood test, and integration script tests
+          blood test, local release build, agent doc sync, contract-surface
+          lockstep, offline skill evals, and integration script tests
 
 Prerequisites:
   - Node.js 22.12.0 or newer with local devDependencies (${ROOT_INSTALL})

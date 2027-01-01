@@ -47,6 +47,18 @@ jobs:
         run: bash ci/install-blood.sh "$RUNNER_TEMP/blood"
       - name: Test and build the native binary
         run: bash ci/build-release.sh "${{ matrix.platform }}"
+      - name: Check generated agent docs
+        env:
+          BIN: dist/blood-fallow-${{ matrix.platform }}
+        run: node scripts/generate-agent-docs.mjs --check --bin "$BIN"
+      - name: Check contract surfaces
+        env:
+          BIN: dist/blood-fallow-${{ matrix.platform }}
+        run: node scripts/check-contract-surfaces.mjs --bin "$BIN"
+      - name: Run offline skill evals
+        env:
+          BIN: dist/blood-fallow-${{ matrix.platform }}
+        run: node scripts/skill-eval.mjs --verify-cases --bin "$BIN"
       - name: Check performance on the pinned Blood workspace
         if: matrix.platform == 'macos-arm64'
         run: node scripts/ledger.mjs check --bin dist/blood-fallow-macos-arm64 --corpus-dir "$RUNNER_TEMP/corpus"

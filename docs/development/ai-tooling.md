@@ -10,8 +10,11 @@ knowledge model with zero sibling-checkout dependencies.
 - `CLAUDE.md`: thin Claude adapter referencing `@AGENTS.md` and `@docs/README.md`.
 - `docs/`: durable, host-neutral product, quality, release, and development
   documentation.
-- `.agents/skills/<name>/SKILL.md`: canonical maintainer workflows, consumed
-  directly by Codex and other Agent Skills hosts.
+- `skills/blood-fallow/`: canonical end-user `blood-fallow` skill and reference
+  files with schema-generated Markdown tables.
+- `.agents/skills/<name>/SKILL.md`: canonical maintainer workflows plus the
+  generated mirror of `skills/<name>/`, consumed directly by Codex and other
+  Agent Skills hosts.
 - `.agents/agents/<name>.md`: canonical reviewer agent definitions.
 - `.agents/rules/`: shared subsystem rules referenced by skills and review
   routing.
@@ -39,16 +42,40 @@ npm run generate:agent-adapters
 npm run check:agent-adapters
 ```
 
-`scripts/generate-agent-adapters.mjs` owns the bytes of generated files under
-`.claude/skills/`, `.claude/agents/`, and `.codex/agents/` and stamps each file
-with a generated marker.
+`scripts/generate-agent-adapters.mjs` mirrors `skills/<name>/**` into
+`.agents/skills/<name>/**` (with a generated marker), then generates
+`.claude/skills/`, `.claude/agents/`, and `.codex/agents/` with byte-stable
+generated markers.
 
-Edit only the canonical `.agents/skills/` or `.agents/agents/` source, run
-`npm run generate:agent-adapters`, and commit both the source and generated
-adapters. If your global `.gitignore` ignores `.claude/`, stage new files with
-`git add -f .claude` and verify with `git ls-files .claude .codex`. Both
-`hk.pkl` (`pre-commit`) and `.github/workflows/ci.yml` run
-`npm run check:agent-adapters` and reject drift.
+Edit only `skills/<name>/` for end-user skills, or `.agents/skills/` and
+`.agents/agents/` for maintainer workflows and reviewer agents. Run
+`npm run generate:agent-docs` after CLI, schema, rule, or MCP catalog changes,
+then run `npm run generate:agent-adapters` and commit the updated sources and
+generated copies together. If your global `.gitignore` ignores `.claude/`,
+stage new files with `git add -f .claude` and verify with
+`git ls-files .agents/skills .claude .codex`. Both `hk.pkl` (`pre-commit`) and
+`.github/workflows/ci.yml` run `npm run check:agent-adapters` and reject drift.
+
+## Schema-driven docs and contract gates
+
+Run against a local release build (`./blood-fallow`):
+
+```bash
+npm run generate:agent-docs
+npm run check:agent-docs
+npm run check:contract-surfaces
+npm run skill-eval
+```
+
+- `scripts/generate-agent-docs.mjs` populates the `<!-- generated:<id>:start -->`
+  tables in `skills/blood-fallow/**` and `docs/editors.md` from live
+  `blood-fallow schema` output.
+- `scripts/check-contract-surfaces.mjs` verifies lockstep parity across
+  `--help`, `schema`, live MCP `tools/list` and `resources/list` /
+  `resources/templates/list`, MCP safety invariants, skill/README/`init --guide`
+  command and flag references, CI/hook gate wiring, and optional `server.json`.
+- `scripts/skill-eval.mjs` runs offline CLI and MCP behavioral verification
+  cases and negative controls against the compiled binary.
 
 For generated files whose canonical source has been removed:
 

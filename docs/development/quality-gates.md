@@ -63,6 +63,10 @@ npm run verify:full
 - `bash scripts/test-check-conflict-markers.sh`
 - `blood lint`
 - `blood test`
+- `blood build --release -o ./blood-fallow`
+- `node scripts/generate-agent-docs.mjs --check --bin ./blood-fallow`
+- `node scripts/check-contract-surfaces.mjs --bin ./blood-fallow`
+- `node scripts/skill-eval.mjs --verify-cases --bin ./blood-fallow`
 - `bash tests/integrations.sh` (Linux only; skipped on macOS)
 
 ## Underlying gates and CI mapping
@@ -78,6 +82,9 @@ npm run verify:full
 | Corpus regression | `scripts/ledger.mjs measure` + `compare` | none | `ledger.yml` (weekly, release) |
 | Sanitizers | `blood test --asan`, `--tsan`, `--ubsan` | none | `ci.yml` (Linux) |
 | Agent adapter drift | `npm run check:agent-adapters` | pre-commit | `ci.yml` |
+| Generated agent docs | `npm run check:agent-docs` | none | `ci.yml` (Linux, macOS) |
+| Contract surface parity | `npm run check:contract-surfaces` | none | `ci.yml` (Linux, macOS) |
+| Offline skill evals | `npm run skill-eval` | none | `ci.yml` (Linux, macOS) |
 | Typos | `typos` | pre-commit | `ci.yml` |
 | Hidden Unicode (committed) | `python3 scripts/scan-hidden-unicode.py --mode committed` | pre-commit | `ci.yml` |
 | Hidden Unicode (agent surface) | `python3 scripts/scan-hidden-unicode.py --mode agent` | Claude `SessionStart` | `ci.yml` |

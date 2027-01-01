@@ -19,14 +19,19 @@ Use this file for a fast architectural map before editing or reviewing.
   summary (`ledger-summary.md`).
 - `scripts/`: Node.js, Python, and shell maintainer scripts and their tests
   (ledger, changelog fragments, release verification, comment quality, hidden
-  Unicode, conflict markers, agent adapters, local repo verification).
+  Unicode, conflict markers, agent doc sync, contract-surface lockstep, offline
+  skill evals, agent adapters, local repo verification).
 - `.github/`: workflows, Dependabot config, `zizmor.yml`, `actionlint.yaml`,
   and workflow scripts (`check-dco.mjs`, `check-commit-attribution.mjs`,
   `gate-needs.test.mjs`, `release-workflow.test.mjs`).
 - `changelog.d/`: per-PR changelog fragments collected into `CHANGELOG.md` at
   release time.
 - `docs/`: durable product, quality, release, and development documentation.
-- `.agents/`: canonical maintainer skills, reviewer agents, and shared rules.
+- `skills/blood-fallow/`: canonical end-user `blood-fallow` skill with
+  schema-generated reference tables, mirrored into `.agents/skills/` and
+  `.claude/skills/`.
+- `.agents/`: canonical maintainer skills, mirrored end-user skills, reviewer
+  agents, and shared rules.
 - `.claude/` and `.codex/`: generated adapters, Claude hooks/settings, and
   path-scoped Claude rules.
 - `hk.pkl`, `mise.toml`, `package.json`, `commitlint.config.mjs`, `_typos.toml`,

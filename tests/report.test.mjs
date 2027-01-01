@@ -3,9 +3,12 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -13,6 +16,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -406,27 +410,102 @@ test("a missing output folder stops fix before it edits a file", (t) => {
   assert.equal(read("main.blood"), clean);
 });
 
-test("a reader that stops early does not change the gate result", (t) => {
+test("a reader that stops early does not change the gate result", async (t) => {
   const { cwd } = project(t);
-  // A shell keeps the default action of SIGPIPE, which ends a program. CI runners often ignore the signal.
-  for (const start of ["", "trap '' PIPE; "]) {
-    const script = `${start}{ sleep 0.3; "$0" "$@"; echo "exit $?" >&2; } | true; wait`;
+  const pipeDir = mkdtempSync(join(tmpdir(), "blood-fallow-pipe-"));
+  const fifoPath = join(pipeDir, "closed.fifo");
+  const mk = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+  assert.equal(mk.status, 0, `mkfifo failed: ${mk.stderr}`);
+
+  // Open both ends non-blocking, then close the reader so writes hit a real
+  // broken kernel pipe (no SO_NOSIGPIPE) under default SIGPIPE disposition.
+  const readFd = openSync(fifoPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  const writeFd = openSync(fifoPath, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
+  closeSync(readFd);
+
+  const runWithSocket = (args, stdio) =>
+    new Promise((resolveRun, rejectRun) => {
+      const child = spawn(binary, args, { cwd, stdio });
+      let stderr = "";
+      child.stderr?.setEncoding("utf8");
+      child.stderr?.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      child.on("error", rejectRun);
+      child.on("close", (code, signal) => resolveRun({ code, signal, stderr }));
+    });
+
+  const openClosedPeer = async (name) => {
+    const sockPath = join(pipeDir, name);
+    const server = createServer((conn) => conn.destroy());
+    await new Promise((resolveListen, rejectListen) => {
+      server.once("error", rejectListen);
+      server.listen(sockPath, resolveListen);
+    });
+    const client = connect({ path: sockPath, allowHalfOpen: true });
+    await once(client, "end");
+    return {
+      client,
+      close: () =>
+        new Promise((resolveClose) => {
+          client.destroy();
+          server.close(() => resolveClose());
+        }),
+    };
+  };
+
+  try {
+    // Prove the FIFO actually terminates an unprotected writer with SIGPIPE.
+    const control = spawnSync("/bin/echo", ["probe"], {
+      stdio: ["ignore", writeFd, "pipe"],
+      encoding: "utf8",
+    });
+    assert.equal(control.signal, "SIGPIPE");
+
     for (const [args, code] of [
       [[], 1],
       [["--report-only"], 0],
       [["watch", "--once", "-fjson"], 1],
       [["--help"], 0],
     ]) {
-      const result = spawnSync("bash", ["-c", script, binary, ...args], { cwd, encoding: "utf8" });
-      assert.equal(result.stderr, `exit ${code}\n`);
+      const result = spawnSync(binary, args, {
+        cwd,
+        stdio: ["ignore", writeFd, "pipe"],
+        encoding: "utf8",
+      });
+      assert.equal(result.signal, null);
+      assert.equal(result.status, code);
+      assert.equal(result.stderr, "");
     }
+    const errPipe = spawnSync(binary, ["none"], {
+      cwd,
+      stdio: ["ignore", "ignore", writeFd],
+      encoding: "utf8",
+    });
+    assert.equal(errPipe.signal, null);
+    assert.equal(errPipe.status, 2);
+
+    // Also verify EPIPE handling when SIGPIPE is suppressed on the stream.
+    const closedStdout = await openClosedPeer("stdout.sock");
+    try {
+      for (const [args, code] of [
+        [[], 1],
+        [["--report-only"], 0],
+        [["watch", "--once", "-fjson"], 1],
+        [["--help"], 0],
+      ]) {
+        const result = await runWithSocket(args, ["ignore", closedStdout.client, "pipe"]);
+        assert.equal(result.signal, null);
+        assert.equal(result.code, code);
+        assert.equal(result.stderr, "");
+      }
+    } finally {
+      await closedStdout.close();
+    }
+  } finally {
+    closeSync(writeFd);
+    rmSync(pipeDir, { recursive: true, force: true });
   }
-  const script = `{ sleep 0.3; "$0" none 2>&1 >&3 3>&-; echo "exit $?" >&4; } 3>/dev/null 4>&1 | true`;
-  const result = spawnSync("bash", ["-c", `exec 5>&1; ${script.replace("4>&1", "4>&5")}`, binary], {
-    cwd,
-    encoding: "utf8",
-  });
-  assert.equal(result.stdout, "exit 2\n");
 });
 
 test("a character that Blood does not accept is a problem and hides no definition", (t) => {
@@ -538,9 +617,18 @@ test(
   { skip: !existsSync("/dev/full") && "this system has no /dev/full" },
   (t) => {
     const { cwd } = project(t);
-    const result = spawnSync("sh", ["-c", '"$0" > /dev/full', binary], { cwd, encoding: "utf8" });
-    assert.equal(result.status, 2);
-    assert.match(result.stderr, /blood-fallow: cannot .*write the output: No space left/);
+    const fd = openSync("/dev/full", "w");
+    try {
+      const result = spawnSync(binary, [], {
+        cwd,
+        encoding: "utf8",
+        stdio: ["ignore", fd, "pipe"],
+      });
+      assert.equal(result.status, 2);
+      assert.match(result.stderr, /blood-fallow: cannot .*write the output: No space left/);
+    } finally {
+      closeSync(fd);
+    }
   },
 );
 
