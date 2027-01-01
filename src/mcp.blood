@@ -1,4 +1,4 @@
-/// A Model Context Protocol server on stdin and stdout. `run` answers a command line.
+/// A Model Context Protocol server on stdin and stdout. `run` answers a validated tool call.
 namespace fallow.mcp
 
 /// The protocol versions with the messages that this server uses, newest first.
@@ -7,6 +7,11 @@ priv const VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024
 /// The only version with batches: 2025-03-26 added them and 2025-06-18 removed them.
 priv const BATCHES: str = "2025-03-26"
 
+/// MCP error code for an unknown resource URI.
+priv const RESOURCE_NOT_FOUND: i64 = -32002
+
+priv const INSTRUCTIONS: str = "Analyze Blood projects with read-only tools (analyze, audit, trace, inspect, guard, explain, security, flags, mutation, fix_preview, doctor). Run fix_preview first, review the preview and plan_id, then call fix_apply with that plan_id and matching rule filters. Run blood check and blood test after fix_apply. Read blood-fallow://tasks for the task matrix and safety rules."
+
 /// The version that the client asks for, or the newest one.
 priv fn version_for(params: std.json.Value) -> str {
     let asked = fallow.rpc.text_field(params, "protocolVersion") ?? ""
@@ -14,23 +19,48 @@ priv fn version_for(params: std.json.Value) -> str {
 }
 
 priv fn initialize(version: str) -> str {
-    "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"blood-fallow\",\"version\":\"${fallow.report.VERSION}\"}}"
+    "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false}},\"serverInfo\":{\"name\":\"blood-fallow\",\"version\":\"${fallow.report.VERSION}\"},\"instructions\":${std.json.encode(INSTRUCTIONS)}}"
+}
+
+priv fn annotations(effect: fallow.tools.Effect) -> str {
+    match effect {
+        .Reads => "{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}"
+        .Writes => "{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}"
+    }
 }
 
 priv fn tools() -> str {
-    let rows = ["{\"name\":\"${t.name}\",\"description\":${std.json.encode(t.about)},\"inputSchema\":${t.schema.trim()},\"annotations\":{\"readOnlyHint\":true,\"openWorldHint\":false}}" for t in fallow.tools.all()]
+    let rows = ["{\"name\":\"${t.name}\",\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.about)},\"inputSchema\":${fallow.tools.input_schema(t)},\"annotations\":${annotations(t.effect)}}" for t in fallow.tools.all()]
     "{\"tools\":[${std.text.join(rows, ",")}]}"
 }
 
+priv fn resources_list() -> str {
+    let rows = ["{\"uri\":${std.json.encode(r.uri)},\"name\":${std.json.encode(r.name)},\"description\":${std.json.encode(r.description)},\"mimeType\":${std.json.encode(r.mime_type)}}" for r in fallow.resources.all() if !r.template]
+    "{\"resources\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn resource_templates_list() -> str {
+    let rows = ["{\"uriTemplate\":${std.json.encode(r.uri)},\"name\":${std.json.encode(r.name)},\"description\":${std.json.encode(r.description)},\"mimeType\":${std.json.encode(r.mime_type)}}" for r in fallow.resources.all() if r.template]
+    "{\"resourceTemplates\":[${std.text.join(rows, ",")}]}"
+}
+
+priv fn read_resource(id: str, params: std.json.Value) -> str {
+    let .Some(uri) = fallow.rpc.text_field(params, "uri") else { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "`uri` is missing") }
+    let item = try { fallow.resources.read(uri, { => fallow.schema.document() })? } catch {
+        fallow.resources.NotFound { message } => return fallow.rpc.failure(id, RESOURCE_NOT_FOUND, message)
+    }
+    fallow.rpc.result(id, "{\"contents\":[{\"uri\":${std.json.encode(item.uri)},\"mimeType\":${std.json.encode(item.mime_type)},\"text\":${std.json.encode(item.text)}}]}")
+}
+
 /// A failed command is a result with `isError`, so the client can correct its arguments.
-priv fn call(id: str, params: std.json.Value, run: Vec<str> -> fallow.rpc.Reply) -> str {
+priv fn call(id: str, params: std.json.Value, run: fallow.tools.Call -> fallow.rpc.Reply) -> str {
     let .Some(name) = fallow.rpc.text_field(params, "name") else { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "`name` is missing") }
-    if !fallow.tools.all().any({ t => t.name == name }) { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "there is no tool `$name`") }
+    if fallow.tools.find(name).is_none() { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "there is no tool `$name`") }
     let input = fallow.rpc.member(params, "arguments")
-    let args = try { fallow.tools.arguments(name, input)? } catch {
+    let request = try { fallow.tools.arguments(name, input)? } catch {
         fallow.tools.Invalid { message } => return fallow.rpc.result(id, content(message, "", true))
     }
-    let reply = run(args)
+    let reply = run(request)
     fallow.rpc.result(id, content(reply.text.trim(), if reply.ok { ",\"structuredContent\":${reply.text.trim()}" } else { "" }, !reply.ok))
 }
 
@@ -39,7 +69,7 @@ priv fn content(text: str, extra: str, failed: bool) -> str {
 }
 
 /// The response to one request. A notification has none. `version` changes when the client initializes.
-priv fn respond(doc: std.json.Value, in_batch: bool, mut version: str, run: Vec<str> -> fallow.rpc.Reply) -> Option<str> {
+priv fn respond(doc: std.json.Value, in_batch: bool, mut version: str, run: fallow.tools.Call -> fallow.rpc.Reply) -> Option<str> {
     let parsed = try { fallow.rpc.request(doc)? } catch {
         fallow.rpc.Refused { code, id, message } => return .Some(fallow.rpc.failure(id, code, message))
     }
@@ -54,12 +84,15 @@ priv fn respond(doc: std.json.Value, in_batch: bool, mut version: str, run: Vec<
         "ping" => fallow.rpc.result(id, "{}")
         "tools/list" => fallow.rpc.result(id, tools())
         "tools/call" => call(id, r.params, run)
+        "resources/list" => fallow.rpc.result(id, resources_list())
+        "resources/templates/list" => fallow.rpc.result(id, resource_templates_list())
+        "resources/read" => read_resource(id, r.params)
         _ => fallow.rpc.failure(id, fallow.rpc.NO_METHOD, "there is no method `${r.method}`")
     })
 }
 
 /// The answer to one message: a response, a list of responses for a batch, or nothing.
-priv fn answer(text: str, mut version: str, run: Vec<str> -> fallow.rpc.Reply) -> Option<str> {
+priv fn answer(text: str, mut version: str, run: fallow.tools.Call -> fallow.rpc.Reply) -> Option<str> {
     let doc = try { fallow.rpc.decode(text)? } catch {
         fallow.rpc.Refused { code, id, message } => return .Some(fallow.rpc.failure(id, code, message))
     }
@@ -72,7 +105,7 @@ priv fn answer(text: str, mut version: str, run: Vec<str> -> fallow.rpc.Reply) -
 }
 
 /// Serves until the client closes stdin.
-pub fn serve(run: Vec<str> -> fallow.rpc.Reply) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn serve(run: fallow.tools.Call -> fallow.rpc.Reply) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let reader = fallow.rpc.Reader.new()
     let version = ""
     loop {

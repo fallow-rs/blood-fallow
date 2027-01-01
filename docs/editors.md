@@ -20,18 +20,24 @@ Without both, it is the current folder of the server. When the folder has a URI 
 `file:`, the server answers `initialize` with an error that names the URI. Then start the server on the machine with the
 files, or use `--root`.
 
-`workspace/executeCommand` runs a tool. The first argument is an object, as in the table below.
+`workspace/executeCommand` runs a read-only tool. The first argument is an object, as in the table below.
 The command name is `blood-fallow.` and the tool name, for example `blood-fallow.trace`.
+LSP exposes only read-only tools (`fix_apply` stays MCP-only).
 
-| Tool | Arguments |
-| --- | --- |
-| `check` | none, or `analysis` |
-| `trace` | `symbol`, or `from` and `to`, or `dependency`, or `clone` |
-| `inspect` | `file` or `symbol` |
-| `guard` | `files` |
-| `explain` | `rules` |
-| `security` | none, or `candidates` |
-| `flags` | none |
+| Tool | Effect | Arguments |
+| --- | --- | --- |
+| `analyze` (alias `check`) | read-only | optional `kind` (or `analysis` on `check`), rule/analysis filters, duplication, complexity, health section, `type_aware`, `near`, `lean` |
+| `audit` | read-only | optional `base`, analysis filters, duplication, complexity, `near`, `lean` |
+| `trace` | read-only | `symbol`, or `from` and `to`, or `dependency`, or `clone` |
+| `inspect` | read-only | `file` or `symbol` |
+| `guard` | read-only | `files` |
+| `explain` | read-only | `rules` |
+| `security` | read-only | optional `candidates`, `only_rules`, `skip_rules` |
+| `flags` | read-only | none |
+| `mutation` | read-only | optional `paths`, `base`, `all`, `skipped` (always runs `--plan`, never executes tests) |
+| `fix_preview` | read-only | optional `only_rules`, `skip_rules` (returns edit preview and `plan_id`) |
+| `fix_apply` (MCP only) | writes | required `plan_id`, optional `only_rules`, `skip_rules` |
+| `doctor` | read-only | none |
 
 ### Neovim
 
@@ -151,9 +157,34 @@ zed::register_extension!(Fallow);
 
 ## MCP server
 
-The server has the tools in the table above. It never changes project files. A failed tool gives
-`isError: true` and the message of the command line. It accepts a batch only in protocol version 2025-03-26, because
-the other versions do not have batches.
+The server exposes the 12 tools in the table above. Eleven tools are read-only
+(`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`)
+and never change project files. `mutation` always passes `--plan` and never executes project tests.
+
+`fix_apply` is the single mutating tool (`readOnlyHint: false`, `destructiveHint: true`,
+`idempotentHint: false`, `openWorldHint: false`). Run `fix_preview` first, review its edits and
+`plan_id`, then pass that exact `plan_id` (with the same `only_rules` / `skip_rules` filters) to
+`fix_apply`. If a file or option changed since the preview, `fix_apply` returns `isError: true` and
+modifies no files. Run `blood check` and `blood test` after `fix_apply`.
+
+`tools/list` advertises `analyze` and `tools/call` accepts the legacy `check` alias (mapping
+`analysis` to `kind`). A failed tool gives `isError: true` and the message of the command line.
+The server accepts a JSON-RPC batch only in protocol version `2025-03-26`, because the other
+versions do not have batches.
+
+### MCP resources
+
+The server exposes read-only catalog resources (`resources/list`, `resources/templates/list`,
+`resources/read`) that read no project files and start no commands. Unknown URIs return JSON-RPC
+error `-32002`.
+
+| URI | MIME type | Contents |
+| --- | --- | --- |
+| `blood-fallow://schema` | `application/schema+json` | Protocol v1 JSON Schema and CLI capability manifest |
+| `blood-fallow://rules` | `application/json` | Analysis rules with severity, meaning, fix guidance, and fixability |
+| `blood-fallow://tools` | `application/json` | MCP tool catalog with safety metadata, CLI mapping, and input schemas |
+| `blood-fallow://tasks` | `application/json` | Coding agent task matrix, safety rules, exit codes, and rule groups |
+| `blood-fallow://explain/{rule}` | `application/json` | Explanation and fix guidance for a rule or rule group |
 
 VS Code reads `.vscode/mcp.json`:
 

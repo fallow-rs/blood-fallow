@@ -48,6 +48,7 @@ struct Options {
     dry_run: bool
     plan: str
     plan_set: bool
+    approved: Option<str> = .None
     mutation: fallow.mutation.view.Options = fallow.mutation.view.Options {}
     type_aware: bool = false
     candidates: bool = false
@@ -193,15 +194,7 @@ priv fn add_analyses(list: str, mut out: Vec<str>) fails { fallow.project.Proble
 }
 
 priv fn expand_rule_token(raw: str) -> Vec<str> fails { fallow.project.Problem } {
-    let trimmed = raw.trim()
-    let stripped = if trimmed.starts_with("fallow/") { trimmed[7..trimmed.len()].clone() } else { trimmed.clone() }
-    let name = stripped.replace("_", "-")
-    if name == "unused-deps" { return ["unused-dependency"] }
-    if name == "misplaced-deps" { return ["test-only-dependency"] }
-    if name == "suppressions" { return ["stale-suppression"] }
-    let known = fallow.finding.rules()
-    if !known.any({ r => r.name == name }) { fail problem("there is no rule `$trimmed`") }
-    [name]
+    fallow.agent.expand_rule(raw)?
 }
 
 priv fn add_rules(list: str, mut out: Vec<str>) fails { fallow.project.Problem } {
@@ -683,6 +676,7 @@ priv fn from_root(root: str, path: str) -> str {
 priv fn check_fix_options(o: Options) fails { fallow.project.Problem } {
     if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
     if o.dry_run && o.plan_set { fail problem("`--dry-run` and `--plan` cannot be combined") }
+    if o.approved.is_some() && (o.dry_run || o.plan_set) { fail problem("approved `plan_id` cannot be combined with `--dry-run` or `--plan`") }
     if !(o.format is .Human | .Json) { fail problem("`fix` supports only the formats human and json") }
     for name in o.only_rules { if !fallow.fix.is_fixable(name) { fail problem("`fix` cannot edit `$name` findings") } }
     for name in o.skip_rules { if !fallow.fix.is_fixable(name) { fail problem("`fix` cannot edit `$name` findings") } }
@@ -717,13 +711,17 @@ priv fn fix_plan(o: Options, c: fallow.config.Config) -> fallow.fix.Plan needs {
 /// Runs `fix`. Without a terminal, only an approved preview can change files.
 priv fn fix(o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     check_fix_options(o)?
-    if !o.dry_run && !o.plan_set && !std.sys.Stdio.is_tty(0) {
+    if !o.dry_run && !o.plan_set && o.approved.is_none() && !std.sys.Stdio.is_tty(0) {
         fail problem("without a terminal, `fix` needs an approved preview; run `blood-fallow fix --dry-run --format json > plan.json`, review it, and run `blood-fallow fix --plan plan.json`")
     }
     let c = settings(o)?
     let plan = fix_plan(o, c)?
     if o.dry_run { return fallow.report.render_fix(plan, o.format, true) }
-    if o.plan_set {
+    if o.approved is .Some(expected) {
+        if expected != fallow.fix.plan_id(plan) {
+            fail problem("the approved `plan_id` does not match the current preview; no files were changed; run `fix_preview` again with the same options")
+        }
+    } else if o.plan_set {
         fallow.apply.approve(o.plan, o.root, plan)?
     } else if !plan.files.is_empty() {
         if !confirm(plan)? { fail problem("cancelled; no files were changed") }
@@ -880,17 +878,18 @@ priv fn wants_json(args: Vec<str>) -> bool {
 }
 
 /// Answers a request of a server with the same steps as a command. The server gives the project.
-priv fn answer(server: Options, root: str, args: Vec<str>) -> fallow.rpc.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+priv fn answer(server: Options, root: str, call: fallow.tools.Call) -> fallow.rpc.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let argv: Vec<str> = ["--root=$root", "--quiet"]
     // `explain` reads no configuration.
-    if server.config_set && args[0] != "explain" { argv.push("--config=${server.config}") }
-    if !args.any({ a => a.starts_with("--format=") }) { argv.push("--format=json") }
-    for a in args { argv.push(a.clone()) }
+    if server.config_set && !call.args.is_empty() && call.args[0] != "explain" { argv.push("--config=${server.config}") }
+    if !call.args.any({ a => a.starts_with("--format=") }) { argv.push("--format=json") }
+    for a in call.args { argv.push(a.clone()) }
     try {
         let o = parse(argv)?
+        o.approved = call.approved.clone()
         validate(o)?
-        let (text, _) = run(o)?
-        fallow.rpc.Reply { ok: true, text }
+        let (text, code) = run(o)?
+        fallow.rpc.Reply { ok: code == 0, text }
     } catch {
         fallow.project.Problem { message } => fallow.rpc.Reply { ok: false, text: message }
         std.sys.IoError { kind, .. } => fallow.rpc.Reply { ok: false, text: kind.message() }
@@ -901,10 +900,10 @@ priv fn answer(server: Options, root: str, args: Vec<str>) -> fallow.rpc.Reply n
 priv fn serve(o: Options) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     fallow.options.check(o.command, o.flags)?
     if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
-    if o.command == "mcp" { return fallow.mcp.serve({ args => answer(o, o.root, args) })? }
+    if o.command == "mcp" { return fallow.mcp.serve({ call => answer(o, o.root, call) })? }
     // Editors use absolute paths.
     let root = if o.root.starts_with("/") { o.root.clone() } else { std.sys.Fs.resolve(o.root) ?? o.root.clone() }
-    fallow.lsp.serve(root, o.root_set, { root, args => answer(o, root, args) })?
+    fallow.lsp.serve(root, o.root_set, { root, args => answer(o, root, fallow.tools.Call { args: args.clone(), approved: .None }) })?
 }
 
 /// Reports invalid input in the format that the arguments ask for. Returns the exit code.
