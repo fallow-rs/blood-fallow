@@ -99,7 +99,10 @@ const renderTaskMatrix = (manifest) => {
 };
 
 const renderCommands = (manifest) => {
-  const items = requireArray(manifest, "command_details");
+  const items = [
+    ...requireArray(manifest, "command_details"),
+    ...(Array.isArray(manifest.subcommand_details) ? manifest.subcommand_details : []),
+  ];
   const rows = items.map((item) => [
     formatCode(item.name),
     formatCode(item.usage),

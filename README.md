@@ -355,7 +355,8 @@ The command accepts `human` and `json`, skips the files in `ignore`, and has no 
 ## Editors and coding tools
 
 `blood-fallow lsp` shows findings in an editor and exposes read-only `workspace/executeCommand`
-tools. `blood-fallow mcp` exposes analysis, lookup, mutation planning (`--plan`), two-step
+tools. `blood-fallow mcp` exposes analysis, lookup, read-only mutation planning (`--plan`) and saved
+report queries (`mutation_tasks`, `mutation_inspect`), two-step
 `fix_preview` / `fix_apply` (guarded by `plan_id`), `doctor`, and catalog resources
 (`blood-fallow://schema`, `rules`, `tools`, `tasks`, `explain/{rule}`, and `skill://blood-fallow/{path}`).
 Both servers use the code of the command line. Read [docs/editors.md](docs/editors.md) for VS Code, Neovim and Zed.
@@ -453,6 +454,8 @@ blood-fallow mutation --plan --skipped        # also show the equivalent mutants
 blood-fallow mutation --base main             # test the functions that your branch changes
 blood-fallow mutation src/lex.blood           # test some files or folders
 blood-fallow mutation --all --max-mutants 50  # test all production code, at most 50 mutants
+blood-fallow mutation tasks                   # list surviving and uncovered mutants from the last run
+blood-fallow mutation inspect <mutant-id>     # inspect one mutant by full ID or unique prefix (>= 6 chars)
 ```
 
 | Flag | Effect |
@@ -464,6 +467,8 @@ blood-fallow mutation --all --max-mutants 50  # test all production code, at mos
 | `--all` | takes all functions of production code |
 | `--max-mutants <N>` | tests only the first N mutants |
 | `--mutant-time-cap <TIME>` | stops a mutant after this time, for example `90s` or `10m` (default `3m`) |
+| `--no-cache` | skips saving `.blood-fallow/cache/mutation/last.json` |
+| `--report <FILE>` | saved mutation JSON report for `mutation tasks` and `mutation inspect` |
 | `--report-only` | keeps exit code 0 when mutants survive |
 
 | Operator | Change |
@@ -506,6 +511,9 @@ gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=`
 - Blood selects tests by definition. For an operation in an `impl`, `layer`, `trait`, or `service`
   block, the tests that reach both the type and the trait run. When such a mutant survives, one more run shows
   whether a test calls the operation. If not, the status is `no_coverage`.
+- Every non-`--plan` mutation run writes `.blood-fallow/cache/mutation/last.json` atomically and creates `.blood-fallow/.gitignore` on the first write. Pass `--no-cache` to skip writing the cache.
+- The `mutation` JSON report includes `files` (32-hex BLAKE3 digests of mutated files) and `covering_tests` (up to 5 nearest reaching test names for each `survived` mutant, and an empty list for `no_coverage` mutants).
+- `mutation tasks` and `mutation inspect <mutant-id>` are read-only queries over `last.json` (or `--report FILE`). They report whether each mutant is `fresh`, `relocated`, or `stale` (`file-missing` or `mutant-gone`) and never execute project tests. To pass a file or folder literally named `tasks` or `inspect` as a scope path, write `./tasks` or `./inspect`.
 - If the manifest has `batches`, the files of a batch with the mark `.Test` get no mutants.
 
 ## Configure

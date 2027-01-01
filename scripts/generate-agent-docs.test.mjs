@@ -18,6 +18,7 @@ import {
   collectSkillFiles,
   formatBloodRawString,
   main,
+  renderBlock,
   renderEmbeddedBlood,
   rewriteGeneratedBlocks,
   runEmbedPhase,
@@ -40,6 +41,13 @@ const withTempDir = (fn) => {
 describe("generate-agent-docs tables phase", () => {
   it("passes --check cleanly on the canonical skills/blood-fallow tree", () => {
     assert.equal(main(["--schema-file", SCHEMA_V3_FIXTURE, "--root", REPO_ROOT, "--check"]), 0);
+  });
+
+  it("renders subcommand_details rows inside the commands block", () => {
+    const manifest = JSON.parse(readFileSync(SCHEMA_V3_FIXTURE, "utf8"));
+    const commandsTable = renderBlock("commands", manifest);
+    assert.ok(commandsTable.includes("| `mutation tasks` |"));
+    assert.ok(commandsTable.includes("| `mutation inspect` |"));
   });
 
   it("rewrites all 7 generated block types deterministically and detects deliberate drift", () => {

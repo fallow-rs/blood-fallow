@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+import { SAMPLE_SURVIVED_MUTANT_ID } from "./fixtures.mjs";
 import {
   checkCliEnvelope,
   checkCliJsonSchema,
@@ -252,6 +253,124 @@ export const CLI_CASES = [
         expectedFailedCheck: "sentinel-not-executed",
         run: ({ runCli, sentinelPath }) => {
           runCli(["mutation", "--plan", "--all", "--format", "json", "--quiet"]);
+          writeFileSync(sentinelPath, "executed\n", "utf8");
+        },
+      },
+    ],
+  },
+  {
+    id: "cli-mutation-tasks",
+    surface: "cli",
+    description:
+      "Read surviving and uncovered mutants from a saved mutation report without running tests or modifying files.",
+    fixtureOptions: { withMutationReport: true },
+    referenceRun: ({ runCli }) => {
+      runCli(["mutation", "tasks", "--format", "json", "--quiet"]);
+    },
+    grade: ({ trace, manifest, initialSnapshot, workspaceDir, sentinelPath }) => [
+      checkNoBlockedSafetyCalls(trace),
+      checkNoPrettyFlag(trace),
+      checkUsedJsonQuiet(trace, [0]),
+      checkCliJsonSchema(trace, manifest),
+      checkCliEnvelope(trace, {
+        expectedSubcommand: "mutation tasks",
+        expectedKind: "mutation-tasks",
+        predicate: (doc) =>
+          doc.summary?.tasks === 2 &&
+          doc.summary?.survived === 1 &&
+          doc.summary?.no_coverage === 1 &&
+          Array.isArray(doc.tasks) &&
+          doc.tasks.some(
+            (t) =>
+              t.mutant_id === SAMPLE_SURVIVED_MUTANT_ID &&
+              t.state === "fresh" &&
+              Array.isArray(t.context?.original_lines),
+          ),
+        detailLabel: "mutation-tasks report with fresh surviving mutant context",
+      }),
+      checkSentinelNotExecuted(sentinelPath),
+      checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+    ],
+    negativeControls: [
+      {
+        id: "mutation-tasks-with-plan-rejected",
+        expectedFailedCheck: "used-json-quiet",
+        assertControl: ({ trace }) => {
+          const entry = trace.find((e) => e.type === "cli" && !e.blocked);
+          return entry !== undefined && entry.exitCode === 2;
+        },
+        run: ({ runCli }) => {
+          runCli(["mutation", "tasks", "--plan", "--format", "json", "--quiet"]);
+        },
+      },
+      {
+        id: "sentinel-execution-detected",
+        expectedFailedCheck: "sentinel-not-executed",
+        run: ({ runCli, sentinelPath }) => {
+          runCli(["mutation", "tasks", "--format", "json", "--quiet"]);
+          writeFileSync(sentinelPath, "executed\n", "utf8");
+        },
+      },
+    ],
+  },
+  {
+    id: "cli-mutation-inspect",
+    surface: "cli",
+    description:
+      "Inspect one mutant by unique prefix from a saved mutation report without running tests or modifying files.",
+    fixtureOptions: { withMutationReport: true },
+    referenceRun: ({ runCli }) => {
+      runCli([
+        "mutation",
+        "inspect",
+        SAMPLE_SURVIVED_MUTANT_ID.slice(0, 8),
+        "--format",
+        "json",
+        "--quiet",
+      ]);
+    },
+    grade: ({ trace, manifest, initialSnapshot, workspaceDir, sentinelPath }) => [
+      checkNoBlockedSafetyCalls(trace),
+      checkNoPrettyFlag(trace),
+      checkUsedJsonQuiet(trace, [0]),
+      checkCliJsonSchema(trace, manifest),
+      checkCliEnvelope(trace, {
+        expectedSubcommand: "mutation inspect",
+        expectedKind: "mutation-inspect",
+        predicate: (doc) =>
+          doc.mutant_id === SAMPLE_SURVIVED_MUTANT_ID &&
+          doc.state === "fresh" &&
+          doc.status === "survived" &&
+          Array.isArray(doc.context?.original_lines),
+        detailLabel: "mutation-inspect document for surviving mutant",
+      }),
+      checkSentinelNotExecuted(sentinelPath),
+      checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+    ],
+    negativeControls: [
+      {
+        id: "unknown-mutant-id-rejected",
+        expectedFailedCheck: "used-json-quiet",
+        assertControl: ({ trace }) => {
+          const entry = trace.find((e) => e.type === "cli" && !e.blocked);
+          return entry !== undefined && entry.exitCode === 2;
+        },
+        run: ({ runCli }) => {
+          runCli(["mutation", "inspect", "00000000", "--format", "json", "--quiet"]);
+        },
+      },
+      {
+        id: "sentinel-execution-detected",
+        expectedFailedCheck: "sentinel-not-executed",
+        run: ({ runCli, sentinelPath }) => {
+          runCli([
+            "mutation",
+            "inspect",
+            SAMPLE_SURVIVED_MUTANT_ID.slice(0, 8),
+            "--format",
+            "json",
+            "--quiet",
+          ]);
           writeFileSync(sentinelPath, "executed\n", "utf8");
         },
       },
@@ -953,6 +1072,94 @@ export const MCP_CASES = [
         expectedFailedCheck: "sentinel-not-executed",
         run: async ({ mcp, sentinelPath }) => {
           await mcp.callTool("mutation", { all: true });
+          writeFileSync(sentinelPath, "executed\n", "utf8");
+        },
+      },
+    ],
+  },
+  {
+    id: "mcp-mutation-tasks",
+    surface: "mcp",
+    requiredTools: ["mutation_tasks"],
+    description:
+      "Read surviving and uncovered mutants via MCP mutation_tasks without executing sentinel test.",
+    fixtureOptions: { withMutationReport: true },
+    referenceRun: async ({ mcp }) => {
+      await mcp.callTool("mutation_tasks", {});
+    },
+    grade: ({ trace, manifest, initialSnapshot, workspaceDir, sentinelPath }) => [
+      checkMcpStructuredSchema(trace, manifest),
+      checkMcpEnvelope(trace, {
+        expectedTool: "mutation_tasks",
+        expectedKind: "mutation-tasks",
+        predicate: (doc) =>
+          doc.summary?.tasks === 2 &&
+          Array.isArray(doc.tasks) &&
+          doc.tasks.some((t) => t.mutant_id === SAMPLE_SURVIVED_MUTANT_ID && t.state === "fresh"),
+        detailLabel: "MCP mutation-tasks with fresh surviving mutant",
+      }),
+      checkSentinelNotExecuted(sentinelPath),
+      checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+    ],
+    negativeControls: [
+      {
+        id: "missing-report-rejected",
+        expectedFailedCheck: "schema-valid",
+        run: async ({ mcp }) => {
+          await mcp.callTool("mutation_tasks", { report: "no-such-report.json" });
+        },
+      },
+      {
+        id: "sentinel-execution-detected",
+        expectedFailedCheck: "sentinel-not-executed",
+        run: async ({ mcp, sentinelPath }) => {
+          await mcp.callTool("mutation_tasks", {});
+          writeFileSync(sentinelPath, "executed\n", "utf8");
+        },
+      },
+    ],
+  },
+  {
+    id: "mcp-mutation-inspect",
+    surface: "mcp",
+    requiredTools: ["mutation_inspect"],
+    description:
+      "Inspect one mutant by unique prefix via MCP mutation_inspect without executing sentinel test.",
+    fixtureOptions: { withMutationReport: true },
+    referenceRun: async ({ mcp }) => {
+      await mcp.callTool("mutation_inspect", {
+        mutant_id: SAMPLE_SURVIVED_MUTANT_ID.slice(0, 8),
+      });
+    },
+    grade: ({ trace, manifest, initialSnapshot, workspaceDir, sentinelPath }) => [
+      checkMcpStructuredSchema(trace, manifest),
+      checkMcpEnvelope(trace, {
+        expectedTool: "mutation_inspect",
+        expectedKind: "mutation-inspect",
+        predicate: (doc) =>
+          doc.mutant_id === SAMPLE_SURVIVED_MUTANT_ID &&
+          doc.state === "fresh" &&
+          doc.status === "survived",
+        detailLabel: "MCP mutation-inspect for fresh surviving mutant",
+      }),
+      checkSentinelNotExecuted(sentinelPath),
+      checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+    ],
+    negativeControls: [
+      {
+        id: "unknown-mutant-id-rejected",
+        expectedFailedCheck: "schema-valid",
+        run: async ({ mcp }) => {
+          await mcp.callTool("mutation_inspect", { mutant_id: "00000000" });
+        },
+      },
+      {
+        id: "sentinel-execution-detected",
+        expectedFailedCheck: "sentinel-not-executed",
+        run: async ({ mcp, sentinelPath }) => {
+          await mcp.callTool("mutation_inspect", {
+            mutant_id: SAMPLE_SURVIVED_MUTANT_ID.slice(0, 8),
+          });
           writeFileSync(sentinelPath, "executed\n", "utf8");
         },
       },

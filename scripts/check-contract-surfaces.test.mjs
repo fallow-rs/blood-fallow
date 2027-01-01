@@ -23,12 +23,16 @@ const buildMinimalHelp = (manifest) => {
   const commandLines = manifest.commands
     .filter((cmd) => !["combined", "help", "version"].includes(cmd))
     .map((cmd) => `  ${cmd}  summary`);
+  const subcommandLines = (manifest.subcommand_details ?? []).map(
+    (sub) => `  ${sub.name}  summary`,
+  );
   const flagLines = manifest.global_flags.map((flag) => `  ${flag}  description`);
   return [
     "usage: blood-fallow [OPTIONS] [COMMAND]",
     "",
     "commands:",
     ...commandLines,
+    ...subcommandLines,
     "",
     "When no command is given, blood-fallow runs default analyses.",
     "",
@@ -182,6 +186,27 @@ describe("check-contract-surfaces", () => {
     const kindMutResult = checkMcpSafetyInvariants({ manifest: kindWithMutation });
     assert.equal(kindMutResult.passed, false);
     assert.ok(kindMutResult.errors.some((e) => e.includes("must pass --plan")));
+
+    const askFirstMutationSub = structuredClone(manifest);
+    askFirstMutationSub.subcommands.mutation.push("verify-tests");
+    askFirstMutationSub.subcommand_details.push({
+      name: "mutation verify-tests",
+      usage: "blood-fallow mutation verify-tests",
+      summary: "Verify tests",
+      agent_use: "ask-first",
+    });
+    askFirstMutationSub.mcp_tools.push({
+      name: "mutation_verify",
+      title: "Verify",
+      description: "Verify tests",
+      read_only: true,
+      modifies_source: false,
+      cli: "blood-fallow mutation verify-tests --plan",
+      input_schema: { type: "object", properties: {}, additionalProperties: false },
+    });
+    const askSubResult = checkMcpSafetyInvariants({ manifest: askFirstMutationSub });
+    assert.equal(askSubResult.passed, false);
+    assert.ok(askSubResult.errors.some((e) => e.includes("must pass --plan")));
   });
 
   it("rejects unknown commands and flags in skill, README, and init --guide docs", () => {
@@ -194,6 +219,11 @@ describe("check-contract-surfaces", () => {
           "| `analyze` | `blood-fallow --report-only \\| blood-fallow {kind} --report-only` |",
           "```bash",
           "blood-fallow --root . dead-code --format json --quiet",
+          "blood-fallow mutation tasks --report saved.json --format json --quiet",
+          "blood-fallow mutation inspect <mutant-id> --format json --quiet",
+          "blood-fallow mutation src",
+          "blood-fallow mutation src/lex.blood",
+          "blood-fallow mutation --plan src/a.blood",
           "```",
           "```json",
           '{"message": "unknown option --bogus-example"}',
@@ -214,6 +244,7 @@ describe("check-contract-surfaces", () => {
           "blood-fallow fix --dry-run > plan.json && blood-fallow fix --chained-bogus",
           "```",
           "| `analyze` | `blood-fallow --report-only \\| blood-fallow stale-alt` |",
+          "Run `blood-fallow mutation --plan tasks`.",
           "Also pass `--made-up-flag`.",
         ].join("\n"),
       },
@@ -225,6 +256,7 @@ describe("check-contract-surfaces", () => {
     assert.ok(badResult.errors.some((e) => e.includes('"--inline-bogus"')));
     assert.ok(badResult.errors.some((e) => e.includes('"--chained-bogus"')));
     assert.ok(badResult.errors.some((e) => e.includes('"stale-alt"')));
+    assert.ok(badResult.errors.some((e) => e.includes("mutation tasks")));
     assert.ok(badResult.errors.some((e) => e.includes('"--made-up-flag"')));
 
     const readme = [

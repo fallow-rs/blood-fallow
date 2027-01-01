@@ -51,6 +51,7 @@ const KNOWN_MANIFEST_ROOT_KEYS = new Set([
   "global_flags",
   "flags",
   "subcommands",
+  "subcommand_details",
   "hook_targets",
   "agent_hosts",
   "output_formats",

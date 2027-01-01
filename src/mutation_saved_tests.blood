@@ -1,0 +1,331 @@
+/// Unit tests for mutation cache persistence, `mutation tasks`, `mutation inspect`, and server guards.
+namespace fallow.cli
+
+priv const SAVED_SRC: str = """
+    namespace app
+    pub fn main() {}
+    pub fn adult(age: u64) -> bool {
+        if age >= 18 {
+            true
+        } else {
+            false
+        }
+    }
+    pub fn count(n: u64) -> u64 {
+        let x = n
+        x
+    }
+    pub fn lonely(n: u64) -> bool { n == 7 }
+
+    """
+
+priv fn sample_saved_report(src: str, extra_mutants: str) -> str {
+    let (planned, _) = fallow.mutation.plan("src/a.blood", src, { _, _ => true })
+    let live = [m.clone() for m in planned if m.skip_reason.is_empty()]
+    let digest = fallow.mutation.cache.digest(src)
+    let items: Vec<str> = []
+    for i in 0..live.len() {
+        let m = live[i]
+        let (status, tests, extra) = if m.operator == "relational-operator" && m.function == "app.adult" {
+            ("survived", 2u64, ",\"covering_tests\":[\"app.t_adult_near\",\"app.t_adult_far\"]")
+        } else if m.operator == "boolean-literal" && m.original == "true" {
+            ("survived", 1u64, ",\"covering_tests\":[\"app.t_adult_near\"]")
+        } else if m.operator == "numeric-literal" && m.function == "app.adult" {
+            ("killed", 2u64, ",\"killed_by\":\"app.t_adult_near\"")
+        } else if m.operator == "relational-operator" && m.function == "app.lonely" {
+            ("no_coverage", 0u64, ",\"covering_tests\":[]")
+        } else {
+            ("compile_error", 1u64, ",\"reason\":\"type mismatch\"")
+        }
+        items.push("{\"mutant_id\":${std.json.encode(m.id)},\"file\":\"src/a.blood\",\"line\":${m.line},\"column\":${m.column},\"span\":[${m.lo},${m.hi}],\"operator\":${std.json.encode(m.operator)},\"function\":${std.json.encode(m.function)},\"original\":${std.json.encode(m.original)},\"replacement\":${std.json.encode(m.replacement)},\"diff\":${std.json.encode(m.diff(src))},\"status\":\"$status\",\"tests\":$tests$extra}")
+    }
+    if !extra_mutants.is_empty() { items.push(extra_mutants.clone()) }
+    "{${fallow.report.HEADER},\"kind\":\"mutation\",\"exit_code\":1,\"scope\":{\"mode\":\"all\",\"base\":\"origin/main\",\"commit\":\"\",\"paths\":[],\"functions\":4},\"completion\":\"complete\",\"files\":{\"src/a.blood\":\"$digest\"},\"summary\":{\"counts\":{\"total\":${items.len()},\"killed\":1,\"timeout\":0,\"survived\":2,\"no_coverage\":1,\"compile_error\":1,\"runtime_error\":0,\"pending\":0},\"score\":0.3333,\"coverage\":0.8},\"mutants\":[${std.text.join(items, ",")}],\"gate_outcomes\":{\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":2,\"threshold\":0}}}\n"
+}
+
+test "blake3 digest is 32 lowercase hex characters and changes on edits" {
+    let a = fallow.mutation.cache.digest("namespace app\n")
+    let b = fallow.mutation.cache.digest("namespace app\n")
+    let c = fallow.mutation.cache.digest("namespace app2\n")
+    assert a.len() == 32 && a == b && a != c
+    for i in 0..a.len() {
+        let ch = a.byte(i)
+        assert (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+    }
+}
+
+test "save_last writes last.json atomically and creates .gitignore once" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/p")?
+        fallow.mutation.cache.save_last("/p", "{\"v\":1}\n")
+        assert std.sys.Fs.read_text("/p/.blood-fallow/.gitignore")? == "*\n"
+        assert std.sys.Fs.read_text("/p/.blood-fallow/cache/mutation/last.json")? == "{\"v\":1}\n"
+        // Custom .gitignore content is preserved on later writes.
+        std.sys.write_text("/p/.blood-fallow/.gitignore", "# keep\n*\n")?
+        fallow.mutation.cache.save_last("/p", "{\"v\":2}\n")
+        assert std.sys.Fs.read_text("/p/.blood-fallow/.gitignore")? == "# keep\n*\n"
+        assert std.sys.Fs.read_text("/p/.blood-fallow/cache/mutation/last.json")? == "{\"v\":2}\n"
+        let entries = std.sys.Fs.list("/p/.blood-fallow/cache/mutation")?
+        assert entries.len() == 1 && entries[0].name == "last.json"
+    }
+}
+
+test "save_last warns and does not fail when target path is a symlink" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.symlink("/outside", "/p/.blood-fallow")?
+        fallow.mutation.cache.save_last("/p", "{\"v\":1}\n")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot write")
+        assert !std.sys.Fs.exists("/outside/cache/mutation/last.json")?
+    }
+}
+
+test "mutation tasks orders by operator priority, builds 3-line context, and tracks fresh/relocated/stale" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [("package.blood", MUTATION_APP)])?
+        health_write("/p/src", [("a.blood", SAVED_SRC)])?
+        let report_json = sample_saved_report(SAVED_SRC, "")
+        std.sys.Fs.make_dir_all("/p/.blood-fallow/cache/mutation")?
+        std.sys.write_text("/p/.blood-fallow/cache/mutation/last.json", report_json)?
+
+        // Fresh state from default last.json.
+        let (json, code) = mutation_run("/p", ["tasks", "-f", "json"])?
+        assert code == 0
+        let doc = std.json.Value.parse(json)?
+        assert doc.get("kind")?.as_str() == .Some("mutation-tasks")
+        assert doc.get("exit_code")?.as_u64() == .Some(0)
+        assert doc.get("report")?.get("path")?.as_str() == .Some(".blood-fallow/cache/mutation/last.json")
+        assert doc.get("summary")?.get("tasks")?.as_u64() == .Some(3)
+        assert doc.get("summary")?.get("survived")?.as_u64() == .Some(2)
+        assert doc.get("summary")?.get("no_coverage")?.as_u64() == .Some(1)
+        assert doc.get("summary")?.get("stale")?.as_u64() == .Some(0)
+        let tasks = doc.get("tasks")?
+        assert tasks.len() == 3
+        // Relational-operator tasks come before literal operators (boolean-literal last).
+        assert tasks.at(0)?.get("operator")?.as_str() == .Some("relational-operator")
+        assert tasks.at(0)?.get("function")?.as_str() == .Some("app.adult")
+        assert tasks.at(0)?.get("state")?.as_str() == .Some("fresh")
+        assert tasks.at(0)?.get("context")?.get("start_line")?.as_u64() == .Some(1)
+        assert tasks.at(0)?.get("context")?.get("before")?.len() == 3
+        assert tasks.at(0)?.get("context")?.get("after")?.len() == 3
+        assert tasks.at(0)?.get("covering_tests")?.at(0)?.as_str() == .Some("app.t_adult_near")
+        assert tasks.at(1)?.get("operator")?.as_str() == .Some("relational-operator")
+        assert tasks.at(1)?.get("status")?.as_str() == .Some("no_coverage")
+        assert tasks.at(2)?.get("operator")?.as_str() == .Some("boolean-literal")
+
+        // Human output shows context and summary.
+        let (human, hcode) = mutation_run("/p", ["tasks"])?
+        assert hcode == 0 && human.contains("blood-fallow mutation tasks")
+        assert human.contains("3 tasks (2 survived, 1 no coverage, 0 stale)")
+        assert human.contains("app.t_adult_near")
+
+        // Relocated state: insert 2 comment lines at top of file.
+        let shifted = "// shift 1\n// shift 2\n$SAVED_SRC"
+        std.sys.write_text("/p/src/a.blood", shifted)?
+        let (reloc_json, _) = mutation_run("/p", ["tasks", "-f", "json"])?
+        let reloc = std.json.Value.parse(reloc_json)?
+        assert reloc.get("tasks")?.at(0)?.get("state")?.as_str() == .Some("relocated")
+        assert reloc.get("tasks")?.at(0)?.get("line")?.as_u64() == .Some(6)
+        assert reloc.get("summary")?.get("stale")?.as_u64() == .Some(0)
+        let (reloc_human, _) = mutation_run("/p", ["tasks"])?
+        assert reloc_human.contains("verdict may be out of date")
+
+        // Stale (mutant-gone): rewrite function body so mutants no longer exist.
+        std.sys.write_text("/p/src/a.blood", "namespace app\npub fn main() {}\n")?
+        let (gone_json, _) = mutation_run("/p", ["tasks", "-f", "json"])?
+        let gone = std.json.Value.parse(gone_json)?
+        assert gone.get("summary")?.get("stale")?.as_u64() == .Some(3)
+        assert gone.get("tasks")?.at(0)?.get("state")?.as_str() == .Some("stale")
+        assert gone.get("tasks")?.at(0)?.get("stale_reason")?.as_str() == .Some("mutant-gone")
+        assert gone.get("tasks")?.at(0)?.get_view("context").is_none()
+
+        // Stale (file-missing): remove file completely.
+        std.sys.Fs.remove("/p/src/a.blood")?
+        let (miss_json, _) = mutation_run("/p", ["tasks", "-f", "json"])?
+        let miss = std.json.Value.parse(miss_json)?
+        assert miss.get("tasks")?.at(0)?.get("state")?.as_str() == .Some("stale")
+        assert miss.get("tasks")?.at(0)?.get("stale_reason")?.as_str() == .Some("file-missing")
+        assert miss.get("tasks")?.at(0)?.get_view("context").is_none()
+        let (miss_human, _) = mutation_run("/p", ["tasks"])?
+        assert miss_human.contains("stale: file-missing") && !miss_human.contains("age >= 18")
+    }
+}
+
+test "mutation inspect resolves full id, unique prefix, and reports errors for short/ambiguous/unknown prefixes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [("package.blood", MUTATION_APP)])?
+        health_write("/p/src", [("a.blood", SAVED_SRC)])?
+        // Add two synthetic mutants sharing an 8-char prefix to test ambiguity.
+        let ambig = "{\"mutant_id\":\"deadbeef11111111\",\"file\":\"src/a.blood\",\"line\":4,\"column\":8,\"span\":[57,59],\"operator\":\"relational-operator\",\"function\":\"app.adult\",\"original\":\">=\",\"replacement\":\">\",\"diff\":\"\",\"status\":\"killed\",\"tests\":1,\"killed_by\":\"app.t1\"},{\"mutant_id\":\"deadbeef22222222\",\"file\":\"src/a.blood\",\"line\":4,\"column\":8,\"span\":[57,59],\"operator\":\"relational-operator\",\"function\":\"app.adult\",\"original\":\">=\",\"replacement\":\">\",\"diff\":\"\",\"status\":\"compile_error\",\"tests\":1,\"reason\":\"type mismatch\"}"
+        std.sys.write_text("/p/custom.json", sample_saved_report(SAVED_SRC, ambig))?
+
+        let (tasks_json, _) = mutation_run("/p", ["tasks", "--report", "custom.json", "-f", "json"])?
+        let first_id = std.json.Value.parse(tasks_json)?.get("tasks")?.at(0)?.get("mutant_id")?.as_str() ?? ""
+        assert first_id.len() == 16
+
+        // Full id works.
+        let (full_json, code) = mutation_run("/p", ["inspect", first_id.clone(), "--report", "custom.json", "-f", "json"])?
+        assert code == 0
+        let full = std.json.Value.parse(full_json)?
+        assert full.get("kind")?.as_str() == .Some("mutation-inspect")
+        assert full.get("mutant_id")?.as_str() == .Some(first_id.clone())
+        assert full.get("state")?.as_str() == .Some("fresh")
+        assert full.get("status")?.as_str() == .Some("survived")
+        assert full.get("context")?.get("original_lines")?.len() == 1
+        assert full.get("covering_tests")?.at(0)?.as_str() == .Some("app.t_adult_near")
+
+        // Unique 6-char prefix works.
+        let (pref_json, pcode) = mutation_run("/p", ["inspect", first_id[0..6].clone(), "--report", "custom.json", "-f", "json"])?
+        assert pcode == 0 && std.json.Value.parse(pref_json)?.get("mutant_id")?.as_str() == .Some(first_id.clone())
+
+        // Killed mutant includes killed_by; human output shows it.
+        let (killed_json, kcode) = mutation_run("/p", ["inspect", "deadbeef11111111", "--report", "custom.json", "-f", "json"])?
+        assert kcode == 0 && std.json.Value.parse(killed_json)?.get("killed_by")?.as_str() == .Some("app.t1")
+        let (killed_human, _) = mutation_run("/p", ["inspect", "deadbeef11111111", "--report", "custom.json"])?
+        assert killed_human.contains("killed by: app.t1")
+
+        // Prefix shorter than 6 characters fails.
+        assert mutation_problem("/p", ["inspect", "deadb", "--report", "custom.json"])?.contains("at least 6")
+        // Ambiguous prefix fails listing both matching ids.
+        let amb_msg = mutation_problem("/p", ["inspect", "deadbeef", "--report", "custom.json"])?
+        assert amb_msg.contains("ambiguous") && amb_msg.contains("deadbeef11111111") && amb_msg.contains("deadbeef22222222")
+        // Unknown id fails listing similar prefix matches.
+        let unk_msg = mutation_problem("/p", ["inspect", "dead9999", "--report", "custom.json"])?
+        assert unk_msg.contains("no mutant matches") && unk_msg.contains("deadbeef11111111")
+    }
+}
+
+test "mutation tasks and inspect reject mutation-plan, escaping paths, and invalid options" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [("package.blood", MUTATION_APP)])?
+        health_write("/p/src", [("a.blood", SAVED_SRC)])?
+        let (plan_json, _) = mutation_run("/p", ["--plan", "--all", "-f", "json"])?
+        std.sys.write_text("/p/plan.json", plan_json)?
+
+        // Plan document rejected with clear message.
+        assert mutation_problem("/p", ["tasks", "--report", "plan.json"])?.contains("mutation-plan")
+        assert mutation_problem("/p", ["inspect", "abcdef12", "--report", "plan.json"])?.contains("mutation-plan")
+
+        // Missing default report fails with actionable message.
+        assert mutation_problem("/p", ["tasks"])?.contains("no saved mutation report")
+
+        // Escaping source path in report is refused.
+        let escape = "{${fallow.report.HEADER},\"kind\":\"mutation\",\"exit_code\":1,\"scope\":{\"mode\":\"all\",\"base\":\"origin/main\",\"commit\":\"\",\"paths\":[],\"functions\":1},\"completion\":\"complete\",\"files\":{},\"summary\":{\"counts\":{\"total\":1,\"killed\":0,\"timeout\":0,\"survived\":1,\"no_coverage\":0,\"compile_error\":0,\"runtime_error\":0,\"pending\":0},\"score\":0.0,\"coverage\":1.0},\"mutants\":[{\"mutant_id\":\"0123456789abcdef\",\"file\":\"../secret.blood\",\"line\":1,\"column\":1,\"span\":[0,1],\"operator\":\"relational-operator\",\"function\":\"x\",\"original\":\">\",\"replacement\":\">=\",\"diff\":\"\",\"status\":\"survived\",\"tests\":1,\"covering_tests\":[]}],\"gate_outcomes\":{\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":1,\"threshold\":0}}}\n"
+        std.sys.write_text("/p/escape.json", escape)?
+        assert mutation_problem("/p", ["tasks", "--report", "escape.json"])?.contains("outside the project root")
+
+        // Symlink source path pointing outside project root is refused.
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.write_text("/outside/secret.blood", SAVED_SRC)?
+        std.sys.Fs.symlink("/outside/secret.blood", "/p/src/link.blood")?
+        let sym = escape.replace("../secret.blood", "src/link.blood")
+        std.sys.write_text("/p/sym.json", sym)?
+        assert mutation_problem("/p", ["tasks", "--report", "sym.json"])?.contains("outside the project root")
+        std.sys.Fs.remove("/p/src/link.blood")?
+
+        // Incompatible option combinations are rejected by options.check.
+        let bad_cases: Vec<Vec<str>> = [
+            ["--plan", "--all", "--no-cache"]
+            ["tasks", "--plan"]
+            ["tasks", "--all"]
+            ["tasks", "--no-cache"]
+            ["tasks", "extra"]
+            ["inspect"]
+            ["inspect", "abcdef12", "--plan"]
+            ["inspect", "abcdef12", "extra"]
+            ["--plan", "--all", "--report", "custom.json"]
+        ]
+        for args in bad_cases {
+            assert mutation_problem("/p", args)? != ""
+        }
+        // `./tasks` remains a file operand, not the `tasks` subcommand.
+        health_write("/p/tasks", [("b.blood", "namespace app.tasks\npub fn check(x: u64) -> bool { x > 0 }\n")])?
+        let (path_plan, pcode) = mutation_run("/p", ["--plan", "./tasks", "-f", "json"])?
+        assert pcode == 0 && path_plan.contains("\"kind\":\"mutation-plan\"") && path_plan.contains("\"file\":\"tasks/b.blood\"")
+    }
+}
+
+test "mutation tasks and inspect handle non-ASCII ids, escaping, singular count, BOM files, and invalid enums" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let bom_src = "\u{feff}namespace app\npub fn main() {}\npub fn adult(age: u64) -> bool { age >= 18 }\n"
+        health_write("/p", [("package.blood", MUTATION_APP)])?
+        health_write("/p/src", [("bom.blood", bom_src.clone())])?
+        let (planned, _) = fallow.mutation.plan("src/bom.blood", bom_src, { _, _ => true })
+        let rel = [m.clone() for m in planned if m.operator == "relational-operator"][0]
+        let bom_digest = fallow.mutation.cache.digest(bom_src)
+        let one_task = "{${fallow.report.HEADER},\"kind\":\"mutation\",\"exit_code\":1,\"scope\":{\"mode\":\"all\",\"base\":\"origin/main\",\"commit\":\"\",\"paths\":[],\"functions\":2},\"completion\":\"complete\",\"files\":{\"src/bom.blood\":\"$bom_digest\"},\"summary\":{\"counts\":{\"total\":1,\"killed\":0,\"timeout\":0,\"survived\":1,\"no_coverage\":0,\"compile_error\":0,\"runtime_error\":0,\"pending\":0},\"score\":0.0,\"coverage\":1.0},\"mutants\":[{\"mutant_id\":\"abcdefg\u{e9}xyz\",\"file\":\"src/bom.blood\",\"line\":${rel.line},\"column\":${rel.column},\"span\":[${rel.lo},${rel.hi}],\"operator\":\"relational-operator\",\"function\":\"f\\n::error::pwn\",\"original\":\">=\",\"replacement\":\">\",\"diff\":\"\",\"status\":\"survived\",\"tests\":1,\"covering_tests\":[]}],\"gate_outcomes\":{\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":1,\"threshold\":0}}}\n"
+        std.sys.write_text("/p/one.json", one_task)?
+
+        // BOM source matches digest -> state is fresh, singular "1 task", non-ASCII mutant_id does not trap,
+        // and control characters/newlines in function name are escaped in human output.
+        let (t_json, t_code) = mutation_run("/p", ["tasks", "--report", "one.json", "-f", "json"])?
+        assert t_code == 0
+        assert std.json.Value.parse(t_json)?.get("tasks")?.at(0)?.get("state")?.as_str() == .Some("fresh")
+        let (t_human, _) = mutation_run("/p", ["tasks", "--report", "one.json"])?
+        assert t_human.contains("\n1 task (1 survived, 0 no coverage, 0 stale)\n")
+        assert !t_human.contains("\n::error::pwn") && t_human.contains("f\\n::error::pwn")
+
+        // Inspect with non-ASCII prefix fails cleanly without trapping, and escapes human output.
+        assert mutation_problem("/p", ["inspect", "abc\u{e9}xy", "--report", "one.json"])?.contains("no mutant matches")
+        assert mutation_problem("/p", ["inspect", "abc\u{e9}x", "--report", "one.json"])?.contains("no mutant matches")
+        let (i_human, i_code) = mutation_run("/p", ["inspect", "abcdefg\u{e9}xyz", "--report", "one.json"])?
+        assert i_code == 0 && !i_human.contains("\n::error::pwn") && i_human.contains("f\\n::error::pwn")
+
+        // Invalid status or unknown operator is rejected on load.
+        std.sys.write_text("/p/bad_status.json", one_task.replace("\"status\":\"survived\"", "\"status\":\"weird\""))?
+        assert mutation_problem("/p", ["tasks", "--report", "bad_status.json"])?.contains("invalid status")
+        std.sys.write_text("/p/bad_op.json", one_task.replace("\"operator\":\"relational-operator\"", "\"operator\":\"my-op\""))?
+        assert mutation_problem("/p", ["tasks", "--report", "bad_op.json"])?.contains("unknown operator")
+    }
+}
+
+test "server answer path refuses Action.Run for lsp and mcp" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [("package.blood", MUTATION_APP)])?
+        health_write("/p/src", [("a.blood", SAVED_SRC)])?
+        let server = parse(["mcp", "--root", "/p"])?
+        let blocked_calls: Vec<Vec<str>> = [["mutation"], ["mutation", "--all"], ["mutation", "src/a.blood"]]
+        for args in blocked_calls {
+            let reply = answer(server, "/p", fallow.tools.Call { args: args.clone(), approved: .None })
+            assert !reply.ok && reply.text.contains("cannot run tests from `lsp` or `mcp`")
+        }
+    }
+}
+
+@timeout(ms: 180000)
+test "live mutation run persists last.json with files and covering_tests, and respects --no-cache" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-mut-cache")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        let code = "namespace app\npub fn main() {}\npub fn adult(age: u64) -> bool { age >= 18 }\n"
+        let tests = "namespace app\ntest \"t adult\" { assert adult(30) && !adult(5) }\n"
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", code.clone()), ("a_tests.blood", tests)])?
+
+        // With --no-cache, no .blood-fallow folder is written.
+        let (no_cache_json, nc_code) = mutation_run(dir, ["--all", "--max-mutants", "1", "--no-cache", "-f", "json"])?
+        assert nc_code == 1
+        assert !std.sys.Fs.exists("$dir/.blood-fallow")?
+        let nc_doc = std.json.Value.parse(no_cache_json)?
+        assert nc_doc.get("files")?.get("a.blood")?.as_str() == .Some(fallow.mutation.cache.digest(code))
+        assert nc_doc.get("mutants")?.at(0)?.get("covering_tests")?.at(0)?.as_str() == .Some("app.t adult")
+
+        // Human run without --no-cache persists last.json and .gitignore.
+        let (_, run_code) = mutation_run(dir, ["--all", "--max-mutants", "1"])?
+        assert run_code == 1
+        assert std.sys.Fs.read_text("$dir/.blood-fallow/.gitignore")? == "*\n"
+        assert std.sys.Fs.exists("$dir/.blood-fallow/cache/mutation/last.json")?
+
+        // `mutation tasks` and `mutation inspect` read the persisted report without running tests.
+        let (tasks_json, tcode) = mutation_run(dir, ["tasks", "-f", "json"])?
+        assert tcode == 0
+        let tasks_doc = std.json.Value.parse(tasks_json)?
+        assert tasks_doc.get("summary")?.get("tasks")?.as_u64() == .Some(1)
+        assert tasks_doc.get("tasks")?.at(0)?.get("state")?.as_str() == .Some("fresh")
+        assert tasks_doc.get("tasks")?.at(0)?.get("covering_tests")?.at(0)?.as_str() == .Some("app.t adult")
+        let mid = tasks_doc.get("tasks")?.at(0)?.get("mutant_id")?.as_str() ?? ""
+        let (insp_json, icode) = mutation_run(dir, ["inspect", mid[0..6].clone(), "-f", "json"])?
+        assert icode == 0 && std.json.Value.parse(insp_json)?.get("mutant_id")?.as_str() == .Some(mid)
+    }
+}

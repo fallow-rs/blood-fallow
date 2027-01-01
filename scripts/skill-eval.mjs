@@ -71,9 +71,10 @@ const makeShimmedCliRunner = (shim, workspaceDir) => (args) => {
 
 const makeDirectCliRunner = (binPath, workspaceDir, tracePath, manifest, env) => {
   const knownCommands = new Set(Array.isArray(manifest?.commands) ? manifest.commands : []);
+  const subcommands = manifest?.subcommands ?? {};
   return (args, { cwd = workspaceDir, extraEnv = {} } = {}) => {
     const started = Date.now();
-    const parsed = parseCommandLine(args, knownCommands);
+    const parsed = parseCommandLine(args, knownCommands, subcommands);
     const result = spawnSync(resolve(binPath), args, {
       cwd,
       encoding: "utf8",

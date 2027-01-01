@@ -74,7 +74,7 @@ test "initialize, ping, notifications, tools/list, and resources follow the prot
         assert get(m[1], "result").is_object() && get(m[1], "id").as_u64() == .Some(2)
         let tools = get(m[2], "result.tools")
         let names = [text(tools, "$i.name") for i in 0..tools.len()]
-        assert names == ["analyze", "audit", "trace", "inspect", "guard", "explain", "security", "flags", "mutation", "fix_preview", "fix_apply", "doctor"]
+        assert names == ["analyze", "audit", "trace", "inspect", "guard", "explain", "security", "flags", "mutation", "mutation_tasks", "mutation_inspect", "fix_preview", "fix_apply", "doctor"]
         for i in 0..tools.len() {
             assert text(tools, "$i.inputSchema.type") == "object"
             assert !text(tools, "$i.title").is_empty()
@@ -128,7 +128,7 @@ test "resources/list, resources/templates/list, and resources/read serve catalog
         let rules = std.json.Value.parse(text(m[3], "result.contents.0.text"))?
         assert get(rules, "rules").len() > 0
         let tools = std.json.Value.parse(text(m[4], "result.contents.0.text"))?
-        assert get(tools, "tools").len() == 12
+        assert get(tools, "tools").len() == 14
         let tasks = std.json.Value.parse(text(m[5], "result.contents.0.text"))?
         assert get(tasks, "task_matrix").len() > 0 && get(tasks, "agent_rules").len() > 0 && get(tasks, "exit_codes").is_object()
         let explained = std.json.Value.parse(text(m[6], "result.contents.0.text"))?
@@ -187,6 +187,9 @@ test "only the protocol version 2025-03-26 has batches" {
 test "each read tool gives the same document as the command line" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         fixture()?
+        let saved_report = "{${fallow.report.HEADER},\"kind\":\"mutation\",\"exit_code\":1,\"scope\":{\"mode\":\"all\",\"base\":\"origin/main\",\"commit\":\"\",\"paths\":[],\"functions\":1},\"completion\":\"complete\",\"files\":{\"a.blood\":\"${fallow.mutation.cache.digest(std.sys.Fs.read_text("/p/a.blood")?)}\"},\"summary\":{\"counts\":{\"total\":1,\"killed\":0,\"timeout\":0,\"survived\":1,\"no_coverage\":0,\"compile_error\":0,\"runtime_error\":0,\"pending\":0},\"score\":0.0,\"coverage\":1.0},\"mutants\":[{\"mutant_id\":\"abcdef1234567890\",\"file\":\"a.blood\",\"line\":2,\"column\":17,\"span\":[30,38],\"operator\":\"removed-call\",\"function\":\"app.main\",\"original\":\"app.b.go()\",\"replacement\":\"\",\"diff\":\"\",\"status\":\"survived\",\"tests\":1,\"covering_tests\":[\"app.t_main\"]}],\"gate_outcomes\":{\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":1,\"threshold\":0}}}\n"
+        std.sys.Fs.make_dir_all("/p/.blood-fallow/cache/mutation")?
+        std.sys.write_text("/p/.blood-fallow/cache/mutation/last.json", saved_report)?
         let pairs: Vec<(str, str, Vec<str>)> = [
             ("analyze", "{}", ["--report-only"])
             ("analyze", "{\"kind\":\"dead-code\",\"only_rules\":[\"dead-private\"]}", ["dead-code", "--report-only", "--only-rules=dead-private"])
@@ -204,6 +207,8 @@ test "each read tool gives the same document as the command line" {
             ("flags", "{}", ["flags"])
             ("mutation", "{\"all\":true}", ["mutation", "--plan", "--all"])
             ("mutation", "{\"paths\":[\"a.blood\"],\"skipped\":true}", ["mutation", "--plan", "a.blood", "--skipped"])
+            ("mutation_tasks", "{}", ["mutation", "tasks"])
+            ("mutation_inspect", "{\"mutant_id\":\"abcdef12\"}", ["mutation", "inspect", "abcdef12"])
             ("fix_preview", "{}", ["fix", "--dry-run"])
         ]
         for (name, input, args) in pairs {
@@ -290,6 +295,12 @@ test "a tool cannot get options and reports its errors" {
             assert get(m[0], "result.structuredContent").is_null()
         }
         assert !std.sys.Fs.exists("/x")?
+        // Non-ASCII mutant_id prefix must return isError without crashing the MCP session.
+        let saved_report = "{${fallow.report.HEADER},\"kind\":\"mutation\",\"exit_code\":1,\"scope\":{\"mode\":\"all\",\"base\":\"origin/main\",\"commit\":\"\",\"paths\":[],\"functions\":1},\"completion\":\"complete\",\"files\":{},\"summary\":{\"counts\":{\"total\":1,\"killed\":0,\"timeout\":0,\"survived\":1,\"no_coverage\":0,\"compile_error\":0,\"runtime_error\":0,\"pending\":0},\"score\":0.0,\"coverage\":1.0},\"mutants\":[{\"mutant_id\":\"abcdef1234567890\",\"file\":\"a.blood\",\"line\":2,\"column\":17,\"span\":[30,38],\"operator\":\"removed-call\",\"function\":\"app.main\",\"original\":\"app.b.go()\",\"replacement\":\"\",\"diff\":\"\",\"status\":\"survived\",\"tests\":1,\"covering_tests\":[]}],\"gate_outcomes\":{\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":1,\"threshold\":0}}}\n"
+        std.sys.Fs.make_dir_all("/p/.blood-fallow/cache/mutation")?
+        std.sys.write_text("/p/.blood-fallow/cache/mutation/last.json", saved_report)?
+        let non_ascii = session("${tool("mutation_inspect", "{\"mutant_id\":\"abc\u{e9}xy\"}")}${request(8, "ping", "{}")}", 0)?
+        assert non_ascii.len() == 2 && get(non_ascii[0], "result.isError").as_bool() == .Some(true) && get(non_ascii[1], "result").is_object()
         for forbidden in ["fix", "watch", "lsp", "mcp", "init", "setup", "report"] {
             assert get(session(tool(forbidden, "{}"), 0)?[0], "error.code").as_i64() == .Some(-32602)
         }

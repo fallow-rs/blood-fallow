@@ -58,6 +58,7 @@ priv fn manifest() -> str {
     "global_flags":${std.json.encode(fallow.options.flags())},
     "flags":${std.json.encode(flag_rows())},
     "subcommands":${fallow.options.subcommands_json()},
+    "subcommand_details":${std.json.encode(fallow.options.subcommands())},
     "hook_targets":${std.json.encode(hook_targets())},
     "agent_hosts":${std.json.encode(agent_host_rows())},
     "output_formats":${std.json.encode(formats)},
@@ -301,7 +302,8 @@ priv fn plan_defs() -> str {
         "span":{"type":"array","minItems":2,"maxItems":2,"items":{"$$ref":"#/$$defs/count"}},
         "disposition":{"enum":["planned","pending"]},
         "status":{"enum":["killed","timeout","survived","no_coverage","compile_error","runtime_error","pending"]},
-        "tests":{"$$ref":"#/$$defs/count"}},
+        "tests":{"$$ref":"#/$$defs/count"},
+        "covering_tests":{"$$ref":"#/$$defs/strings"}},
       "additionalProperties":{"type":"string"}},
     "mutation-plan":{"required":["kind","exit_code","scope","counts","mutants"],"properties":{
       "kind":{"const":"mutation-plan"},"exit_code":{"const":0},"scope":{"$$ref":"#/$$defs/mutation_scope"},
@@ -316,9 +318,10 @@ priv fn plan_defs() -> str {
 
 priv fn run_defs() -> str {
     """
-    "mutation":{"required":["kind","exit_code","scope","completion","summary","mutants","gate_outcomes"],"properties":{
+    "mutation":{"required":["kind","exit_code","scope","completion","files","summary","mutants","gate_outcomes"],"properties":{
       "kind":{"const":"mutation"},"exit_code":{"enum":[0,1]},"scope":{"$$ref":"#/$$defs/mutation_scope"},
       "completion":{"enum":["complete","partial"]},
+      "files":{"type":"object","additionalProperties":{"type":"string"}},
       "summary":{"type":"object","required":["counts","score","coverage"],"properties":{
         "counts":{"type":"object","additionalProperties":{"$$ref":"#/$$defs/count"},
           "required":["total","killed","timeout","survived","no_coverage","compile_error","runtime_error","pending"]},
@@ -329,7 +332,79 @@ priv fn run_defs() -> str {
     """
 }
 
-priv fn saved_defs() -> str { "" }
+priv fn saved_defs() -> str {
+    let operators = std.json.encode([o.clone() for o in fallow.mutation.OPERATORS])
+    """
+    "mutation_context":{"type":"object","required":["start_line","before","original_lines","mutated_lines","after"],"additionalProperties":false,"properties":{
+      "start_line":{"$$ref":"#/$$defs/count"},
+      "before":{"$$ref":"#/$$defs/strings"},
+      "original_lines":{"$$ref":"#/$$defs/strings"},
+      "mutated_lines":{"$$ref":"#/$$defs/strings"},
+      "after":{"$$ref":"#/$$defs/strings"}
+    }},
+    "mutation_report_ref":{"type":"object","required":["path","completion","scope"],"additionalProperties":false,"properties":{
+      "path":{"type":"string"},
+      "completion":{"enum":["complete","partial"]},
+      "scope":{"$$ref":"#/$$defs/mutation_scope"}
+    }},
+    "mutation_task":{"type":"object",
+      "required":["mutant_id","status","state","file","line","column","operator","function","original","replacement","tests","covering_tests"],
+      "additionalProperties":false,
+      "properties":{
+        "mutant_id":{"type":"string"},
+        "status":{"enum":["survived","no_coverage"]},
+        "state":{"enum":["fresh","relocated","stale"]},
+        "stale_reason":{"enum":["file-missing","mutant-gone"]},
+        "file":{"type":"string"},
+        "line":{"$$ref":"#/$$defs/count"},
+        "column":{"$$ref":"#/$$defs/count"},
+        "operator":{"enum":$operators},
+        "function":{"type":"string"},
+        "original":{"type":"string"},
+        "replacement":{"type":"string"},
+        "context":{"$$ref":"#/$$defs/mutation_context"},
+        "tests":{"$$ref":"#/$$defs/count"},
+        "covering_tests":{"$$ref":"#/$$defs/strings"}
+      },
+      "if":{"properties":{"state":{"const":"stale"}}},
+      "then":{"required":["stale_reason"]},
+      "else":{"required":["context"]}},
+    "mutation-tasks":{"required":["kind","exit_code","report","summary","tasks"],"properties":{
+      "kind":{"const":"mutation-tasks"},"exit_code":{"const":0},
+      "report":{"$$ref":"#/$$defs/mutation_report_ref"},
+      "summary":{"type":"object","required":["tasks","survived","no_coverage","stale"],"additionalProperties":false,"properties":{
+        "tasks":{"$$ref":"#/$$defs/count"},"survived":{"$$ref":"#/$$defs/count"},
+        "no_coverage":{"$$ref":"#/$$defs/count"},"stale":{"$$ref":"#/$$defs/count"}
+      }},
+      "tasks":{"type":"array","items":{"$$ref":"#/$$defs/mutation_task"}}
+    }},
+    "mutation-inspect":{"required":["kind","exit_code","report","mutant_id","state","status","file","line","column","span","operator","function","original","replacement","diff","tests","covering_tests"],"properties":{
+      "kind":{"const":"mutation-inspect"},"exit_code":{"const":0},
+      "report":{"$$ref":"#/$$defs/mutation_report_ref"},
+      "mutant_id":{"type":"string"},
+      "state":{"enum":["fresh","relocated","stale"]},
+      "stale_reason":{"enum":["file-missing","mutant-gone"]},
+      "status":{"enum":["killed","timeout","survived","no_coverage","compile_error","runtime_error","pending"]},
+      "killed_by":{"type":"string"},
+      "reason":{"type":"string"},
+      "file":{"type":"string"},
+      "line":{"$$ref":"#/$$defs/count"},
+      "column":{"$$ref":"#/$$defs/count"},
+      "span":{"type":"array","minItems":2,"maxItems":2,"items":{"$$ref":"#/$$defs/count"}},
+      "operator":{"enum":$operators},
+      "function":{"type":"string"},
+      "original":{"type":"string"},
+      "replacement":{"type":"string"},
+      "diff":{"type":"string"},
+      "tests":{"$$ref":"#/$$defs/count"},
+      "covering_tests":{"$$ref":"#/$$defs/strings"},
+      "context":{"$$ref":"#/$$defs/mutation_context"}
+    },
+    "if":{"properties":{"state":{"const":"stale"}}},
+    "then":{"required":["stale_reason"]},
+    "else":{"required":["context"]}}
+    """
+}
 
 priv fn mutations() -> str {
     let parts: Vec<str> = [plan_defs(), run_defs(), saved_defs()]
@@ -358,7 +433,7 @@ pub fn document() -> str {
           {"$$ref":"#/$$defs/report"},{"$$ref":"#/$$defs/error"},{"$$ref":"#/$$defs/explain"},
           {"$$ref":"#/$$defs/trace"},{"$$ref":"#/$$defs/inspect-target"},{"$$ref":"#/$$defs/guard"},
           {"$$ref":"#/$$defs/init"},{"$$ref":"#/$$defs/doctor"},{"$$ref":"#/$$defs/hooks"},{"$$ref":"#/$$defs/agent-setup"},
-          {"$$ref":"#/$$defs/fix"},{"$$ref":"#/$$defs/mutation-plan"},{"$$ref":"#/$$defs/mutation"},{"$$ref":"#/$$defs/flags"}
+          {"$$ref":"#/$$defs/fix"},{"$$ref":"#/$$defs/mutation-plan"},{"$$ref":"#/$$defs/mutation"},{"$$ref":"#/$$defs/mutation-tasks"},{"$$ref":"#/$$defs/mutation-inspect"},{"$$ref":"#/$$defs/flags"}
         ]}]}
       ],
       "$$defs":{

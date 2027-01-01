@@ -30,9 +30,9 @@ compatibility: Requires a shell and the blood-fallow binary on PATH, or a connec
 
 1. **Always pass `--format json --quiet`** and parse stdout as JSON. Keep compact JSON (do not pass `--pretty`) and do not merge stderr into stdout with `2>&1`.
 2. **Preserve and check the exit code.** Exit `0` means no enforced gate failed. Exit `1` means an enforced gate failed. Exit `2` means invalid input or an execution error. Use `--report-only` to inspect findings and `gate_outcomes` without failing on gates.
-3. **Check the root `kind` field** to distinguish JSON envelopes (`dead-code`, `architecture`, `duplication`, `health`, `combined`, `audit`, `security`, `trace`, `inspect-target`, `guard`, `fix`, `mutation-plan`, `mutation`, `flags`, `explain`, `doctor`, `hooks`, `agent-setup`, `init`). On exit `2`, parse the error document (`error: true`, `message`, `exit_code: 2`).
+3. **Check the root `kind` field** to distinguish JSON envelopes (`dead-code`, `architecture`, `duplication`, `health`, `combined`, `audit`, `security`, `trace`, `inspect-target`, `guard`, `fix`, `mutation-plan`, `mutation`, `mutation-tasks`, `mutation-inspect`, `flags`, `explain`, `doctor`, `hooks`, `agent-setup`, `init`). On exit `2`, parse the error document (`error: true`, `message`, `exit_code: 2`).
 4. **Preview fixes and wait for approval.** Run `blood-fallow fix --dry-run --format json --quiet > plan.json`, show the proposed edits, and apply only after approval with `blood-fallow fix --plan plan.json --format json --quiet`. Never run bare `blood-fallow fix` in a non-interactive shell.
-5. **Plan mutations before running tests.** Always run `blood-fallow mutation --plan --format json --quiet` first. Without `--plan`, `mutation` executes the project test suite against each mutant, so ask the user before running it.
+5. **Plan mutations before running tests, then read saved tasks.** Always run `blood-fallow mutation --plan --format json --quiet` first. Without `--plan`, `mutation` executes the project test suite against each mutant, so ask the user before running it. After a run, use read-only `blood-fallow mutation tasks --format json --quiet` and `blood-fallow mutation inspect <mutant-id> --format json --quiet` (or MCP `mutation_tasks` and `mutation_inspect`) to inspect surviving and uncovered mutants without executing tests.
 6. **Never run interactive `blood-fallow watch`.** It waits for file changes and does not exit. Use a single run command (or `watch --once` only when explicitly testing watch mode).
 7. **Inspect live capabilities with `blood-fallow schema`.** It prints the capability manifest and JSON Schema for protocol v1 output. Use `blood-fallow <command> --help` for live flags.
 8. **Use the right filter flag.** Use `--only-analyses` or `--skip-analyses` on bare runs and `audit`. Use `--only-rules` or `--skip-rules` on standalone analyses (`dead-code`, `architecture`, `duplication`, `health`, `security`) and `fix`. An option that cannot affect the chosen command exits `2`.
@@ -57,6 +57,8 @@ Route by task before running a full scan.
 | Preview autofix edits without modifying source files | `fix_preview` | `blood-fallow fix --dry-run --format json --quiet` | Returns the edit plan and plan_id required before applying edits. |
 | Apply a reviewed autofix plan | `fix_apply` | `blood-fallow fix --plan FILE --format json --quiet` | Requires the exact plan_id from fix_preview in MCP or a saved preview file on CLI. |
 | Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` | Always runs with --plan in MCP; ask a person before running mutants against tests. |
+| List surviving and uncovered mutants from a saved mutation report | `mutation_tasks` | `blood-fallow mutation tasks --format json --quiet` | Reads .blood-fallow/cache/mutation/last.json (or --report FILE) without running tests. |
+| Inspect one mutant and its source context from a saved mutation report | `mutation_inspect` | `blood-fallow mutation inspect MUTANT_ID --format json --quiet` | Accepts a full mutant_id or unique prefix of at least 6 characters without running tests. |
 | Check project layout, configuration, hooks, CI, and Blood toolchain | `doctor` | `blood-fallow doctor --format json --quiet` | Returns exit code 2 when any check reports status error. |
 <!-- generated:task-matrix:end -->
 
@@ -73,8 +75,10 @@ blood-fallow audit --base origin/main --format json --quiet
 blood-fallow fix --dry-run --format json --quiet > plan.json
 blood-fallow fix --plan plan.json --format json --quiet
 
-# Plan-only mutation analysis
+# Plan-only mutation analysis and read-only saved report queries
 blood-fallow mutation --plan --base origin/main --format json --quiet
+blood-fallow mutation tasks --format json --quiet
+blood-fallow mutation inspect <mutant-id> --format json --quiet
 ```
 
 ## References

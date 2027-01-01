@@ -93,6 +93,29 @@ const parseHelpCommands = (text) => {
   return commands;
 };
 
+const parseHelpSubcommands = (text) => {
+  const subcommands = new Set();
+  const lines = text.split(/\r?\n/u);
+  let inCommands = false;
+  for (const line of lines) {
+    if (line.trim() === "commands:") {
+      inCommands = true;
+      continue;
+    }
+    if (inCommands) {
+      if (line.trim() === "") {
+        inCommands = false;
+        continue;
+      }
+      const match = /^ {2}([a-z][a-z0-9-]*) ([a-z][a-z0-9-]*)\b/u.exec(line);
+      if (match) {
+        subcommands.add(`${match[1]} ${match[2]}`);
+      }
+    }
+  }
+  return subcommands;
+};
+
 const parseHelpFlags = (text) => {
   const flags = new Set();
   let section = "";
@@ -161,6 +184,18 @@ export const checkHelpVsSchema = ({ helpOutput, manifest }) => {
   for (const cmd of [...detailCommands].toSorted()) {
     if (!schemaCommands.has(cmd)) {
       errors.push(`command "${cmd}" appears in command_details but is missing from commands`);
+    }
+  }
+
+  const helpSubcommands = parseHelpSubcommands(helpOutput);
+  const subcommandDetails = Array.isArray(manifest.subcommand_details)
+    ? manifest.subcommand_details
+    : [];
+  for (const sub of subcommandDetails) {
+    if (typeof sub?.name === "string" && !helpSubcommands.has(sub.name)) {
+      errors.push(
+        `subcommand "${sub.name}" appears in subcommand_details but is missing from --help`,
+      );
     }
   }
 
@@ -375,6 +410,15 @@ export const checkMcpSafetyInvariants = ({ manifest }) => {
   const validFlags = new Set(Array.isArray(manifest.global_flags) ? manifest.global_flags : []);
   const valueFlags = valueTakingFlagsFromManifest(manifest);
   const tools = Array.isArray(manifest.mcp_tools) ? manifest.mcp_tools : [];
+  const manifestSubcommands = manifest.subcommands ?? {};
+  const subcommandAgentUse = new Map();
+  for (const item of Array.isArray(manifest.subcommand_details)
+    ? manifest.subcommand_details
+    : []) {
+    if (item && typeof item.name === "string" && typeof item.agent_use === "string") {
+      subcommandAgentUse.set(item.name, item.agent_use);
+    }
+  }
 
   const mutatingTools = tools.filter((t) => t.modifies_source === true).map((t) => t.name);
   if (mutatingTools.length !== 1 || mutatingTools[0] !== "fix_apply") {
@@ -409,6 +453,7 @@ export const checkMcpSafetyInvariants = ({ manifest }) => {
 
       const args = tokens.slice(1);
       let firstPositional = null;
+      let secondPositional = null;
       let hasMutationPlan = false;
       for (let i = 0; i < args.length; i += 1) {
         const tok = args[i];
@@ -448,6 +493,8 @@ export const checkMcpSafetyInvariants = ({ manifest }) => {
         }
         if (firstPositional === null) {
           firstPositional = tok;
+        } else if (secondPositional === null) {
+          secondPositional = tok;
         }
       }
 
@@ -473,12 +520,30 @@ export const checkMcpSafetyInvariants = ({ manifest }) => {
         }
       }
 
-      const isMutationForm = tool.name === "mutation" || expandedCommands.includes("mutation");
-      if (
-        isMutationForm &&
-        !(hasMutationPlan || (firstPositional === "{kind}" && args.includes("--plan")))
-      ) {
-        errors.push(`MCP mutation CLI form must pass --plan: ${alt}`);
+      const isMutationForm =
+        tool.name === "mutation" ||
+        tool.name.startsWith("mutation_") ||
+        expandedCommands.includes("mutation");
+      if (isMutationForm) {
+        const mutationSubs = Array.isArray(manifestSubcommands.mutation)
+          ? manifestSubcommands.mutation
+          : [];
+        const compoundSub =
+          firstPositional === "mutation" &&
+          secondPositional !== null &&
+          mutationSubs.includes(secondPositional)
+            ? `mutation ${secondPositional}`
+            : null;
+        const safeSubcommand =
+          compoundSub !== null && subcommandAgentUse.get(compoundSub) === "run";
+        const safePlan =
+          (hasMutationPlan && compoundSub === null) ||
+          (firstPositional === "{kind}" && args.includes("--plan"));
+        if (!safePlan && !safeSubcommand) {
+          errors.push(
+            `MCP mutation CLI form must pass --plan or a read-only subcommand (agent_use: "run"): ${alt}`,
+          );
+        }
       }
     }
   }
@@ -585,6 +650,7 @@ const validateInvocation = ({
 
   let subcommand = null;
   let checkedSubsub = false;
+  let seenMutationPlan = false;
   for (let i = 1; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token === "--") break;
@@ -595,6 +661,9 @@ const validateInvocation = ({
       const flag = eq >= 0 ? token.slice(0, eq) : token;
       if (!validFlags.has(flag)) {
         errors.push(`${label}:${line}: unknown flag "${flag}" in "${command}"`);
+      }
+      if (flag === "--plan" && subcommand === "mutation" && eq < 0) {
+        seenMutationPlan = true;
       }
       if (eq < 0) {
         if (flag === "--path") {
@@ -633,7 +702,13 @@ const validateInvocation = ({
 
     if (!checkedSubsub && subcommand && Object.hasOwn(subcommands, subcommand)) {
       checkedSubsub = true;
-      if (!isPlaceholderToken(token) && !subcommands[subcommand].includes(token)) {
+      if (subcommand === "mutation") {
+        if (seenMutationPlan && subcommands.mutation.includes(token)) {
+          errors.push(
+            `${label}:${line}: \`--plan\` cannot be combined with \`mutation ${token}\` in "${command}"`,
+          );
+        }
+      } else if (!isPlaceholderToken(token) && !subcommands[subcommand].includes(token)) {
         errors.push(
           `${label}:${line}: unknown subcommand "${subcommand} ${token}" in "${command}"`,
         );

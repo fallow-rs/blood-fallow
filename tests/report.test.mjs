@@ -3289,7 +3289,13 @@ test("schema manifest v3 derives commands, flags, tools, resources, and agent ca
   assert.ok(Array.isArray(schema.task_matrix) && schema.task_matrix.length > 0);
   assert.ok(Array.isArray(schema.agent_rules) && schema.agent_rules.length > 0);
   assert.ok(typeof schema.agent_guide === "string" && schema.agent_guide.includes("fix_preview"));
-  assert.equal(schema.mcp_tools.length, 12);
+  assert.equal(schema.mcp_tools.length, 14);
+  assert.ok(
+    schema.subcommand_details.some((c) => c.name === "mutation tasks" && c.agent_use === "run"),
+  );
+  assert.ok(
+    schema.subcommand_details.some((c) => c.name === "mutation inspect" && c.agent_use === "run"),
+  );
   assert.equal(schema.mcp_tools.find((x) => x.name === "fix_apply").modifies_source, true);
   assert.equal(schema.mcp_tools.find((x) => x.name === "fix_preview").read_only, true);
   assert.equal(schema.mcp_resources.length, 6);
@@ -3366,7 +3372,7 @@ test("mcp server exposes expanded tools, resources, and safe two-step fix_previe
 
   assert.equal(responses[0].result.capabilities.resources.subscribe, false);
   assert.ok(responses[0].result.instructions.includes("fix_preview"));
-  assert.equal(responses[1].result.tools.length, 12);
+  assert.equal(responses[1].result.tools.length, 14);
   assert.equal(responses[2].result.resources.length, 4);
   assert.equal(
     responses[3].result.resourceTemplates[0].uriTemplate,
@@ -3545,4 +3551,115 @@ test("setup agent, init --agents, and doctor manage embedded skills and configs 
   assert.equal(read(".codex/config.toml"), '# keep\nmodel = "o3"\n');
   assert.equal(existsSync(join(cwd, ".claude/skills/blood-fallow")), false);
   assert.equal(existsSync(join(cwd, ".agents/skills/blood-fallow")), false);
+});
+
+test("mutation tasks, mutation inspect, and MCP tools read saved reports without running tests", (t) => {
+  const { cwd, write, read, run, spawned } = project(t);
+  const src = [
+    "namespace app",
+    "pub fn main() {}",
+    "pub fn adult(age: u64) -> bool {",
+    "    if age >= 18 {",
+    "        true",
+    "    } else {",
+    "        false",
+    "    }",
+    "}",
+    "",
+  ].join("\n");
+  write("main.blood", src);
+  const plan = JSON.parse(run(0, "mutation", "--plan", "--all", "-fjson", "-q"));
+  write("plan.json", JSON.stringify(plan));
+  // Reject mutation-plan documents and invalid flag combinations.
+  run(2, "mutation", "tasks", "--report", "plan.json", "-fjson");
+  run(2, "mutation", "tasks", "--plan", "-fjson");
+  run(2, "mutation", "--plan", "--all", "--report", "plan.json", "-fjson");
+
+  const relMutant = plan.mutants.find((m) => m.operator === "relational-operator");
+  const boolMutant = plan.mutants.find(
+    (m) => m.operator === "boolean-literal" && m.original === "true",
+  );
+  assert.ok(relMutant && boolMutant);
+
+  // Build a saved mutation report (using a mismatched digest first to test relocated state).
+  const saved = {
+    protocol_version: 1,
+    schema_version: 1,
+    version: plan.version,
+    language: "blood",
+    type_aware: { enabled: false, version: null },
+    kind: "mutation",
+    exit_code: 1,
+    scope: plan.scope,
+    completion: "complete",
+    files: { "main.blood": "0".repeat(32) },
+    summary: {
+      counts: {
+        total: 2,
+        killed: 0,
+        timeout: 0,
+        survived: 2,
+        no_coverage: 0,
+        compile_error: 0,
+        runtime_error: 0,
+        pending: 0,
+      },
+      score: 0,
+      coverage: 1,
+    },
+    mutants: [
+      { ...boolMutant, status: "survived", tests: 1, covering_tests: ["app.t_adult"] },
+      { ...relMutant, status: "survived", tests: 1, covering_tests: ["app.t_adult"] },
+    ],
+    gate_outcomes: {
+      "mutation-survivors": { status: "fail", enforced: true, observed: 2, threshold: 0 },
+    },
+  };
+  write(".blood-fallow/cache/mutation/last.json", JSON.stringify(saved));
+
+  // Operator priority: relational-operator sorts before boolean-literal.
+  const tasks = JSON.parse(run(0, "mutation", "tasks", "-fjson", "-q"));
+  assert.equal(tasks.kind, "mutation-tasks");
+  assert.equal(tasks.summary.tasks, 2);
+  assert.equal(tasks.tasks[0].operator, "relational-operator");
+  assert.equal(tasks.tasks[1].operator, "boolean-literal");
+  assert.equal(tasks.tasks[0].state, "relocated");
+  assert.equal(tasks.tasks[0].context.start_line, 1);
+
+  // Inspect by 6-char unique prefix.
+  const prefix = relMutant.mutant_id.slice(0, 6);
+  const inspected = JSON.parse(run(0, "mutation", "inspect", prefix, "-fjson", "-q"));
+  assert.equal(inspected.kind, "mutation-inspect");
+  assert.equal(inspected.mutant_id, relMutant.mutant_id);
+  assert.equal(inspected.state, "relocated");
+
+  // MCP mutation_tasks and mutation_inspect match CLI JSON output identically.
+  const mcpInput =
+    [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "mutation_tasks", arguments: {} },
+      },
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "mutation_inspect", arguments: { mutant_id: prefix } },
+      },
+    ]
+      .map((m) => JSON.stringify(m))
+      .join("\n") + "\n";
+  const mcpOut = spawned(0, ["mcp", "--root", cwd], { input: mcpInput })
+    .stdout.trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(mcpOut[1].result.structuredContent, tasks);
+  assert.deepEqual(mcpOut[2].result.structuredContent, inspected);
+
+  // Protect input file from being overwritten by -o.
+  run(2, "mutation", "tasks", "-o", ".blood-fallow/cache/mutation/last.json");
+  assert.ok(read(".blood-fallow/cache/mutation/last.json").includes(relMutant.mutant_id));
 });

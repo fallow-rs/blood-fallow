@@ -10,7 +10,7 @@ priv const BATCHES: str = "2025-03-26"
 /// MCP error code for an unknown resource URI.
 priv const RESOURCE_NOT_FOUND: i64 = -32002
 
-priv const INSTRUCTIONS: str = "Analyze Blood projects with read-only tools (analyze, audit, trace, inspect, guard, explain, security, flags, mutation, fix_preview, doctor). Run fix_preview first, review the preview and plan_id, then call fix_apply with that plan_id and matching rule filters. Run blood check and blood test after fix_apply. Read blood-fallow://tasks for the task matrix and safety rules."
+priv const INSTRUCTIONS: str = "Analyze Blood projects with read-only tools (analyze, audit, trace, inspect, guard, explain, security, flags, mutation, mutation_tasks, mutation_inspect, fix_preview, doctor). Run fix_preview first, review the preview and plan_id, then call fix_apply with that plan_id and matching rule filters. Run blood check and blood test after fix_apply. Read blood-fallow://tasks for the task matrix and safety rules."
 
 /// The version that the client asks for, or the newest one.
 priv fn version_for(params: std.json.Value) -> str {

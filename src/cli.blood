@@ -65,6 +65,8 @@ priv const MUTATION_HELP: str = """
           --all                   use all production code, not only changed functions
           --max-mutants N         test only the first N mutants
           --mutant-time-cap TIME  maximum time for one mutant, for example 90s or 10m (default: 3m)
+          --no-cache              do not save .blood-fallow/cache/mutation/last.json
+          --report FILE           saved mutation JSON report for mutation tasks and mutation inspect
     """
 
 priv const HELP: str = """
@@ -95,6 +97,8 @@ priv const HELP: str = """
       setup hooks run            read a PreToolUse event on stdin
       schema            print the output schema and CLI capabilities as JSON
       mutation [PATH...]         small code changes that the tests do not detect (runs the tests)
+      mutation tasks             list surviving and uncovered mutants from the last run
+      mutation inspect ID        show details and source context for one mutant from the last run
       security          security candidates that need review (only with this command)
       flags             environment variables, fixed switches and flag checks
       lsp               serve an editor on stdin and stdout (Language Server Protocol)
@@ -768,6 +772,11 @@ priv fn fix(o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
 /// Runs `mutation`. Its gate is the surviving mutants.
 priv fn mutation(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     if !(o.format is .Human | .Json) { fail problem("`mutation` supports only the formats human and json") }
+    match fallow.mutation.view.action(o.mutation, o.operands)? {
+        .Tasks => return (fallow.mutation.saved.tasks(o.root, o.mutation.report, o.format is .Json)?, 0)
+        .Inspect(id) => return (fallow.mutation.saved.inspect(o.root, o.mutation.report, id, o.format is .Json)?, 0)
+        .Plan | .Run => {}
+    }
     let r = fallow.mutation.view.Request {
         root: o.root.clone(), base: o.changed_since.clone(), base_set: o.changed_since_set, all: o.all, paths: o.operands.clone()
         json: o.format is .Json, enforced: !o.report_only, quiet: o.quiet
@@ -787,6 +796,10 @@ priv fn protect_inputs(o: Options) needs { std.sys.Fs, std.sys.Env } fails { fal
     let outputs: Vec<str> = [o.files.primary.clone(), o.files.json.clone(), o.files.sarif.clone()]
     if o.save_baseline.is_empty() && !outputs.any({ path => !path.is_empty() }) { return }
     let inputs: Vec<str> = [o.from_file.clone(), o.plan.clone()]
+    if o.command == "mutation" && fallow.mutation.view.subcommand(o.operands).is_some() {
+        let report_path = if o.mutation.report.is_empty() { fallow.mutation.cache.last_path(o.root) } else { from_root(o.root, o.mutation.report) }
+        inputs.push(report_path)
+    }
     let baselines: Vec<str> = [o.baseline.clone()]
     if o.command != "report" {
         // The command itself reports an invalid configuration.
@@ -876,8 +889,11 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
     fallow.report.live(r, o.format, o.files, o.command, policy, o.all)?
 }
 
-/// The command with its target option, as in `fallow.options`.
+/// The command with its target option or subcommand, as in `fallow.options`.
 priv fn full_command(o: Options) -> str {
+    if o.command == "mutation" {
+        if fallow.mutation.view.subcommand(o.operands) is .Some(sub) { return "mutation $sub" }
+    }
     match o.query {
         .Some(q) if q.command().starts_with(o.command) => q.command()
         _ => o.command.clone()
@@ -915,14 +931,20 @@ priv fn wants_json(args: Vec<str>) -> bool {
 /// Answers a request of a server with the same steps as a command. The server gives the project.
 priv fn answer(server: Options, root: str, call: fallow.tools.Call) -> fallow.rpc.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     let argv: Vec<str> = ["--root=$root", "--quiet"]
-    // `explain` reads no configuration.
-    if server.config_set && !call.args.is_empty() && call.args[0] != "explain" { argv.push("--config=${server.config}") }
+    // `explain` and saved mutation queries read no configuration.
+    let saved_mutation = call.args.len() >= 2 && call.args[0] == "mutation" && (call.args[1] == "tasks" || call.args[1] == "inspect")
+    if server.config_set && !call.args.is_empty() && call.args[0] != "explain" && !saved_mutation { argv.push("--config=${server.config}") }
     if !call.args.any({ a => a.starts_with("--format=") }) { argv.push("--format=json") }
     for a in call.args { argv.push(a.clone()) }
     try {
         let o = parse(argv)?
         o.approved = call.approved.clone()
         validate(o)?
+        if o.command == "mutation" {
+            if fallow.mutation.view.action(o.mutation, o.operands)? is .Run {
+                fail problem("`mutation` cannot run tests from `lsp` or `mcp`; use `--plan`, `tasks`, or `inspect`")
+            }
+        }
         let (text, code) = run(o)?
         fallow.rpc.Reply { ok: code == 0, text }
     } catch {

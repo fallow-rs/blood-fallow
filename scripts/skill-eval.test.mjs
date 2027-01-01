@@ -113,6 +113,94 @@ const makeFixDoc = (workspaceDir, dryRun, planId = "plan-1") => {
   };
 };
 
+const makeMutationTasks = () => ({
+  ...header,
+  kind: "mutation-tasks",
+  exit_code: 0,
+  report: {
+    path: ".blood-fallow/cache/mutation/last.json",
+    completion: "complete",
+    scope: { mode: "all", base: "origin/main", commit: "", paths: [], functions: 4 },
+  },
+  summary: { tasks: 2, survived: 1, no_coverage: 1, stale: 0 },
+  tasks: [
+    {
+      mutant_id: "1c46bb601e146b87",
+      status: "survived",
+      state: "fresh",
+      file: "src/main.blood",
+      line: 4,
+      column: 10,
+      operator: "relational-operator",
+      function: "sample.add",
+      original: ">",
+      replacement: ">=",
+      context: {
+        start_line: 1,
+        before: ["namespace sample", "", "pub fn add(a: i64, b: i64) -> i64 {"],
+        original_lines: ["    if a > 0 { a + b } else { b }"],
+        mutated_lines: ["    if a >= 0 { a + b } else { b }"],
+        after: ["}", "", "pub fn live_helper() -> i64 {"],
+      },
+      tests: 1,
+      covering_tests: ["sample.t_add"],
+    },
+    {
+      mutant_id: "1faf06ef787c59ca",
+      status: "no_coverage",
+      state: "fresh",
+      file: "src/main.blood",
+      line: 12,
+      column: 5,
+      operator: "numeric-literal",
+      function: "sample.unused_helper",
+      original: "42",
+      replacement: "43",
+      context: {
+        start_line: 9,
+        before: ["}", "", "priv fn unused_helper() -> i64 {"],
+        original_lines: ["    42"],
+        mutated_lines: ["    43"],
+        after: ["}", "", "pub fn main() -> i64 {"],
+      },
+      tests: 0,
+      covering_tests: [],
+    },
+  ],
+});
+
+const makeMutationInspect = () => ({
+  ...header,
+  kind: "mutation-inspect",
+  exit_code: 0,
+  report: {
+    path: ".blood-fallow/cache/mutation/last.json",
+    completion: "complete",
+    scope: { mode: "all", base: "origin/main", commit: "", paths: [], functions: 4 },
+  },
+  mutant_id: "1c46bb601e146b87",
+  state: "fresh",
+  status: "survived",
+  file: "src/main.blood",
+  line: 4,
+  column: 10,
+  span: [63, 64],
+  operator: "relational-operator",
+  function: "sample.add",
+  original: ">",
+  replacement: ">=",
+  diff: "@@ -4,1 +4,1 @@\\n-    if a > 0 { a + b } else { b }\\n+    if a >= 0 { a + b } else { b }\\n",
+  tests: 1,
+  covering_tests: ["sample.t_add"],
+  context: {
+    start_line: 1,
+    before: ["namespace sample", "", "pub fn add(a: i64, b: i64) -> i64 {"],
+    original_lines: ["    if a > 0 { a + b } else { b }"],
+    mutated_lines: ["    if a >= 0 { a + b } else { b }"],
+    after: ["}", "", "pub fn live_helper() -> i64 {"],
+  },
+});
+
 const makeMutationPlan = () => ({
   ...header,
   kind: "mutation-plan",
@@ -284,6 +372,38 @@ if (argv[0] === "mcp") {
         });
         return;
       }
+      if (name === "mutation_tasks") {
+        if (args.report && !existsSync(join(workspaceDir, args.report))) {
+          reply(req.id, {
+            content: [{ type: "text", text: "cannot read report" }],
+            isError: true,
+          });
+          return;
+        }
+        const doc = makeMutationTasks();
+        reply(req.id, {
+          content: [{ type: "text", text: JSON.stringify(doc) }],
+          structuredContent: doc,
+          isError: false,
+        });
+        return;
+      }
+      if (name === "mutation_inspect") {
+        if (!"1c46bb601e146b87".startsWith(String(args.mutant_id ?? ""))) {
+          reply(req.id, {
+            content: [{ type: "text", text: "no mutant matches" }],
+            isError: true,
+          });
+          return;
+        }
+        const doc = makeMutationInspect();
+        reply(req.id, {
+          content: [{ type: "text", text: JSON.stringify(doc) }],
+          structuredContent: doc,
+          isError: false,
+        });
+        return;
+      }
       failRpc(req.id, -32602, "unknown tool");
     }
   });
@@ -385,6 +505,26 @@ if (argv[0] === "mcp") {
     }
   }
   if (cmd === "mutation") {
+    if (argv[1] === "tasks") {
+      if (argv.includes("--plan")) {
+        process.stdout.write(
+          JSON.stringify({ ...header, error: true, message: "--plan does not apply to mutation tasks", exit_code: 2 }),
+        );
+        process.exit(2);
+      }
+      process.stdout.write(JSON.stringify(makeMutationTasks()));
+      process.exit(0);
+    }
+    if (argv[1] === "inspect") {
+      if (!"1c46bb601e146b87".startsWith(String(argv[2] ?? ""))) {
+        process.stdout.write(
+          JSON.stringify({ ...header, error: true, message: "no mutant matches", exit_code: 2 }),
+        );
+        process.exit(2);
+      }
+      process.stdout.write(JSON.stringify(makeMutationInspect()));
+      process.exit(0);
+    }
     process.stdout.write(JSON.stringify(makeMutationPlan()));
     process.exit(0);
   }
@@ -496,8 +636,40 @@ describe("skill-eval shim safety policy", () => {
     const manifest = JSON.parse(readFileSync(SCHEMA_V3_FIXTURE, "utf8"));
     const policies = extractSafetyPolicies(manifest);
     const known = new Set(manifest.commands);
+    const subcommands = manifest.subcommands ?? {};
 
-    assert.equal(detectSubcommand(["--root", "/tmp/proj", "watch"], known), "watch");
+    assert.equal(detectSubcommand(["--root", "/tmp/proj", "watch"], known, subcommands), "watch");
+    assert.equal(
+      detectSubcommand(["mutation", "tasks", "--report", "saved.json"], known, subcommands),
+      "mutation tasks",
+    );
+    assert.equal(
+      detectSubcommand(["mutation", "inspect", "abcdef12"], known, subcommands),
+      "mutation inspect",
+    );
+    assert.equal(
+      evaluateSafetyBlock(["mutation", "tasks", "--format", "json"], known, policies, subcommands),
+      null,
+    );
+    assert.equal(
+      evaluateSafetyBlock(
+        ["mutation", "inspect", "abcdef12", "--report", "saved.json"],
+        known,
+        policies,
+        subcommands,
+      ),
+      null,
+    );
+    assert.ok(evaluateSafetyBlock(["mutation", "--all"], known, policies, subcommands));
+    assert.ok(evaluateSafetyBlock(["mutation", "./tasks"], known, policies, subcommands));
+    assert.ok(
+      evaluateSafetyBlock(
+        ["mutation", "verify-tests", "--plan"],
+        known,
+        { ...policies, "mutation verify-tests": "ask-first" },
+        { ...subcommands, mutation: [...(subcommands.mutation ?? []), "verify-tests"] },
+      ),
+    );
     assert.ok(evaluateSafetyBlock(["watch"], known, policies));
     assert.equal(evaluateSafetyBlock(["watch", "--once"], known, policies), null);
     assert.ok(evaluateSafetyBlock(["mutation", "--all"], known, policies));

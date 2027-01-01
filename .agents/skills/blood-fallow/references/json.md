@@ -14,7 +14,7 @@ Every non-baseline JSON response includes the protocol header:
 
 ## Envelope Fields
 
-- **Standard command documents** add `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `audit`, `security`, `trace`, `inspect-target`, `guard`, `fix`, `mutation-plan`, `mutation`, `flags`, `explain`, `doctor`, `hooks`, `agent-setup`, `init`).
+- **Standard command documents** add `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `audit`, `security`, `trace`, `inspect-target`, `guard`, `fix`, `mutation-plan`, `mutation`, `mutation-tasks`, `mutation-inspect`, `flags`, `explain`, `doctor`, `hooks`, `agent-setup`, `init`).
 - All standard command documents except `explain` also include `exit_code` (`0`, `1`, or `2`).
 - **Error documents** omit `kind` and include `error: true`, `message`, and `exit_code: 2`.
 
@@ -38,6 +38,10 @@ Analysis reports and mutation runs include `gate_outcomes`:
 Pass `--report-only` to keep `status` and `observed` while setting `enforced: false` and returning exit code `0`.
 
 Pass `--lean` on analysis reports to deduplicate repeated finding `actions` into `_meta.actions`.
+
+## Saved Mutation Reports
+
+`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant). `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants.
 
 ## Error Document
 

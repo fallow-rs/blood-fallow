@@ -39,6 +39,8 @@ pub fn tasks() -> Vec<Task> {
         task("Preview autofix edits without modifying source files", "fix_preview", "blood-fallow fix --dry-run --format json --quiet", "Returns the edit plan and plan_id required before applying edits.")
         task("Apply a reviewed autofix plan", "fix_apply", "blood-fallow fix --plan FILE --format json --quiet", "Requires the exact plan_id from fix_preview in MCP or a saved preview file on CLI.")
         task("Plan mutation tests without running the test suite", "mutation", "blood-fallow mutation --plan --format json --quiet", "Always runs with --plan in MCP; ask a person before running mutants against tests.")
+        task("List surviving and uncovered mutants from a saved mutation report", "mutation_tasks", "blood-fallow mutation tasks --format json --quiet", "Reads .blood-fallow/cache/mutation/last.json (or --report FILE) without running tests.")
+        task("Inspect one mutant and its source context from a saved mutation report", "mutation_inspect", "blood-fallow mutation inspect MUTANT_ID --format json --quiet", "Accepts a full mutant_id or unique prefix of at least 6 characters without running tests.")
         task("Check project layout, configuration, hooks, CI, and Blood toolchain", "doctor", "blood-fallow doctor --format json --quiet", "Returns exit code 2 when any check reports status error.")
     ]
 }
@@ -52,6 +54,7 @@ pub fn rules() -> Vec<str> {
         "Pass the exact plan_id from fix_preview to fix_apply with the same rule filters."
         "Run blood check and blood test after fix_apply, because autofix edits tokens without compiling."
         "Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite."
+        "Read surviving and uncovered mutants with mutation_tasks and mutation_inspect (or mutation tasks and mutation inspect) after a mutation run."
         "Ask a person before running init, setup, or mutation without --plan."
         "Never run watch, lsp, or mcp inside a one-shot shell command."
     ]

@@ -97,3 +97,31 @@ blood-fallow security --candidates --format json --quiet
 ```
 
 Every security finding is a local candidate that requires human verification.
+
+## 7. Mutation Testing Loop (`plan` -> `run` -> `tasks` -> `inspect`)
+
+1. Plan mutants for changed functions without running tests:
+
+```bash
+blood-fallow mutation --plan --base origin/main --format json --quiet
+```
+
+2. Ask a person for approval before running mutants against the test suite. Every run saves `.blood-fallow/cache/mutation/last.json` (pass `--no-cache` to skip saving):
+
+```bash
+blood-fallow mutation --base origin/main --format json --quiet
+```
+
+3. List surviving and uncovered mutants with surrounding source lines (read-only, never runs tests):
+
+```bash
+blood-fallow mutation tasks --format json --quiet
+```
+
+4. Inspect one mutant by full ID or unique prefix (at least 6 characters):
+
+```bash
+blood-fallow mutation inspect <mutant-id> --format json --quiet
+```
+
+5. Pass `--report <file>` to `mutation tasks` or `mutation inspect` when reading a saved report from another path. To mutate a path literally named `tasks` or `inspect`, pass `./tasks` or `./inspect`. Add or strengthen tests to kill surviving mutants, then re-run step 2.
