@@ -190,8 +190,13 @@ chmod +x "$file"
 ```sh
 blood-fallow init
 blood-fallow init --guide --hooks
+blood-fallow init --agents
 blood-fallow doctor
 blood-fallow doctor -f json
+blood-fallow setup agent status
+blood-fallow setup agent install --harness claude,codex
+blood-fallow setup agent status --check
+blood-fallow setup agent uninstall --harness claude
 blood-fallow setup hooks --status
 blood-fallow setup hooks --target git
 blood-fallow setup hooks claude
@@ -201,7 +206,7 @@ blood-fallow schema
 ```
 
 `init` writes the default settings to `blood-fallow.json`.
-Use `--guide` for a guide in `AGENTS.md` and `--hooks` for the Git pre-commit hook.
+Use `--guide` to add or update the coding-agent guide in `AGENTS.md`, `--agents` to run `setup agent install` after `init`, and `--hooks` for the Git pre-commit hook.
 `init` skips an existing `blood-fallow.json` and an existing Git hook. The output tells if it did not install the Git hook, and why. Use `--root DIR` to select another project.
 
 `blood new` also creates `AGENTS.md`, so `--guide` adds its text at the end, between two lines that start with
@@ -211,9 +216,12 @@ UTF-8 text, or when it is a link to a file outside the project. The output gives
 
 `doctor` reads local files and checks for an executable `blood` on `PATH`. It also tells if `blood-fallow` is not on
 `PATH`, because the hooks start it by name.
-It checks the root, package or workspace, config, hooks and CI files, and that each source file that Blood loads is UTF-8 text.
+It checks the root, package or workspace, config, hooks, detected coding-agent integrations, and CI files, and that each source file that Blood loads is UTF-8 text.
 It accepts `human` and `json`. A broken project, invalid config or missing tool returns 2.
-The config, hooks and CI files are optional.
+The config, hooks, agent integrations, and CI files are optional.
+
+`setup agent` installs, inspects (`status`), or removes (`uninstall`) coding-agent integrations (`AGENTS.md`, embedded skill files, MCP configuration, and hooks) for Claude Code, OpenAI Codex, OpenCode, Cursor, Gemini CLI, and GitHub Copilot.
+Use `--harness` to select hosts (`auto` by default, or a comma-separated list of host names or `all`), `--without` to skip steps (`guide`, `skill`, `mcp`, `hooks`), `--user` for user-scope installs, `--dry-run` to preview changes, `--force` to back up and replace edited or foreign files, and `--check` to exit 1 if any step is not installed.
 
 `setup hooks` installs all targets by default. Select `git`, `claude` or `codex` to change only one.
 `--status` lists the hooks. `--check` returns 1 if any selected hook is missing or inactive.
@@ -236,7 +244,7 @@ A hook is inactive if its matcher does not cover shell commands or if `disableAl
   block the command: it exits 1 with a message on stderr.
 
 `schema` always prints JSON. The document contains a CLI capability manifest (`manifest_version: "3"`)
-and a JSON Schema (draft 2020-12). Use `commands`, `command_details`, `global_flags`, `flags`, `rules`,
+and a JSON Schema (draft 2020-12). Use `commands`, `command_details`, `global_flags`, `flags`, `agent_hosts`, `rules`,
 `task_matrix`, `agent_rules`, `mcp_tools`, and `mcp_resources` to discover the CLI and MCP surface.
 Validate JSON reports, baseline files, and error responses against the whole document.
 
@@ -349,7 +357,7 @@ The command accepts `human` and `json`, skips the files in `ignore`, and has no 
 `blood-fallow lsp` shows findings in an editor and exposes read-only `workspace/executeCommand`
 tools. `blood-fallow mcp` exposes analysis, lookup, mutation planning (`--plan`), two-step
 `fix_preview` / `fix_apply` (guarded by `plan_id`), `doctor`, and catalog resources
-(`blood-fallow://schema`, `rules`, `tools`, `tasks`, and `explain/{rule}`).
+(`blood-fallow://schema`, `rules`, `tools`, `tasks`, `explain/{rule}`, and `skill://blood-fallow/{path}`).
 Both servers use the code of the command line. Read [docs/editors.md](docs/editors.md) for VS Code, Neovim and Zed.
 
 ## Health sections

@@ -1,22 +1,15 @@
 /// Data-driven multi-host coding-agent installer (`setup agent`).
 namespace fallow.agents
 
-priv const GUIDE: str = """
-    # Blood project checks
-
-    Run `blood-fallow doctor` to check the setup.
-    Run `blood test` after a change.
-    Run `blood-fallow` before a commit.
-    Use `blood-fallow explain RULE` to read the fix for a finding.
-
-    """
-
 priv const START: str = "<!-- blood-fallow guide start: `blood-fallow init --guide` replaces the text up to the end line -->"
 priv const END: str = "<!-- blood-fallow guide end -->"
+priv const SKILL_MARKER_PREFIX: str = "<!-- blood-fallow:agent-install v1 skill=blood-fallow "
+priv const SKILL_MARKER_SUFFIX: str = " -->"
 priv const SERVER_KEY: str = "blood-fallow"
 priv const CLAUDE_USER_ADD: str = "claude mcp add --scope user blood-fallow -- blood-fallow mcp"
 priv const CLAUDE_USER_REMOVE: str = "claude mcp remove --scope user blood-fallow"
 priv const OPENCODE_SNIPPET: str = "\"mcp\": { \"servers\": { \"blood-fallow\": { \"type\": \"local\", \"command\": [\"blood-fallow\", \"mcp\"] } } }"
+priv const STEP_NAMES: [str; 4] = ["guide", "skill", "mcp", "hooks"]
 
 @derive(Copy, Eq)
 pub enum Entry {
@@ -88,9 +81,16 @@ pub struct Request {
     pub root: str
     pub mode: Mode
     pub targets: Vec<str> = []
+    pub without: Vec<str> = []
     pub user: bool = false
     pub dry_run: bool = false
     pub force: bool = false
+}
+
+pub struct DoctorRow {
+    pub name: str
+    pub status: str
+    pub message: str
 }
 
 @derive(std.Json)
@@ -134,6 +134,8 @@ enum Op {
     None
     WriteFile(str, bool, str, u32, Option<str>)
     DeleteFile(str, Option<str>)
+    SkillInstall(str, str, u32, bool)
+    SkillUninstall(str, str, bool)
     HookInstall(str)
     HookRemove(str)
 }
@@ -224,14 +226,15 @@ priv fn guide_bounds(text: str) -> (Vec<u64>, Vec<u64>) {
 /// `text` with the current guide between the marks. A text without marks gets them at the end.
 /// Returns `.None` when the marks are unpaired or out of order.
 pub fn with_guide(text: str) -> Option<str> {
+    let body = fallow.agent.guide()
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
-    let section = "$START\n${GUIDE}$END".replace("\n", nl)
+    let section = "$START\n${body}$END".replace("\n", nl)
     let (starts, ends) = guide_bounds(text)
     if starts.len() == 1 && ends.len() == 1 && starts[0] < ends[0] {
         return .Some("${text[0..starts[0]]}$section${text[ends[0]..text.len()]}")
     }
     if !starts.is_empty() || !ends.is_empty() { return .None }
-    if text == GUIDE { return .Some("$section$nl") }
+    if text == body { return .Some("$section$nl") }
     let gap = if text.is_empty() { "" } else if text.ends_with("\n") { nl.clone() } else { "$nl$nl" }
     .Some("$text$gap$section$nl")
 }
@@ -260,7 +263,7 @@ priv fn without_guide(text: str) -> Option<str> {
 priv fn guide_status(text: str) -> str {
     let (starts, ends) = guide_bounds(text)
     if starts.is_empty() && ends.is_empty() {
-        return if text == GUIDE { "stale" } else { "absent" }
+        return if text == fallow.agent.guide() { "stale" } else { "absent" }
     }
     if starts.len() != 1 || ends.len() != 1 || starts[0] >= ends[0] { return "foreign" }
     match with_guide(text) {
@@ -336,10 +339,14 @@ priv fn find_host(all: Vec<Host>, name: str) -> Option<Host> {
     .None
 }
 
-/// Resolves explicit `--target` names or falls back to detected hosts.
+/// Resolves explicit `--harness` / `--target` names or falls back to detected hosts.
 priv fn select_hosts(targets: Vec<str>, detected: Vec<Evidence>) -> Vec<Host> fails { fallow.project.Problem } {
     let all = hosts()
-    if targets.is_empty() {
+    let wants_auto = targets.contains("auto")
+    if wants_auto && targets.len() > 1 {
+        fail problem("`auto` cannot be combined with explicit host names")
+    }
+    if targets.is_empty() || wants_auto {
         return [h.clone() for h in all if detected.any({ e => e.harness == h.name })]
     }
     let out: Vec<Host> = []
@@ -350,11 +357,34 @@ priv fn select_hosts(targets: Vec<str>, detected: Vec<Evidence>) -> Vec<Host> fa
         }
         let .Some(found) = find_host(all, raw) else {
             let names = std.text.join([h.name.clone() for h in all], ", ")
-            fail problem("unknown agent target `$raw`; use $names or all")
+            fail problem("unknown agent harness `$raw`; use auto, $names, or all")
         }
         push_unique_host(mut out, found)
     }
     out
+}
+
+priv fn validate_without(without: Vec<str>) fails { fallow.project.Problem } {
+    for raw in without {
+        if !STEP_NAMES[0..4].any({ s => s == raw }) {
+            fail problem("unknown setup step `$raw`; use guide, skill, mcp, or hooks")
+        }
+    }
+}
+
+priv fn host_skill_target(root: str, host: Host, user: bool, home: Option<str>) -> Option<Target> {
+    let rel = fallow.project.join(trim_slash(host.skills), SERVER_KEY)
+    if !user {
+        return .Some(Target {
+            step: "skill", path: fallow.project.join(root, rel), display: rel
+            base: root.clone(), scope: "project", entry: host.entry, covers: [host.name.clone()], hook: ""
+        })
+    }
+    let .Some(h) = home else { return .None }
+    .Some(Target {
+        step: "skill", path: fallow.project.join(h, rel), display: "~/$rel"
+        base: h.clone(), scope: "user", entry: host.entry, covers: [host.name.clone()], hook: ""
+    })
 }
 
 priv fn push_dedup(mut list: Vec<Target>, move item: Target) {
@@ -390,22 +420,33 @@ priv fn host_mcp_target(root: str, host: Host, user: bool, home: Option<str>) ->
     })
 }
 
-priv fn build_targets(req: Request, selected: Vec<Host>, home: Option<str>, mut missing_home: Vec<str>) -> Vec<Target> needs { std.sys.Env } {
+priv fn build_targets(req: Request, selected: Vec<Host>, home: Option<str>, mut missing_home: Vec<(str, str)>) -> Vec<Target> needs { std.sys.Env } {
     let targets: Vec<Target> = []
-    if !req.user {
+    if !req.user && !req.without.contains("guide") {
         targets.push(Target {
             step: "guide", path: fallow.project.join(req.root, "AGENTS.md"), display: "AGENTS.md"
             base: req.root.clone(), scope: "project", entry: .Stdio, covers: [], hook: ""
         })
     }
-    for host in selected {
-        if host_mcp_target(req.root, host, req.user, home) is .Some(t) {
-            push_dedup(mut targets, move t)
-        } else {
-            missing_home.push(host.name.clone())
+    if !req.without.contains("skill") {
+        for host in selected {
+            if host_skill_target(req.root, host, req.user, home) is .Some(t) {
+                push_dedup(mut targets, move t)
+            } else {
+                missing_home.push((host.name.clone(), "skill"))
+            }
         }
     }
-    if !req.user {
+    if !req.without.contains("mcp") {
+        for host in selected {
+            if host_mcp_target(req.root, host, req.user, home) is .Some(t) {
+                push_dedup(mut targets, move t)
+            } else {
+                missing_home.push((host.name.clone(), "mcp"))
+            }
+        }
+    }
+    if !req.user && !req.without.contains("hooks") {
         for host in selected {
             if host.hook.is_empty() { continue }
             let rel = fallow.hooks.file_of(host.hook)
@@ -710,6 +751,352 @@ priv fn plan_hook(req: Request, target: Target) -> Planned needs { std.sys.Fs } 
     Planned { step: mk_step(target, "removed", "", ""), op: .HookRemove(target.hook.clone()) }
 }
 
+priv fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn skill_marker(version: str, sha: str) -> str {
+    "${SKILL_MARKER_PREFIX}version=$version sha256=$sha$SKILL_MARKER_SUFFIX"
+}
+
+/// Inserts the install marker immediately after YAML frontmatter in `SKILL.md`.
+priv fn inject_skill_marker(text: str, version: str, sha: str) -> str {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let marker = skill_marker(version, sha)
+    let first_end = if (try text.find("\n")).ok() is .Some(pos) { pos } else { text.len() }
+    let first_line = if first_end > 0 && text.byte(first_end - 1) == '\r' { text[0..first_end - 1] } else { text[0..first_end] }
+    if first_line != "---" || first_end >= text.len() { return "$marker$nl$text" }
+    let at = first_end + 1
+    while at <= text.len() {
+        let rel = (try text[at..text.len()].find("\n")).ok()
+        let line_end = if rel is .Some(off) { at + off } else { text.len() }
+        let body_end = if line_end > at && text.byte(line_end - 1) == '\r' { line_end - 1 } else { line_end }
+        if text[at..body_end] == "---" {
+            if line_end < text.len() {
+                let after = line_end + 1
+                return "${text[0..after]}$marker$nl${text[after..text.len()]}"
+            }
+            return "$text$nl$marker$nl"
+        }
+        if line_end >= text.len() { break }
+        at = line_end + 1
+    }
+    "$marker$nl$text"
+}
+
+priv fn parse_skill_marker(text: str) -> Option<(str, str)> {
+    let found: Option<(str, str)> = .None
+    for raw in text.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1] } else { raw }
+        if !line.starts_with(SKILL_MARKER_PREFIX) || !line.ends_with(SKILL_MARKER_SUFFIX) { continue }
+        if found.is_some() { return .None }
+        let body = line[SKILL_MARKER_PREFIX.len()..line.len() - SKILL_MARKER_SUFFIX.len()].clone()
+        let parts = body.split(" ")
+        if parts.len() != 2 { return .None }
+        if !parts[0].starts_with("version=") || !parts[1].starts_with("sha256=") { return .None }
+        let ver = parts[0][8..parts[0].len()].clone()
+        let sha = parts[1][7..parts[1].len()].clone()
+        if ver.is_empty() || !is_hex64(sha) { return .None }
+        found = .Some((ver, sha))
+    }
+    found
+}
+
+/// Removes the single install marker line from `SKILL.md` so the tree hash can be verified on disk.
+priv fn strip_skill_marker(text: str) -> Option<str> {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let at: u64 = 0
+    let match_lo: Option<u64> = .None
+    let match_hi: u64 = 0
+    for line in text.split("\n") {
+        let row = if line.ends_with("\r") { line[0..line.len() - 1] } else { line }
+        if row.starts_with(SKILL_MARKER_PREFIX) && row.ends_with(SKILL_MARKER_SUFFIX) {
+            if match_lo.is_some() { return .None }
+            let hi = at + row.len()
+            if hi < text.len() && text[hi..text.len()].starts_with(nl) { hi += nl.len() }
+            match_lo = .Some(at)
+            match_hi = hi
+        }
+        at += line.len() + 1
+    }
+    let .Some(lo) = match_lo else { return .None }
+    .Some("${text[0..lo]}${text[match_hi..text.len()]}")
+}
+
+priv fn push_bytes(mut out: Vec<u8>, chunk: [u8]) {
+    for b in chunk { out.push(b) }
+}
+
+/// Computes the deterministic SHA-256 tree hash over on-disk skill files (with the SKILL.md marker stripped).
+priv fn compute_disk_tree_hash(dir: str, disk_files: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let sorted = disk_files.clone()
+    sorted.sort()
+    let buf: Vec<u8> = []
+    for rel in sorted {
+        push_bytes(mut buf, std.bytes.of_str(rel))
+        buf.push(0)
+        let full = fallow.project.join(dir, rel)
+        if rel == "SKILL.md" {
+            let text = std.sys.Fs.read_text(full) ?? { return .None }
+            let stripped = strip_skill_marker(text)?
+            push_bytes(mut buf, std.bytes.of_str(stripped))
+        } else {
+            let raw = (try std.sys.Fs.read(full)).ok() ?? { return .None }
+            push_bytes(mut buf, raw)
+        }
+        buf.push(0)
+    }
+    .Some(fallow.edit.content_hash(buf))
+}
+
+priv fn expected_skill_files() -> Vec<fallow.skill.File> {
+    let out: Vec<fallow.skill.File> = []
+    let ver = fallow.report.VERSION
+    let hash = fallow.skill.tree_hash()
+    for f in fallow.skill.files() {
+        let text = if f.path == "SKILL.md" { inject_skill_marker(f.text, ver, hash) } else { f.text.clone() }
+        out.push(fallow.skill.File { path: f.path.clone(), text })
+    }
+    out
+}
+
+enum SkillState {
+    Absent
+    Installed
+    Stale
+    Edited
+    Foreign(str)
+    NotDir
+    SymlinkEscape
+}
+
+/// Recursively lists relative file paths under `dir`, refusing any symlinks (even in-root) or escapes.
+priv fn walk_skill_files(base: str, dir: str, prefix: str, mut files: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let cur = if prefix.is_empty() { dir.clone() } else { fallow.project.join(dir, prefix) }
+    let entries = std.sys.Fs.list(cur) ?? { return .Err("io_error") }
+    for entry in entries {
+        let rel = if prefix.is_empty() { entry.name.clone() } else { fallow.project.join(prefix, entry.name) }
+        let full = fallow.project.join(dir, rel)
+        if !inside(base, full) { return .Err("symlinked_path") }
+        let stat = std.sys.Fs.stat(full) ?? { return .Err("io_error") }
+        if stat.kind is .Symlink { return .Err("symlinked_path") }
+        if stat.kind is .Dir {
+            walk_skill_files(base, dir, rel, mut files)?
+        } else if stat.kind is .File {
+            files.push(rel)
+        } else {
+            return .Err("unsupported_entry")
+        }
+    }
+    .Ok(())
+}
+
+priv fn all_expected_match(dir: str, expected: Vec<fallow.skill.File>, disk_files: Vec<str>) -> bool needs { std.sys.Fs } {
+    if disk_files.len() != expected.len() { return false }
+    for f in expected {
+        if !disk_files.contains(f.path) { return false }
+        let bytes = (try std.sys.Fs.read(fallow.project.join(dir, f.path))).ok() ?? { return false }
+        if bytes != std.bytes.of_str(f.text) { return false }
+    }
+    true
+}
+
+priv fn inspect_skill(base: str, dir: str) -> SkillState needs { std.sys.Fs } {
+    if !inside(base, dir) { return .SymlinkEscape }
+    if !(std.sys.Fs.exists(dir) ?? false) { return .Absent }
+    let raw_stat = std.sys.Fs.stat(dir) ?? { return .Foreign("cannot stat skill directory") }
+    if raw_stat.kind is .Symlink { return .SymlinkEscape }
+    if !(raw_stat.kind is .Dir) { return .NotDir }
+    let expected = expected_skill_files()
+    for f in expected {
+        if !inside(base, fallow.project.join(dir, f.path)) { return .SymlinkEscape }
+    }
+    let disk_files: Vec<str> = []
+    if walk_skill_files(base, dir, "", mut disk_files) is .Err(why) {
+        return if why == "symlinked_path" { SkillState.SymlinkEscape } else { SkillState.Foreign(why) }
+    }
+    let skill_md = fallow.project.join(dir, "SKILL.md")
+    if !disk_files.contains("SKILL.md") { return .Foreign("SKILL.md is missing") }
+    let md_text = std.sys.Fs.read_text(skill_md) ?? { return .Foreign("SKILL.md is not valid UTF-8") }
+    let .Some((ver, sha)) = parse_skill_marker(md_text) else { return .Foreign("missing blood-fallow install marker") }
+    let .Some(disk_sha) = compute_disk_tree_hash(dir, disk_files) else { return .Edited }
+    if disk_sha != sha { return .Edited }
+    if ver != fallow.report.VERSION || sha != fallow.skill.tree_hash() { return .Stale }
+    if all_expected_match(dir, expected, disk_files) { .Installed } else { .Edited }
+}
+
+priv fn plan_skill_status(target: Target, state: SkillState) -> Planned {
+    match state {
+        .Absent => Planned { step: mk_step(target, "absent", "", ""), op: .None }
+        .Installed => Planned { step: mk_step(target, "installed", "", ""), op: .None }
+        .Stale => Planned { step: mk_step(target, "stale", "", ""), op: .None }
+        .Edited => Planned { step: mk_step(target, "edited", "edited_skill", "${target.display} has local edits"), op: .None }
+        .Foreign(why) => Planned { step: mk_step(target, "foreign", "foreign_skill", why), op: .None }
+        .NotDir => Planned { step: mk_step(target, "foreign", "not_a_directory", "${target.display} is not a directory"), op: .None }
+        .SymlinkEscape => Planned { step: mk_step(target, "foreign", "symlinked_path", "path resolves outside the allowed boundary"), op: .None }
+    }
+}
+
+priv fn plan_skill_install(req: Request, target: Target, state: SkillState) -> Planned {
+    let mode: u32 = if req.user { 0o600 } else { 0o644 }
+    match state {
+        .SymlinkEscape => Planned { step: mk_step(target, "skipped", "symlinked_path", "path resolves outside the allowed boundary"), op: .None }
+        .NotDir => Planned { step: mk_step(target, "refused", "not_a_directory", "${target.display} is not a directory"), op: .None }
+        .Installed => Planned { step: mk_step(target, "unchanged", "", ""), op: .None }
+        .Absent | .Stale => Planned { step: mk_step(target, "written", "", ""), op: .SkillInstall(target.base.clone(), target.path.clone(), mode, false) }
+        .Edited => {
+            if !req.force {
+                return Planned { step: mk_step(target, "refused", "edited_skill", "${target.display} has local edits; pass --force to back up and replace"), op: .None }
+            }
+            Planned { step: mk_step(target, "written", "", ""), op: .SkillInstall(target.base.clone(), target.path.clone(), mode, true) }
+        }
+        .Foreign(why) => {
+            if !req.force {
+                return Planned { step: mk_step(target, "refused", "foreign_skill", "${target.display} is not managed by blood-fallow ($why); pass --force to back up and replace"), op: .None }
+            }
+            Planned { step: mk_step(target, "written", "", ""), op: .SkillInstall(target.base.clone(), target.path.clone(), mode, true) }
+        }
+    }
+}
+
+priv fn plan_skill_uninstall(req: Request, target: Target, state: SkillState) -> Planned {
+    match state {
+        .SymlinkEscape => Planned { step: mk_step(target, "skipped", "symlinked_path", "path resolves outside the allowed boundary"), op: .None }
+        .NotDir => Planned { step: mk_step(target, "refused", "not_a_directory", "${target.display} is not a directory"), op: .None }
+        .Absent => Planned { step: mk_step(target, "unchanged", "", ""), op: .None }
+        .Installed => Planned { step: mk_step(target, "removed", "", ""), op: .SkillUninstall(target.base.clone(), target.path.clone(), false) }
+        .Foreign(why) => {
+            if !req.force {
+                return Planned { step: mk_step(target, "refused", "foreign_skill", "${target.display} is not managed by blood-fallow ($why); pass --force to back up and remove"), op: .None }
+            }
+            Planned { step: mk_step(target, "removed", "", ""), op: .SkillUninstall(target.base.clone(), target.path.clone(), true) }
+        }
+        .Edited | .Stale => {
+            if !req.force {
+                let reason = if state is .Stale { "stale_skill" } else { "edited_skill" }
+                return Planned { step: mk_step(target, "refused", reason, "refused to remove modified or older skill in ${target.display}; pass --force to back up and remove"), op: .None }
+            }
+            Planned { step: mk_step(target, "removed", "", ""), op: .SkillUninstall(target.base.clone(), target.path.clone(), true) }
+        }
+    }
+}
+
+priv fn plan_skill(req: Request, target: Target, shared_by: Vec<str>) -> Planned needs { std.sys.Fs } {
+    if req.mode is .Uninstall && !shared_by.is_empty() {
+        let who = std.text.join(shared_by, ", ")
+        return Planned { step: mk_step(target, "skipped", "shared_target", "kept because $who still uses ${target.display}"), op: .None }
+    }
+    let state = inspect_skill(target.base, target.path)
+    match req.mode {
+        .Status | .Check => plan_skill_status(target, state)
+        .Install => plan_skill_install(req, target, state)
+        .Uninstall => plan_skill_uninstall(req, target, state)
+    }
+}
+
+/// Copies all files under `dir` into `<dir>.blood-fallow-bak` while enforcing `inside(base, ...)` and refusing symlinks.
+priv fn backup_skill_dir(base: str, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
+    let bak_root = fallow.jsonfile.backup_path(dir)
+    if !inside(base, bak_root) { fail problem("backup path resolves outside the allowed boundary") }
+    if std.sys.Fs.exists(bak_root)? && (std.sys.Fs.stat(bak_root)?.kind is .Symlink) {
+        fail problem("backup path is a symbolic link")
+    }
+    let existing: Vec<str> = []
+    if walk_skill_files(base, dir, "", mut existing) is .Err(why) { fail problem("cannot back up $dir ($why)") }
+    for rel in existing {
+        let src = fallow.project.join(dir, rel)
+        let dest = fallow.project.join(bak_root, rel)
+        if !inside(base, src) || !inside(base, dest) { fail problem("backup file resolves outside the allowed boundary") }
+        let bytes = std.sys.Fs.read(src)?
+        fallow.jsonfile.write_bytes(dest, bytes, 0o600)?
+    }
+}
+
+/// Recursively removes empty directories under `dir` (and `dir` itself if empty), never following symlinks.
+priv fn prune_empty_dirs(base: str, dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !inside(base, dir) || !std.sys.Fs.exists(dir)? { return true }
+    if std.sys.Fs.stat(dir)?.kind is .Symlink { return false }
+    let entries = std.sys.Fs.list(dir)?
+    let empty = true
+    for entry in entries {
+        let child = fallow.project.join(dir, entry.name)
+        if !inside(base, child) {
+            empty = false
+            continue
+        }
+        let stat = std.sys.Fs.stat(child)?
+        if stat.kind is .Symlink {
+            empty = false
+            continue
+        }
+        if stat.kind is .Dir {
+            if !prune_empty_dirs(base, child)? { empty = false }
+        } else {
+            empty = false
+        }
+    }
+    if empty { std.sys.Fs.remove_tree(dir)? }
+    empty
+}
+
+priv fn apply_skill_install(base: str, dir: str, mode: u32, backup: bool) needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
+    if !inside(base, dir) { fail problem("skill path resolves outside the allowed boundary") }
+    if std.sys.Fs.exists(dir)? && (std.sys.Fs.stat(dir)?.kind is .Symlink) {
+        fail problem("skill path is a symbolic link")
+    }
+    let expected = expected_skill_files()
+    if backup && std.sys.Fs.exists(dir)? {
+        backup_skill_dir(base, dir)?
+        let existing: Vec<str> = []
+        if walk_skill_files(base, dir, "", mut existing) is .Err(why) { fail problem("cannot inspect $dir ($why)") }
+        for rel in existing {
+            if expected.any({ f => f.path == rel }) { continue }
+            let extra = fallow.project.join(dir, rel)
+            if inside(base, extra) { std.sys.Fs.remove(extra)? }
+        }
+    }
+    for f in expected {
+        let dest = fallow.project.join(dir, f.path)
+        if !inside(base, dest) { fail problem("skill file resolves outside the allowed boundary") }
+        let existed = std.sys.Fs.exists(dest)?
+        fallow.jsonfile.write_file(dest, existed, f.text, mode)?
+    }
+    let _ = prune_empty_dirs(base, dir)?
+}
+
+priv fn apply_skill_uninstall(base: str, dir: str, backup: bool) needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
+    if !inside(base, dir) { fail problem("skill path resolves outside the allowed boundary") }
+    if !std.sys.Fs.exists(dir)? { return }
+    if std.sys.Fs.stat(dir)?.kind is .Symlink { fail problem("skill path is a symbolic link") }
+    if backup {
+        backup_skill_dir(base, dir)?
+        let existing: Vec<str> = []
+        if walk_skill_files(base, dir, "", mut existing) is .Err(why) { fail problem("cannot inspect $dir ($why)") }
+        for rel in existing {
+            let full = fallow.project.join(dir, rel)
+            if !inside(base, full) { fail problem("skill file resolves outside the allowed boundary") }
+            std.sys.Fs.remove(full)?
+        }
+        let _ = prune_empty_dirs(base, dir)?
+        return
+    }
+    // Without --force, verify each embedded file's bytes match before removing it.
+    for f in expected_skill_files() {
+        let full = fallow.project.join(dir, f.path)
+        if !inside(base, full) || !std.sys.Fs.exists(full)? { continue }
+        if std.sys.Fs.stat(full)?.kind is .Symlink { fail problem("skill file is a symbolic link") }
+        let bytes = std.sys.Fs.read(full)?
+        if bytes != std.bytes.of_str(f.text) { fail problem("${f.path} changed before removal") }
+        std.sys.Fs.remove(full)?
+    }
+    let _ = prune_empty_dirs(base, dir)?
+}
+
 priv fn apply_one(root: str, mut item: Planned) needs { std.sys.Fs, std.sys.Process } {
     try {
         match item.op {
@@ -722,6 +1109,8 @@ priv fn apply_one(root: str, mut item: Planned) needs { std.sys.Fs, std.sys.Proc
                 if bak is .Some(prev) { fallow.jsonfile.save_backup(path, prev)? }
                 std.sys.Fs.remove(path)?
             }
+            .SkillInstall(base, dir, mode, backup) => apply_skill_install(base, dir, mode, backup)?
+            .SkillUninstall(base, dir, backup) => apply_skill_uninstall(base, dir, backup)?
             .HookInstall(hook) => {
                 let res = fallow.hooks.update(root, hook, .Install)?
                 if res.any({ h => !h.installed }) {
@@ -761,7 +1150,12 @@ pub fn find_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } 
 priv fn shared_owners(target: Target, remaining: Vec<Host>, req: Request, home: Option<str>) -> Vec<str> needs { std.sys.Env } {
     let owners: Vec<str> = []
     for host in remaining {
-        if host_mcp_target(req.root, host, req.user, home) is .Some(other) && other.path == target.path && !other.path.is_empty() {
+        let other = if target.step == "skill" {
+            host_skill_target(req.root, host, req.user, home)
+        } else {
+            host_mcp_target(req.root, host, req.user, home)
+        }
+        if other is .Some(t) && t.path == target.path && !t.path.is_empty() {
             owners.push(host.name.clone())
         }
     }
@@ -777,23 +1171,24 @@ priv fn mode_name(mode: Mode) -> str {
 }
 
 priv fn remaining_hosts(req: Request, detected: Vec<Evidence>, selected: Vec<Host>) -> Vec<Host> {
-    if !(req.mode is .Uninstall) || req.targets.is_empty() { return [] }
+    if !(req.mode is .Uninstall) || req.targets.is_empty() || req.targets.contains("auto") { return [] }
     [h.clone() for h in hosts() if detected.any({ e => e.harness == h.name }) && !selected.any({ s => s.name == h.name })]
 }
 
 priv fn prepare_plan(req: Request, home: Option<str>, selected: Vec<Host>, remaining: Vec<Host>, mut actions: Vec<str>) -> Vec<Planned> needs { std.sys.Fs, std.sys.Env } {
-    let missing_home: Vec<str> = []
+    let missing_home: Vec<(str, str)> = []
     let targets = build_targets(req, selected, home, mut missing_home)
     let planned: Vec<Planned> = []
-    for name in missing_home {
+    for (name, kind) in missing_home {
         planned.push(Planned {
-            step: Step { harness: name.clone(), step: "mcp", scope: "user", path: "", status: "skipped", reason: "no_home", detail: "HOME is not set" }
+            step: Step { harness: name.clone(), step: kind.clone(), scope: "user", path: "", status: "skipped", reason: "no_home", detail: "HOME is not set" }
             op: .None
         })
     }
     for target in targets {
         let item = match target.step {
             "guide" => plan_guide(req, target, !remaining.is_empty())
+            "skill" => plan_skill(req, target, shared_owners(target, remaining, req, home))
             "mcp" => plan_mcp(req, target, shared_owners(target, remaining, req, home), mut actions)
             _ => plan_hook(req, target)
         }
@@ -804,8 +1199,9 @@ priv fn prepare_plan(req: Request, home: Option<str>, selected: Vec<Host>, remai
 
 /// Runs `setup agent` in two phases: plan all changes first, then apply when not a dry run.
 pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { fallow.project.Problem } {
+    validate_without(req.without)?
     let _ = std.sys.Fs.list(req.root) ?? { fail problem("cannot read directory ${req.root}") }
-    let home = std.sys.Env.var("HOME")
+    let home = env_abs_dir("HOME")
     let detected = detect_all(req.root, home, false, false)
     let selected = select_hosts(req.targets, detected)?
     let remaining = remaining_hosts(req, detected, selected)
@@ -817,8 +1213,8 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     if !(req.mode is .Uninstall) && find_program("blood-fallow").is_none() {
         add_action(mut actions, "Put blood-fallow on PATH so coding agents can run MCP and hooks.")
     }
-    if selected.is_empty() && req.targets.is_empty() {
-        add_action(mut actions, "No coding-agent host detected; pass --target <host> to select one.")
+    if selected.is_empty() && (req.targets.is_empty() || req.targets.contains("auto")) {
+        add_action(mut actions, "No coding-agent host detected; pass --harness <host> to select one.")
     }
     let steps = [p.step.clone() for p in planned]
     let failed = steps.any({ s => s.status == "refused" || s.status == "failed" })
@@ -828,6 +1224,44 @@ pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         mode: mode_name(req.mode), dry_run: req.dry_run, harnesses: [h.name.clone() for h in selected]
         evidence: detected, steps, next_actions: actions, exit_code
     }
+}
+
+priv fn step_covers_host(step: Step, host_name: str) -> bool {
+    step.harness == "shared" || step.harness.split(",").contains(host_name)
+}
+
+/// Read-only coding-agent health rows for `doctor`, one per detected host.
+pub fn doctor_checks(root: str) -> Vec<DoctorRow> needs { std.sys.Fs, std.sys.Env } {
+    let home = env_abs_dir("HOME")
+    let detected = detect_all(root, home, false, false)
+    if detected.is_empty() { return [] }
+    let selected = [h.clone() for h in hosts() if detected.any({ e => e.harness == h.name })]
+    let req = Request { root: root.clone(), mode: .Status, dry_run: true }
+    let actions: Vec<str> = []
+    let planned = prepare_plan(req, home, selected, [], mut actions)
+    let rows: Vec<DoctorRow> = []
+    for host in selected {
+        let parts: Vec<str> = []
+        let all_ok = true
+        for kind in ["skill", "mcp", "hooks", "guide"] {
+            if kind == "hooks" && host.hook.is_empty() { continue }
+            let st = "absent"
+            for p in planned {
+                if p.step.step == kind && step_covers_host(p.step, host.name) {
+                    st = p.step.status.clone()
+                    break
+                }
+            }
+            if st != "installed" { all_ok = false }
+            parts.push("$kind=$st")
+        }
+        rows.push(DoctorRow {
+            name: "agent:${host.name}"
+            status: if all_ok { "ok" } else { "info" }
+            message: std.text.join(parts, ", ")
+        })
+    }
+    rows
 }
 
 priv fn step_json(s: Step) -> str {
@@ -844,9 +1278,33 @@ pub fn render_json(out: Outcome) -> str {
     "\"mode\":${std.json.encode(out.mode)},\"dry_run\":${std.json.encode(out.dry_run)},\"harnesses\":${std.json.encode(out.harnesses)},\"evidence\":${std.json.encode(out.evidence)},\"steps\":[$steps],\"next_actions\":${std.json.encode(out.next_actions)}"
 }
 
+/// All resolved paths that `setup agent` can read, write, or back up (including `--user` destinations).
+pub fn managed_paths(root: str, user: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let home = env_abs_dir("HOME")
+    let skill_files = fallow.skill.files()
+    for host in hosts() {
+        if host_mcp_target(root, host, user, home) is .Some(t) && !t.path.is_empty() {
+            if !out.contains(t.path) { out.push(t.path.clone()) }
+            let bak = fallow.jsonfile.backup_path(t.path)
+            if !out.contains(bak) { out.push(bak) }
+        }
+        if host_skill_target(root, host, user, home) is .Some(t) && !t.path.is_empty() {
+            let bak_dir = fallow.jsonfile.backup_path(t.path)
+            for f in skill_files {
+                let p = fallow.project.join(t.path, f.path)
+                if !out.contains(p) { out.push(p) }
+                let bp = fallow.project.join(bak_dir, f.path)
+                if !out.contains(bp) { out.push(bp) }
+            }
+        }
+    }
+    out
+}
+
 /// Renders human-readable output for `setup agent`.
 pub fn render_human(out: Outcome) -> str {
-    let text = "mode: ${out.mode}\n"
+    let text = if out.dry_run { "mode: ${out.mode} (dry-run; no files changed)\n" } else { "mode: ${out.mode}\n" }
     let hosts_line = if out.harnesses.is_empty() { "none" } else { std.text.join(out.harnesses, ", ") }
     text.push("harnesses: $hosts_line\n")
     for s in out.steps {

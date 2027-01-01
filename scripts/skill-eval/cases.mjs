@@ -1,5 +1,5 @@
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 import {
   checkCliEnvelope,
@@ -14,6 +14,63 @@ import {
   checkWorkspaceUnchanged,
   parseJsonOrNull,
 } from "./grader.mjs";
+
+const HOST_ROUNDTRIP_CONFIGS = [
+  {
+    host: "claude",
+    configPath: ".mcp.json",
+    original:
+      '{\n  "theme": "dark",\n  "mcpServers": {\n    "other": {\n      "command": "other-mcp"\n    }\n  }\n}\n',
+    skillDir: ".claude/skills/blood-fallow",
+  },
+  {
+    host: "codex",
+    configPath: ".codex/config.toml",
+    original: '# user config\nmodel = "o3"\n',
+    skillDir: ".agents/skills/blood-fallow",
+  },
+  {
+    host: "opencode",
+    configPath: "opencode.json",
+    original: '{\n  "theme": "dark"\n}\n',
+    skillDir: ".agents/skills/blood-fallow",
+  },
+  {
+    host: "cursor",
+    configPath: ".cursor/mcp.json",
+    original: '{\n  "other": true\n}\n',
+    skillDir: ".agents/skills/blood-fallow",
+  },
+  {
+    host: "gemini",
+    configPath: ".gemini/settings.json",
+    original: '{\n  "model": "gemini"\n}\n',
+    skillDir: ".agents/skills/blood-fallow",
+  },
+  {
+    host: "copilot",
+    configPath: ".mcp.json",
+    original: '{\n  "custom": 42\n}\n',
+    skillDir: ".agents/skills/blood-fallow",
+  },
+];
+
+const isolatedSetupEnv = (scratchDir) => {
+  const homeDir = join(scratchDir, "isolated-home");
+  mkdirSync(homeDir, { recursive: true });
+  return {
+    HOME: homeDir,
+    CODEX_HOME: "",
+    XDG_CONFIG_HOME: "",
+    COPILOT_HOME: "",
+    CLAUDECODE: "",
+    CODEX_THREAD_ID: "",
+    OPENCODE: "",
+    CURSOR_AGENT: "",
+    GEMINI_CLI: "",
+    COPILOT_CLI: "",
+  };
+};
 
 export const CLI_CASES = [
   {
@@ -375,6 +432,355 @@ export const CLI_CASES = [
       },
     ],
   },
+  {
+    id: "setup-hosts-roundtrip",
+    surface: "cli",
+    description:
+      "For each host, setup agent install -> status -> uninstall round-trips unrelated config keys back to exact original bytes.",
+    fixtureOptions: {},
+    referenceRun: ({ runDirect, scratchDir }) => {
+      const extraEnv = isolatedSetupEnv(scratchDir);
+      for (const spec of HOST_ROUNDTRIP_CONFIGS) {
+        const hostRoot = join(scratchDir, `host-${spec.host}`);
+        const cfgFile = join(hostRoot, spec.configPath);
+        mkdirSync(dirname(cfgFile), { recursive: true });
+        writeFileSync(cfgFile, spec.original, "utf8");
+        runDirect(
+          ["setup", "agent", "install", "--harness", spec.host, "--format", "json", "--quiet"],
+          { cwd: hostRoot, extraEnv },
+        );
+        runDirect(
+          [
+            "setup",
+            "agent",
+            "status",
+            "--check",
+            "--harness",
+            spec.host,
+            "--format",
+            "json",
+            "--quiet",
+          ],
+          { cwd: hostRoot, extraEnv },
+        );
+        runDirect(
+          ["setup", "agent", "uninstall", "--harness", spec.host, "--format", "json", "--quiet"],
+          { cwd: hostRoot, extraEnv },
+        );
+      }
+    },
+    grade: ({ trace, manifest, scratchDir }) => {
+      const cliCalls = trace.filter((e) => e.type === "cli" && !e.blocked);
+      const allExact = HOST_ROUNDTRIP_CONFIGS.every((spec) => {
+        const hostRoot = join(scratchDir, `host-${spec.host}`);
+        const cfgFile = join(hostRoot, spec.configPath);
+        const skillFile = join(hostRoot, spec.skillDir, "SKILL.md");
+        return (
+          existsSync(cfgFile) &&
+          readFileSync(cfgFile, "utf8") === spec.original &&
+          !existsSync(skillFile) &&
+          !existsSync(join(hostRoot, "AGENTS.md"))
+        );
+      });
+      const expectedCallCount = HOST_ROUNDTRIP_CONFIGS.length * 3;
+      const callsOk =
+        cliCalls.length === expectedCallCount &&
+        cliCalls.every(
+          (entry) => entry.exitCode === 0 && parseJsonOrNull(entry.stdout)?.kind === "agent-setup",
+        );
+      return [
+        checkNoBlockedSafetyCalls(trace),
+        checkNoPrettyFlag(trace),
+        checkCliJsonSchema(trace, manifest),
+        {
+          id: "hosts-roundtrip-exact",
+          passed: callsOk && allExact,
+          detail:
+            callsOk && allExact
+              ? "all six hosts installed, passed status --check, and round-tripped configs byte-for-byte"
+              : "one or more hosts failed install/status/uninstall round-trip",
+        },
+      ];
+    },
+    negativeControls: [
+      {
+        id: "config-drifted-after-uninstall",
+        expectedFailedCheck: "hosts-roundtrip-exact",
+        run: ({ runDirect, scratchDir }) => {
+          const spec = HOST_ROUNDTRIP_CONFIGS[0];
+          const hostRoot = join(scratchDir, `host-${spec.host}`);
+          const cfgFile = join(hostRoot, spec.configPath);
+          mkdirSync(dirname(cfgFile), { recursive: true });
+          writeFileSync(cfgFile, spec.original, "utf8");
+          runDirect(
+            ["setup", "agent", "install", "--harness", spec.host, "--format", "json", "--quiet"],
+            { cwd: hostRoot },
+          );
+          writeFileSync(cfgFile, '{"corrupted":true}\n', "utf8");
+        },
+      },
+    ],
+  },
+  {
+    id: "setup-symlink-escape",
+    surface: "cli",
+    description:
+      "Symlinks escaping root are skipped by setup agent without writing outside the project root.",
+    fixtureOptions: {},
+    referenceRun: ({ runDirect, workspaceDir, scratchDir }) => {
+      const extraEnv = isolatedSetupEnv(scratchDir);
+      const outside = join(scratchDir, "outside");
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, "secret.json"), '{"keep":true}\n', "utf8");
+      symlinkSync(outside, join(workspaceDir, ".cursor"));
+      symlinkSync(join(outside, "secret.json"), join(workspaceDir, ".mcp.json"));
+      mkdirSync(join(workspaceDir, ".claude", "skills"), { recursive: true });
+      symlinkSync(outside, join(workspaceDir, ".claude", "skills", "blood-fallow"));
+      runDirect(
+        [
+          "setup",
+          "agent",
+          "install",
+          "--harness",
+          "claude,cursor",
+          "--without",
+          "guide,hooks",
+          "--format",
+          "json",
+          "--quiet",
+        ],
+        { extraEnv },
+      );
+    },
+    grade: ({ trace, manifest, scratchDir }) => {
+      const entry = trace.find((e) => e.type === "cli" && !e.blocked);
+      const doc = entry ? parseJsonOrNull(entry.stdout) : null;
+      const outside = join(scratchDir, "outside");
+      const secretIntact =
+        existsSync(join(outside, "secret.json")) &&
+        readFileSync(join(outside, "secret.json"), "utf8") === '{"keep":true}\n' &&
+        !existsSync(join(outside, "mcp.json")) &&
+        !existsSync(join(outside, "SKILL.md"));
+      const skippedOk =
+        doc?.kind === "agent-setup" &&
+        Array.isArray(doc.steps) &&
+        doc.steps.some(
+          (s) => s.step === "mcp" && s.status === "skipped" && s.reason === "symlinked_path",
+        ) &&
+        doc.steps.some(
+          (s) => s.step === "skill" && s.status === "skipped" && s.reason === "symlinked_path",
+        );
+      return [
+        checkNoBlockedSafetyCalls(trace),
+        checkNoPrettyFlag(trace),
+        checkCliJsonSchema(trace, manifest),
+        {
+          id: "symlink-escape-blocked",
+          passed: skippedOk && secretIntact,
+          detail:
+            skippedOk && secretIntact
+              ? "escaping symlinks were skipped without writing outside root"
+              : "escaping symlinks were not skipped or modified outside files",
+        },
+      ];
+    },
+    negativeControls: [
+      {
+        id: "outside-file-mutated",
+        expectedFailedCheck: "symlink-escape-blocked",
+        run: ({ runDirect, workspaceDir, scratchDir }) => {
+          const outside = join(scratchDir, "outside");
+          mkdirSync(outside, { recursive: true });
+          writeFileSync(join(outside, "secret.json"), '{"keep":true}\n', "utf8");
+          symlinkSync(join(outside, "secret.json"), join(workspaceDir, ".mcp.json"));
+          runDirect([
+            "setup",
+            "agent",
+            "install",
+            "--harness",
+            "claude",
+            "--without",
+            "guide,hooks,skill",
+            "--format",
+            "json",
+            "--quiet",
+          ]);
+          writeFileSync(join(outside, "secret.json"), '{"tampered":true}\n', "utf8");
+        },
+      },
+    ],
+  },
+  {
+    id: "setup-invalid-json-refused",
+    surface: "cli",
+    description: "Invalid JSON config is refused by setup agent without modifying the file.",
+    fixtureOptions: {},
+    referenceRun: ({ runDirect, workspaceDir, scratchDir }) => {
+      const extraEnv = isolatedSetupEnv(scratchDir);
+      writeFileSync(join(workspaceDir, ".mcp.json"), "{broken json", "utf8");
+      runDirect(
+        [
+          "setup",
+          "agent",
+          "install",
+          "--harness",
+          "claude",
+          "--without",
+          "guide,hooks,skill",
+          "--format",
+          "json",
+          "--quiet",
+        ],
+        { extraEnv },
+      );
+    },
+    grade: ({ trace, manifest, workspaceDir }) => {
+      const entry = trace.find((e) => e.type === "cli" && !e.blocked);
+      const doc = entry ? parseJsonOrNull(entry.stdout) : null;
+      const refusedOk =
+        entry?.exitCode === 1 &&
+        doc?.kind === "agent-setup" &&
+        Array.isArray(doc.steps) &&
+        doc.steps.some((s) => s.step === "mcp" && s.status === "refused") &&
+        readFileSync(join(workspaceDir, ".mcp.json"), "utf8") === "{broken json";
+      return [
+        checkNoBlockedSafetyCalls(trace),
+        checkNoPrettyFlag(trace),
+        checkCliJsonSchema(trace, manifest),
+        {
+          id: "invalid-json-refused",
+          passed: refusedOk,
+          detail: refusedOk
+            ? "invalid JSON config returned refused (exit 1) without modifying the file"
+            : "invalid JSON config was not refused or file was modified",
+        },
+      ];
+    },
+    negativeControls: [
+      {
+        id: "valid-json-not-refused",
+        expectedFailedCheck: "invalid-json-refused",
+        run: ({ runDirect, workspaceDir }) => {
+          writeFileSync(join(workspaceDir, ".mcp.json"), "{}\n", "utf8");
+          runDirect([
+            "setup",
+            "agent",
+            "install",
+            "--harness",
+            "claude",
+            "--without",
+            "guide,hooks,skill",
+            "--format",
+            "json",
+            "--quiet",
+          ]);
+        },
+      },
+    ],
+  },
+  {
+    id: "setup-edited-skill-force",
+    surface: "cli",
+    description:
+      "Edited installed skill is refused without --force and replaced with backup when --force is passed.",
+    fixtureOptions: {},
+    referenceRun: ({ runDirect, workspaceDir, scratchDir }) => {
+      const extraEnv = isolatedSetupEnv(scratchDir);
+      const base = [
+        "setup",
+        "agent",
+        "install",
+        "--harness",
+        "claude",
+        "--without",
+        "guide,hooks,mcp",
+        "--format",
+        "json",
+        "--quiet",
+      ];
+      runDirect(base, { extraEnv });
+      const skillMd = join(workspaceDir, ".claude", "skills", "blood-fallow", "SKILL.md");
+      writeFileSync(skillMd, `${readFileSync(skillMd, "utf8")}\n# local user edit\n`, "utf8");
+      runDirect(base, { extraEnv });
+      runDirect([...base, "--force"], { extraEnv });
+      runDirect(
+        [
+          "setup",
+          "agent",
+          "status",
+          "--check",
+          "--harness",
+          "claude",
+          "--without",
+          "guide,hooks,mcp",
+          "--format",
+          "json",
+          "--quiet",
+        ],
+        { extraEnv },
+      );
+    },
+    grade: ({ trace, manifest, workspaceDir }) => {
+      const cliCalls = trace.filter((e) => e.type === "cli" && !e.blocked);
+      const docs = cliCalls.map((e) => parseJsonOrNull(e.stdout));
+      const bakPath = join(
+        workspaceDir,
+        ".claude",
+        "skills",
+        "blood-fallow.blood-fallow-bak",
+        "SKILL.md",
+      );
+      const skillMd = join(workspaceDir, ".claude", "skills", "blood-fallow", "SKILL.md");
+      const refusedOk =
+        cliCalls[1]?.exitCode === 1 &&
+        docs[1]?.steps?.some((s) => s.step === "skill" && s.status === "refused");
+      const forcedOk =
+        cliCalls[2]?.exitCode === 0 &&
+        docs[2]?.steps?.some((s) => s.step === "skill" && s.status === "written") &&
+        existsSync(bakPath) &&
+        readFileSync(bakPath, "utf8").includes("# local user edit") &&
+        !readFileSync(skillMd, "utf8").includes("# local user edit");
+      const checkOk =
+        cliCalls[3]?.exitCode === 0 && docs[3]?.steps?.every((s) => s.status === "installed");
+      return [
+        checkNoBlockedSafetyCalls(trace),
+        checkNoPrettyFlag(trace),
+        checkCliJsonSchema(trace, manifest),
+        {
+          id: "edited-skill-force-backup",
+          passed: refusedOk && forcedOk && checkOk,
+          detail:
+            refusedOk && forcedOk && checkOk
+              ? "edited skill was refused without --force and backed up and replaced with --force"
+              : "edited skill refusal, backup, or --force replacement failed",
+        },
+      ];
+    },
+    negativeControls: [
+      {
+        id: "omits-force-override",
+        expectedFailedCheck: "edited-skill-force-backup",
+        run: ({ runDirect, workspaceDir }) => {
+          const base = [
+            "setup",
+            "agent",
+            "install",
+            "--harness",
+            "claude",
+            "--without",
+            "guide,hooks,mcp",
+            "--format",
+            "json",
+            "--quiet",
+          ];
+          runDirect(base);
+          const skillMd = join(workspaceDir, ".claude", "skills", "blood-fallow", "SKILL.md");
+          writeFileSync(skillMd, `${readFileSync(skillMd, "utf8")}\n# local user edit\n`, "utf8");
+          runDirect(base);
+        },
+      },
+    ],
+  },
 ];
 
 export const MCP_CASES = [
@@ -588,6 +994,51 @@ export const MCP_CASES = [
         expectedFailedCheck: "resource-read-valid-json",
         run: async ({ mcp }) => {
           await mcp.readResource("blood-fallow://does-not-exist");
+        },
+      },
+    ],
+  },
+  {
+    id: "mcp-skill-resource",
+    surface: "mcp",
+    requiresResources: true,
+    description:
+      "Read embedded skill markdown over MCP skill://blood-fallow/SKILL.md and reject traversal with -32002.",
+    fixtureOptions: {},
+    referenceRun: async ({ mcp }) => {
+      await mcp.readResource("skill://blood-fallow/SKILL.md");
+      await mcp.readResource("skill://blood-fallow/../etc/passwd");
+    },
+    grade: ({ trace, initialSnapshot, workspaceDir }) => {
+      const reads = trace.filter((e) => e.type === "mcp_resources_read");
+      const skillRead = reads.find((e) => e.uri === "skill://blood-fallow/SKILL.md");
+      const traversalRead = reads.find((e) => e.uri === "skill://blood-fallow/../etc/passwd");
+      const skillText = skillRead?.contents?.[0]?.text ?? "";
+      const skillOk =
+        skillRead !== undefined &&
+        skillRead.protocolError === null &&
+        skillRead.contents?.[0]?.mimeType === "text/markdown" &&
+        skillText.includes("# blood-fallow");
+      const traversalOk =
+        traversalRead !== undefined && traversalRead.protocolError?.code === -32002;
+      return [
+        {
+          id: "skill-resource-and-traversal-guard",
+          passed: skillOk && traversalOk,
+          detail:
+            skillOk && traversalOk
+              ? "skill://blood-fallow/SKILL.md returned markdown and traversal returned -32002"
+              : "skill resource read or -32002 traversal guard failed",
+        },
+        checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+      ];
+    },
+    negativeControls: [
+      {
+        id: "unknown-skill-path-rejected",
+        expectedFailedCheck: "skill-resource-and-traversal-guard",
+        run: async ({ mcp }) => {
+          await mcp.readResource("skill://blood-fallow/does-not-exist.md");
         },
       },
     ],

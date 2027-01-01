@@ -21,6 +21,25 @@ priv fn flag_rows() -> Vec<FlagRow> {
     out
 }
 
+@derive(std.Json)
+struct AgentHostRow {
+    name: str
+    title: str
+    mcp_file: str
+    skills_dir: str
+}
+
+priv fn agent_host_rows() -> Vec<AgentHostRow> {
+    let out: Vec<AgentHostRow> = []
+    for h in fallow.agents.hosts() {
+        out.push(AgentHostRow {
+            name: h.name.clone(), title: h.title.clone()
+            mcp_file: h.mcp.clone(), skills_dir: h.skills.clone()
+        })
+    }
+    out
+}
+
 priv fn hook_targets() -> Vec<str> {
     let out = [t.clone() for t in fallow.hooks.TARGETS]
     out.push("all")
@@ -40,6 +59,7 @@ priv fn manifest() -> str {
     "flags":${std.json.encode(flag_rows())},
     "subcommands":${fallow.options.subcommands_json()},
     "hook_targets":${std.json.encode(hook_targets())},
+    "agent_hosts":${std.json.encode(agent_host_rows())},
     "output_formats":${std.json.encode(formats)},
     "exit_codes":${fallow.agent.exit_codes_json()},
     "security_candidates":${std.json.encode([c.clone() for c in fallow.security.CANDIDATES])},
@@ -226,8 +246,27 @@ priv const FLAGS: str = """
     """
 
 priv const SETUP: str = """
+    "agent-evidence":{"type":"array","items":{"type":"object","required":["harness","evidence"],
+      "properties":{"harness":{"type":"string"},"evidence":{"$$ref":"#/$$defs/strings"}}}},
+    "agent-steps":{"type":"array","items":{"type":"object","required":["harness","step","scope","path","status"],
+      "properties":{
+        "harness":{"type":"string"},
+        "step":{"enum":["guide","skill","mcp","hooks"]},
+        "scope":{"enum":["project","user"]},
+        "path":{"type":"string"},
+        "status":{"enum":["installed","stale","edited","absent","foreign","written","removed","unchanged","skipped","refused","failed"]},
+        "reason":{"type":"string"},
+        "detail":{"type":"string"}
+      }}},
     "init":{"required":["kind","exit_code","files"],"properties":{
-      "kind":{"const":"init"},"exit_code":{"const":0},"files":{"$$ref":"#/$$defs/strings"}
+      "kind":{"const":"init"},"exit_code":{"enum":[0,1]},"files":{"$$ref":"#/$$defs/strings"},
+      "agent_setup":{"type":"object","required":["mode","dry_run","harnesses","evidence","steps","next_actions"],"properties":{
+        "mode":{"enum":["install","status","uninstall"]},"dry_run":{"type":"boolean"},
+        "harnesses":{"$$ref":"#/$$defs/strings"},
+        "evidence":{"$$ref":"#/$$defs/agent-evidence"},
+        "steps":{"$$ref":"#/$$defs/agent-steps"},
+        "next_actions":{"$$ref":"#/$$defs/strings"}
+      }}
     }},
     "doctor":{"required":["kind","exit_code","checks"],"properties":{
       "kind":{"const":"doctor"},"exit_code":{"enum":[0,2]},
@@ -240,10 +279,10 @@ priv const SETUP: str = """
         "properties":{"target":{"enum":["git","claude","codex"]},"path":{"type":"string"},"status":{"type":"string"},"installed":{"type":"boolean"}}}}
     }},
     "agent-setup":{"required":["kind","exit_code","mode","dry_run","harnesses","evidence","steps","next_actions"],"properties":{
-      "kind":{"const":"agent-setup"},"exit_code":{"enum":[0,1]},"mode":{"type":"string"},"dry_run":{"type":"boolean"},
-      "harnesses":{"type":"array","items":{"type":"object"}},
-      "evidence":{"type":"array","items":{"type":"object"}},
-      "steps":{"type":"array","items":{"type":"object"}},
+      "kind":{"const":"agent-setup"},"exit_code":{"enum":[0,1]},"mode":{"enum":["install","status","uninstall"]},"dry_run":{"type":"boolean"},
+      "harnesses":{"$$ref":"#/$$defs/strings"},
+      "evidence":{"$$ref":"#/$$defs/agent-evidence"},
+      "steps":{"$$ref":"#/$$defs/agent-steps"},
       "next_actions":{"$$ref":"#/$$defs/strings"}
     }}
     """

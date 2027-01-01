@@ -3292,7 +3292,20 @@ test("schema manifest v3 derives commands, flags, tools, resources, and agent ca
   assert.equal(schema.mcp_tools.length, 12);
   assert.equal(schema.mcp_tools.find((x) => x.name === "fix_apply").modifies_source, true);
   assert.equal(schema.mcp_tools.find((x) => x.name === "fix_preview").read_only, true);
-  assert.equal(schema.mcp_resources.length, 5);
+  assert.equal(schema.mcp_resources.length, 6);
+  assert.ok(
+    schema.mcp_resources.some(
+      (r) =>
+        r.uri === "skill://blood-fallow/{path}" &&
+        r.mime_type === "text/markdown" &&
+        r.template === true,
+    ),
+  );
+  assert.equal(schema.agent_hosts.length, 6);
+  assert.deepEqual(
+    schema.agent_hosts.map((h) => h.name),
+    ["claude", "codex", "opencode", "cursor", "gemini", "copilot"],
+  );
   assert.equal(schema.$defs.fix.properties.plan_id.type, "string");
   assert.deepEqual(schema.$defs["agent-setup"].required, [
     "kind",
@@ -3304,6 +3317,7 @@ test("schema manifest v3 derives commands, flags, tools, resources, and agent ca
     "steps",
     "next_actions",
   ]);
+  assert.deepEqual(schema.$defs["agent-setup"].properties.harnesses, { $ref: "#/$defs/strings" });
 });
 
 test("mcp server exposes expanded tools, resources, and safe two-step fix_preview/fix_apply", (t) => {
@@ -3420,4 +3434,115 @@ test("mcp server exposes expanded tools, resources, and safe two-step fix_previe
   assert.equal(doctorReply.result.isError, true);
   assert.equal(doctorReply.result.structuredContent, undefined);
   assert.equal(JSON.parse(doctorReply.result.content[0].text).exit_code, 2);
+
+  const skillResponses = send([
+    {
+      jsonrpc: "2.0",
+      id: 15,
+      method: "resources/read",
+      params: { uri: "skill://blood-fallow/SKILL.md" },
+    },
+    {
+      jsonrpc: "2.0",
+      id: 16,
+      method: "resources/read",
+      params: { uri: "skill://blood-fallow/../etc/passwd" },
+    },
+  ]);
+  assert.equal(skillResponses[0].result.contents[0].mimeType, "text/markdown");
+  assert.match(skillResponses[0].result.contents[0].text, /# blood-fallow/);
+  assert.equal(skillResponses[1].error.code, -32002);
+});
+
+test("setup agent, init --agents, and doctor manage embedded skills and configs end-to-end", (t) => {
+  const { cwd, spawned, read, write } = project(t);
+  const isolatedHome = join(cwd, "_home");
+  mkdirSync(isolatedHome, { recursive: true });
+  const env = {
+    ...process.env,
+    HOME: isolatedHome,
+    CODEX_HOME: "",
+    XDG_CONFIG_HOME: "",
+    COPILOT_HOME: "",
+    CLAUDECODE: "",
+    CODEX_THREAD_ID: "",
+    OPENCODE: "",
+    CURSOR_AGENT: "",
+    GEMINI_CLI: "",
+    COPILOT_CLI: "",
+  };
+  const runIso = (code, ...args) => spawned(code, args, { env }).stdout;
+
+  mkdirSync(join(cwd, ".claude"), { recursive: true });
+  mkdirSync(join(cwd, ".codex"), { recursive: true });
+  write(".mcp.json", '{\n  "keep": true\n}\n');
+  write(".codex/config.toml", '# keep\nmodel = "o3"\n');
+
+  const initOut = JSON.parse(runIso(0, "init", "--agents", "-fjson"));
+  assert.equal(initOut.kind, "init");
+  assert.deepEqual(initOut.agent_setup.harnesses, ["claude", "codex"]);
+  assert.ok(existsSync(join(cwd, "blood-fallow.json")));
+  assert.match(read("AGENTS.md"), /## Safety rules/);
+  const escapedVersion = initOut.version.replaceAll(".", "\\.");
+  assert.match(
+    read(".claude/skills/blood-fallow/SKILL.md"),
+    new RegExp(
+      `<!-- blood-fallow:agent-install v1 skill=blood-fallow version=${escapedVersion} sha256=[0-9a-f]{64} -->`,
+    ),
+  );
+  assert.ok(existsSync(join(cwd, ".agents/skills/blood-fallow/SKILL.md")));
+
+  const checkOut = JSON.parse(runIso(0, "setup", "agent", "status", "--check", "-fjson"));
+  assert.equal(checkOut.kind, "agent-setup");
+  assert.equal(checkOut.exit_code, 0);
+  assert.ok(checkOut.steps.every((s) => s.status === "installed"));
+
+  const docOut = JSON.parse(runIso(0, "doctor", "-fjson"));
+  const claudeRow = docOut.checks.find((c) => c.name === "agent:claude");
+  assert.equal(claudeRow.status, "ok");
+  assert.equal(
+    claudeRow.message,
+    "skill=installed, mcp=installed, hooks=installed, guide=installed",
+  );
+
+  // Edit installed skill -> refused without --force, replaced with backup with --force.
+  const skillPath = ".claude/skills/blood-fallow/SKILL.md";
+  write(skillPath, read(skillPath) + "\n# custom note\n");
+  const refused = JSON.parse(
+    runIso(
+      1,
+      "setup",
+      "agent",
+      "install",
+      "--harness",
+      "claude",
+      "--without",
+      "hooks,guide,mcp",
+      "-fjson",
+    ),
+  );
+  assert.equal(refused.steps[0].status, "refused");
+  const forced = JSON.parse(
+    runIso(
+      0,
+      "setup",
+      "agent",
+      "install",
+      "--harness",
+      "claude",
+      "--without",
+      "hooks,guide,mcp",
+      "--force",
+      "-fjson",
+    ),
+  );
+  assert.equal(forced.steps[0].status, "written");
+  assert.match(read(".claude/skills/blood-fallow.blood-fallow-bak/SKILL.md"), /# custom note/);
+
+  // Uninstall restores pre-existing configs byte-for-byte.
+  runIso(0, "setup", "agent", "uninstall", "-fjson");
+  assert.equal(read(".mcp.json"), '{\n  "keep": true\n}\n');
+  assert.equal(read(".codex/config.toml"), '# keep\nmodel = "o3"\n');
+  assert.equal(existsSync(join(cwd, ".claude/skills/blood-fallow")), false);
+  assert.equal(existsSync(join(cwd, ".agents/skills/blood-fallow")), false);
 });

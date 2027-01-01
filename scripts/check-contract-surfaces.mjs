@@ -699,6 +699,7 @@ export const checkGateWiring = ({ ciYml, hkPkl, verifyRepo }) => {
 
   const ciRequirements = [
     ["check:agent-adapters", /^\s*run:\s*npm run check:agent-adapters\b/mu],
+    ["check:agent-embed", /^\s*run:\s*npm run check:agent-embed\b/mu],
     [
       "generate-agent-docs --check --bin",
       /^\s*run:\s*node scripts\/generate-agent-docs\.mjs --check --bin\s+\S+/mu,
@@ -730,8 +731,24 @@ export const checkGateWiring = ({ ciYml, hkPkl, verifyRepo }) => {
     }
   }
 
+  const hkEmbedBlock = /\["agent-embed"\][\s\S]*?\n {6}\}/u.exec(activeHk);
+  if (!hkEmbedBlock) {
+    errors.push('hk.pkl is missing the "agent-embed" pre-commit step');
+  } else {
+    if (!hkEmbedBlock[0].includes('"skills/**"')) {
+      errors.push('hk.pkl "agent-embed" glob must include "skills/**"');
+    }
+    if (!hkEmbedBlock[0].includes('"src/skill.generated.blood"')) {
+      errors.push('hk.pkl "agent-embed" glob must include "src/skill.generated.blood"');
+    }
+    if (!hkEmbedBlock[0].includes("check:agent-embed")) {
+      errors.push('hk.pkl "agent-embed" step must run check:agent-embed');
+    }
+  }
+
   const verifyRequirements = [
     ["check:agent-adapters", /\["run",\s*"check:agent-adapters"\]/u],
+    ["check:agent-embed", /\["run",\s*"check:agent-embed"\]/u],
     [
       "generate-agent-docs.mjs --check --bin",
       /\["scripts\/generate-agent-docs\.mjs",\s*"--check",\s*"--bin",\s*"\.\/blood-fallow"\]/u,

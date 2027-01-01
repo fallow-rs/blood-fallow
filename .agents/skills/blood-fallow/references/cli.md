@@ -33,9 +33,9 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `lsp` | `blood-fallow lsp [OPTIONS]` | Serve an editor over stdin and stdout using the Language Server Protocol. | never |
 | `mcp` | `blood-fallow mcp [OPTIONS]` | Serve a coding tool over stdin and stdout using the Model Context Protocol. | never |
 | `explain` | `blood-fallow explain RULE...` | Explain one or more rules and their fixes. | run |
-| `init` | `blood-fallow init [--guide] [--hooks]` | Create blood-fallow.json with optional AGENTS.md guide and Git hooks. | ask-first |
-| `doctor` | `blood-fallow doctor [OPTIONS]` | Check the project, configuration, toolchain, hooks, and CI setup. | run |
-| `setup` | `blood-fallow setup hooks [TARGET] [ACTION]` | Install, check, or remove Git, Claude Code, and Codex hooks. | ask-first |
+| `init` | `blood-fallow init [--guide] [--agents] [--hooks]` | Create blood-fallow.json with optional AGENTS.md guide, agent setup, and Git hooks. | ask-first |
+| `doctor` | `blood-fallow doctor [OPTIONS]` | Check the project, configuration, toolchain, coding-agent setup, hooks, and CI. | run |
+| `setup` | `blood-fallow setup agent [ACTION] \| setup hooks [TARGET] [ACTION]` | Install, check, or remove coding-agent integrations and Git/agent hooks. | ask-first |
 | `schema` | `blood-fallow schema` | Print the protocol v1 JSON Schema and CLI capability manifest. | run |
 | `help` | `blood-fallow --help` | Print CLI usage and options. | run |
 | `version` | `blood-fallow --version` | Print the blood-fallow version. | run |
@@ -97,17 +97,22 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--path` | none | `FROM TO` | trace, trace --path | Find the shortest directed path between two namespaces. |
 | `--dependency` | none | `NAME` | trace, trace --dependency | List declarations and uses of a package. |
 | `--trace` | none | `ID` | duplication, duplication --trace | Show all locations of a clone group. |
-| `--dry-run` | none | none | fix | Preview autofix edits without modifying files. |
+| `--dry-run` | none | none | fix, setup | Preview autofix edits or setup agent changes without modifying files. |
 | `--plan` | none | `[FILE]` | fix, mutation | Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan). |
 | `--skipped` | none | none | mutation | Include equivalent skipped mutants in mutation --plan output. |
 | `--max-mutants` | none | `N` | mutation | Test at most N mutants. |
 | `--mutant-time-cap` | none | `TIME` | mutation | Maximum time for one mutant (default: 3m). |
-| `--guide` | `--agents` | none | init | Add the coding agent guide to AGENTS.md. |
+| `--guide` | none | none | init | Add or update the coding agent guide in AGENTS.md. |
+| `--agents` | none | none | init | Create blood-fallow.json and install coding-agent integrations via setup agent. |
 | `--hooks` | none | none | init | Install the Git pre-commit hook. |
-| `--target` | none | `TARGET` | setup | Select hook target: git, claude, codex, or all. |
-| `--status` | none | none | setup | Show hook status without modifying files. |
-| `--check` | none | none | setup | Return exit code 1 if any selected hook is missing or inactive. |
-| `--remove` | none | none | setup | Remove recognized blood-fallow hooks. |
+| `--harness` | none | `LIST` | setup | Select coding-agent hosts for setup agent: auto, claude, codex, opencode, cursor, gemini, copilot, or all. |
+| `--without` | none | `LIST` | setup | Skip setup agent steps: guide, skill, mcp, or hooks. |
+| `--user` | none | none | setup | Install or inspect coding-agent integrations at user scope. |
+| `--force` | none | none | setup | Back up and replace edited or foreign files during setup agent. |
+| `--target` | none | `TARGET` | setup | Select hook target (git, claude, codex, all) or setup agent host. |
+| `--status` | none | none | setup | Show hook or agent setup status without modifying files. |
+| `--check` | none | none | setup | Return exit code 1 if any selected hook or agent integration is missing or stale. |
+| `--remove` | none | none | setup | Remove recognized blood-fallow hooks or agent integrations. |
 | `--version` | `-v`, `-V` | none |  | Print the blood-fallow version. |
 | `--help` | `-h` | none |  | Print CLI usage and options. |
 <!-- generated:flags:end -->

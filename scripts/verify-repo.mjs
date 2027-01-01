@@ -17,6 +17,11 @@ const FAST_COMMANDS = [
     args: ["run", "check:agent-adapters"],
   },
   {
+    label: "Embedded skill",
+    command: "npm",
+    args: ["run", "check:agent-embed"],
+  },
+  {
     label: "JavaScript linting",
     command: "npm",
     args: ["run", "lint:js"],
@@ -189,9 +194,9 @@ export const parseArgs = (args) => {
 export const helpText = () => `Usage: node scripts/verify-repo.mjs [--fast | --full]
 
 Canonical local repository verification for blood-fallow:
-  --fast  Adapter drift, JS lint/format, comment quality, hidden Unicode,
-          conflict markers, changelog fragments, ledger check, typos, and
-          blood check (default)
+  --fast  Adapter drift, embedded skill check, JS lint/format, comment quality,
+          hidden Unicode, conflict markers, changelog fragments, ledger check,
+          typos, and blood check (default)
   --full  Fast checks plus script/hook tests, scanner self-tests, blood lint,
           blood test, local release build, agent doc sync, contract-surface
           lockstep, offline skill evals, and integration script tests

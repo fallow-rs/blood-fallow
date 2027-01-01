@@ -39,6 +39,10 @@ hooks {
         glob = List("skills/**", ".agents/**", ".claude/**", ".codex/**", "scripts/generate-agent-adapters.mjs")
         check = "if command -v node >/dev/null 2>&1; then npm run --silent check:agent-adapters; else sh scripts/hook-tool-hint.sh node; fi"
       }
+      ["agent-embed"] {
+        glob = List("skills/**", "src/skill.generated.blood", "scripts/generate-agent-docs.mjs")
+        check = "if command -v node >/dev/null 2>&1; then npm run --silent check:agent-embed; else sh scripts/hook-tool-hint.sh node; fi"
+      }
     }
   }
   ["commit-msg"] {

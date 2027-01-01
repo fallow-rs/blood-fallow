@@ -3,16 +3,42 @@ namespace fallow.onboard
 /// `init --guide` changes only the text between these lines.
 priv const START: str = "<!-- blood-fallow guide start: `blood-fallow init --guide` replaces the text up to the end line -->"
 
+pub struct SetupOptions {
+    pub target: str = ""
+    pub harness: str = ""
+    pub without: str = ""
+    pub user: bool = false
+    pub dry_run: bool = false
+    pub force: bool = false
+}
+
 priv fn problem(move message: str) -> fallow.project.Problem { fallow.project.Problem { message } }
 
 /// The files that `init` and `setup` can write, from the project root.
 pub fn files() -> Vec<str> {
     let out: Vec<str> = [fallow.config.FILE.clone(), "AGENTS.md"]
     for target in fallow.hooks.TARGETS { out.push(fallow.hooks.file_of(target)) }
+    let skill_files = fallow.skill.files()
     for host in fallow.agents.hosts() {
         if !host.mcp.is_empty() && !out.contains(host.mcp) { out.push(host.mcp.clone()) }
+        if !host.skills.is_empty() {
+            let base = fallow.project.join(host.skills, "blood-fallow")
+            for f in skill_files {
+                let rel = fallow.project.join(base, f.path)
+                if !out.contains(rel) { out.push(rel) }
+            }
+        }
     }
     if !out.contains("opencode.jsonc") { out.push("opencode.jsonc") }
+    out
+}
+
+/// All resolved paths that `init` and `setup` can write or back up, including `--user` destinations.
+pub fn protected_paths(root: str, user: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = [fallow.project.join(root, path) for path in files()]
+    for path in fallow.agents.managed_paths(root, user) {
+        if !out.contains(path) { out.push(path.clone()) }
+    }
     out
 }
 
@@ -23,7 +49,7 @@ priv fn envelope(kind: str, fields: str, code: u8) -> str {
 priv fn starter(root: str, file: str, body: str) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
     let path = fallow.project.join(root, file)
     try {
-        fallow.hooks.create(path, body, 0o644)?
+        fallow.jsonfile.create(path, body, 0o644)?
         "created $path"
     } catch {
         std.sys.IoError { kind, .. } if kind is .Exists => "skipped existing $path"
@@ -40,7 +66,7 @@ priv fn guide(root: str) -> str needs { std.sys.Fs } fails { fallow.project.Prob
     let path = fallow.project.join(root, "AGENTS.md")
     try {
         if !std.sys.Fs.exists(path)? {
-            fallow.hooks.create(path, with_guide("") ?? "", 0o644)?
+            fallow.jsonfile.create(path, with_guide("") ?? "", 0o644)?
             return "created $path"
         }
         // Another name such as CLAUDE.md can be the real file, so the link must stay.
@@ -55,7 +81,7 @@ priv fn guide(root: str) -> str needs { std.sys.Fs } fails { fallow.project.Prob
         let text = std.sys.Fs.read_text(full)?
         let .Some(next) = with_guide(text) else { return "skipped $path: the start and end lines of the blood-fallow guide are not one correct pair" }
         if next == text { return "unchanged $path" }
-        fallow.hooks.replace(full, next)?
+        fallow.jsonfile.replace(full, next)?
         if text.contains(START) { "updated the guide in $path" } else { "added the guide to $path" }
     } catch {
         std.sys.IoError { kind, .. } => fail problem("cannot write the guide to $path: ${kind.message()}")
@@ -63,10 +89,11 @@ priv fn guide(root: str) -> str needs { std.sys.Fs } fails { fallow.project.Prob
     }
 }
 
-priv fn init(root: str, flags: Vec<str>, json: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
+priv fn init(root: str, flags: Vec<str>, json: bool) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
     let config = "${std.json.encode_pretty(fallow.config.Config {})}\n"
     let files: Vec<str> = [starter(root, fallow.config.FILE, config)?]
-    if flags.contains("--guide") || flags.contains("--agents") {
+    let with_agents = flags.contains("--agents")
+    if flags.contains("--guide") && !with_agents {
         files.push(guide(root)?)
     }
     if flags.contains("--hooks") {
@@ -74,7 +101,28 @@ priv fn init(root: str, flags: Vec<str>, json: bool) -> str needs { std.sys.Proc
         for h in hooks { files.push(if h.installed { "installed ${h.path}" } else { "not installed ${h.path} (${h.status})" }) }
         warn_program(hooks)
     }
-    if json { envelope("init", "\"files\":${std.json.encode(files)}", 0) } else { "${std.text.join([fallow.text.line(file) for file in files], "\n")}\n" }
+    let agent_out: Option<fallow.agents.Outcome> = if with_agents {
+        let out = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install })?
+        for s in out.steps {
+            let where = if s.path.is_empty() { s.scope.clone() } else { s.path.clone() }
+            let extra = if s.detail.is_empty() { "" } else { " - ${s.detail}" }
+            files.push("${s.status} $where (${s.step}, ${s.harness})$extra")
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+    let code: u8 = if agent_out is .Some(out) { out.exit_code } else { 0 }
+    if json {
+        let extra = if agent_out is .Some(out) { ",\"agent_setup\":{${fallow.agents.render_json(out)}}" } else { "" }
+        return (envelope("init", "\"files\":${std.json.encode(files)}$extra", code), code)
+    }
+    let text = "${std.text.join([fallow.text.line(file) for file in files], "\n")}\n"
+    if agent_out is .Some(out) && !out.next_actions.is_empty() {
+        text.push("next:\n")
+        for item in out.next_actions { text.push("  - ${fallow.text.line(item)}\n") }
+    }
+    (text, code)
 }
 
 @derive(std.Json)
@@ -162,6 +210,9 @@ priv fn doctor(root: str, config: str, json: bool) -> (str, u8) needs { std.sys.
                 fallow.project.Problem { message } => checks.push(check(target, "error", message))
             }
         }
+        for row in fallow.agents.doctor_checks(root) {
+            checks.push(check(row.name, row.status, row.message.clone()))
+        }
         checks.push(ci(root))
     } else {
         checks.push(check("root", "error", "cannot read directory $root"))
@@ -216,27 +267,41 @@ priv fn agent_mode(word: str) -> Option<fallow.agents.Mode> {
     }
 }
 
-priv fn add_agent_targets(raw: str, mut out: Vec<str>) fails { fallow.project.Problem } {
+priv fn add_csv(raw: str, label: str, mut out: Vec<str>) fails { fallow.project.Problem } {
     for part in raw.split(",") {
         let name = part.trim()
-        if name.is_empty() { fail problem("the agent target is empty") }
+        if name.is_empty() { fail problem("the $label is empty") }
         if !out.contains(name) { out.push(name.clone()) }
     }
 }
 
-priv fn agent_request(args: Vec<str>, flags: Vec<str>, selection: str, root: str) -> fallow.agents.Request fails { fallow.project.Problem } {
+priv fn reject_agent_only_flags(opts: SetupOptions) fails { fallow.project.Problem } {
+    if !opts.harness.is_empty() { fail problem("`--harness` applies to `setup agent`, not `setup hooks`") }
+    if !opts.without.is_empty() { fail problem("`--without` applies to `setup agent`, not `setup hooks`") }
+    if opts.user { fail problem("`--user` applies to `setup agent`, not `setup hooks`") }
+    if opts.dry_run { fail problem("`--dry-run` applies to `fix` and `setup agent`, not `setup hooks`") }
+    if opts.force { fail problem("`--force` applies to `setup agent`, not `setup hooks`") }
+}
+
+priv fn agent_request(args: Vec<str>, flags: Vec<str>, opts: SetupOptions, root: str) -> fallow.agents.Request fails { fallow.project.Problem } {
+    if !opts.harness.is_empty() && !opts.target.is_empty() {
+        fail problem("`--harness` and `--target` cannot be combined")
+    }
     let targets: Vec<str> = []
-    if !selection.is_empty() { add_agent_targets(selection, mut targets)? }
+    if !opts.harness.is_empty() { add_csv(opts.harness, "agent harness", mut targets)? }
+    if !opts.target.is_empty() { add_csv(opts.target, "agent target", mut targets)? }
+    let without: Vec<str> = []
+    if !opts.without.is_empty() { add_csv(opts.without, "skipped step", mut without)? }
     let modes: Vec<fallow.agents.Mode> = []
     for flag in flags {
         if agent_mode(flag) is .Some(m) { modes.push(m) }
     }
     for i in 1..args.len() {
-        if args[i].is_empty() { fail problem("the agent target is empty") }
+        if args[i].is_empty() { fail problem("the agent harness is empty") }
         if agent_mode(args[i]) is .Some(m) {
             modes.push(m)
         } else {
-            add_agent_targets(args[i], mut targets)?
+            add_csv(args[i], "agent harness", mut targets)?
         }
     }
     let has_status = modes.any({ m => m is .Status })
@@ -250,17 +315,25 @@ priv fn agent_request(args: Vec<str>, flags: Vec<str>, selection: str, root: str
     } else {
         fail problem("select one agent action")
     }
-    fallow.agents.Request { root: root.clone(), mode, targets }
+    if mode is .Status | .Check {
+        if opts.force { fail problem("`--force` does not apply to `setup agent status`; use it with `install` or `uninstall`") }
+        if opts.dry_run { fail problem("`--dry-run` does not apply to `setup agent status`; use it with `install` or `uninstall`") }
+    }
+    fallow.agents.Request {
+        root: root.clone(), mode, targets, without
+        user: opts.user, dry_run: opts.dry_run, force: opts.force
+    }
 }
 
-priv fn setup(args: Vec<str>, flags: Vec<str>, selection: str, root: str, json: bool) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
+priv fn setup(args: Vec<str>, flags: Vec<str>, opts: SetupOptions, root: str, json: bool) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
     if args.get_cloned(0) == .Some("agent") {
-        let req = agent_request(args, flags, selection, root)?
+        let req = agent_request(args, flags, opts, root)?
         let out = fallow.agents.run(req)?
         if json { return (envelope("agent-setup", fallow.agents.render_json(out), out.exit_code), out.exit_code) }
         return (fallow.agents.render_human(out), out.exit_code)
     }
-    let (target, action) = request(args, flags, selection)?
+    reject_agent_only_flags(opts)?
+    let (target, action) = request(args, flags, opts.target)?
     let _ = std.sys.Fs.list(root) ?? { fail problem("cannot read directory $root") }
     let hooks = fallow.hooks.update(root, target, action)?
     if action is .Install { warn_program(hooks) }
@@ -271,30 +344,34 @@ priv fn setup(args: Vec<str>, flags: Vec<str>, selection: str, root: str, json: 
     (out, code)
 }
 
-pub fn run(command: str, args: Vec<str>, flags: Vec<str>, target: str, root: str, config: str, format: fallow.report.Format) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
+pub fn run(command: str, args: Vec<str>, flags: Vec<str>, opts: SetupOptions, root: str, config: str, format: fallow.report.Format) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
     if command != "setup" && !args.is_empty() { fail problem("unexpected argument ${args[0]}") }
     if command == "schema" { return (fallow.schema.document(), 0) }
     if !(format is .Human | .Json) { fail problem("use --format human or --format json with $command") }
     let json = format is .Json
     match command {
-        "init" => (init(root, flags, json)?, 0)
+        "init" => init(root, flags, json)?
         "doctor" => doctor(root, config, json)
-        _ => setup(args, flags, target, root, json)?
+        _ => setup(args, flags, opts, root, json)?
     }
 }
 
 test "the guide keeps all other text and a second run changes nothing" {
     let section = with_guide("") ?? ""
     assert section.contains("blood-fallow doctor")
+    assert section.contains("## Safety rules")
+    assert section.contains("## Task matrix")
     for text in ["", "Mine\n", "Mine", "Mine\r\n\r\nMore\r\n", "\u{feff}Mine\n"] {
         let once = with_guide(text) ?? ""
         assert once.starts_with(text)
         assert with_guide(once) == .Some(once.clone())
         assert !text.contains("\r") || !once.replace("\r\n", "").contains("\n")
-        // An older guide between the marks.
-        let old = once.replace("Run `blood test` after a change.", "Old text.")
+        // An older guide between the marks upgrades cleanly in place.
+        let old = once.replace("## Safety rules", "## Old rules")
         assert old != once && with_guide("${old}After\n") == .Some("${once}After\n")
     }
+    let legacy = "$START\n# Blood project checks\n\nRun `blood test` after a change.\n<!-- blood-fallow guide end -->\n"
+    assert with_guide(legacy) == .Some(section.clone())
     assert with_guide(section.replace("$START\n", "").replace("<!-- blood-fallow guide end -->\n", "")) == .Some(section.clone())
     for text in ["$section$section", "$START\nMine\n", "Mine\n<!-- blood-fallow guide end -->\n", "<!-- blood-fallow guide end -->\nMine\n$START\n"] { assert with_guide(text).is_none() }
 }

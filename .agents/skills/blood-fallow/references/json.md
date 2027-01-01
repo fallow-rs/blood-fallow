@@ -14,7 +14,7 @@ Every non-baseline JSON response includes the protocol header:
 
 ## Envelope Fields
 
-- **Standard command documents** add `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `audit`, `security`, `trace`, `inspect-target`, `guard`, `fix`, `mutation-plan`, `mutation`, `flags`, `explain`, `doctor`, `hooks`, `init`).
+- **Standard command documents** add `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `audit`, `security`, `trace`, `inspect-target`, `guard`, `fix`, `mutation-plan`, `mutation`, `flags`, `explain`, `doctor`, `hooks`, `agent-setup`, `init`).
 - All standard command documents except `explain` also include `exit_code` (`0`, `1`, or `2`).
 - **Error documents** omit `kind` and include `error: true`, `message`, and `exit_code: 2`.
 

@@ -135,7 +135,7 @@ priv fn wrap_keys(keys: Vec<str>, from: u64, leaf: std.json.Value) -> std.json.V
 
 /// Replaces or appends `name` in `obj` while preserving existing key order.
 /// When `replacement` is `.None`, removes `name`.
-priv fn update_member(obj: std.json.Value, name: str, replacement: Option<std.json.Value>) -> std.json.Value {
+pub fn set_member(obj: std.json.Value, name: str, replacement: Option<std.json.Value>) -> std.json.Value {
     let out = std.json.ObjectBuilder { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
     let found = false
     if obj is .Object { keys, values } {
@@ -154,25 +154,32 @@ priv fn update_member(obj: std.json.Value, name: str, replacement: Option<std.js
 
 priv fn set_nested(obj: std.json.Value, keys: Vec<str>, depth: u64, leaf: std.json.Value) -> std.json.Value {
     let name = keys[depth]
-    if depth + 1 == keys.len() { return update_member(obj, name, .Some(leaf.clone())) }
+    if depth + 1 == keys.len() { return set_member(obj, name, .Some(leaf.clone())) }
     let child = if obj.get_view(name) is .Some(v) { v.to_owned() } else { empty_object() }
-    update_member(obj, name, .Some(set_nested(child, keys, depth + 1, leaf)))
+    set_member(obj, name, .Some(set_nested(child, keys, depth + 1, leaf)))
 }
 
 priv fn remove_nested(obj: std.json.Value, keys: Vec<str>, depth: u64) -> std.json.Value {
     let name = keys[depth]
-    if depth + 1 == keys.len() { return update_member(obj, name, .None) }
+    if depth + 1 == keys.len() { return set_member(obj, name, .None) }
     let .Some(view_child) = obj.get_view(name) else { return obj.clone() }
     let next = remove_nested(view_child.to_owned(), keys, depth + 1)
-    if next.len() == 0 { update_member(obj, name, .None) } else { update_member(obj, name, .Some(next)) }
+    if next.len() == 0 { set_member(obj, name, .None) } else { set_member(obj, name, .Some(next)) }
 }
 
-priv fn parse_root(text: str) -> Result<std.json.Value, str> {
+/// Parses `text` (allowing a UTF-8 BOM), rejects duplicate keys, and requires a root JSON object.
+pub fn parse_object(text: str) -> Result<std.json.Value, str> {
     let from = fallow.lex.text_start(text)
     let doc = std.json.Value.parse(text[from..text.len()]) ?? { return .Err("invalid JSON") }
     if duplicate_key(doc) is .Some(dup) { return .Err("duplicate JSON key `$dup`") }
     if !(doc is .Object { .. }) { return .Err("root JSON value must be an object") }
     .Ok(doc)
+}
+
+/// Formats `value` preserving the indentation, line endings, trailing newline, and BOM of `existing`.
+pub fn format_like(value: std.json.Value, existing: Option<str>) -> str {
+    let style = if existing is .Some(text) { detect_style(text) } else { Style {} }
+    render(value, style)
 }
 
 /// Walks `keys` inside an already-validated root JSON object.
@@ -191,14 +198,14 @@ priv fn walk_keys(doc: std.json.Value, keys: Vec<str>) -> Lookup {
 
 /// Parses `text` and inspects the value at nested object path `keys`.
 pub fn inspect(text: str, keys: Vec<str>) -> Lookup {
-    match parse_root(text) {
+    match parse_object(text) {
         .Ok(doc) => walk_keys(doc, keys)
         .Err(reason) => .Invalid(reason)
     }
 }
 
 priv fn prepare_edit(text: str, keys: Vec<str>) -> Result<(std.json.Value, Option<std.json.Value>), str> {
-    let doc = match parse_root(text) {
+    let doc = match parse_object(text) {
         .Ok(d) => d
         .Err(reason) => return .Err(reason)
     }
@@ -248,21 +255,78 @@ pub fn remove_entry(existing: Option<str>, keys: Vec<str>, is_managed: std.json.
     if formatted == text { .Keep } else { .Write(formatted) }
 }
 
+/// Exclusive creation also protects a dangling link at the destination.
+pub fn create(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let result = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    if result is .Err(e) { fail e }
+}
+
+/// Replaces a file in one step and keeps its mode.
+pub fn replace(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mode = std.sys.Fs.stat(path)?.mode & 0o777
+    let temp = "$path.blood-fallow.tmp"
+    create(temp, body, if mode == 0 { 0o600 } else { mode.to_u32() })?
+    try {
+        std.sys.Fs.rename(temp, path)?
+    } catch {
+        std.sys.IoError { path: at, kind } => {
+            let _ = (try std.sys.Fs.remove(temp)).ok()
+            fail std.sys.IoError { path: at, kind }
+        }
+    }
+}
+
 /// Returns the sibling backup path used when `--force` overwrites an existing file.
 pub fn backup_path(path: str) -> str { "$path.blood-fallow-bak" }
 
 /// Writes a backup of `text` beside `path` atomically.
 pub fn save_backup(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bak = backup_path(path)
-    if std.sys.Fs.exists(bak)? { fallow.hooks.replace(bak, text)? } else { fallow.hooks.create(bak, text, 0o600)? }
+    if std.sys.Fs.exists(bak)? { replace(bak, text)? } else { create(bak, text, 0o600)? }
+}
+
+priv fn ensure_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() && parent != "." { std.sys.Fs.make_dir_all(parent)? }
 }
 
 /// Writes `body` to `path` via atomic replace (when `existed`) or exclusive create.
 pub fn write_file(path: str, existed: bool, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
     if existed {
-        fallow.hooks.replace(path, body)?
+        replace(path, body)?
         return
     }
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
-    fallow.hooks.create(path, body, mode)?
+    ensure_parent(path)?
+    create(path, body, mode)?
+}
+
+/// Writes raw `bytes` to `path` atomically, creating parent directories if needed.
+pub fn write_bytes(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent(path)?
+    if std.sys.Fs.exists(path)? {
+        let cur_mode = std.sys.Fs.stat(path)?.mode & 0o777
+        let temp = "$path.blood-fallow.tmp"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, if cur_mode == 0 { mode } else { cur_mode.to_u32() })?
+        let result = try std.sys.Fs.write_all(fd, bytes)
+        std.sys.Fs.close(move fd)?
+        if result is .Err(e) {
+            let _ = (try std.sys.Fs.remove(temp)).ok()
+            fail e
+        }
+        try {
+            std.sys.Fs.rename(temp, path)?
+        } catch {
+            std.sys.IoError { path: at, kind } => {
+                let _ = (try std.sys.Fs.remove(temp)).ok()
+                fail std.sys.IoError { path: at, kind }
+            }
+        }
+        return
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    let result = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if result is .Err(e) { fail e }
 }
