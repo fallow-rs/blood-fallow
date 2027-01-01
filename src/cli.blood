@@ -58,6 +58,15 @@ struct Options {
     candidates: bool = false
 }
 
+priv const MUTATION_HELP: str = """
+    mutation options (default scope: the functions changed since the base ref):
+          --plan                  show the mutants and run no tests
+          --skipped               also show the equivalent mutants that --plan leaves out
+          --all                   use all production code, not only changed functions
+          --max-mutants N         test only the first N mutants
+          --mutant-time-cap TIME  maximum time for one mutant, for example 90s or 10m (default: 3m)
+    """
+
 priv const HELP: str = """
     blood-fallow: codebase analysis for Blood projects
 
@@ -165,12 +174,7 @@ priv const HELP: str = """
     security options:
           --candidates            also run the rules with lower confidence
 
-    mutation options (default scope: the functions changed since the base ref):
-          --plan                  show the mutants and run no tests
-          --skipped               also show the equivalent mutants that --plan leaves out
-          --all                   use all production code, not only changed functions
-          --max-mutants N         test only the first N mutants
-          --mutant-time-cap TIME  maximum time for one mutant, for example 90s or 10m (default: 3m)
+    $MUTATION_HELP
 
     exit codes: 0 pass, 1 an enforced gate failed, 2 invalid input or execution error
 
@@ -288,6 +292,19 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
         }
         let (a, inline) = split_opt(raw)
         o.flags.push(a.clone())
+        if fallow.mutation.view.flag_kind(a, o.command == "mutation") is .Some(kind) {
+            match kind {
+                .Bool => {
+                    forbid_value(a, inline)?
+                    o.mutation.ask(a)
+                }
+                .Value => {
+                    set_once(a, o.mutation.given.contains(a))?
+                    o.mutation.set(a, take_value(a, inline, args, mut i, false)?)?
+                }
+            }
+            continue
+        }
         match a {
             "--guide" | "--agents" | "--hooks" | "--status" | "--check" | "--remove" => forbid_value(a, inline)?
             "--user" => {
@@ -372,18 +389,6 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
             "--candidates" => {
                 forbid_value(a, inline)?
                 o.candidates = true
-            }
-            "--plan" | "--skipped" if o.command == "mutation" => {
-                forbid_value(a, inline)?
-                o.mutation.ask(a)
-            }
-            "--skipped" => {
-                forbid_value(a, inline)?
-                o.mutation.ask(a)
-            }
-            "--max-mutants" | "--mutant-time-cap" => {
-                set_once(a, o.mutation.given.contains(a))?
-                o.mutation.set(a, take_value(a, inline, args, mut i, false)?)?
             }
             "--plan" => {
                 set_once("--plan", o.plan_set)?

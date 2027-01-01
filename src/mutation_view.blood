@@ -58,6 +58,23 @@ pub fn seconds(value: str) -> Option<u64> {
     if n == 0 || n > 86_400 / unit { .None } else { .Some(n * unit) }
 }
 
+/// How a mutation option reads its argument on the command line.
+@derive(Copy)
+pub enum FlagKind {
+    Bool
+    Value
+}
+
+/// Returns the argument shape of a mutation flag, or `.None` for other flags. `--plan` takes a file in `fix`, so it counts only when `for_mutation` is true.
+pub fn flag_kind(flag: str, for_mutation: bool) -> Option<FlagKind> {
+    match flag {
+        "--plan" if for_mutation => .Some(.Bool)
+        "--skipped" => .Some(.Bool)
+        "--max-mutants" | "--mutant-time-cap" => .Some(.Value)
+        _ => .None
+    }
+}
+
 pub fn Options.ask(mut o: Options, flag: str) {
     o.given.push(flag.clone())
     if flag == "--plan" { o.plan = true } else { o.skipped = true }

@@ -142,8 +142,8 @@ test "only the processes that the run started are stopped" {
         21 1 21 blood --json --db /t/a b/store test
         22 5 22 blood --json --db /t/a b/store2 test
         """
-    assert fallow.mutation.run.started(list, 5, "/t/a b/store") == [10, 11, 12, 13]
-    assert fallow.mutation.run.started(list, 6, "/t/a b/store") == []
+    assert fallow.mutation.blood.started(list, 5, "/t/a b/store") == [10, 11, 12, 13]
+    assert fallow.mutation.blood.started(list, 6, "/t/a b/store") == []
 }
 
 test "the lines select the functions, and ids stay when other code moves" {
@@ -185,7 +185,7 @@ priv fn verdict(stops: [str], why: str, evaluated: str) -> str {
     }
     let refusals = if why.is_empty() { "" } else { "{\"name\":\"x\",\"why\":${std.json.encode(why)}}" }
     let text = "note\n{\"evaluated\":\"$evaluated\",\"choices\":[${std.text.join(choices, ",")}],\"refusals\":[$refusals],\"passed\":${stops.len() - failed},\"failed\":$failed,\"ok\":true}"
-    let .Some(a) = fallow.mutation.run.parse(text) else { return "no answer" }
+    let .Some(a) = fallow.mutation.blood.parse(text) else { return "no answer" }
     let o = fallow.mutation.run.judge(a, "base", 2)
     "${o.status} ${o.detail}"
 }
@@ -200,7 +200,7 @@ test "the answer of Blood gives the status of a mutant" {
     // The tests ran on the code without the mutant, or did not run.
     assert verdict(["Complete"], "", "base").starts_with("runtime_error")
     assert verdict([], "", "new").starts_with("runtime_error")
-    assert fallow.mutation.run.parse("not JSON").is_none()
+    assert fallow.mutation.blood.parse("not JSON").is_none()
 }
 
 test "a mutant that a test can detect is not equivalent" {

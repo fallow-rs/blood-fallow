@@ -173,12 +173,34 @@ priv fn lookup_tools() -> Vec<Tool> {
     ]
 }
 
+priv fn mutation_plan_tool() -> Tool {
+    Tool {
+        name: "mutation", title: "Plan mutation tests"
+        about: "Plans mutation tests without running the test suite."
+        effect: .Reads
+        forms: [
+            Form { needs: [], argv: ["mutation", "--plan"] }
+            Form { needs: ["paths"], argv: ["mutation", "--plan", "{paths}"] }
+        ]
+        args: [
+            placed("paths", .Texts, "Files or folders to plan mutants for.")
+            opt("base", .Text, "--changed-since", "Git base ref for changed functions.")
+            opt("all", .Flag, "--all", "Plan mutants for all production code.")
+            opt("skipped", .Flag, "--skipped", "Include equivalent skipped mutants.")
+        ]
+    }
+}
+
+priv fn mutation_tools() -> Vec<Tool> {
+    [mutation_plan_tool()]
+}
+
 priv fn extra_tools() -> Vec<Tool> {
     let sec_args: Vec<Arg> = [opt("candidates", .Flag, "--candidates", "Also run rules with lower confidence.")]
     push_all(mut sec_args, rule_filter_args())
     let apply_args: Vec<Arg> = [placed("plan_id", .Text, "Exact plan_id returned by fix_preview.")]
     push_all(mut apply_args, rule_filter_args())
-    [
+    let out: Vec<Tool> = [
         Tool {
             name: "security", title: "Find security candidates"
             about: "Finds security candidates. A person must verify each one."
@@ -193,43 +215,30 @@ priv fn extra_tools() -> Vec<Tool> {
             forms: [Form { needs: [], argv: ["flags"] }]
             args: []
         }
-        Tool {
-            name: "mutation", title: "Plan mutation tests"
-            about: "Plans mutation tests without running the test suite."
-            effect: .Reads
-            forms: [
-                Form { needs: [], argv: ["mutation", "--plan"] }
-                Form { needs: ["paths"], argv: ["mutation", "--plan", "{paths}"] }
-            ]
-            args: [
-                placed("paths", .Texts, "Files or folders to plan mutants for.")
-                opt("base", .Text, "--changed-since", "Git base ref for changed functions.")
-                opt("all", .Flag, "--all", "Plan mutants for all production code.")
-                opt("skipped", .Flag, "--skipped", "Include equivalent skipped mutants.")
-            ]
-        }
-        Tool {
-            name: "fix_preview", title: "Preview autofix edits"
-            about: "Previews auto-fixable edits and returns a plan_id without modifying files."
-            effect: .Reads
-            forms: [Form { needs: [], argv: ["fix", "--dry-run"] }]
-            args: rule_filter_args()
-        }
-        Tool {
-            name: "fix_apply", title: "Apply approved autofix plan"
-            about: "Applies the exact autofix plan identified by plan_id from fix_preview."
-            effect: .Writes
-            forms: [Form { needs: ["plan_id"], argv: ["fix"] }]
-            args: apply_args
-        }
-        Tool {
-            name: "doctor", title: "Check project and toolchain setup"
-            about: "Checks the project, configuration, hooks, CI, and Blood toolchain."
-            effect: .Reads
-            forms: [Form { needs: [], argv: ["doctor"] }]
-            args: []
-        }
     ]
+    for t in mutation_tools() { out.push(t.clone()) }
+    out.push(Tool {
+        name: "fix_preview", title: "Preview autofix edits"
+        about: "Previews auto-fixable edits and returns a plan_id without modifying files."
+        effect: .Reads
+        forms: [Form { needs: [], argv: ["fix", "--dry-run"] }]
+        args: rule_filter_args()
+    })
+    out.push(Tool {
+        name: "fix_apply", title: "Apply approved autofix plan"
+        about: "Applies the exact autofix plan identified by plan_id from fix_preview."
+        effect: .Writes
+        forms: [Form { needs: ["plan_id"], argv: ["fix"] }]
+        args: apply_args
+    })
+    out.push(Tool {
+        name: "doctor", title: "Check project and toolchain setup"
+        about: "Checks the project, configuration, hooks, CI, and Blood toolchain."
+        effect: .Reads
+        forms: [Form { needs: [], argv: ["doctor"] }]
+        args: []
+    })
+    out
 }
 
 /// All registered tools in deterministic catalog order.
