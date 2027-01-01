@@ -1,0 +1,864 @@
+/// Data-driven multi-host coding-agent installer (`setup agent`).
+namespace fallow.agents
+
+priv const GUIDE: str = """
+    # Blood project checks
+
+    Run `blood-fallow doctor` to check the setup.
+    Run `blood test` after a change.
+    Run `blood-fallow` before a commit.
+    Use `blood-fallow explain RULE` to read the fix for a finding.
+
+    """
+
+priv const START: str = "<!-- blood-fallow guide start: `blood-fallow init --guide` replaces the text up to the end line -->"
+priv const END: str = "<!-- blood-fallow guide end -->"
+priv const SERVER_KEY: str = "blood-fallow"
+priv const CLAUDE_USER_ADD: str = "claude mcp add --scope user blood-fallow -- blood-fallow mcp"
+priv const CLAUDE_USER_REMOVE: str = "claude mcp remove --scope user blood-fallow"
+priv const OPENCODE_SNIPPET: str = "\"mcp\": { \"servers\": { \"blood-fallow\": { \"type\": \"local\", \"command\": [\"blood-fallow\", \"mcp\"] } } }"
+
+@derive(Copy, Eq)
+pub enum Entry {
+    Stdio
+    Plain
+    Local
+    Table
+}
+
+pub struct Host {
+    pub name: str
+    pub title: str
+    pub signs: Vec<str>
+    pub home: str
+    pub home_var: str
+    pub session: str
+    pub mcp: str
+    pub mcp_user: str
+    pub entry: Entry
+    pub skills: str
+    pub hook: str
+}
+
+/// All supported coding-agent hosts in deterministic display order.
+pub fn hosts() -> Vec<Host> {
+    [
+        Host {
+            name: "claude", title: "Claude Code", signs: [".claude/", "CLAUDE.md"]
+            home: ".claude", home_var: "", session: "CLAUDECODE"
+            mcp: ".mcp.json", mcp_user: "", entry: .Stdio, skills: ".claude/skills/", hook: "claude"
+        }
+        Host {
+            name: "codex", title: "OpenAI Codex", signs: [".codex/"]
+            home: ".codex", home_var: "CODEX_HOME", session: "CODEX_THREAD_ID"
+            mcp: ".codex/config.toml", mcp_user: "config.toml", entry: .Table, skills: ".agents/skills/", hook: "codex"
+        }
+        Host {
+            name: "opencode", title: "OpenCode", signs: ["opencode.json", "opencode.jsonc", ".opencode/"]
+            home: ".config/opencode", home_var: "XDG_CONFIG_HOME", session: "OPENCODE"
+            mcp: "opencode.json", mcp_user: "opencode.json", entry: .Local, skills: ".agents/skills/", hook: ""
+        }
+        Host {
+            name: "cursor", title: "Cursor", signs: [".cursor/"]
+            home: ".cursor", home_var: "", session: "CURSOR_AGENT"
+            mcp: ".cursor/mcp.json", mcp_user: "mcp.json", entry: .Plain, skills: ".agents/skills/", hook: ""
+        }
+        Host {
+            name: "gemini", title: "Gemini CLI", signs: [".gemini/", "GEMINI.md"]
+            home: ".gemini", home_var: "", session: "GEMINI_CLI"
+            mcp: ".gemini/settings.json", mcp_user: "settings.json", entry: .Plain, skills: ".agents/skills/", hook: ""
+        }
+        Host {
+            name: "copilot", title: "GitHub Copilot", signs: [".github/copilot-instructions.md", ".github/skills/"]
+            home: ".copilot", home_var: "COPILOT_HOME", session: "COPILOT_CLI"
+            mcp: ".mcp.json", mcp_user: "mcp-config.json", entry: .Stdio, skills: ".agents/skills/", hook: ""
+        }
+    ]
+}
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Install
+    Status
+    Check
+    Uninstall
+}
+
+pub struct Request {
+    pub root: str
+    pub mode: Mode
+    pub targets: Vec<str> = []
+    pub user: bool = false
+    pub dry_run: bool = false
+    pub force: bool = false
+}
+
+@derive(std.Json)
+pub struct Evidence {
+    pub harness: str
+    pub evidence: Vec<str>
+}
+
+pub struct Step {
+    pub harness: str
+    pub step: str
+    pub scope: str
+    pub path: str
+    pub status: str
+    pub reason: str = ""
+    pub detail: str = ""
+}
+
+pub struct Outcome {
+    pub mode: str
+    pub dry_run: bool
+    pub harnesses: Vec<str>
+    pub evidence: Vec<Evidence>
+    pub steps: Vec<Step>
+    pub next_actions: Vec<str>
+    pub exit_code: u8
+}
+
+struct Target {
+    step: str
+    path: str
+    display: str
+    base: str
+    scope: str
+    entry: Entry
+    covers: Vec<str>
+    hook: str
+}
+
+enum Op {
+    None
+    WriteFile(str, bool, str, u32, Option<str>)
+    DeleteFile(str, Option<str>)
+    HookInstall(str)
+    HookRemove(str)
+}
+
+struct Planned {
+    step: Step
+    op: Op
+}
+
+priv fn problem(move message: str) -> fallow.project.Problem { fallow.project.Problem { message } }
+
+priv fn add_action(mut actions: Vec<str>, text: str) {
+    if !actions.contains(text) { actions.push(text.clone()) }
+}
+
+/// Returns `true` when `resolved` is equal to or strictly inside `canon_base`.
+priv fn within(canon_base: str, resolved: str) -> bool {
+    if resolved == canon_base { return true }
+    let prefix = if canon_base == "/" { "/" } else { "$canon_base/" }
+    resolved.starts_with(prefix)
+}
+
+priv fn trim_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+/// Extracts the relative suffix of `path` under `base` or `canon_base`.
+priv fn relative_suffix(base: str, canon_base: str, path: str) -> Option<str> {
+    let clean_base = trim_slash(base)
+    let clean_canon = trim_slash(canon_base)
+    let clean_path = trim_slash(path)
+    if clean_path == clean_base || clean_path == clean_canon { return .Some("") }
+    if (clean_base.is_empty() || clean_base == ".") && !clean_path.starts_with("/") {
+        let stripped = if clean_path.starts_with("./") { clean_path[2..clean_path.len()].clone() } else { clean_path }
+        return .Some(stripped)
+    }
+    let base_prefix = if clean_base == "/" { "/" } else { "$clean_base/" }
+    if clean_path.starts_with(base_prefix) { return .Some(clean_path[base_prefix.len()..clean_path.len()].clone()) }
+    let canon_prefix = if clean_canon == "/" { "/" } else { "$clean_canon/" }
+    if clean_path.starts_with(canon_prefix) { return .Some(clean_path[canon_prefix.len()..clean_path.len()].clone()) }
+    .None
+}
+
+/// Checks every existing path component from `base` to `path` via `Fs.resolve` and `Fs.read_link`.
+/// Returns `false` if any component uses `..`, is an unreadable symlink, or resolves outside `base`.
+pub fn inside(base: str, path: str) -> bool needs { std.sys.Fs } {
+    let base_dir = if base.is_empty() { "." } else { base.clone() }
+    let canon_base = std.sys.Fs.resolve(base_dir) ?? { return false }
+    let .Some(rel) = relative_suffix(base, canon_base, path) else { return false }
+    let cur = canon_base.clone()
+    let stopped = false
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { return false }
+        if stopped { continue }
+        cur = fallow.project.join(cur, part)
+        let exists = std.sys.Fs.exists(cur) ?? { return false }
+        if !exists {
+            stopped = true
+            continue
+        }
+        let stat = std.sys.Fs.stat(cur) ?? { return false }
+        if stat.kind is .Symlink {
+            let _ = std.sys.Fs.read_link(cur) ?? { return false }
+        }
+        let resolved = std.sys.Fs.resolve(cur) ?? { return false }
+        if !within(canon_base, resolved) { return false }
+    }
+    true
+}
+
+/// Finds the start and end byte offsets of the blood-fallow guide markers in `text`.
+priv fn guide_bounds(text: str) -> (Vec<u64>, Vec<u64>) {
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    for line in text.split("\n") {
+        let row = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if row == START { starts.push(at) }
+        if row == END { ends.push(at + row.len()) }
+        at += line.len() + 1
+    }
+    (starts, ends)
+}
+
+/// `text` with the current guide between the marks. A text without marks gets them at the end.
+/// Returns `.None` when the marks are unpaired or out of order.
+pub fn with_guide(text: str) -> Option<str> {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let section = "$START\n${GUIDE}$END".replace("\n", nl)
+    let (starts, ends) = guide_bounds(text)
+    if starts.len() == 1 && ends.len() == 1 && starts[0] < ends[0] {
+        return .Some("${text[0..starts[0]]}$section${text[ends[0]..text.len()]}")
+    }
+    if !starts.is_empty() || !ends.is_empty() { return .None }
+    if text == GUIDE { return .Some("$section$nl") }
+    let gap = if text.is_empty() { "" } else if text.ends_with("\n") { nl.clone() } else { "$nl$nl" }
+    .Some("$text$gap$section$nl")
+}
+
+/// Removes the marked guide section from `text`, preserving surrounding content.
+/// Returns `.None` when the marks are unpaired or out of order.
+priv fn without_guide(text: str) -> Option<str> {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let (starts, ends) = guide_bounds(text)
+    if starts.is_empty() && ends.is_empty() { return .Some(text.clone()) }
+    if starts.len() != 1 || ends.len() != 1 || starts[0] >= ends[0] { return .None }
+    let lo = starts[0]
+    let hi = ends[0]
+    if hi < text.len() && text[hi..text.len()].starts_with(nl) { hi += nl.len() }
+    let before = text[0..lo].clone()
+    let after = text[hi..text.len()].clone()
+    let blank = "$nl$nl"
+    if after.is_empty() {
+        if before.ends_with(blank) { before = before[0..before.len() - nl.len()].clone() }
+    } else if before.ends_with(blank) && after.starts_with(nl) {
+        after = after[nl.len()..after.len()].clone()
+    }
+    .Some("$before$after")
+}
+
+priv fn guide_status(text: str) -> str {
+    let (starts, ends) = guide_bounds(text)
+    if starts.is_empty() && ends.is_empty() {
+        return if text == GUIDE { "stale" } else { "absent" }
+    }
+    if starts.len() != 1 || ends.len() != 1 || starts[0] >= ends[0] { return "foreign" }
+    match with_guide(text) {
+        .Some(next) if next == text => "installed"
+        .Some(_) => "stale"
+        .None => "foreign"
+    }
+}
+
+priv fn env_abs_dir(var_name: str) -> Option<str> needs { std.sys.Env } {
+    if var_name.is_empty() { return .None }
+    let val = std.sys.Env.var(var_name) ?? { return .None }
+    if val.is_empty() || !val.starts_with("/") { return .None }
+    .Some(val)
+}
+
+/// Resolves the user config directory and display label for `host`.
+priv fn user_dir(host: Host, home: Option<str>) -> Option<(str, str)> needs { std.sys.Env } {
+    if env_abs_dir(host.home_var) is .Some(dir) {
+        if host.home_var == "XDG_CONFIG_HOME" {
+            return .Some((fallow.project.join(dir, "opencode"), "$$XDG_CONFIG_HOME/opencode"))
+        }
+        return .Some((dir, "$$${host.home_var}"))
+    }
+    let .Some(h) = home else { return .None }
+    .Some((fallow.project.join(h, host.home), "~/${host.home}"))
+}
+
+priv fn project_sign_hit(root: str, sign: str) -> bool needs { std.sys.Fs } {
+    let want_dir = sign.ends_with("/")
+    let rel = if want_dir { sign[0..sign.len() - 1].clone() } else { sign.clone() }
+    let path = fallow.project.join(root, rel)
+    if !inside(root, path) { return false }
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let full = std.sys.Fs.resolve(path) ?? { return false }
+    let stat = std.sys.Fs.stat(full) ?? { return false }
+    if want_dir { stat.kind is .Dir } else { stat.kind is .File }
+}
+
+priv fn dir_exists(dir: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return false }
+    let full = std.sys.Fs.resolve(dir) ?? { return false }
+    let stat = std.sys.Fs.stat(full) ?? { return false }
+    stat.kind is .Dir
+}
+
+priv fn detect_all(root: str, home: Option<str>, project_only: bool, home_only: bool) -> Vec<Evidence> needs { std.sys.Fs, std.sys.Env } {
+    let found: Vec<Evidence> = []
+    for host in hosts() {
+        let ev: Vec<str> = []
+        if !home_only {
+            for sign in host.signs {
+                if project_sign_hit(root, sign) { ev.push(sign.clone()) }
+            }
+        }
+        if !project_only {
+            if user_dir(host, home) is .Some((dir, label)) && dir_exists(dir) { ev.push(label) }
+        }
+        if !project_only && !home_only {
+            if std.sys.Env.var(host.session) is .Some(v) && !v.is_empty() { ev.push("$$${host.session}") }
+        }
+        if !ev.is_empty() { found.push(Evidence { harness: host.name.clone(), evidence: ev }) }
+    }
+    found
+}
+
+priv fn push_unique_host(mut out: Vec<Host>, host: Host) {
+    if !out.any({ x => x.name == host.name }) { out.push(host.clone()) }
+}
+
+priv fn find_host(all: Vec<Host>, name: str) -> Option<Host> {
+    for h in all { if h.name == name { return .Some(h.clone()) } }
+    .None
+}
+
+/// Resolves explicit `--target` names or falls back to detected hosts.
+priv fn select_hosts(targets: Vec<str>, detected: Vec<Evidence>) -> Vec<Host> fails { fallow.project.Problem } {
+    let all = hosts()
+    if targets.is_empty() {
+        return [h.clone() for h in all if detected.any({ e => e.harness == h.name })]
+    }
+    let out: Vec<Host> = []
+    for raw in targets {
+        if raw == "all" {
+            for h in all { push_unique_host(mut out, h) }
+            continue
+        }
+        let .Some(found) = find_host(all, raw) else {
+            let names = std.text.join([h.name.clone() for h in all], ", ")
+            fail problem("unknown agent target `$raw`; use $names or all")
+        }
+        push_unique_host(mut out, found)
+    }
+    out
+}
+
+priv fn push_dedup(mut list: Vec<Target>, move item: Target) {
+    for i in 0..list.len() {
+        if list[i].step == item.step && list[i].path == item.path && !item.path.is_empty() {
+            for name in item.covers {
+                if !list[i].covers.contains(name) { list[i].covers.push(name.clone()) }
+            }
+            return
+        }
+    }
+    list.push(move item)
+}
+
+priv fn host_mcp_target(root: str, host: Host, user: bool, home: Option<str>) -> Option<Target> needs { std.sys.Env } {
+    if !user {
+        return .Some(Target {
+            step: "mcp", path: fallow.project.join(root, host.mcp), display: host.mcp.clone()
+            base: root.clone(), scope: "project", entry: host.entry, covers: [host.name.clone()], hook: ""
+        })
+    }
+    if host.mcp_user.is_empty() {
+        return .Some(Target {
+            step: "mcp", path: "", display: "", base: ""
+            scope: "user", entry: host.entry, covers: [host.name.clone()], hook: ""
+        })
+    }
+    let .Some((dir, label)) = user_dir(host, home) else { return .None }
+    let base = if env_abs_dir(host.home_var).is_some() { dir.clone() } else if home is .Some(h) { h.clone() } else { dir.clone() }
+    .Some(Target {
+        step: "mcp", path: fallow.project.join(dir, host.mcp_user), display: fallow.project.join(label, host.mcp_user)
+        base, scope: "user", entry: host.entry, covers: [host.name.clone()], hook: ""
+    })
+}
+
+priv fn build_targets(req: Request, selected: Vec<Host>, home: Option<str>, mut missing_home: Vec<str>) -> Vec<Target> needs { std.sys.Env } {
+    let targets: Vec<Target> = []
+    if !req.user {
+        targets.push(Target {
+            step: "guide", path: fallow.project.join(req.root, "AGENTS.md"), display: "AGENTS.md"
+            base: req.root.clone(), scope: "project", entry: .Stdio, covers: [], hook: ""
+        })
+    }
+    for host in selected {
+        if host_mcp_target(req.root, host, req.user, home) is .Some(t) {
+            push_dedup(mut targets, move t)
+        } else {
+            missing_home.push(host.name.clone())
+        }
+    }
+    if !req.user {
+        for host in selected {
+            if host.hook.is_empty() { continue }
+            let rel = fallow.hooks.file_of(host.hook)
+            push_dedup(mut targets, Target {
+                step: "hooks", path: fallow.project.join(req.root, rel), display: rel
+                base: req.root.clone(), scope: "project", entry: host.entry, covers: [host.name.clone()], hook: host.hook.clone()
+            })
+        }
+    }
+    targets
+}
+
+priv fn mcp_keys(entry: Entry) -> Vec<str> {
+    match entry {
+        .Local => ["mcp", "servers", SERVER_KEY.clone()]
+        _ => ["mcpServers", SERVER_KEY.clone()]
+    }
+}
+
+priv fn mcp_value(entry: Entry) -> std.json.Value {
+    let raw = match entry {
+        .Stdio => "{\"type\":\"stdio\",\"command\":\"blood-fallow\",\"args\":[\"mcp\"]}"
+        .Plain => "{\"command\":\"blood-fallow\",\"args\":[\"mcp\"]}"
+        .Local => "{\"type\":\"local\",\"command\":[\"blood-fallow\",\"mcp\"]}"
+        .Table => "{}"
+    }
+    std.json.Value.parse(raw) ?? std.json.Value.Null
+}
+
+priv fn is_string_list(v: std.json.Value, expected: Vec<str>) -> bool {
+    let .List { items } = v else { return false }
+    if items.len() != expected.len() { return false }
+    for i in 0..items.len() {
+        if items[i].as_str() != .Some(expected[i].clone()) { return false }
+    }
+    true
+}
+
+priv fn is_managed_json(entry: Entry, v: std.json.Value) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    match entry {
+        .Local => {
+            for i in 0..keys.len() { if keys[i] != "type" && keys[i] != "command" { return false } }
+            let kind = v.get_view("type") ?? { return false }
+            let cmd = v.get_view("command") ?? { return false }
+            kind.to_owned().as_str() == .Some("local") && is_string_list(cmd.to_owned(), ["blood-fallow", "mcp"])
+        }
+        _ => {
+            for i in 0..keys.len() { if keys[i] != "type" && keys[i] != "command" && keys[i] != "args" { return false } }
+            if v.get_view("type") is .Some(t) && t.to_owned().as_str() != .Some("stdio") { return false }
+            let cmd = v.get_view("command") ?? { return false }
+            let args = v.get_view("args") ?? { return false }
+            cmd.to_owned().as_str() == .Some("blood-fallow") && is_string_list(args.to_owned(), ["mcp"])
+        }
+    }
+}
+
+priv fn harness_label(target: Target) -> str {
+    if target.covers.is_empty() { "shared" } else { std.text.join(target.covers, ",") }
+}
+
+priv fn mk_step(target: Target, status: str, reason: str, detail: str) -> Step {
+    Step {
+        harness: harness_label(target), step: target.step.clone(), scope: target.scope.clone()
+        path: target.display.clone(), status: status.clone(), reason: reason.clone(), detail: detail.clone()
+    }
+}
+
+/// Checks whether a target file is readable and resolves to an existing regular file inside `base`.
+priv fn resolve_regular(base: str, path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    if !inside(base, path) { return .Err("symlinked_path") }
+    let exists = std.sys.Fs.exists(path) ?? { return .Err("io_error") }
+    if !exists { return .Ok(.None) }
+    let full = std.sys.Fs.resolve(path) ?? { return .Err("symlinked_path") }
+    if !(std.sys.Fs.exists(full) ?? false) { return .Err("dangling_symlink") }
+    let stat = std.sys.Fs.stat(full) ?? { return .Err("io_error") }
+    if !(stat.kind is .File) { return .Err("not_a_file") }
+    .Ok(.Some(full))
+}
+
+/// Reads an existing regular file inside `target.base`, or returns a skip/refuse step when blocked.
+priv fn read_target(req: Request, target: Target) -> Result<Option<(str, str)>, Planned> needs { std.sys.Fs } {
+    let resolved = match resolve_regular(target.base, target.path) {
+        .Ok(r) => r
+        .Err(reason) => {
+            let st = if req.mode is .Status | .Check { "foreign" } else { "skipped" }
+            let detail = if reason == "symlinked_path" { "path resolves outside the allowed boundary" } else { "cannot manage ${target.display} ($reason)" }
+            return .Err(Planned { step: mk_step(target, st, reason, detail), op: .None })
+        }
+    }
+    let .Some(full) = resolved else { return .Ok(.None) }
+    let text = std.sys.Fs.read_text(full) ?? {
+        let st = if req.mode is .Status | .Check { "foreign" } else { "refused" }
+        return .Err(Planned { step: mk_step(target, st, "not_utf8", "${target.display} is not valid UTF-8"), op: .None })
+    }
+    .Ok(.Some((full, text)))
+}
+
+priv fn plan_guide_install(target: Target, existing: Option<(str, str)>) -> Planned {
+    let .Some((full, text)) = existing else {
+        return Planned { step: mk_step(target, "written", "", ""), op: .WriteFile(target.path.clone(), false, with_guide("") ?? "", 0o644, .None) }
+    }
+    let .Some(next) = with_guide(text) else {
+        return Planned { step: mk_step(target, "refused", "corrupt_markers", "blood-fallow guide markers in AGENTS.md are unpaired"), op: .None }
+    }
+    if next == text { return Planned { step: mk_step(target, "unchanged", "", ""), op: .None } }
+    Planned { step: mk_step(target, "written", "", ""), op: .WriteFile(full.clone(), true, next, 0o644, .None) }
+}
+
+priv fn plan_guide_uninstall(target: Target, existing: Option<(str, str)>) -> Planned {
+    let .Some((full, text)) = existing else { return Planned { step: mk_step(target, "unchanged", "", ""), op: .None } }
+    let .Some(next) = without_guide(text) else {
+        return Planned { step: mk_step(target, "refused", "corrupt_markers", "blood-fallow guide markers in AGENTS.md are unpaired"), op: .None }
+    }
+    if next == text { return Planned { step: mk_step(target, "unchanged", "", ""), op: .None } }
+    if next.trim().is_empty() {
+        Planned { step: mk_step(target, "removed", "", ""), op: .DeleteFile(full.clone(), .None) }
+    } else {
+        Planned { step: mk_step(target, "removed", "", ""), op: .WriteFile(full.clone(), true, next, 0o644, .None) }
+    }
+}
+
+priv fn plan_guide(req: Request, target: Target, keep_shared: bool) -> Planned needs { std.sys.Fs } {
+    let existing = match read_target(req, target) {
+        .Ok(r) => r
+        .Err(blocked) => return blocked
+    }
+    if req.mode is .Uninstall && keep_shared {
+        return Planned { step: mk_step(target, "skipped", "shared_target", "kept because other detected hosts use AGENTS.md"), op: .None }
+    }
+    match req.mode {
+        .Status | .Check => {
+            let st = if existing is .Some((_, text)) { guide_status(text) } else { "absent" }
+            Planned { step: mk_step(target, st, "", ""), op: .None }
+        }
+        .Install => plan_guide_install(target, existing)
+        .Uninstall => plan_guide_uninstall(target, existing)
+    }
+}
+
+priv fn opencode_jsonc_only(target: Target) -> bool needs { std.sys.Fs } {
+    if !(target.entry is .Local) { return false }
+    if std.sys.Fs.exists(target.path) ?? false { return false }
+    let jsonc = "${target.path}c"
+    inside(target.base, jsonc) && (std.sys.Fs.exists(jsonc) ?? false)
+}
+
+enum McpEdit {
+    Keep
+    Write(str)
+    Delete
+    Refuse(str, str)
+}
+
+priv fn finish_mcp_edit(req: Request, target: Target, existing: Option<(str, str)>, edit: McpEdit) -> Planned {
+    let mode: u32 = if req.user { 0o600 } else { 0o644 }
+    let bak: Option<str> = if req.force && existing is .Some((_, t)) { .Some(t.clone()) } else { .None }
+    let dest = if existing is .Some((full, _)) { full.clone() } else { target.path.clone() }
+    match edit {
+        .Keep => Planned { step: mk_step(target, "unchanged", "", ""), op: .None }
+        .Write(body) => {
+            let st = if req.mode is .Install { "written" } else { "removed" }
+            Planned { step: mk_step(target, st, "", ""), op: .WriteFile(dest, existing.is_some(), body.clone(), mode, bak) }
+        }
+        .Delete => Planned { step: mk_step(target, "removed", "", ""), op: .DeleteFile(dest, bak) }
+        .Refuse(reason, why) => Planned { step: mk_step(target, "refused", reason, why), op: .None }
+    }
+}
+
+priv fn plan_mcp_toml(req: Request, target: Target, existing: Option<(str, str)>, mut actions: Vec<str>) -> Planned {
+    if req.mode is .Status | .Check {
+        let .Some((_, text)) = existing else { return Planned { step: mk_step(target, "absent", "", ""), op: .None } }
+        return match fallow.tomlfile.inspect(text) {
+            .Installed => Planned { step: mk_step(target, "installed", "", ""), op: .None }
+            .Absent => Planned { step: mk_step(target, "absent", "", ""), op: .None }
+            .Foreign => Planned { step: mk_step(target, "foreign", "foreign_entry", "existing [mcp_servers.blood-fallow] has custom settings"), op: .None }
+            .Unsafe(why) => {
+                add_action(mut actions, fallow.tomlfile.MANUAL)
+                Planned { step: mk_step(target, "foreign", "unsupported_toml", why), op: .None }
+            }
+        }
+    }
+    let text_opt: Option<str> = if existing is .Some((_, t)) { .Some(t.clone()) } else { .None }
+    let edit = if req.mode is .Install {
+        fallow.tomlfile.set_server(text_opt, req.force)
+    } else {
+        fallow.tomlfile.remove_server(text_opt, req.force)
+    }
+    let mapped = match edit {
+        .Keep => McpEdit.Keep
+        .Write(body) => McpEdit.Write(body)
+        .Delete => McpEdit.Delete
+        .Refused(why) => {
+            add_action(mut actions, fallow.tomlfile.MANUAL)
+            McpEdit.Refuse("unsupported_toml", why)
+        }
+    }
+    finish_mcp_edit(req, target, existing, mapped)
+}
+
+priv fn plan_mcp_json(req: Request, target: Target, existing: Option<(str, str)>) -> Planned {
+    let keys = mcp_keys(target.entry)
+    let want = mcp_value(target.entry)
+    let entry = target.entry
+    if req.mode is .Status | .Check {
+        let .Some((_, text)) = existing else { return Planned { step: mk_step(target, "absent", "", ""), op: .None } }
+        return match fallow.jsonfile.inspect(text, keys) {
+            .Absent => Planned { step: mk_step(target, "absent", "", ""), op: .None }
+            .Invalid(why) => Planned { step: mk_step(target, "foreign", "invalid_json", why), op: .None }
+            .Present(cur) => {
+                if cur == want {
+                    Planned { step: mk_step(target, "installed", "", ""), op: .None }
+                } else if is_managed_json(entry, cur) {
+                    Planned { step: mk_step(target, "stale", "", ""), op: .None }
+                } else {
+                    Planned { step: mk_step(target, "foreign", "foreign_entry", "existing blood-fallow entry has custom settings"), op: .None }
+                }
+            }
+        }
+    }
+    let text_opt: Option<str> = if existing is .Some((_, t)) { .Some(t.clone()) } else { .None }
+    let edit = if req.mode is .Install {
+        fallow.jsonfile.set_entry(text_opt, keys, want, { v => is_managed_json(entry, v) }, req.force)
+    } else {
+        fallow.jsonfile.remove_entry(text_opt, keys, { v => is_managed_json(entry, v) }, req.force)
+    }
+    let mapped = match edit {
+        .Keep => McpEdit.Keep
+        .Write(body) => McpEdit.Write(body)
+        .Delete => McpEdit.Delete
+        .Refused(why) => McpEdit.Refuse("foreign_or_invalid", why)
+    }
+    finish_mcp_edit(req, target, existing, mapped)
+}
+
+priv fn plan_mcp(req: Request, target: Target, shared_by: Vec<str>, mut actions: Vec<str>) -> Planned needs { std.sys.Fs } {
+    if target.path.is_empty() {
+        let cmd = if req.mode is .Uninstall { CLAUDE_USER_REMOVE } else { CLAUDE_USER_ADD }
+        add_action(mut actions, cmd)
+        let st = if req.mode is .Status | .Check { "absent" } else { "skipped" }
+        return Planned { step: mk_step(target, st, "manual_user_mcp", "run `$cmd` for user-scope Claude Code MCP"), op: .None }
+    }
+    if req.mode is .Uninstall && !shared_by.is_empty() {
+        let who = std.text.join(shared_by, ", ")
+        return Planned { step: mk_step(target, "skipped", "shared_target", "kept because $who still uses ${target.display}"), op: .None }
+    }
+    if opencode_jsonc_only(target) {
+        add_action(mut actions, "Add to opencode.jsonc: $OPENCODE_SNIPPET")
+        let st = match req.mode {
+            .Install => "refused"
+            .Uninstall => "skipped"
+            _ => "absent"
+        }
+        return Planned { step: mk_step(target, st, "jsonc_unsupported", "opencode.jsonc exists without opencode.json; add manually: $OPENCODE_SNIPPET"), op: .None }
+    }
+    let existing = match read_target(req, target) {
+        .Ok(r) => r
+        .Err(blocked) => return blocked
+    }
+    if target.entry is .Table {
+        plan_mcp_toml(req, target, existing, mut actions)
+    } else {
+        plan_mcp_json(req, target, existing)
+    }
+}
+
+priv fn plan_hook(req: Request, target: Target) -> Planned needs { std.sys.Fs } {
+    if !inside(target.base, target.path) {
+        let st = if req.mode is .Status | .Check { "foreign" } else { "skipped" }
+        return Planned { step: mk_step(target, st, "symlinked_path", "path resolves outside the project root"), op: .None }
+    }
+    let info = try { fallow.hooks.local(req.root, target.hook)? } catch {
+        fallow.project.Problem { message } => {
+            let st = if req.mode is .Status | .Check { "foreign" } else { "refused" }
+            return Planned { step: mk_step(target, st, "invalid_hook_config", message), op: .None }
+        }
+    }
+    if req.mode is .Status | .Check {
+        let st = if info.installed {
+            "installed"
+        } else if info.status == "missing" {
+            "absent"
+        } else if info.status.starts_with("inactive:") {
+            "edited"
+        } else {
+            "foreign"
+        }
+        let detail = if st == "edited" || st == "foreign" { info.status.clone() } else { "" }
+        return Planned { step: mk_step(target, st, "", detail), op: .None }
+    }
+    if info.status.starts_with("skipped:") {
+        return Planned { step: mk_step(target, "skipped", "hook_skipped", info.status), op: .None }
+    }
+    if req.mode is .Install {
+        if info.installed { return Planned { step: mk_step(target, "unchanged", "", ""), op: .None } }
+        if info.status.contains("disableAllHooks") {
+            return Planned { step: mk_step(target, "unchanged", "hooks_disabled", info.status), op: .None }
+        }
+        return Planned { step: mk_step(target, "written", "", ""), op: .HookInstall(target.hook.clone()) }
+    }
+    if info.status == "missing" { return Planned { step: mk_step(target, "unchanged", "", ""), op: .None } }
+    Planned { step: mk_step(target, "removed", "", ""), op: .HookRemove(target.hook.clone()) }
+}
+
+priv fn apply_one(root: str, mut item: Planned) needs { std.sys.Fs, std.sys.Process } {
+    try {
+        match item.op {
+            .None => {}
+            .WriteFile(path, existed, body, mode, bak) => {
+                if bak is .Some(prev) { fallow.jsonfile.save_backup(path, prev)? }
+                fallow.jsonfile.write_file(path, existed, body, mode)?
+            }
+            .DeleteFile(path, bak) => {
+                if bak is .Some(prev) { fallow.jsonfile.save_backup(path, prev)? }
+                std.sys.Fs.remove(path)?
+            }
+            .HookInstall(hook) => {
+                let res = fallow.hooks.update(root, hook, .Install)?
+                if res.any({ h => !h.installed }) {
+                    let msg = if !res.is_empty() { res[0].status.clone() } else { "hook was not installed" }
+                    item.step.status = "refused"
+                    item.step.detail = msg
+                }
+            }
+            .HookRemove(hook) => {
+                let _ = fallow.hooks.update(root, hook, .Remove)?
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            item.step.status = "failed"
+            item.step.detail = kind.message()
+        }
+        fallow.project.Problem { message } => {
+            item.step.status = "failed"
+            item.step.detail = message
+        }
+    }
+}
+
+/// Resolves an executable on `PATH` without spawning it.
+pub fn find_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    for dir in path.split(":") {
+        let bin = fallow.project.join(dir, name)
+        let full = std.sys.Fs.resolve(bin) ?? { continue }
+        let stat = std.sys.Fs.stat(full) ?? { continue }
+        if fallow.hooks.executable(stat) { return .Some(bin) }
+    }
+    .None
+}
+
+priv fn shared_owners(target: Target, remaining: Vec<Host>, req: Request, home: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let owners: Vec<str> = []
+    for host in remaining {
+        if host_mcp_target(req.root, host, req.user, home) is .Some(other) && other.path == target.path && !other.path.is_empty() {
+            owners.push(host.name.clone())
+        }
+    }
+    owners
+}
+
+priv fn mode_name(mode: Mode) -> str {
+    match mode {
+        .Install => "install"
+        .Status | .Check => "status"
+        .Uninstall => "uninstall"
+    }
+}
+
+priv fn remaining_hosts(req: Request, detected: Vec<Evidence>, selected: Vec<Host>) -> Vec<Host> {
+    if !(req.mode is .Uninstall) || req.targets.is_empty() { return [] }
+    [h.clone() for h in hosts() if detected.any({ e => e.harness == h.name }) && !selected.any({ s => s.name == h.name })]
+}
+
+priv fn prepare_plan(req: Request, home: Option<str>, selected: Vec<Host>, remaining: Vec<Host>, mut actions: Vec<str>) -> Vec<Planned> needs { std.sys.Fs, std.sys.Env } {
+    let missing_home: Vec<str> = []
+    let targets = build_targets(req, selected, home, mut missing_home)
+    let planned: Vec<Planned> = []
+    for name in missing_home {
+        planned.push(Planned {
+            step: Step { harness: name.clone(), step: "mcp", scope: "user", path: "", status: "skipped", reason: "no_home", detail: "HOME is not set" }
+            op: .None
+        })
+    }
+    for target in targets {
+        let item = match target.step {
+            "guide" => plan_guide(req, target, !remaining.is_empty())
+            "mcp" => plan_mcp(req, target, shared_owners(target, remaining, req, home), mut actions)
+            _ => plan_hook(req, target)
+        }
+        planned.push(item)
+    }
+    planned
+}
+
+/// Runs `setup agent` in two phases: plan all changes first, then apply when not a dry run.
+pub fn run(req: Request) -> Outcome needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { fallow.project.Problem } {
+    let _ = std.sys.Fs.list(req.root) ?? { fail problem("cannot read directory ${req.root}") }
+    let home = std.sys.Env.var("HOME")
+    let detected = detect_all(req.root, home, false, false)
+    let selected = select_hosts(req.targets, detected)?
+    let remaining = remaining_hosts(req, detected, selected)
+    let actions: Vec<str> = []
+    let planned = prepare_plan(req, home, selected, remaining, mut actions)
+    if !req.dry_run && (req.mode is .Install | .Uninstall) {
+        for i in 0..planned.len() { apply_one(req.root, mut planned[i]) }
+    }
+    if !(req.mode is .Uninstall) && find_program("blood-fallow").is_none() {
+        add_action(mut actions, "Put blood-fallow on PATH so coding agents can run MCP and hooks.")
+    }
+    if selected.is_empty() && req.targets.is_empty() {
+        add_action(mut actions, "No coding-agent host detected; pass --target <host> to select one.")
+    }
+    let steps = [p.step.clone() for p in planned]
+    let failed = steps.any({ s => s.status == "refused" || s.status == "failed" })
+    let unchecked = req.mode is .Check && steps.any({ s => s.status != "installed" })
+    let exit_code: u8 = if failed || unchecked { 1 } else { 0 }
+    Outcome {
+        mode: mode_name(req.mode), dry_run: req.dry_run, harnesses: [h.name.clone() for h in selected]
+        evidence: detected, steps, next_actions: actions, exit_code
+    }
+}
+
+priv fn step_json(s: Step) -> str {
+    let out = "{\"harness\":${std.json.encode(s.harness)},\"step\":${std.json.encode(s.step)},\"scope\":${std.json.encode(s.scope)},\"path\":${std.json.encode(s.path)},\"status\":${std.json.encode(s.status)}"
+    if !s.reason.is_empty() { out.push(",\"reason\":${std.json.encode(s.reason)}") }
+    if !s.detail.is_empty() { out.push(",\"detail\":${std.json.encode(s.detail)}") }
+    out.push("}")
+    out
+}
+
+/// Renders the JSON body fields for the `"agent-setup"` protocol envelope.
+pub fn render_json(out: Outcome) -> str {
+    let steps = std.text.join([step_json(s) for s in out.steps], ",")
+    "\"mode\":${std.json.encode(out.mode)},\"dry_run\":${std.json.encode(out.dry_run)},\"harnesses\":${std.json.encode(out.harnesses)},\"evidence\":${std.json.encode(out.evidence)},\"steps\":[$steps],\"next_actions\":${std.json.encode(out.next_actions)}"
+}
+
+/// Renders human-readable output for `setup agent`.
+pub fn render_human(out: Outcome) -> str {
+    let text = "mode: ${out.mode}\n"
+    let hosts_line = if out.harnesses.is_empty() { "none" } else { std.text.join(out.harnesses, ", ") }
+    text.push("harnesses: $hosts_line\n")
+    for s in out.steps {
+        let where = if s.path.is_empty() { s.scope.clone() } else { fallow.text.line(s.path) }
+        text.push("[${s.status}] ${s.step} (${s.harness}): $where")
+        if !s.reason.is_empty() { text.push(" (${fallow.text.line(s.reason)})") }
+        if !s.detail.is_empty() { text.push(" - ${fallow.text.line(s.detail)}") }
+        text.push("\n")
+    }
+    if !out.next_actions.is_empty() {
+        text.push("next:\n")
+        for item in out.next_actions { text.push("  - ${fallow.text.line(item)}\n") }
+    }
+    text
+}

@@ -1,0 +1,100 @@
+namespace fallow.jsonfile.tests
+
+priv fn stdio_entry() -> std.json.Value {
+    std.json.Value.parse("{\"type\":\"stdio\",\"command\":\"blood-fallow\",\"args\":[\"mcp\"]}") ?? std.json.Value.Null
+}
+
+priv fn local_entry() -> std.json.Value {
+    std.json.Value.parse("{\"type\":\"local\",\"command\":[\"blood-fallow\",\"mcp\"]}") ?? std.json.Value.Null
+}
+
+priv fn is_ours(v: std.json.Value) -> bool {
+    v == stdio_entry() || v == local_entry()
+}
+
+test "setting and removing a nested JSON entry preserves key order, indent styles, CRLF and BOM byte-for-byte" {
+    let keys: Vec<str> = ["mcpServers", "blood-fallow"]
+    let samples: Vec<str> = [
+        "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"other\": {\n      \"command\": \"tool\"\n    }\n  },\n  \"z\": 1\n}\n"
+        "{\n    \"alpha\": true,\n    \"beta\": 42\n}\n"
+        "{\n\t\"alpha\": true,\n\t\"beta\": 42\n}\n"
+        "{\"alpha\":true,\"beta\":42}"
+        "{\"alpha\":true,\"beta\":42}\n"
+        "\u{feff}{\r\n  \"theme\": \"light\"\r\n}\r\n"
+    ]
+    for original in samples {
+        let added = match fallow.jsonfile.set_entry(.Some(original.clone()), keys, stdio_entry(), is_ours, false) {
+            .Write(text) => text
+            _ => { assert false; "" }
+        }
+        assert added.contains("\"blood-fallow\"")
+        // A second install is a no-op.
+        assert fallow.jsonfile.set_entry(.Some(added.clone()), keys, stdio_entry(), is_ours, false) is .Keep
+        // Removing restores the exact original bytes.
+        let restored = match fallow.jsonfile.remove_entry(.Some(added), keys, is_ours, false) {
+            .Write(text) => text
+            _ => { assert false; "" }
+        }
+        assert restored == original
+    }
+}
+
+test "nested OpenCode paths create missing containers and prune empty containers on remove" {
+    let keys: Vec<str> = ["mcp", "servers", "blood-fallow"]
+    let created = match fallow.jsonfile.set_entry(.None, keys, local_entry(), is_ours, false) {
+        .Write(text) => text
+        _ => { assert false; "" }
+    }
+    assert fallow.jsonfile.inspect(created, keys) is .Present(_)
+    assert fallow.jsonfile.remove_entry(.Some(created), keys, is_ours, false) is .Delete
+
+    let with_sibling = "{\n  \"theme\": \"dark\",\n  \"mcp\": {\n    \"other\": true\n  }\n}\n"
+    let merged = match fallow.jsonfile.set_entry(.Some(with_sibling.clone()), keys, local_entry(), is_ours, false) {
+        .Write(text) => text
+        _ => { assert false; "" }
+    }
+    let pruned = match fallow.jsonfile.remove_entry(.Some(merged), keys, is_ours, false) {
+        .Write(text) => text
+        _ => { assert false; "" }
+    }
+    assert pruned == with_sibling
+}
+
+test "invalid JSON, duplicate keys and non-object containers are refused cleanly" {
+    let keys: Vec<str> = ["mcpServers", "blood-fallow"]
+    for bad in [
+        "{",
+        "[]",
+        "\"plain\"",
+        "{\"mcpServers\": []}",
+        "{\"a\": 1, \"a\": 2}",
+        "{\"mcpServers\": {\"x\": 1, \"x\": 2}}"
+    ] {
+        assert fallow.jsonfile.inspect(bad, keys) is .Invalid(_)
+        assert fallow.jsonfile.set_entry(.Some(bad.clone()), keys, stdio_entry(), is_ours, false) is .Refused(_)
+        assert fallow.jsonfile.remove_entry(.Some(bad.clone()), keys, is_ours, false) is .Refused(_)
+    }
+}
+
+test "foreign entries under blood-fallow are refused without force and backed up with force in TempDir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fallow-jsonfile")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join(".mcp.json")?
+        let foreign = "{\n  \"mcpServers\": {\n    \"blood-fallow\": {\n      \"command\": \"custom-bin\",\n      \"args\": [\"serve\"]\n    }\n  }\n}\n"
+        fallow.jsonfile.write_file(path, false, foreign, 0o644)?
+        let keys: Vec<str> = ["mcpServers", "blood-fallow"]
+        assert fallow.jsonfile.set_entry(.Some(foreign.clone()), keys, stdio_entry(), is_ours, false) is .Refused(_)
+        assert fallow.jsonfile.remove_entry(.Some(foreign.clone()), keys, is_ours, false) is .Refused(_)
+        assert std.sys.Fs.read_text(path)? == foreign
+
+        let forced = match fallow.jsonfile.set_entry(.Some(foreign.clone()), keys, stdio_entry(), is_ours, true) {
+            .Write(text) => text
+            _ => { assert false; "" }
+        }
+        fallow.jsonfile.save_backup(path, foreign)?
+        fallow.jsonfile.write_file(path, true, forced, 0o644)?
+        assert std.sys.Fs.read_text(fallow.jsonfile.backup_path(path))? == foreign
+        assert fallow.jsonfile.inspect(std.sys.Fs.read_text(path)?, keys) is .Present(v) && v == stdio_entry()
+    }
+}

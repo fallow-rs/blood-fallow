@@ -1,0 +1,268 @@
+/// Safe nested JSON object editor for coding-agent configuration files.
+namespace fallow.jsonfile
+
+pub enum Edit {
+    Write(str)
+    Delete
+    Keep
+    Refused(str)
+}
+
+pub enum Lookup {
+    Present(std.json.Value)
+    Absent
+    Invalid(str)
+}
+
+struct Style {
+    indent: u64 = 2
+    tabs: bool = false
+    compact: bool = false
+    crlf: bool = false
+    trailing_nl: bool = true
+    bom: str = ""
+}
+
+/// Detects the formatting of a JSON file so edits keep its original style.
+priv fn detect_style(text: str) -> Style {
+    let from = fallow.lex.text_start(text)
+    let bom = text[0..from].clone()
+    let body = text[from..text.len()]
+    let crlf = body.contains("\r\n")
+    let trailing_nl = body.ends_with("\n")
+    let end = body.len()
+    while end > 0 && (body.byte(end - 1) == '\n' || body.byte(end - 1) == '\r') { end -= 1 }
+    let core = body[0..end].clone()
+    if !core.contains("\n") {
+        let compact = core.trim() != "{}" && !core.trim().is_empty()
+        return Style { compact, crlf, trailing_nl, bom }
+    }
+    let indent: u64 = 2
+    let tabs = false
+    let first = true
+    for raw in core.split("\n") {
+        if first {
+            first = false
+            continue
+        }
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1] } else { raw }
+        if line.trim().is_empty() { continue }
+        if line.byte(0) == '\t' {
+            let count: u64 = 0
+            while count < line.len() && count < 4 && line.byte(count) == '\t' { count += 1 }
+            tabs = true
+            indent = count
+            break
+        }
+        if line.byte(0) == ' ' {
+            let count: u64 = 0
+            while count < line.len() && count < 8 && line.byte(count) == ' ' { count += 1 }
+            indent = count
+            break
+        }
+    }
+    Style { indent, tabs, compact: false, crlf, trailing_nl, bom }
+}
+
+/// Replaces single-space indentation emitted by `format_pretty_with` with tabs.
+priv fn tab_indent(text: str, per_level: u64) -> str {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let spaces: u64 = 0
+        while spaces < line.len() && line.byte(spaces) == ' ' { spaces += 1 }
+        if spaces == 0 {
+            out.push(line.clone())
+            continue
+        }
+        let prefix = ""
+        for _ in 0..spaces * per_level { prefix.push("\t") }
+        out.push("$prefix${line[spaces..line.len()]}")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn render(value: std.json.Value, style: Style) -> str {
+    let raw = if style.compact {
+        std.json.encode(value)
+    } else if style.tabs {
+        tab_indent(std.json.encode_pretty_with(value, std.json.PrettyOptions { indent: 1 }), style.indent)
+    } else {
+        std.json.encode_pretty_with(value, std.json.PrettyOptions { indent: style.indent })
+    }
+    let nl = if style.crlf { "\r\n" } else { "\n" }
+    let body = if style.crlf { raw.replace("\n", "\r\n") } else { raw }
+    let tail = if style.trailing_nl { nl } else { "" }
+    "${style.bom}$body$tail"
+}
+
+/// Returns the first duplicate key found anywhere in `value`.
+priv fn duplicate_key(value: std.json.Value) -> Option<str> {
+    match value {
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                if !seen.insert(keys[i].clone()) { return .Some(keys[i].clone()) }
+                if duplicate_key(values[i]) is .Some(dup) { return .Some(dup) }
+            }
+            .None
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if duplicate_key(items[i]) is .Some(dup) { return .Some(dup) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+}
+
+/// Builds a nested JSON object placing `leaf` at `keys[from..]`.
+priv fn wrap_keys(keys: Vec<str>, from: u64, leaf: std.json.Value) -> std.json.Value {
+    let current = leaf.clone()
+    let i = keys.len()
+    while i > from {
+        i -= 1
+        let out = std.json.ObjectBuilder { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+        out.push(keys[i], current)
+        current = out.finish()
+    }
+    current
+}
+
+/// Replaces or appends `name` in `obj` while preserving existing key order.
+/// When `replacement` is `.None`, removes `name`.
+priv fn update_member(obj: std.json.Value, name: str, replacement: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.ObjectBuilder { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+    let found = false
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == name {
+                found = true
+                if replacement is .Some(next) { out.push(name, next) }
+            } else {
+                out.push(keys[i], values[i])
+            }
+        }
+    }
+    if !found && replacement is .Some(next) { out.push(name, next) }
+    out.finish()
+}
+
+priv fn set_nested(obj: std.json.Value, keys: Vec<str>, depth: u64, leaf: std.json.Value) -> std.json.Value {
+    let name = keys[depth]
+    if depth + 1 == keys.len() { return update_member(obj, name, .Some(leaf.clone())) }
+    let child = if obj.get_view(name) is .Some(v) { v.to_owned() } else { empty_object() }
+    update_member(obj, name, .Some(set_nested(child, keys, depth + 1, leaf)))
+}
+
+priv fn remove_nested(obj: std.json.Value, keys: Vec<str>, depth: u64) -> std.json.Value {
+    let name = keys[depth]
+    if depth + 1 == keys.len() { return update_member(obj, name, .None) }
+    let .Some(view_child) = obj.get_view(name) else { return obj.clone() }
+    let next = remove_nested(view_child.to_owned(), keys, depth + 1)
+    if next.len() == 0 { update_member(obj, name, .None) } else { update_member(obj, name, .Some(next)) }
+}
+
+priv fn parse_root(text: str) -> Result<std.json.Value, str> {
+    let from = fallow.lex.text_start(text)
+    let doc = std.json.Value.parse(text[from..text.len()]) ?? { return .Err("invalid JSON") }
+    if duplicate_key(doc) is .Some(dup) { return .Err("duplicate JSON key `$dup`") }
+    if !(doc is .Object { .. }) { return .Err("root JSON value must be an object") }
+    .Ok(doc)
+}
+
+/// Walks `keys` inside an already-validated root JSON object.
+priv fn walk_keys(doc: std.json.Value, keys: Vec<str>) -> Lookup {
+    let cur = doc.clone()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        let .Some(next) = cur.get_view(name) else { return .Absent }
+        if i + 1 == keys.len() { return .Present(next.to_owned()) }
+        let owned = next.to_owned()
+        if !(owned is .Object { .. }) { return .Invalid("`$name` must be a JSON object") }
+        cur = owned
+    }
+    .Absent
+}
+
+/// Parses `text` and inspects the value at nested object path `keys`.
+pub fn inspect(text: str, keys: Vec<str>) -> Lookup {
+    match parse_root(text) {
+        .Ok(doc) => walk_keys(doc, keys)
+        .Err(reason) => .Invalid(reason)
+    }
+}
+
+priv fn prepare_edit(text: str, keys: Vec<str>) -> Result<(std.json.Value, Option<std.json.Value>), str> {
+    let doc = match parse_root(text) {
+        .Ok(d) => d
+        .Err(reason) => return .Err(reason)
+    }
+    match walk_keys(doc, keys) {
+        .Invalid(reason) => .Err(reason)
+        .Absent => .Ok((doc, .None))
+        .Present(current) => .Ok((doc, .Some(current)))
+    }
+}
+
+/// Inserts or updates the entry at `keys` in `existing`, preserving key order and formatting.
+/// Refuses invalid JSON, duplicate keys, non-object containers, and foreign entries unless `force` is set.
+pub fn set_entry(existing: Option<str>, keys: Vec<str>, entry: std.json.Value, is_managed: std.json.Value -> bool, force: bool) -> Edit {
+    let .Some(text) = existing else {
+        return .Write(render(wrap_keys(keys, 0, entry), Style {}))
+    }
+    let (doc, existing_leaf) = match prepare_edit(text, keys) {
+        .Ok(pair) => pair
+        .Err(reason) => return .Refused(reason)
+    }
+    if existing_leaf is .Some(current) {
+        if current == entry { return .Keep }
+        if !is_managed(current) && !force {
+            return .Refused("foreign entry under `${std.text.join(keys, ".")}`")
+        }
+    }
+    let updated = set_nested(doc, keys, 0, entry)
+    let formatted = render(updated, detect_style(text))
+    if formatted == text { .Keep } else { .Write(formatted) }
+}
+
+/// Removes the entry at `keys` from `existing` and prunes containers emptied by the removal.
+/// Refuses invalid JSON, duplicate keys, non-object containers, and foreign entries unless `force` is set.
+pub fn remove_entry(existing: Option<str>, keys: Vec<str>, is_managed: std.json.Value -> bool, force: bool) -> Edit {
+    let .Some(text) = existing else { return .Keep }
+    let (doc, existing_leaf) = match prepare_edit(text, keys) {
+        .Ok(pair) => pair
+        .Err(reason) => return .Refused(reason)
+    }
+    let .Some(current) = existing_leaf else { return .Keep }
+    if !is_managed(current) && !force {
+        return .Refused("foreign entry under `${std.text.join(keys, ".")}`")
+    }
+    let updated = remove_nested(doc, keys, 0)
+    if updated.len() == 0 { return .Delete }
+    let formatted = render(updated, detect_style(text))
+    if formatted == text { .Keep } else { .Write(formatted) }
+}
+
+/// Returns the sibling backup path used when `--force` overwrites an existing file.
+pub fn backup_path(path: str) -> str { "$path.blood-fallow-bak" }
+
+/// Writes a backup of `text` beside `path` atomically.
+pub fn save_backup(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bak = backup_path(path)
+    if std.sys.Fs.exists(bak)? { fallow.hooks.replace(bak, text)? } else { fallow.hooks.create(bak, text, 0o600)? }
+}
+
+/// Writes `body` to `path` via atomic replace (when `existed`) or exclusive create.
+pub fn write_file(path: str, existed: bool, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if existed {
+        fallow.hooks.replace(path, body)?
+        return
+    }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    fallow.hooks.create(path, body, mode)?
+}

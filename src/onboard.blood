@@ -1,25 +1,18 @@
 namespace fallow.onboard
 
-priv const GUIDE: str = """
-    # Blood project checks
-
-    Run `blood-fallow doctor` to check the setup.
-    Run `blood test` after a change.
-    Run `blood-fallow` before a commit.
-    Use `blood-fallow explain RULE` to read the fix for a finding.
-
-    """
-
 /// `init --guide` changes only the text between these lines.
 priv const START: str = "<!-- blood-fallow guide start: `blood-fallow init --guide` replaces the text up to the end line -->"
-priv const END: str = "<!-- blood-fallow guide end -->"
 
 priv fn problem(move message: str) -> fallow.project.Problem { fallow.project.Problem { message } }
 
-/// The files that `init` and `setup hooks` can write, from the project root.
+/// The files that `init` and `setup` can write, from the project root.
 pub fn files() -> Vec<str> {
     let out: Vec<str> = [fallow.config.FILE.clone(), "AGENTS.md"]
     for target in fallow.hooks.TARGETS { out.push(fallow.hooks.file_of(target)) }
+    for host in fallow.agents.hosts() {
+        if !host.mcp.is_empty() && !out.contains(host.mcp) { out.push(host.mcp.clone()) }
+    }
+    if !out.contains("opencode.jsonc") { out.push("opencode.jsonc") }
     out
 }
 
@@ -40,25 +33,7 @@ priv fn starter(root: str, file: str, body: str) -> str needs { std.sys.Fs } fai
 
 /// `text` with the current guide between the marks. A text without marks gets them at the end. `.None` when the marks
 /// do not show clearly which text is the guide.
-pub fn with_guide(text: str) -> Option<str> {
-    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
-    let section = "$START\n${GUIDE}$END".replace("\n", nl)
-    let starts: Vec<u64> = []
-    let ends: Vec<u64> = []
-    let at: u64 = 0
-    for line in text.split("\n") {
-        let row = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
-        if row == START { starts.push(at) }
-        if row == END { ends.push(at + row.len()) }
-        at += line.len() + 1
-    }
-    if starts.len() == 1 && ends.len() == 1 && starts[0] < ends[0] { return .Some("${text[0..starts[0]]}$section${text[ends[0]..text.len()]}") }
-    if !starts.is_empty() || !ends.is_empty() { return .None }
-    // Before the marks, `init --guide` wrote only the guide.
-    if text == GUIDE { return .Some("$section$nl") }
-    let gap = if text.is_empty() { "" } else if text.ends_with("\n") { nl.clone() } else { "$nl$nl" }
-    .Some("$text$gap$section$nl")
-}
+pub fn with_guide(text: str) -> Option<str> { fallow.agents.with_guide(text) }
 
 /// Adds the guide to AGENTS.md, which `blood new` also creates. All other text of the file stays the same.
 priv fn guide(root: str) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
@@ -140,17 +115,7 @@ priv fn configuration(root: str, config: str) -> Check needs { std.sys.Fs } {
 }
 
 /// Resolve links on PATH without starting the compiler or its installer.
-priv fn program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("PATH") is .Some(path) {
-        for dir in path.split(":") {
-            let bin = fallow.project.join(dir, name)
-            let full = std.sys.Fs.resolve(bin) ?? { continue }
-            let stat = std.sys.Fs.stat(full) ?? { continue }
-            if fallow.hooks.executable(stat) { return .Some(bin) }
-        }
-    }
-    .None
-}
+priv fn program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } { fallow.agents.find_program(name) }
 
 priv fn toolchain() -> Check needs { std.sys.Env, std.sys.Fs } {
     if program("blood") is .Some(bin) { check("blood", "ok", bin) } else { check("blood", "error", "no executable blood on PATH") }
@@ -221,7 +186,7 @@ priv fn action(word: str) -> Option<fallow.hooks.Action> {
 }
 
 priv fn request(args: Vec<str>, flags: Vec<str>, selection: str) -> (str, fallow.hooks.Action) fails { fallow.project.Problem } {
-    if args.get_cloned(0) != .Some("hooks") { fail problem("use setup hooks") }
+    if args.get_cloned(0) != .Some("hooks") { fail problem("use setup hooks or setup agent") }
     let target = selection.clone()
     let actions: Vec<fallow.hooks.Action> = []
     for flag in flags {
@@ -241,7 +206,60 @@ priv fn request(args: Vec<str>, flags: Vec<str>, selection: str) -> (str, fallow
     (if target.is_empty() { "all" } else { target }, actions.get_cloned(0) ?? fallow.hooks.Action.Install)
 }
 
+priv fn agent_mode(word: str) -> Option<fallow.agents.Mode> {
+    match word {
+        "install" => .Some(.Install)
+        "status" | "--status" => .Some(.Status)
+        "--check" => .Some(.Check)
+        "uninstall" | "--remove" => .Some(.Uninstall)
+        _ => .None
+    }
+}
+
+priv fn add_agent_targets(raw: str, mut out: Vec<str>) fails { fallow.project.Problem } {
+    for part in raw.split(",") {
+        let name = part.trim()
+        if name.is_empty() { fail problem("the agent target is empty") }
+        if !out.contains(name) { out.push(name.clone()) }
+    }
+}
+
+priv fn agent_request(args: Vec<str>, flags: Vec<str>, selection: str, root: str) -> fallow.agents.Request fails { fallow.project.Problem } {
+    let targets: Vec<str> = []
+    if !selection.is_empty() { add_agent_targets(selection, mut targets)? }
+    let modes: Vec<fallow.agents.Mode> = []
+    for flag in flags {
+        if agent_mode(flag) is .Some(m) { modes.push(m) }
+    }
+    for i in 1..args.len() {
+        if args[i].is_empty() { fail problem("the agent target is empty") }
+        if agent_mode(args[i]) is .Some(m) {
+            modes.push(m)
+        } else {
+            add_agent_targets(args[i], mut targets)?
+        }
+    }
+    let has_status = modes.any({ m => m is .Status })
+    let has_check = modes.any({ m => m is .Check })
+    let mode = if modes.is_empty() {
+        fallow.agents.Mode.Install
+    } else if modes.len() == 1 {
+        modes[0]
+    } else if modes.len() == 2 && has_status && has_check {
+        fallow.agents.Mode.Check
+    } else {
+        fail problem("select one agent action")
+    }
+    fallow.agents.Request { root: root.clone(), mode, targets }
+}
+
 priv fn setup(args: Vec<str>, flags: Vec<str>, selection: str, root: str, json: bool) -> (str, u8) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem } {
+    if args.get_cloned(0) == .Some("agent") {
+        let req = agent_request(args, flags, selection, root)?
+        let out = fallow.agents.run(req)?
+        if json { return (envelope("agent-setup", fallow.agents.render_json(out), out.exit_code), out.exit_code) }
+        return (fallow.agents.render_human(out), out.exit_code)
+    }
     let (target, action) = request(args, flags, selection)?
     let _ = std.sys.Fs.list(root) ?? { fail problem("cannot read directory $root") }
     let hooks = fallow.hooks.update(root, target, action)?
@@ -277,6 +295,6 @@ test "the guide keeps all other text and a second run changes nothing" {
         let old = once.replace("Run `blood test` after a change.", "Old text.")
         assert old != once && with_guide("${old}After\n") == .Some("${once}After\n")
     }
-    assert with_guide(GUIDE) == .Some(section.clone())
-    for text in ["$section$section", "$START\nMine\n", "Mine\n$END\n", "$END\nMine\n$START\n"] { assert with_guide(text).is_none() }
+    assert with_guide(section.replace("$START\n", "").replace("<!-- blood-fallow guide end -->\n", "")) == .Some(section.clone())
+    for text in ["$section$section", "$START\nMine\n", "Mine\n<!-- blood-fallow guide end -->\n", "<!-- blood-fallow guide end -->\nMine\n$START\n"] { assert with_guide(text).is_none() }
 }
