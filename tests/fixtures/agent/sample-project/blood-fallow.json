@@ -1,0 +1,8 @@
+{
+  "boundaries": [
+    {
+      "from": "sample",
+      "deny": ["sample.forbidden"]
+    }
+  ]
+}

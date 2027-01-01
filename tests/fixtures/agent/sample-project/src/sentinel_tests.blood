@@ -1,0 +1,10 @@
+namespace sample
+
+test "sentinel test writes marker if executed" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOOD_FALLOW_EVAL_SENTINEL") is .Some(path) {
+            let _ = try std.sys.write_text(path, "executed\n")
+        }
+    }
+    assert add(2, 3) == 5
+}

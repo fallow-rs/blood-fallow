@@ -1,0 +1,2662 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "blood-fallow JSON output",
+  "manifest_version": "3",
+  "protocol_version": 1,
+  "schema_version": 1,
+  "version": "0.1.0",
+  "language": "blood",
+  "type_aware": {
+    "enabled": false,
+    "version": null
+  },
+  "commands": [
+    "dead-code",
+    "architecture",
+    "duplication",
+    "health",
+    "combined",
+    "audit",
+    "security",
+    "watch",
+    "report",
+    "trace",
+    "inspect",
+    "guard",
+    "fix",
+    "mutation",
+    "flags",
+    "lsp",
+    "mcp",
+    "explain",
+    "init",
+    "doctor",
+    "setup",
+    "schema",
+    "help",
+    "version"
+  ],
+  "global_flags": [
+    "-r",
+    "--root",
+    "-c",
+    "--config",
+    "-q",
+    "--quiet",
+    "-f",
+    "--format",
+    "-o",
+    "--output-file",
+    "--pretty",
+    "--json-file",
+    "--sarif-file",
+    "--report-path-prefix",
+    "--lean",
+    "--from",
+    "--once",
+    "--all",
+    "--only-analyses",
+    "--skip-analyses",
+    "--only-rules",
+    "--skip-rules",
+    "--changed-since",
+    "--base",
+    "--save-baseline",
+    "--baseline",
+    "--no-baseline",
+    "--report-only",
+    "--fail-on-findings",
+    "--ci",
+    "--mode",
+    "--min-tokens",
+    "--min-lines",
+    "--min-occurrences",
+    "--skip-local",
+    "--near",
+    "--type-aware",
+    "--max-cyclomatic",
+    "--max-cognitive",
+    "--max-crap",
+    "--coverage",
+    "--score",
+    "--complexity",
+    "--file-scores",
+    "--hotspots",
+    "--targets",
+    "--coverage-gaps",
+    "--top",
+    "--sort",
+    "--since",
+    "--min-commits",
+    "--candidates",
+    "--file",
+    "--symbol",
+    "--path",
+    "--dependency",
+    "--trace",
+    "--dry-run",
+    "--plan",
+    "--skipped",
+    "--max-mutants",
+    "--mutant-time-cap",
+    "--guide",
+    "--agents",
+    "--hooks",
+    "--target",
+    "--status",
+    "--check",
+    "--remove",
+    "-v",
+    "-V",
+    "--version",
+    "-h",
+    "--help"
+  ],
+  "subcommands": {
+    "setup": [
+      "hooks"
+    ],
+    "setup hooks": [
+      "install",
+      "status",
+      "uninstall",
+      "run"
+    ]
+  },
+  "hook_targets": [
+    "git",
+    "claude",
+    "codex",
+    "all"
+  ],
+  "output_formats": [
+    "human",
+    "json",
+    "compact",
+    "github-annotations",
+    "sarif",
+    "markdown",
+    "codeclimate",
+    "github-summary",
+    "pr-comment-github",
+    "pr-comment-gitlab",
+    "badge"
+  ],
+  "exit_codes": {
+    "0": "pass",
+    "1": "gate failed",
+    "2": "invalid input or execution error"
+  },
+  "security_candidates": [
+    "ffi-overgrant",
+    "cleartext-url",
+    "secret-like-value",
+    "unsafe-block",
+    "shell-interpolation",
+    "unlimited-capabilities",
+    "test-only-capability"
+  ],
+  "severity_levels": [
+    "error",
+    "warn",
+    "off"
+  ],
+  "rules": [
+    {
+      "id": "parse-error",
+      "analysis": "parse",
+      "default_severity": "error",
+      "meaning": "blood-fallow cannot read the file or the folder, so the report can miss its findings.",
+      "fix": "Run `blood check` and correct the syntax error. If the system refuses to read a file or folder, change its permissions or add it to `ignore`. Replace a symbolic link with a real file or folder.",
+      "fixable": false
+    },
+    {
+      "id": "unused-file",
+      "analysis": "dead-code",
+      "default_severity": "error",
+      "meaning": "No entry point, test or public API reaches a definition of the file.",
+      "fix": "Delete the file.",
+      "fixable": false
+    },
+    {
+      "id": "dead-public",
+      "analysis": "dead-code",
+      "default_severity": "error",
+      "meaning": "No entry point, test or public API reaches the public definition.",
+      "fix": "Delete the definition.",
+      "fixable": true
+    },
+    {
+      "id": "dead-private",
+      "analysis": "dead-code",
+      "default_severity": "error",
+      "meaning": "No entry point, test or public API reaches the private definition.",
+      "fix": "Delete the definition.",
+      "fixable": true
+    },
+    {
+      "id": "test-only",
+      "analysis": "dead-code",
+      "default_severity": "warn",
+      "meaning": "No code outside tests reaches the definition, and it is not in a test file.",
+      "fix": "Move the definition to a test file, or delete it with its tests.",
+      "fixable": false
+    },
+    {
+      "id": "unused-dependency",
+      "analysis": "dead-code",
+      "default_severity": "error",
+      "meaning": "No code of the package names something from the dependency.",
+      "fix": "Run `blood pkg remove <name>`.",
+      "fixable": true
+    },
+    {
+      "id": "test-only-dependency",
+      "analysis": "dead-code",
+      "default_severity": "warn",
+      "meaning": "Only test files use the dependency, but it is in `deps`.",
+      "fix": "Move the entry from `deps` to `test_deps`.",
+      "fixable": true
+    },
+    {
+      "id": "circular-dependency",
+      "analysis": "architecture",
+      "default_severity": "warn",
+      "meaning": "Namespaces use each other in a cycle, so no part can change on its own.",
+      "fix": "Move the shared definitions to a namespace that uses neither side.",
+      "fixable": false
+    },
+    {
+      "id": "boundary-violation",
+      "analysis": "architecture",
+      "default_severity": "error",
+      "meaning": "Code uses a namespace that a boundary rule in blood-fallow.json forbids.",
+      "fix": "Use a permitted namespace, or change the rule.",
+      "fixable": false
+    },
+    {
+      "id": "large-function",
+      "analysis": "health",
+      "default_severity": "warn",
+      "meaning": "The function has more lines than the limit.",
+      "fix": "Move a part with one purpose to its own function.",
+      "fixable": false
+    },
+    {
+      "id": "complexity",
+      "analysis": "health",
+      "default_severity": "warn",
+      "meaning": "The function is over the cyclomatic or the cognitive limit.",
+      "fix": "Return early, or move a branch to its own function.",
+      "fixable": false
+    },
+    {
+      "id": "high-crap-score",
+      "analysis": "health",
+      "default_severity": "warn",
+      "meaning": "The function is complex and has low test coverage, so a change to it is a risk.",
+      "fix": "Add tests for the function, or move a branch to its own function.",
+      "fixable": false
+    },
+    {
+      "id": "code-duplication",
+      "analysis": "duplication",
+      "default_severity": "warn",
+      "meaning": "The same sequence of tokens is in more than one place.",
+      "fix": "Move the shared code to one function.",
+      "fixable": false
+    },
+    {
+      "id": "hardcoded-secret",
+      "analysis": "security",
+      "default_severity": "error",
+      "meaning": "A string has the format of a real key, token or private key.",
+      "fix": "Revoke the secret, and read the new one from the environment or a secret store.",
+      "fixable": false
+    },
+    {
+      "id": "cleartext-transport",
+      "analysis": "security",
+      "default_severity": "warn",
+      "meaning": "A request goes to another machine without encryption, so others can read or change it.",
+      "fix": "Use `https://`, `wss://` or `sftp://`.",
+      "fixable": false
+    },
+    {
+      "id": "capability-overgrant",
+      "analysis": "security",
+      "default_severity": "warn",
+      "meaning": "`caps` in package.blood permits host access that no code of the package or its dependencies needs.",
+      "fix": "Remove the capability from `caps`, then run `blood check` and `blood test`.",
+      "fixable": false
+    },
+    {
+      "id": "ffi-overgrant",
+      "analysis": "security",
+      "default_severity": "warn",
+      "meaning": "`ffi.symbols` in package.blood permits a C symbol that no code of the package names. Needs `--candidates`.",
+      "fix": "Remove the symbol from `ffi.symbols`, then run `blood check`.",
+      "fixable": false
+    },
+    {
+      "id": "unsafe-c-function",
+      "analysis": "security",
+      "default_severity": "warn",
+      "meaning": "An `extern service` binds a C function that can overflow a buffer, race on a file name or start a shell.",
+      "fix": "Use a function with a size limit, or the `std` operation for the same task.",
+      "fixable": false
+    },
+    {
+      "id": "cleartext-url",
+      "analysis": "security",
+      "default_severity": "warn",
+      "meaning": "The source has an `http://`, `ws://` or `ftp://` URL to another machine, and its use is not known. Needs `--candidates`.",
+      "fix": "Use an encrypted URL if code connects to it.",
+      "fixable": false
+    },
+    {
+      "id": "secret-like-value",
+      "analysis": "security",
+      "default_severity": "warn",
+      "meaning": "A fixed value has the name of a secret, or a URL contains a password. Needs `--candidates`.",
+      "fix": "Read a real secret from the environment or a secret store.",
+      "fixable": false
+    },
+    {
+      "id": "unsafe-block",
+      "analysis": "security",
+      "default_severity": "warn",
+      "meaning": "The code provides `std.Unsafe`, so the compiler does not check its pointers. Needs `--candidates`.",
+      "fix": "Check each pointer and length at this boundary, or use a safe operation.",
+      "fixable": false
+    },
+    {
+      "id": "shell-interpolation",
+      "analysis": "security",
+      "default_severity": "warn",
+      "meaning": "A script for `sh -c` contains an interpolated value. Needs `--candidates`.",
+      "fix": "Run the program directly and give the value as an argument.",
+      "fixable": false
+    },
+    {
+      "id": "unlimited-capabilities",
+      "analysis": "security",
+      "default_severity": "warn",
+      "meaning": "The package has no `caps` field, so Blood permits all host access. Needs `--candidates`.",
+      "fix": "Add `caps` with only the capabilities that the package needs.",
+      "fixable": false
+    },
+    {
+      "id": "test-only-capability",
+      "analysis": "security",
+      "default_severity": "warn",
+      "meaning": "Only tests need a capability in `caps`. Needs `--candidates`.",
+      "fix": "Move the capability from `caps` to `test_caps`.",
+      "fixable": false
+    },
+    {
+      "id": "stale-suppression",
+      "analysis": "suppressions",
+      "default_severity": "warn",
+      "meaning": "A fallow-ignore comment matches no finding.",
+      "fix": "Delete the comment.",
+      "fixable": true
+    }
+  ],
+  "rule_groups": {
+    "unused-deps": [
+      "unused-dependency"
+    ],
+    "misplaced-deps": [
+      "test-only-dependency"
+    ],
+    "suppressions": [
+      "stale-suppression"
+    ]
+  },
+  "type": "object",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/baseline"
+    },
+    {
+      "allOf": [
+        {
+          "$ref": "#/$defs/header"
+        },
+        {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/report"
+            },
+            {
+              "$ref": "#/$defs/error"
+            },
+            {
+              "$ref": "#/$defs/explain"
+            },
+            {
+              "$ref": "#/$defs/trace"
+            },
+            {
+              "$ref": "#/$defs/inspect-target"
+            },
+            {
+              "$ref": "#/$defs/guard"
+            },
+            {
+              "$ref": "#/$defs/init"
+            },
+            {
+              "$ref": "#/$defs/doctor"
+            },
+            {
+              "$ref": "#/$defs/hooks"
+            },
+            {
+              "$ref": "#/$defs/fix"
+            },
+            {
+              "$ref": "#/$defs/mutation-plan"
+            },
+            {
+              "$ref": "#/$defs/mutation"
+            },
+            {
+              "$ref": "#/$defs/flags"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "strings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "baseline": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "ids": {
+          "$ref": "#/$defs/strings"
+        }
+      }
+    },
+    "header": {
+      "type": "object",
+      "required": [
+        "protocol_version",
+        "schema_version",
+        "version",
+        "language",
+        "type_aware"
+      ],
+      "properties": {
+        "protocol_version": {
+          "const": 1
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "version": {
+          "type": "string"
+        },
+        "language": {
+          "const": "blood"
+        },
+        "type_aware": {
+          "oneOf": [
+            {
+              "const": {
+                "enabled": false,
+                "version": null
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "enabled",
+                "version",
+                "reason"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "const": false
+                },
+                "version": {
+                  "type": "null"
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "enabled",
+                "version"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "const": true
+                },
+                "version": {
+                  "type": "string"
+                },
+                "unresolved": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "error": {
+      "required": [
+        "error",
+        "message",
+        "exit_code"
+      ],
+      "properties": {
+        "error": {
+          "const": true
+        },
+        "message": {
+          "type": "string"
+        },
+        "exit_code": {
+          "const": 2
+        }
+      }
+    },
+    "report": {
+      "required": [
+        "kind",
+        "exit_code",
+        "checks",
+        "total_issues",
+        "findings",
+        "gate_outcomes"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "dead-code",
+            "architecture",
+            "duplication",
+            "health",
+            "combined",
+            "audit",
+            "security"
+          ]
+        },
+        "exit_code": {
+          "enum": [
+            0,
+            1
+          ]
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "dead-code",
+              "architecture",
+              "duplication",
+              "health",
+              "security"
+            ]
+          }
+        },
+        "near_clone_groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "instances",
+              "token_count",
+              "line_count",
+              "similarity",
+              "fingerprint"
+            ],
+            "properties": {
+              "instances": {
+                "type": "array",
+                "minItems": 2,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "file",
+                    "start_line",
+                    "end_line"
+                  ],
+                  "properties": {
+                    "file": {
+                      "type": "string"
+                    },
+                    "start_line": {
+                      "$ref": "#/$defs/count"
+                    },
+                    "end_line": {
+                      "$ref": "#/$defs/count"
+                    }
+                  }
+                }
+              },
+              "token_count": {
+                "$ref": "#/$defs/count"
+              },
+              "line_count": {
+                "$ref": "#/$defs/count"
+              },
+              "similarity": {
+                "type": "number",
+                "minimum": 0.8,
+                "maximum": 1
+              },
+              "fingerprint": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "total_issues": {
+          "$ref": "#/$defs/count"
+        },
+        "report_path_prefix": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "object",
+          "required": [
+            "files",
+            "packages",
+            "definitions",
+            "errors"
+          ],
+          "properties": {
+            "top": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/count"
+                }
+              ]
+            }
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/count"
+          }
+        },
+        "_meta": {
+          "type": "object",
+          "required": [
+            "actions"
+          ],
+          "properties": {
+            "actions": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/actions"
+              }
+            }
+          }
+        },
+        "gate_outcomes": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/gate"
+          }
+        },
+        "health": {
+          "$ref": "#/$defs/health"
+        },
+        "sections": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "score",
+              "complexity",
+              "file_scores",
+              "hotspots",
+              "targets",
+              "coverage_gaps"
+            ]
+          }
+        },
+        "coverage": {
+          "type": "object",
+          "required": [
+            "source",
+            "files_matched",
+            "files_total"
+          ],
+          "properties": {
+            "source": {
+              "type": "string"
+            },
+            "files_matched": {
+              "$ref": "#/$defs/count"
+            },
+            "files_total": {
+              "$ref": "#/$defs/count"
+            }
+          }
+        },
+        "file_scores": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "fan_in",
+              "fan_out",
+              "dead_code_ratio",
+              "complexity_density",
+              "maintainability_index",
+              "total_cyclomatic",
+              "total_cognitive",
+              "function_count",
+              "lines",
+              "crap_max",
+              "crap_above_threshold"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": {
+              "type": "number"
+            }
+          }
+        },
+        "hotspots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "score",
+              "commits",
+              "weighted_commits",
+              "lines_added",
+              "lines_deleted",
+              "complexity_density",
+              "fan_in",
+              "trend"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "trend": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": {
+              "type": "number"
+            }
+          }
+        },
+        "hotspot_summary": {
+          "type": "object",
+          "required": [
+            "status",
+            "since",
+            "min_commits",
+            "files_analyzed",
+            "files_excluded",
+            "shallow_clone"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "measured",
+                "unavailable"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            },
+            "since": {
+              "type": "string"
+            },
+            "shallow_clone": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/count"
+          }
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "priority",
+              "efficiency",
+              "recommendation",
+              "category",
+              "effort",
+              "confidence",
+              "factors"
+            ],
+            "properties": {
+              "priority": {
+                "type": "number"
+              },
+              "efficiency": {
+                "type": "number"
+              },
+              "factors": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "metric",
+                    "value",
+                    "threshold",
+                    "detail"
+                  ]
+                }
+              },
+              "complex_functions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "name",
+                    "line",
+                    "cognitive"
+                  ]
+                }
+              }
+            },
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "target_thresholds": {
+          "type": "object",
+          "required": [
+            "fan_in_p95",
+            "fan_in_p75",
+            "fan_in_p25",
+            "fan_out_p95",
+            "fan_out_p90"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/count"
+          }
+        },
+        "coverage_gaps": {
+          "type": "object",
+          "required": [
+            "summary",
+            "files",
+            "exports"
+          ],
+          "properties": {
+            "summary": {
+              "type": "object",
+              "required": [
+                "runtime_files",
+                "covered_files",
+                "file_coverage_pct",
+                "untested_files",
+                "untested_exports"
+              ],
+              "additionalProperties": {
+                "type": "number"
+              }
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "path",
+                  "value_export_count"
+                ]
+              }
+            },
+            "exports": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "path",
+                  "export_name",
+                  "line"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "security"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "checks": {
+                "items": {
+                  "const": "security"
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "checks": {
+                "items": {
+                  "enum": [
+                    "dead-code",
+                    "architecture",
+                    "duplication",
+                    "health"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ],
+      "if": {
+        "required": [
+          "_meta"
+        ]
+      },
+      "then": {
+        "properties": {
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/finding-core"
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "findings": {
+            "$ref": "#/$defs/findings"
+          }
+        }
+      }
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "gate": {
+      "type": "object",
+      "required": [
+        "status",
+        "enforced",
+        "observed",
+        "threshold"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "pass",
+            "fail"
+          ]
+        },
+        "enforced": {
+          "type": "boolean"
+        },
+        "observed": {
+          "$ref": "#/$defs/count"
+        },
+        "threshold": {
+          "const": 0
+        }
+      }
+    },
+    "health": {
+      "type": "object",
+      "required": [
+        "language",
+        "formula_version",
+        "score",
+        "grade",
+        "metrics",
+        "penalties"
+      ],
+      "properties": {
+        "language": {
+          "const": "blood"
+        },
+        "formula_version": {
+          "const": 1
+        },
+        "score": {
+          "type": "number"
+        },
+        "grade": {
+          "enum": [
+            "A",
+            "B",
+            "C",
+            "D",
+            "F"
+          ]
+        },
+        "metrics": {
+          "type": "object",
+          "required": [
+            "total_files",
+            "definitions",
+            "functions",
+            "critical_functions",
+            "large_functions",
+            "lines",
+            "duplicated_lines"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/count"
+          }
+        },
+        "penalties": {
+          "type": "object",
+          "required": [
+            "dead_code",
+            "complexity",
+            "unit_size",
+            "unused_deps",
+            "boundary_violations",
+            "duplication"
+          ],
+          "additionalProperties": {
+            "type": "number"
+          }
+        }
+      }
+    },
+    "location": {
+      "type": "object",
+      "required": [
+        "path",
+        "line",
+        "end_line"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "line": {
+          "$ref": "#/$defs/count"
+        },
+        "end_line": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    },
+    "finding": {
+      "$ref": "#/$defs/finding-core",
+      "required": [
+        "actions"
+      ]
+    },
+    "finding-core": {
+      "type": "object",
+      "required": [
+        "id",
+        "check",
+        "rule",
+        "severity",
+        "message",
+        "location"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "check": {
+          "type": "string"
+        },
+        "rule": {
+          "enum": [
+            "parse-error",
+            "unused-file",
+            "dead-public",
+            "dead-private",
+            "test-only",
+            "unused-dependency",
+            "test-only-dependency",
+            "circular-dependency",
+            "boundary-violation",
+            "large-function",
+            "complexity",
+            "high-crap-score",
+            "code-duplication",
+            "hardcoded-secret",
+            "cleartext-transport",
+            "capability-overgrant",
+            "ffi-overgrant",
+            "unsafe-c-function",
+            "cleartext-url",
+            "secret-like-value",
+            "unsafe-block",
+            "shell-interpolation",
+            "unlimited-capabilities",
+            "test-only-capability",
+            "stale-suppression"
+          ]
+        },
+        "severity": {
+          "enum": [
+            "error",
+            "warn"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "location": {
+          "$ref": "#/$defs/location"
+        },
+        "metrics": {
+          "type": "object",
+          "required": [
+            "cyclomatic",
+            "cognitive",
+            "lines",
+            "crap",
+            "coverage_pct",
+            "coverage_source"
+          ],
+          "properties": {
+            "coverage_source": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": {
+            "type": "number"
+          }
+        },
+        "related_locations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          }
+        },
+        "actions": {
+          "$ref": "#/$defs/actions"
+        }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "type",
+          "auto_fixable",
+          "description"
+        ],
+        "properties": {
+          "description": {
+            "type": "string"
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "type": {
+                "const": "manual"
+              },
+              "auto_fixable": {
+                "const": false
+              }
+            }
+          },
+          {
+            "properties": {
+              "type": {
+                "$ref": "#/$defs/edit_type"
+              },
+              "auto_fixable": {
+                "const": true
+              }
+            }
+          }
+        ]
+      }
+    },
+    "definition": {
+      "type": "object",
+      "required": [
+        "symbol",
+        "kind",
+        "path",
+        "line",
+        "end_line"
+      ],
+      "properties": {
+        "symbol": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "line": {
+          "$ref": "#/$defs/count"
+        },
+        "end_line": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "definitions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/definition"
+      }
+    },
+    "trace": {
+      "required": [
+        "kind",
+        "exit_code"
+      ],
+      "properties": {
+        "kind": {
+          "const": "trace"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "definition": {
+          "$ref": "#/$defs/definition"
+        },
+        "callers": {
+          "$ref": "#/$defs/definitions"
+        },
+        "callees": {
+          "$ref": "#/$defs/definitions"
+        },
+        "status": {
+          "enum": [
+            "live",
+            "dead",
+            "test-only"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "reachable": {
+          "type": "boolean"
+        },
+        "hops": {
+          "$ref": "#/$defs/count"
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "from",
+              "to"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "dependency": {
+          "type": "string"
+        },
+        "declarations": {
+          "$ref": "#/$defs/strings"
+        },
+        "warning": {
+          "type": "string"
+        },
+        "sites": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "package",
+              "path",
+              "line",
+              "symbol",
+              "in_test"
+            ]
+          }
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "locations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/location"
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "definition",
+            "status",
+            "reason",
+            "callers",
+            "callees"
+          ]
+        },
+        {
+          "required": [
+            "from",
+            "to",
+            "reachable",
+            "hops",
+            "path",
+            "reason"
+          ]
+        },
+        {
+          "required": [
+            "dependency",
+            "declarations",
+            "sites"
+          ]
+        },
+        {
+          "required": [
+            "fingerprint",
+            "locations"
+          ]
+        }
+      ]
+    },
+    "inspect-target": {
+      "required": [
+        "kind",
+        "exit_code",
+        "file",
+        "definitions",
+        "references",
+        "complexity",
+        "findings"
+      ],
+      "properties": {
+        "kind": {
+          "const": "inspect-target"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "file": {
+          "type": "string"
+        },
+        "definitions": {
+          "$ref": "#/$defs/definitions"
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "from",
+              "to",
+              "path",
+              "line"
+            ]
+          }
+        },
+        "complexity": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "line",
+              "end_line",
+              "cyclomatic",
+              "cognitive"
+            ]
+          }
+        },
+        "findings": {
+          "$ref": "#/$defs/findings"
+        }
+      }
+    },
+    "guard": {
+      "required": [
+        "kind",
+        "exit_code",
+        "files"
+      ],
+      "properties": {
+        "kind": {
+          "const": "guard"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "rules",
+              "violations"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "rules": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "from",
+                    "deny"
+                  ]
+                }
+              },
+              "violations": {
+                "$ref": "#/$defs/findings"
+              }
+            }
+          }
+        }
+      }
+    },
+    "explain": {
+      "required": [
+        "kind",
+        "rules"
+      ],
+      "properties": {
+        "kind": {
+          "const": "explain"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "rule",
+              "analysis",
+              "default_severity",
+              "meaning",
+              "fix"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "edit_type": {
+      "enum": [
+        "remove-dependency",
+        "move-to-test-deps",
+        "remove-suppression",
+        "remove-definition"
+      ]
+    },
+    "fix": {
+      "required": [
+        "kind",
+        "exit_code",
+        "dry_run",
+        "fixes",
+        "total_fixed",
+        "skipped",
+        "policy",
+        "plan"
+      ],
+      "properties": {
+        "kind": {
+          "const": "fix"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "total_fixed": {
+          "$ref": "#/$defs/count"
+        },
+        "skipped": {
+          "$ref": "#/$defs/count"
+        },
+        "fixes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "type",
+              "finding_id",
+              "rule",
+              "path",
+              "line",
+              "message"
+            ],
+            "properties": {
+              "type": {
+                "$ref": "#/$defs/edit_type"
+              },
+              "line": {
+                "$ref": "#/$defs/count"
+              },
+              "applied": {
+                "type": "boolean"
+              },
+              "skipped": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "policy": {
+          "type": "object",
+          "required": [
+            "root",
+            "skip_rules",
+            "config_hash"
+          ],
+          "properties": {
+            "root": {
+              "type": "string"
+            },
+            "config_hash": {
+              "type": "string"
+            },
+            "skip_rules": {
+              "$ref": "#/$defs/strings"
+            },
+            "only_rules": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/strings"
+                }
+              ]
+            }
+          }
+        },
+        "plan": {
+          "type": "object",
+          "required": [
+            "files"
+          ],
+          "properties": {
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "path",
+                  "content_hash",
+                  "edits"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "content_hash": {
+                    "type": "string"
+                  },
+                  "edits": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "start",
+                        "end",
+                        "replacement"
+                      ],
+                      "properties": {
+                        "start": {
+                          "$ref": "#/$defs/count"
+                        },
+                        "end": {
+                          "$ref": "#/$defs/count"
+                        },
+                        "replacement": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "flags": {
+      "required": [
+        "kind",
+        "exit_code",
+        "total_flags",
+        "dynamic_reads",
+        "flags"
+      ],
+      "properties": {
+        "kind": {
+          "const": "flags"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "total_flags": {
+          "$ref": "#/$defs/count"
+        },
+        "dynamic_reads": {
+          "$ref": "#/$defs/count"
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "kind",
+              "status",
+              "toggle",
+              "sites"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "environment",
+                  "constant",
+                  "check"
+                ]
+              },
+              "status": {
+                "enum": [
+                  "active",
+                  "always-on",
+                  "always-off",
+                  "test-only",
+                  "unused"
+                ]
+              },
+              "toggle": {
+                "type": "boolean"
+              },
+              "sites": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "path",
+                    "line",
+                    "symbol",
+                    "reachability",
+                    "conditional",
+                    "dead_branch"
+                  ],
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "$ref": "#/$defs/count"
+                    },
+                    "symbol": {
+                      "type": "string"
+                    },
+                    "reachability": {
+                      "enum": [
+                        "live",
+                        "test-only",
+                        "dead"
+                      ]
+                    },
+                    "conditional": {
+                      "type": "boolean"
+                    },
+                    "dead_branch": {
+                      "anyOf": [
+                        {
+                          "type": "null"
+                        },
+                        {
+                          "type": "object",
+                          "required": [
+                            "line",
+                            "end_line"
+                          ],
+                          "properties": {
+                            "line": {
+                              "$ref": "#/$defs/count"
+                            },
+                            "end_line": {
+                              "$ref": "#/$defs/count"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "mutation_scope": {
+      "type": "object",
+      "required": [
+        "mode",
+        "base",
+        "commit",
+        "paths",
+        "functions"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "changed",
+            "paths",
+            "all"
+          ]
+        },
+        "base": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "paths": {
+          "$ref": "#/$defs/strings"
+        },
+        "functions": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "ratio": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 1
+    },
+    "mutant": {
+      "type": "object",
+      "required": [
+        "mutant_id",
+        "file",
+        "line",
+        "column",
+        "span",
+        "operator",
+        "function",
+        "original",
+        "replacement",
+        "diff"
+      ],
+      "properties": {
+        "line": {
+          "$ref": "#/$defs/count"
+        },
+        "column": {
+          "$ref": "#/$defs/count"
+        },
+        "operator": {
+          "enum": [
+            "relational-operator",
+            "negate-condition",
+            "boolean-literal",
+            "numeric-literal",
+            "removed-call",
+            "removed-assignment"
+          ]
+        },
+        "span": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/count"
+          }
+        },
+        "disposition": {
+          "enum": [
+            "planned",
+            "pending"
+          ]
+        },
+        "status": {
+          "enum": [
+            "killed",
+            "timeout",
+            "survived",
+            "no_coverage",
+            "compile_error",
+            "runtime_error",
+            "pending"
+          ]
+        },
+        "tests": {
+          "$ref": "#/$defs/count"
+        }
+      },
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "mutation-plan": {
+      "required": [
+        "kind",
+        "exit_code",
+        "scope",
+        "counts",
+        "mutants"
+      ],
+      "properties": {
+        "kind": {
+          "const": "mutation-plan"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "scope": {
+          "$ref": "#/$defs/mutation_scope"
+        },
+        "counts": {
+          "type": "object",
+          "required": [
+            "total",
+            "planned",
+            "pending",
+            "skipped",
+            "skipped_by_reason"
+          ],
+          "properties": {
+            "skipped_by_reason": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/count"
+              }
+            }
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/count"
+          }
+        },
+        "mutants": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/mutant"
+              },
+              {
+                "required": [
+                  "disposition"
+                ]
+              }
+            ]
+          }
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/mutant"
+              },
+              {
+                "required": [
+                  "reason"
+                ],
+                "properties": {
+                  "reason": {
+                    "enum": [
+                      "duplicate",
+                      "equal-branches",
+                      "capacity-hint",
+                      "debug-output"
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "mutation": {
+      "required": [
+        "kind",
+        "exit_code",
+        "scope",
+        "completion",
+        "summary",
+        "mutants",
+        "gate_outcomes"
+      ],
+      "properties": {
+        "kind": {
+          "const": "mutation"
+        },
+        "exit_code": {
+          "enum": [
+            0,
+            1
+          ]
+        },
+        "scope": {
+          "$ref": "#/$defs/mutation_scope"
+        },
+        "completion": {
+          "enum": [
+            "complete",
+            "partial"
+          ]
+        },
+        "summary": {
+          "type": "object",
+          "required": [
+            "counts",
+            "score",
+            "coverage"
+          ],
+          "properties": {
+            "counts": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/count"
+              },
+              "required": [
+                "total",
+                "killed",
+                "timeout",
+                "survived",
+                "no_coverage",
+                "compile_error",
+                "runtime_error",
+                "pending"
+              ]
+            },
+            "score": {
+              "$ref": "#/$defs/ratio"
+            },
+            "coverage": {
+              "$ref": "#/$defs/ratio"
+            }
+          }
+        },
+        "mutants": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/mutant"
+              },
+              {
+                "required": [
+                  "status",
+                  "tests"
+                ]
+              }
+            ]
+          }
+        },
+        "gate_outcomes": {
+          "type": "object",
+          "required": [
+            "mutation-survivors"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/gate"
+          }
+        }
+      }
+    },
+    "init": {
+      "required": [
+        "kind",
+        "exit_code",
+        "files"
+      ],
+      "properties": {
+        "kind": {
+          "const": "init"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "files": {
+          "$ref": "#/$defs/strings"
+        }
+      }
+    },
+    "doctor": {
+      "required": [
+        "kind",
+        "exit_code",
+        "checks"
+      ],
+      "properties": {
+        "kind": {
+          "const": "doctor"
+        },
+        "exit_code": {
+          "enum": [
+            0,
+            2
+          ]
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "status",
+              "message"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "ok",
+                  "info",
+                  "error"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "hooks": {
+      "required": [
+        "kind",
+        "exit_code",
+        "hooks"
+      ],
+      "properties": {
+        "kind": {
+          "const": "hooks"
+        },
+        "exit_code": {
+          "enum": [
+            0,
+            1
+          ]
+        },
+        "hooks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "target",
+              "path",
+              "status",
+              "installed"
+            ],
+            "properties": {
+              "target": {
+                "enum": [
+                  "git",
+                  "claude",
+                  "codex"
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "installed": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "command_details": [
+    {
+      "name": "combined",
+      "usage": "blood-fallow [OPTIONS]",
+      "summary": "Run dead-code, architecture, duplication, and health in one pass.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "dead-code",
+      "usage": "blood-fallow dead-code [OPTIONS]",
+      "summary": "Find unused files, definitions, and dependencies.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "architecture",
+      "usage": "blood-fallow architecture [OPTIONS]",
+      "summary": "Check namespace cycles and boundary rules.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "duplication",
+      "usage": "blood-fallow duplication [OPTIONS]",
+      "summary": "Find exact, structural, and loose code clones.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "health",
+      "usage": "blood-fallow health [OPTIONS]",
+      "summary": "Compute complexity, file scores, hotspots, targets, and coverage gaps.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "audit",
+      "usage": "blood-fallow audit --base <REF> [OPTIONS]",
+      "summary": "Report findings introduced since the base Git ref.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "trace",
+      "usage": "blood-fallow trace <SYMBOL> [OPTIONS]",
+      "summary": "Show callers, callees, paths, or dependency sites.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "inspect",
+      "usage": "blood-fallow inspect --file <PATH> | --symbol <SYMBOL>",
+      "summary": "Show definitions, references, complexity, and findings.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "guard",
+      "usage": "blood-fallow guard <FILE>...",
+      "summary": "Show boundary rules and violations for specific files.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "fix",
+      "usage": "blood-fallow fix --dry-run | --plan <FILE>",
+      "summary": "Preview or apply approved edits for fixable findings.",
+      "agent_use": "preview-then-plan"
+    },
+    {
+      "name": "mutation",
+      "usage": "blood-fallow mutation --plan [PATH...]",
+      "summary": "Plan or run mutation testing against project tests.",
+      "agent_use": "plan-only"
+    },
+    {
+      "name": "security",
+      "usage": "blood-fallow security [OPTIONS]",
+      "summary": "Surface opt-in security candidates for human review.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "flags",
+      "usage": "blood-fallow flags [OPTIONS]",
+      "summary": "List environment variables, fixed switches, and flag checks.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "explain",
+      "usage": "blood-fallow explain <RULE>...",
+      "summary": "Explain one or more rules and how to fix them.",
+      "agent_use": "safe"
+    },
+    {
+      "name": "watch",
+      "usage": "blood-fallow watch [--once]",
+      "summary": "Repeat checks when project files change.",
+      "agent_use": "avoid-interactive"
+    },
+    {
+      "name": "schema",
+      "usage": "blood-fallow schema",
+      "summary": "Print the capability manifest and JSON Schema.",
+      "agent_use": "safe"
+    }
+  ],
+  "flags": [
+    {
+      "name": "--root",
+      "aliases": [
+        "-r"
+      ],
+      "value": "DIR",
+      "commands": [
+        "all"
+      ],
+      "description": "Project root directory (default: .)."
+    },
+    {
+      "name": "--config",
+      "aliases": [
+        "-c"
+      ],
+      "value": "FILE",
+      "commands": [
+        "combined",
+        "dead-code",
+        "architecture",
+        "duplication",
+        "health",
+        "audit",
+        "fix",
+        "mutation",
+        "security",
+        "flags"
+      ],
+      "description": "Path to blood-fallow.json."
+    },
+    {
+      "name": "--format",
+      "aliases": [
+        "-f"
+      ],
+      "value": "FORMAT",
+      "commands": [
+        "all"
+      ],
+      "description": "Output format (use json for agents)."
+    },
+    {
+      "name": "--quiet",
+      "aliases": [
+        "-q"
+      ],
+      "value": null,
+      "commands": [
+        "all"
+      ],
+      "description": "Suppress progress output on stderr."
+    },
+    {
+      "name": "--only-analyses",
+      "aliases": [],
+      "value": "LIST",
+      "commands": [
+        "combined",
+        "audit",
+        "watch"
+      ],
+      "description": "Run only listed analyses."
+    },
+    {
+      "name": "--skip-analyses",
+      "aliases": [],
+      "value": "LIST",
+      "commands": [
+        "combined",
+        "audit",
+        "watch"
+      ],
+      "description": "Skip listed analyses."
+    },
+    {
+      "name": "--only-rules",
+      "aliases": [],
+      "value": "LIST",
+      "commands": [
+        "dead-code",
+        "architecture",
+        "duplication",
+        "health",
+        "security",
+        "fix"
+      ],
+      "description": "Report or fix only listed rules or groups."
+    },
+    {
+      "name": "--skip-rules",
+      "aliases": [],
+      "value": "LIST",
+      "commands": [
+        "dead-code",
+        "architecture",
+        "duplication",
+        "health",
+        "security",
+        "fix"
+      ],
+      "description": "Exclude listed rules or groups."
+    },
+    {
+      "name": "--changed-since",
+      "aliases": [
+        "--base"
+      ],
+      "value": "REF",
+      "commands": [
+        "audit",
+        "mutation"
+      ],
+      "description": "Git base ref (default: origin/main)."
+    },
+    {
+      "name": "--dry-run",
+      "aliases": [],
+      "value": null,
+      "commands": [
+        "fix"
+      ],
+      "description": "Preview edits as JSON without modifying files."
+    },
+    {
+      "name": "--plan",
+      "aliases": [],
+      "value": "FILE",
+      "commands": [
+        "fix",
+        "mutation"
+      ],
+      "description": "Apply an approved fix plan or plan mutants without running tests."
+    },
+    {
+      "name": "--report-only",
+      "aliases": [],
+      "value": null,
+      "commands": [
+        "combined",
+        "dead-code",
+        "architecture",
+        "duplication",
+        "health",
+        "audit",
+        "watch",
+        "mutation"
+      ],
+      "description": "Print findings and gate_outcomes with exit code 0."
+    },
+    {
+      "name": "--type-aware",
+      "aliases": [],
+      "value": null,
+      "commands": [
+        "combined",
+        "dead-code",
+        "health",
+        "watch"
+      ],
+      "description": "Resolve method callers using the Blood compiler."
+    }
+  ],
+  "mcp_tools": [
+    {
+      "name": "analyze",
+      "title": "Analyze project",
+      "description": "Run dead-code, architecture, duplication, or health analysis.",
+      "read_only": true,
+      "modifies_source": false,
+      "cli": "blood-fallow --report-only",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "analysis": {
+            "type": "string",
+            "enum": [
+              "dead-code",
+              "architecture",
+              "duplication",
+              "health"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "fix_preview",
+      "title": "Preview fixes",
+      "description": "Compute a fix plan and return a plan_id without editing files.",
+      "read_only": true,
+      "modifies_source": false,
+      "cli": "blood-fallow fix --dry-run",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "only_rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "fix_apply",
+      "title": "Apply fix plan",
+      "description": "Apply a previously previewed fix plan by plan_id.",
+      "read_only": false,
+      "modifies_source": true,
+      "cli": "blood-fallow fix --plan <FILE>",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "plan_id"
+        ],
+        "properties": {
+          "plan_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "only_rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "mutation",
+      "title": "Plan mutations",
+      "description": "List candidate mutants without executing project tests.",
+      "read_only": true,
+      "modifies_source": false,
+      "cli": "blood-fallow mutation --plan",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "all": {
+            "type": "boolean"
+          },
+          "base": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "trace",
+      "title": "Trace symbol or path",
+      "description": "Show callers, callees, namespace paths, dependency sites, or clone groups.",
+      "read_only": true,
+      "modifies_source": false,
+      "cli": "blood-fallow trace",
+      "input_schema": {
+        "type": "object",
+        "minProperties": 1,
+        "properties": {
+          "symbol": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "dependency": {
+            "type": "string"
+          },
+          "clone": {
+            "type": "string"
+          }
+        },
+        "dependentRequired": {
+          "from": [
+            "to"
+          ],
+          "to": [
+            "from"
+          ]
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "guard",
+      "title": "Guard files",
+      "description": "Show boundary rules and violations for source files.",
+      "read_only": true,
+      "modifies_source": false,
+      "cli": "blood-fallow guard",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "explain",
+      "title": "Explain rules",
+      "description": "Explain rules and recommended fixes.",
+      "read_only": true,
+      "modifies_source": false,
+      "cli": "blood-fallow explain",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "rules"
+        ],
+        "properties": {
+          "rules": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  ],
+  "mcp_resources": [
+    {
+      "uri": "blood-fallow://schema",
+      "name": "Capability manifest and JSON Schema",
+      "description": "Full protocol v1 manifest and output schema.",
+      "mime_type": "application/json",
+      "template": false
+    },
+    {
+      "uri": "blood-fallow://rules",
+      "name": "Rule catalogue",
+      "description": "All analysis rules, default severities, and fixability.",
+      "mime_type": "application/json",
+      "template": false
+    },
+    {
+      "uri": "blood-fallow://task-matrix",
+      "name": "Task routing matrix",
+      "description": "Intent-to-command routing table for coding agents.",
+      "mime_type": "application/json",
+      "template": false
+    }
+  ],
+  "task_matrix": [
+    {
+      "task": "Full project check",
+      "command": "blood-fallow --format json --quiet",
+      "notes": "Runs dead-code, architecture, duplication, and health in one pass."
+    },
+    {
+      "task": "Audit branch changes",
+      "command": "blood-fallow audit --base origin/main --format json --quiet",
+      "notes": "Reports findings introduced since the base ref."
+    },
+    {
+      "task": "Trace a symbol before deletion",
+      "command": "blood-fallow trace <symbol> --format json --quiet",
+      "notes": "Lists callers, callees, and reachability status."
+    },
+    {
+      "task": "Check boundary rules before editing",
+      "command": "blood-fallow guard <files> --format json --quiet",
+      "notes": "Lists active boundary rules and violations for each file."
+    },
+    {
+      "task": "Preview safe auto-fixes",
+      "command": "blood-fallow fix --dry-run --format json --quiet",
+      "notes": "Produces a JSON plan without modifying files."
+    },
+    {
+      "task": "Apply an approved fix plan",
+      "command": "blood-fallow fix --plan <file> --format json --quiet",
+      "notes": "Fails closed if files or policy changed since preview."
+    },
+    {
+      "task": "Plan mutation testing",
+      "command": "blood-fallow mutation --plan --format json --quiet",
+      "notes": "Lists mutants without running the project test suite."
+    },
+    {
+      "task": "Explain a rule",
+      "command": "blood-fallow explain <rule> --format json --quiet",
+      "notes": "Prints rule meaning and recommended fix."
+    }
+  ],
+  "agent_rules": [
+    "Always pass --format json --quiet and parse stdout as JSON.",
+    "Preserve exit codes 0 (pass), 1 (gate failed), and 2 (invalid input or error).",
+    "Preview fixes with fix --dry-run and apply only an approved fix --plan file.",
+    "Run mutation --plan before running project tests.",
+    "Never run interactive watch without --once."
+  ]
+}
