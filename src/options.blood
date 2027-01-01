@@ -114,7 +114,12 @@ priv fn run_rows() -> Vec<OptionRow> {
     ]
 }
 
-priv fn operator_rows() -> Vec<OptionRow> { [] }
+priv fn operator_rows() -> Vec<OptionRow> {
+    [
+        row("--operators", [], "LIST", "mutation", "Run only these mutation operators or groups (default, opt-in, all).")
+        row("--exclude-operators", [], "LIST", "mutation", "Exclude these mutation operators or groups.")
+    ]
+}
 
 priv fn saved_rows() -> Vec<OptionRow> {
     [

@@ -304,7 +304,7 @@ test "live mutation run persists last.json with files and covering_tests, and re
         health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", code.clone()), ("a_tests.blood", tests)])?
 
         // With --no-cache, no .blood-fallow folder is written.
-        let (no_cache_json, nc_code) = mutation_run(dir, ["--all", "--max-mutants", "1", "--no-cache", "-f", "json"])?
+        let (no_cache_json, nc_code) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--max-mutants", "1", "--no-cache", "-f", "json"])?
         assert nc_code == 1
         assert !std.sys.Fs.exists("$dir/.blood-fallow")?
         let nc_doc = std.json.Value.parse(no_cache_json)?
@@ -312,7 +312,7 @@ test "live mutation run persists last.json with files and covering_tests, and re
         assert nc_doc.get("mutants")?.at(0)?.get("covering_tests")?.at(0)?.as_str() == .Some("app.t adult")
 
         // Human run without --no-cache persists last.json and .gitignore.
-        let (_, run_code) = mutation_run(dir, ["--all", "--max-mutants", "1"])?
+        let (_, run_code) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--max-mutants", "1"])?
         assert run_code == 1
         assert std.sys.Fs.read_text("$dir/.blood-fallow/.gitignore")? == "*\n"
         assert std.sys.Fs.exists("$dir/.blood-fallow/cache/mutation/last.json")?

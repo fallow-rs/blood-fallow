@@ -24,8 +24,98 @@ pub struct Mutant {
     pub enter: u64
 }
 
-pub const OPERATORS: [str; 6] = ["relational-operator", "negate-condition", "boolean-literal", "numeric-literal", "removed-call", "removed-assignment"]
-pub const REASONS: [str; 4] = ["duplicate", "equal-branches", "capacity-hint", "debug-output"]
+@derive(std.Json)
+pub struct OperatorInfo {
+    pub name: str
+    pub tier: str
+    pub summary: str
+}
+
+pub const OPERATORS: [str; 11] = [
+    "relational-operator", "negate-condition", "boolean-literal", "numeric-literal", "removed-call", "removed-assignment"
+    "arithmetic-operator", "logical-operator", "unary-operator", "range-boundary", "return-value"
+]
+pub const OPT_IN: [str; 0] = []
+pub const REASONS: [str; 5] = ["duplicate", "equal-branches", "capacity-hint", "debug-output", "identity-operand"]
+
+priv fn operator_summary(name: str) -> str {
+    match name {
+        "relational-operator" => "Replace a relational comparison operator with its boundary or inverse."
+        "negate-condition" => "Negate an if or while condition."
+        "boolean-literal" => "Flip a boolean literal between true and false."
+        "numeric-literal" => "Change a numeric literal to another value of the same type."
+        "removed-call" => "Remove a standalone call statement."
+        "removed-assignment" => "Remove an assignment statement."
+        "arithmetic-operator" => "Swap binary arithmetic operators and compound assignments."
+        "logical-operator" => "Swap && and || logical operators."
+        "unary-operator" => "Remove a unary ! or - operator."
+        "range-boundary" => "Swap exclusive .. and inclusive ..= range boundaries."
+        _ => "Replace a returned expression with the default value of the declared type."
+    }
+}
+
+/// All mutation operators with tier and summary metadata.
+pub fn catalog() -> Vec<OperatorInfo> {
+    let out: Vec<OperatorInfo> = []
+    for name in OPERATORS { out.push(OperatorInfo { name: name.clone(), tier: "default", summary: operator_summary(name) }) }
+    for name in OPT_IN { out.push(OperatorInfo { name: name.clone(), tier: "opt-in", summary: operator_summary(name) }) }
+    out
+}
+
+/// Default enabled operator set.
+pub fn default_operators() -> Set<str> {
+    let out: Set<str> = Set.new()
+    for name in OPERATORS { let _ = out.insert(name.clone()) }
+    out
+}
+
+priv fn valid_operator_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for name in OPERATORS { out.push(name.clone()) }
+    for name in OPT_IN { out.push(name.clone()) }
+    out
+}
+
+priv fn expand_operator(token: str) -> Vec<str> fails { fallow.project.Problem } {
+    if token == "default" { return [o.clone() for o in OPERATORS] }
+    if token == "opt-in" { return [o.clone() for o in OPT_IN] }
+    if token == "all" { return valid_operator_names() }
+    let valid = valid_operator_names()
+    if valid.contains(token) { return [token.clone()] }
+    fail fallow.project.Problem { message: "there is no mutation operator `$token`; use default, opt-in, all, or one of: ${std.text.join(valid, ", ")}" }
+}
+
+/// Parses a comma-separated list of operator names or groups (`default`, `opt-in`, `all`).
+pub fn parse_operator_list(flag: str, value: str) -> Vec<str> fails { fallow.project.Problem } {
+    let out: Vec<str> = []
+    let seen = false
+    for raw in value.split(",") {
+        let token = raw.trim()
+        if token.is_empty() { continue }
+        seen = true
+        for name in expand_operator(token)? {
+            if !out.contains(name) { out.push(name.clone()) }
+        }
+    }
+    if !seen { fail fallow.project.Problem { message: "`$flag` has no operator names; give one or more names or groups (default, opt-in, all)" } }
+    out
+}
+
+/// Computes the enabled operator set from optional `--operators` and `--exclude-operators` lists.
+pub fn select(include: Vec<str>, include_set: bool, exclude: Vec<str>) -> Set<str> fails { fallow.project.Problem } {
+    let out: Set<str> = if include_set {
+        let picked: Set<str> = Set.new()
+        for name in include { let _ = picked.insert(name.clone()) }
+        picked
+    } else {
+        default_operators()
+    }
+    for name in exclude { let _ = out.remove(name) }
+    if out.is_empty() {
+        fail fallow.project.Problem { message: "operator selection leaves no mutation operators enabled; check `--operators` and `--exclude-operators`" }
+    }
+    out
+}
 
 /// Why the plan leaves out the mutants with this reason.
 pub fn reason_text(reason: str) -> str {
@@ -33,18 +123,19 @@ pub fn reason_text(reason: str) -> str {
         "duplicate" => "another mutant gives the same program"
         "equal-branches" => "both branches give the same value when the operands are equal"
         "capacity-hint" => "the code only reserves memory"
+        "identity-operand" => "the operand does not change the result"
         _ => "the call only prints debug output"
     }
 }
 
 /// One function with a body. `open` and `close` are the token indexes of its braces.
-struct Body { name: str, targets: Vec<str>, line: u64, end_line: u64, head: u64, open: u64, close: u64, returns: bool, exact: bool }
+pub struct Body { pub name: str, pub targets: Vec<str>, pub line: u64, pub end_line: u64, pub head: u64, pub open: u64, pub close: u64, pub returns: bool, pub exact: bool }
 
 /// The function that gets mutants, and the mutants up to now.
 /// `seen` counts the equal changes of a function, which need different ids.
-struct Site { path: str, source: str, tokens: Vec<fallow.lex.Token>, body: Body, out: Vec<Mutant>, seen: Map<str, u64> }
+pub struct Site { pub path: str, pub source: str, pub tokens: Vec<fallow.lex.Token>, pub body: Body, pub out: Vec<Mutant>, pub seen: Map<str, u64>, pub enabled: Set<str> }
 
-priv fn word(s: Site, i: u64) -> view str from { s } { fallow.syntax.word_at(s.source, s.tokens, i) }
+pub fn word(s: Site, i: u64) -> view str from { s } { fallow.syntax.word_at(s.source, s.tokens, i) }
 
 /// The last top-level brace group in `from..to`. Effect rows and contracts come before the body.
 priv fn body_braces(source: str, tokens: [fallow.lex.Token], from: u64, to: u64) -> Option<(u64, u64)> {
@@ -125,7 +216,8 @@ priv fn attributes_at(source: str, tokens: [fallow.lex.Token], from: u64, to: u6
     start
 }
 
-priv fn add(mut s: Site, operator: str, lo: u64, hi: u64, line: u64, replacement: str, skip_reason: str) {
+pub fn add(mut s: Site, operator: str, lo: u64, hi: u64, line: u64, replacement: str, skip_reason: str) {
+    if !s.enabled.contains(operator) { return }
     let original = s.source[lo..hi].clone()
     let same = "${s.body.name}\0$operator\0$original\0$replacement"
     let nth = s.seen.get_cloned(same) ?? 0
@@ -141,13 +233,13 @@ priv fn add(mut s: Site, operator: str, lo: u64, hi: u64, line: u64, replacement
 priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
 
 /// Whether there is space on both sides. `Vec<str>` has none, and a comparison has it.
-priv fn is_spaced(s: Site, i: u64) -> bool {
+pub fn is_spaced(s: Site, i: u64) -> bool {
     let t = s.tokens[i]
     t.lo > 0 && t.hi < s.source.len() && is_space(s.source.byte(t.lo - 1)) && is_space(s.source.byte(t.hi))
 }
 
 /// The index after the `>` of the type arguments that open at `i`, or `i` for a comparison.
-priv fn angle_end(s: Site, i: u64) -> u64 {
+pub fn angle_end(s: Site, i: u64) -> u64 {
     let depth: u64 = 0
     let k = i
     while k < s.body.close {
@@ -197,23 +289,23 @@ priv fn is_comparison(s: Site, i: u64) -> bool {
 }
 
 /// The end of the text of the tokens `from..to`. Code in a string comes after the token of the string.
-priv fn text_end(s: Site, from: u64, to: u64) -> u64 {
+pub fn text_end(s: Site, from: u64, to: u64) -> u64 {
     let hi: u64 = 0
     for i in from..to { hi = std.num.max(hi, s.tokens[i].hi) }
     hi
 }
 
 /// The index after the token at `i`, or after the brackets that it opens.
-priv fn after(s: Site, i: u64) -> u64 {
+pub fn after(s: Site, i: u64) -> u64 {
     let w = word(s, i)
     if w == "{" || w == "(" || w == "[" { fallow.syntax.skip_brackets(s.tokens, i) } else { i + 1 }
 }
 
 /// The word at `i`, or `""` for code in a string, which has no effect on the statement.
-priv fn outer_word(s: Site, i: u64) -> view str from { s } { if s.tokens[i].inner { s.source[0..0] } else { word(s, i) } }
+pub fn outer_word(s: Site, i: u64) -> view str from { s } { if s.tokens[i].inner { s.source[0..0] } else { word(s, i) } }
 
 /// The end of the condition that starts at `from`: the block, the arrow or the bracket after it.
-priv fn condition_end(s: Site, from: u64) -> u64 {
+pub fn condition_end(s: Site, from: u64) -> u64 {
     let i = from
     while i < s.body.close {
         let w = outer_word(s, i)
@@ -224,11 +316,19 @@ priv fn condition_end(s: Site, from: u64) -> u64 {
 }
 
 /// Whether the condition gives a name to a part of a value. The negation has no such value.
-priv fn binds(s: Site, from: u64, to: u64) -> bool {
+pub fn binds(s: Site, from: u64, to: u64) -> bool {
     let pattern = false
-    for i in from..to {
-        if s.tokens[i].inner { continue }
+    let i = from
+    while i < to {
+        if s.tokens[i].inner {
+            i += 1
+            continue
+        }
         let w = word(s, i)
+        if !pattern && w == "{" {
+            i = fallow.syntax.skip_brackets(s.tokens, i)
+            continue
+        }
         if w == "&&" || w == "||" { pattern = false }
         if pattern && s.tokens[i].kind is .Word && w != "_" && w != "is" && w != "true" && w != "false" {
             let c = w.byte(0)
@@ -236,6 +336,7 @@ priv fn binds(s: Site, from: u64, to: u64) -> bool {
             if small && word(s, i - 1) != "." && word(s, i + 1) != "." { return true }
         }
         if w == "is" { pattern = true }
+        i += 1
     }
     // `x is .Timeout { ms } {` has the braces of the pattern first.
     if !pattern || word(s, to) != "{" { return false }
@@ -245,7 +346,8 @@ priv fn binds(s: Site, from: u64, to: u64) -> bool {
 
 /// Whether the condition is one equality or one constant, which has its own mutant.
 priv fn has_own_flip(s: Site, from: u64, to: u64) -> bool {
-    if to == from + 1 { return word(s, from) == "true" || word(s, from) == "false" }
+    if to == from + 1 { return s.enabled.contains("boolean-literal") && (word(s, from) == "true" || word(s, from) == "false") }
+    if !s.enabled.contains("relational-operator") { return false }
     let equalities: u64 = 0
     let i = from
     while i < to {
@@ -383,7 +485,7 @@ priv fn has_call(s: Site, from: u64, to: u64) -> bool {
 }
 
 /// Whether the name at `i` is the method of a collection of `std` that only reserves memory.
-priv fn reserves(s: Site, i: u64) -> bool {
+pub fn reserves(s: Site, i: u64) -> bool {
     if word(s, i - 1) != "." { return false }
     if word(s, i) == "reserve" { return holds_collection(s, i - 2) }
     word(s, i) == "with_capacity" && is_collection(word(s, i - 2))
@@ -410,11 +512,11 @@ priv fn literal(mut s: Site, at: u64, call: u64) {
     add(mut s, "numeric-literal", t.lo, t.hi, t.line, n, if hint { "capacity-hint" } else { "" })
 }
 
-priv fn is_closed(s: Site, i: u64) -> bool { fallow.syntax.is_closed(s.source, s.tokens, i) }
+pub fn is_closed(s: Site, i: u64) -> bool { fallow.syntax.is_closed(s.source, s.tokens, i) }
 
-priv fn goes_on(s: Site, i: u64) -> bool { fallow.syntax.goes_on(s.source, s.tokens, i) }
+pub fn goes_on(s: Site, i: u64) -> bool { fallow.syntax.goes_on(s.source, s.tokens, i) }
 
-priv fn statement_end(s: Site, from: u64) -> u64 { fallow.syntax.statement_end(s.source, s.tokens, from, s.body.close) }
+pub fn statement_end(s: Site, from: u64) -> u64 { fallow.syntax.statement_end(s.source, s.tokens, from, s.body.close) }
 
 @derive(Copy)
 struct Chain {
@@ -452,7 +554,7 @@ priv fn chain(s: Site, from: u64) -> Chain {
     c
 }
 
-priv fn is_assignment(w: str) -> bool {
+pub fn is_assignment(w: str) -> bool {
     w == "=" || w == "+=" || w == "-=" || w == "*=" || w == "/=" || w == "%=" || w == "&=" || w == "|=" || w == "^="
 }
 
@@ -526,10 +628,14 @@ priv fn remove(mut s: Site, at: u64, blocks: Vec<u64>) {
 /// Adds the mutants of one function.
 priv fn visit(mut s: Site) {
     let blocks: Vec<u64> = [s.body.open]
+    let ret_kind = fallow.mutation.ops.return_kind(s)
+    let ops_state = fallow.mutation.ops.init_state()
+    let attr_until: u64 = 0
     for i in s.body.open + 1..s.body.close {
         let t = s.tokens[i]
         // Code inside a string only makes text.
         if t.inner { continue }
+        if t.sign == .At { attr_until = std.num.max(attr_until, fallow.syntax.attr_end(s.source, s.tokens, i)) }
         let block = blocks[blocks.len() - 1]
         if t.kind is .Punct { compare(mut s, i) }
         if t.kind is .Number { literal(mut s, i, block) }
@@ -539,20 +645,28 @@ priv fn visit(mut s: Site) {
             if w == "true" || w == "false" { literal(mut s, i, block) }
             remove(mut s, i, blocks)
         }
+        fallow.mutation.ops.visit_token(mut s, i, blocks, i < attr_until, ret_kind, mut ops_state)
         let step = fallow.syntax.bracket(t)
-        if step > 0 { blocks.push(i) }
-        if step < 0 && blocks.len() > 1 { let _ = blocks.pop() ?? 0 }
+        if step > 0 {
+            blocks.push(i)
+            fallow.mutation.ops.push_bracket(s, i, mut ops_state)
+        }
+        if step < 0 && blocks.len() > 1 {
+            let _ = blocks.pop() ?? 0
+            fallow.mutation.ops.pop_bracket(mut ops_state)
+        }
     }
+    fallow.mutation.ops.visit_tail(mut s, ret_kind)
 }
 
 /// The mutants of the functions in `source` that `wanted` selects by their first and last line. The
 /// result has the number of these functions.
-pub fn plan(path: str, source: str, wanted: (u64, u64) -> bool) -> (Vec<Mutant>, u64) {
+pub fn plan(path: str, source: str, wanted: (u64, u64) -> bool, enabled: Set<str> = default_operators()) -> (Vec<Mutant>, u64) {
     let lexed = fallow.lex.lex(source)
     let namespaces: Vec<str> = []
     let items = fallow.syntax.items(source, lexed.tokens, mut namespaces)
     let none = Body { name: "", targets: [], line: 0, end_line: 0, head: 0, open: 0, close: 0, returns: false, exact: true }
-    let s = Site { path: path.clone(), source: source.clone(), tokens: lexed.tokens.clone(), body: none, out: [], seen: Map.new() }
+    let s = Site { path: path.clone(), source: source.clone(), tokens: lexed.tokens.clone(), body: none, out: [], seen: Map.new(), enabled: enabled.clone() }
     let functions: u64 = 0
     for item in items {
         for b in bodies(source, lexed.tokens, item, path) {

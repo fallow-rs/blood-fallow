@@ -45,18 +45,22 @@ test "a mutation plan shows planned and skipped mutants" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         health_write("/p", [("package.blood", MUTATION_APP), ("a.blood", MUTATION_CODE), ("a_tests.blood", "namespace app\ntest \"t\" { assert 1 < 2 }\n")])?
         let (text, code) = mutation_run("/p", ["--plan", "--all"])?
-        assert code == 0 && text.contains("no tests ran") && text.contains("all code: 3 mutants in 3 functions")
+        assert code == 0 && text.contains("no tests ran") && text.contains("all code: 5 mutants in 3 functions")
         assert text.contains("  a.blood:3:38  relational-operator in app.adult\n    -pub fn adult(age: u64) -> bool { age >= 18 }\n    +pub fn adult(age: u64) -> bool { age > 18 }\n")
         assert text.contains("skipped (1)\n  equal-branches (1)") && !text.contains("a.blood:4:42")
         let (more, _) = mutation_run("/p", ["--plan", "--skipped", "--all"])?
         assert more.contains("a.blood:4:42  relational-operator in app.low")
         let (json, _) = mutation_run("/p", ["--plan", "--all", "-f", "json", "--max-mutants", "2"])?
         assert json.contains("\"kind\":\"mutation-plan\",\"exit_code\":0,\"scope\":{\"mode\":\"all\"")
-        assert json.contains("\"counts\":{\"total\":3,\"planned\":2,\"pending\":1,\"skipped\":1,\"skipped_by_reason\":{\"duplicate\":0,\"equal-branches\":1,")
+        assert json.contains("\"counts\":{\"total\":5,\"planned\":2,\"pending\":3,\"skipped\":1,\"skipped_by_reason\":{\"duplicate\":0,\"equal-branches\":1,")
         assert json.contains("\"disposition\":\"pending\"") && !json.contains("\"skipped\":[")
         let (full, _) = mutation_run("/p", ["--plan", "--skipped", "--all", "-f", "json"])?
         assert full.contains("\"skipped\":[{\"mutant_id\"") && full.contains("\"reason\":\"equal-branches\"")
         assert (try std.json.format_pretty(full)).ok().is_some()
+        let (filtered, _) = mutation_run("/p", ["--plan", "--all", "--operators", "relational-operator", "-f", "json"])?
+        assert filtered.contains("\"counts\":{\"total\":1,\"planned\":1,\"pending\":0,\"skipped\":1,")
+        let (excluded, _) = mutation_run("/p", ["--plan", "--all", "--exclude-operators", "return-value", "-f", "json"])?
+        assert excluded.contains("\"counts\":{\"total\":3,\"planned\":3,\"pending\":0,\"skipped\":1,")
     }
 }
 
@@ -66,12 +70,12 @@ test "the batches of the manifest show which files are tests" {
         health_write("/p/checks", [("x.blood", "namespace app\npub fn x() -> u64 { 4 }\n")])?
         health_write("/p", [("package.blood", "Package { name: \"app\", $batches }"), ("cx.blood", "namespace app\npub fn y() -> u64 { 4 }\n"), ("code.blood", "namespace app\npub fn z() -> u64 { 4 }\n")])?
         let (text, _) = mutation_run("/p", ["--plan", "--all"])?
-        assert text.contains("1 mutant in 1 function") && text.contains("in app.z")
+        assert text.contains("2 mutants in 1 function") && text.contains("in app.z")
         // The paths of a member start at the workspace.
         health_write("/w", [("workspace.blood", "Workspace { members: [\"app\"] }")])?
         health_write("/w/app", [("package.blood", "Package { name: \"app\", batches: [Batch { name: \"checks\", marks: [.Test], include: [\"app/specs\"] }] }"), ("z.blood", "namespace app\npub fn z() -> u64 { 4 }\n")])?
         health_write("/w/app/specs", [("x.blood", "namespace app\npub fn x() -> u64 { 4 }\n")])?
-        for root in ["/w", "/w/app"] { assert mutation_run(root, ["--plan", "--all"])?.0.contains("1 mutant in 1 function") }
+        for root in ["/w", "/w/app"] { assert mutation_run(root, ["--plan", "--all"])?.0.contains("2 mutants in 1 function") }
     }
 }
 
@@ -96,9 +100,11 @@ test "mutation refuses options that it cannot use" {
             ["--plan", "--all", "-f", "sarif"], ["--all", "--ci"], ["--all", "--fail-on-findings"], ["--all", "--only-rules", "dead-public"]
             ["--all", "--no-baseline"], ["--all", "--max-mutants", "0"], ["--all", "--mutant-time-cap", "5"], ["--plan=x", "--all"]
             ["--plan", "--all", "--mode", "x"], ["--plan", "--all", "--coverage", "x.json"], ["--plan", "--base=--output=x"], ["--all", "--dry-run"], ["--plan", "--all", "--lean"], ["--plan", "--all", "-f", "markdown"], ["--all", "--file", "a.blood"]
+            ["--plan", "--all", "--operators", "unknown-op"], ["--plan", "--all", "--exclude-operators", "unknown-op"], ["--plan", "--all", "--operators", ","]
+            ["--plan", "--all", "--operators", "opt-in"], ["--plan", "--all", "--exclude-operators", "default"]
         ]
         for args in cases { assert mutation_problem("/p", args)? != "" }
-        for flag in ["--skipped", "--max-mutants=1", "--mutant-time-cap=1m"] {
+        for flag in ["--skipped", "--max-mutants=1", "--mutant-time-cap=1m", "--operators=default", "--exclude-operators=unary-operator"] {
             assert command(["health", "--root", "/p", flag.clone()]) == 2
         }
         // `--plan` still has a value for `fix`.
@@ -192,13 +198,13 @@ test "mutation fails only for survivors that count" {
         let dir = "${temp.path()}/app"
         health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", MUTATION_LIVE), ("a_tests.blood", MUTATION_LIVE_TESTS)])?
         health_write("$dir/ok", [("b.blood", "namespace app.b\npub fn b() -> u64 { 7 }\npub fn c() -> u64 { 8 }\n"), ("b_tests.blood", "namespace app.b\ntest \"t b\" { assert b() == 7 && c() == 8 }\n")])?
-        let (text, code) = mutation_run(dir, ["a.blood", "--max-mutants", "1"])?
+        let (text, code) = mutation_run(dir, ["a.blood", "--max-mutants", "3"])?
         assert code == 1 && text.contains("survived: the tests pass with the change\n  a.blood:3:38  relational-operator in app.adult\n    -pub fn adult(age: u64) -> bool { age >= limit() }\n    +pub fn adult(age: u64) -> bool { age > limit() }\n")
-        assert text.contains("not tested") && text.contains("mutation score: 0.0%")
-        let (_, soft) = mutation_run(dir, ["a.blood", "--max-mutants", "1", "--report-only"])?
+        assert text.contains("not tested") && text.contains("mutation score: 66.7%")
+        let (_, soft) = mutation_run(dir, ["a.blood", "--max-mutants", "3", "--report-only"])?
         assert soft == 0
         let (killed, good) = mutation_run(dir, ["ok"])?
-        assert good == 0 && killed.contains("2 killed") && killed.contains("mutation score: 100.0%")
+        assert good == 0 && killed.contains("4 killed") && killed.contains("mutation score: 100.0%")
     }
 }
 
@@ -226,12 +232,12 @@ test "mutation of a workspace member uses its siblings and the tests of an imple
         health_write("$dir/app", [
             ("package.blood", "Package { name: \"app\", deps: [Dep { name: \"lib\" }] }\n")
             ("a.blood", "namespace app\npub trait Big { fn big(x: Self) -> bool }\nimpl Big for u64 {\n    fn big(x: u64) -> bool { x > lib.limit() }\n}\n")
-            ("a_tests.blood", "namespace app\ntest \"t\" { let n: u64 = 18\n assert !n.big() }\n")
+            ("a_tests.blood", "namespace app\ntest \"t\" { let n: u64 = 18\n let m: u64 = 19\n assert !n.big() && m.big() }\n")
         ])?
         std.sys.Fs.symlink("$dir/app/a.blood", "$dir/linked")?
         let before = mutation_snapshot(dir)?
         let (text, code) = mutation_run("$dir/app", ["--all"])?
-        assert code == 0 && text.contains("1 mutant in 1 function") && text.contains("1 killed")
+        assert code == 0 && text.contains("3 mutants in 1 function") && text.contains("3 killed")
         assert mutation_snapshot(dir)? == before
     }
 }
@@ -266,8 +272,8 @@ test "each mutant starts with the files of the project and without links to othe
         health_write(dir, [("package.blood", "Package { name: \"app\", src: \"src\" }\n")])?
         std.sys.Fs.symlink("${temp.path()}/outside", "$dir/outside")?
         let (json, code) = mutation_run(dir, ["--all", "--max-mutants", "1", "-f", "json"])?
-        assert code == 1 && mutation_has(json, 2, "relational-operator", "survived")
-        assert mutation_has(json, 2, "numeric-literal", "pending") && mutation_has(json, 3, "numeric-literal", "pending")
+        assert code == 1 && mutation_has(json, 2, "return-value", "survived")
+        assert mutation_has(json, 2, "relational-operator", "pending") && mutation_has(json, 3, "numeric-literal", "pending")
         assert !std.sys.Fs.exists("$dir/first.txt")?
     }
 }
@@ -341,6 +347,6 @@ test "a test that leaves a read-only folder does not stop the run" {
             """
         health_write(dir, [("package.blood", "Package { name: \"app\" }\n"), ("a.blood", "namespace app\npub fn f(a: u64) -> bool { a > 3 }\n"), ("a_tests.blood", checks)])?
         let (text, code) = mutation_run(dir, ["--all"])?
-        assert code == 0 && text.contains("2 killed")
+        assert code == 0 && text.contains("4 killed")
     }
 }

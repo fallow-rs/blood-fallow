@@ -11,6 +11,9 @@ pub struct Options {
     max_mutants: u64 = std.u64.MAX
     /// Seconds.
     time_cap: u64 = 180
+    operators: Vec<str> = []
+    operators_set: bool = false
+    exclude_operators: Vec<str> = []
 }
 
 /// The action selected for the `mutation` command.
@@ -80,7 +83,7 @@ pub fn flag_kind(flag: str, for_mutation: bool) -> Option<FlagKind> {
     match flag {
         "--plan" if for_mutation => .Some(.Bool)
         "--skipped" | "--no-cache" => .Some(.Bool)
-        "--max-mutants" | "--mutant-time-cap" | "--report" => .Some(.Value)
+        "--max-mutants" | "--mutant-time-cap" | "--report" | "--operators" | "--exclude-operators" => .Some(.Value)
         _ => .None
     }
 }
@@ -121,6 +124,15 @@ pub fn Options.set(mut o: Options, flag: str, value: str) fails { fallow.project
         o.report = value.clone()
         return
     }
+    if flag == "--operators" {
+        o.operators = fallow.mutation.parse_operator_list(flag, value)?
+        o.operators_set = true
+        return
+    }
+    if flag == "--exclude-operators" {
+        o.exclude_operators = fallow.mutation.parse_operator_list(flag, value)?
+        return
+    }
     if flag == "--mutant-time-cap" {
         o.time_cap = seconds(value) ?? { fail problem("`$flag` needs a duration such as 90s, 10m or 1h (at most 24h), got `$value`") }
         return
@@ -137,7 +149,8 @@ priv fn check(o: Options, r: Request) fails { fallow.project.Problem } {
     if !r.paths.is_empty() && (r.all || r.base_set) { fail problem("paths cannot be combined with `--all` or `--changed-since`") }
 }
 
-priv fn plan(r: Request, c: fallow.config.Config) -> Plan needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
+priv fn plan(o: Options, r: Request, c: fallow.config.Config) -> Plan needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let enabled = fallow.mutation.select(o.operators, o.operators_set, o.exclude_operators)?
     let input = fallow.analysis.load(r.root, c)?
     // The copy for the tests needs each file of the project.
     for u in input.project.unread { fail problem("cannot list ${u.path}: ${u.reason}") }
@@ -159,7 +172,7 @@ priv fn plan(r: Request, c: fallow.config.Config) -> Plan needs { std.sys.Fs, st
         if !s.intact { fail problem("${s.path} is not UTF-8 text") }
         if failure is .Some(line) { fail problem("cannot read ${s.path}:$line; run `blood check` and correct the syntax error") }
         if !wanted.contains(s.path) || !out.scope.has_file(s.path) { continue }
-        let (list, functions) = fallow.mutation.plan(s.path, s.text, { first, last => out.scope.selects(s.path, first, last) })
+        let (list, functions) = fallow.mutation.plan(s.path, s.text, { first, last => out.scope.selects(s.path, first, last) }, enabled)
         out.functions += functions
         for m in move list { if m.skip_reason.is_empty() { out.mutants.push(m) } else { out.skipped.push(m) } }
         out.sources.insert(s.path, s.text)
@@ -353,7 +366,7 @@ priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary
 pub fn command(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     check(o, r)?
     if o.plan {
-        let p = plan(r, c)?
+        let p = plan(o, r, c)?
         return (if r.json { plan_json(move p, o) } else { plan_human(move p, o) }, 0)
     }
     provide { std.sys.Signals.Live } { tested(o, r, c)? }
@@ -364,7 +377,7 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
     // The threads of the plan must also leave the signals to the watcher, so it comes first.
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? { fail problem("cannot watch for signals") }
     defer std.sys.Signals.close(move signals) ?? {}
-    let p = plan(r, c)?
+    let p = plan(o, r, c)?
     let results: Vec<fallow.mutation.run.Outcome> = if p.mutants.is_empty() { [] } else { fallow.mutation.run.run(r.root, p.mutants, p.sources, o.max_mutants, o.time_cap, r.quiet, signals)? }
     let s = summarize(results)
     // Without one test result, the run says nothing about the tests.
