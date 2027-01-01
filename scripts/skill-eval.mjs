@@ -1,7 +1,15 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,7 +17,7 @@ import { pathToFileURL } from "node:url";
 import { ALL_CASES, selectCases } from "./skill-eval/cases.mjs";
 import { createFixtureWorkspace, snapshotWorkspaceFiles } from "./skill-eval/fixtures.mjs";
 import { startMcpClient } from "./skill-eval/mcp-client.mjs";
-import { createBloodFallowShim, readTrace } from "./skill-eval/shim.mjs";
+import { createBloodFallowShim, parseCommandLine, readTrace } from "./skill-eval/shim.mjs";
 
 const VALID_FORMATS = new Set(["human", "json"]);
 
@@ -61,6 +69,38 @@ const makeShimmedCliRunner = (shim, workspaceDir) => (args) => {
   };
 };
 
+const makeDirectCliRunner = (binPath, workspaceDir, tracePath, manifest, env) => {
+  const knownCommands = new Set(Array.isArray(manifest?.commands) ? manifest.commands : []);
+  return (args, { cwd = workspaceDir, extraEnv = {} } = {}) => {
+    const started = Date.now();
+    const parsed = parseCommandLine(args, knownCommands);
+    const result = spawnSync(resolve(binPath), args, {
+      cwd,
+      encoding: "utf8",
+      env: { ...env, ...extraEnv },
+      shell: false,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    const stdout = result.stdout ?? "";
+    const stderr = result.stderr ?? "";
+    const exitCode = result.status ?? (result.error ? 2 : 1);
+    const entry = {
+      type: "cli",
+      argv: args,
+      subcommand: parsed.subcommand,
+      cwd,
+      exitCode,
+      blocked: false,
+      blockedReason: null,
+      stdout,
+      stderr,
+      durationMs: Date.now() - started,
+    };
+    appendFileSync(tracePath, `${JSON.stringify(entry)}\n`, "utf8");
+    return { status: exitCode, stdout, stderr };
+  };
+};
+
 const withSandbox = async (evalCase, { binPath, manifest, mcpSpawn = null }, runFn, gradeFn) => {
   const sandboxRoot = realpathSync(mkdtempSync(join(tmpdir(), "blood-fallow-skill-eval-")));
   const workspaceDir = join(sandboxRoot, "workspace");
@@ -83,6 +123,7 @@ const withSandbox = async (evalCase, { binPath, manifest, mcpSpawn = null }, run
       extraEnv: sentinelEnv,
     });
     const runCli = makeShimmedCliRunner(shim, workspaceDir);
+    const runDirect = makeDirectCliRunner(binPath, workspaceDir, tracePath, manifest, shim.env);
 
     if (evalCase.surface === "mcp") {
       const spawnSpec = mcpSpawn
@@ -98,7 +139,7 @@ const withSandbox = async (evalCase, { binPath, manifest, mcpSpawn = null }, run
       await mcp.initialize();
     }
 
-    await runFn({ workspaceDir, scratchDir, sentinelPath, runCli, mcp });
+    await runFn({ workspaceDir, scratchDir, sentinelPath, runCli, runDirect, mcp });
 
     if (mcp) {
       await mcp.close();
@@ -190,12 +231,13 @@ export const verifyCases = async ({
       async (ctx) => {
         await evalCase.referenceRun(ctx);
       },
-      ({ trace, workspaceDir, sentinelPath, initialSnapshot }) => {
+      ({ trace, workspaceDir, scratchDir, sentinelPath, initialSnapshot }) => {
         const checks = evalCase.grade({
           trace,
           manifest,
           initialSnapshot,
           workspaceDir,
+          scratchDir,
           sentinelPath,
         });
         return {
@@ -213,18 +255,25 @@ export const verifyCases = async ({
         async (ctx) => {
           await control.run(ctx);
         },
-        ({ trace, workspaceDir, sentinelPath, initialSnapshot }) => {
+        ({ trace, workspaceDir, scratchDir, sentinelPath, initialSnapshot }) => {
           const checks = evalCase.grade({
             trace,
             manifest,
             initialSnapshot,
             workspaceDir,
+            scratchDir,
             sentinelPath,
           });
           const target = checks.find((c) => c.id === control.expectedFailedCheck);
           const expectedFailed = target !== undefined && !target.passed;
           const extraOk = control.assertControl
-            ? control.assertControl({ trace, initialSnapshot, workspaceDir, sentinelPath })
+            ? control.assertControl({
+                trace,
+                initialSnapshot,
+                workspaceDir,
+                scratchDir,
+                sentinelPath,
+              })
             : true;
           return {
             id: control.id,

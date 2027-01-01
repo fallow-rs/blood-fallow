@@ -7,7 +7,7 @@
 Inspect `initialize` capabilities and `tools/list` before invoking optional v3 tools or resources:
 
 - **v2 servers** expose read-only tools (`check`, `trace`, `inspect`, `guard`, `explain`, `security`, `flags`) and do not advertise `resources`.
-- **v3 servers** add `analyze`, `audit`, `doctor`, two-step `fix_preview` / `fix_apply`, plan-only `mutation`, and static `blood-fallow://` resources.
+- **v3 servers** add `analyze`, `audit`, `doctor`, two-step `fix_preview` / `fix_apply`, plan-only `mutation`, static `blood-fallow://` resources, and the `skill://blood-fallow/{path}` resource template.
 
 ## Tool Guidelines
 
@@ -46,4 +46,5 @@ Inspect `initialize` capabilities and `tools/list` before invoking optional v3 t
 | `blood-fallow://tools` | tools | `application/json` | no | MCP tool catalog with safety metadata, CLI mapping, and input schemas. |
 | `blood-fallow://tasks` | tasks | `application/json` | no | Coding agent task matrix, safety rules, exit codes, and rule groups. |
 | `blood-fallow://explain/{rule}` | explain | `application/json` | yes | Explanation and fix guidance for a rule or rule group. |
+| `skill://blood-fallow/{path}` | skill | `text/markdown` | yes | Embedded blood-fallow coding-agent skill Markdown and reference files. |
 <!-- generated:mcp-resources:end -->

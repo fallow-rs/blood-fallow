@@ -6,6 +6,10 @@ struct Options {
     operands: Vec<str>
     flags: Vec<str> = []
     hook_target: str = ""
+    setup_harness: str = ""
+    setup_without: str = ""
+    setup_user: bool = false
+    setup_force: bool = false
     query: Option<fallow.lookup.Query> = .None
     root: str
     root_set: bool
@@ -75,8 +79,9 @@ priv const HELP: str = """
       report --from FILE         render a saved JSON report without a project
       watch             repeat the checks when project files change
       fix               remove dead definitions, dependencies, and stale suppressions
-      init              create blood-fallow.json with optional --guide and --hooks
-      doctor            check the project, toolchain, hooks and CI
+      init              create blood-fallow.json with optional --guide, --agents, and --hooks
+      doctor            check the project, toolchain, coding-agent setup, hooks and CI
+      setup agent [ACTION]       install, inspect, or remove coding-agent integrations
       setup hooks [TARGET]       install or inspect Git, Claude Code and Codex hooks
       setup hooks run            read a PreToolUse event on stdin
       schema            print the output schema and CLI capabilities as JSON
@@ -125,18 +130,23 @@ priv const HELP: str = """
           --max-cognitive N       maximum cognitive complexity before reporting
           --max-crap N            maximum CRAP score before reporting (default: 30, 0 turns it off)
           --coverage FILE         LCOV report for CRAP scores, relative to the project root (not for audit)
-          --dry-run               show the edits of fix and change no files
+          --dry-run               preview fix edits or setup agent changes without modifying files
           --plan FILE             apply an approved JSON preview of fix (- reads stdin)
           --report-only           print findings and gate verdicts without failing
           --fail-on-findings      promote warnings and fail on any finding
           --ci                    equivalent to --format sarif --fail-on-findings --quiet
           --all                   show every finding in the human format
-          --guide, --agents       add a guide for coding tools to AGENTS.md with init
+          --guide                 add or update the coding agent guide in AGENTS.md with init
+          --agents                run setup agent install after init
           --hooks                 install the Git pre-commit hook with init
-          --target TARGET         git, claude, codex or all (default)
-          --status                show hook status without changes
-          --check                 return 1 for a missing hook
-          --remove                remove the selected hooks
+          --harness LIST          hosts for setup agent: auto (default), claude, codex, opencode, cursor, gemini, copilot, or all
+          --without LIST          skip setup agent steps: guide, skill, mcp, or hooks
+          --user                  install or inspect coding-agent integrations at user scope
+          --force                 back up and replace edited or foreign files in setup agent
+          --target TARGET         hook target (git, claude, codex, all) or setup agent host
+          --status                show hook or agent setup status without changes
+          --check                 return 1 for a missing hook or incomplete agent setup
+          --remove                remove the selected hooks or agent integrations
       -v, -V, --version           print version
       -h, --help                  print this help
 
@@ -280,9 +290,25 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
         o.flags.push(a.clone())
         match a {
             "--guide" | "--agents" | "--hooks" | "--status" | "--check" | "--remove" => forbid_value(a, inline)?
+            "--user" => {
+                forbid_value(a, inline)?
+                o.setup_user = true
+            }
+            "--force" => {
+                forbid_value(a, inline)?
+                o.setup_force = true
+            }
             "--target" => {
                 set_once(a, !o.hook_target.is_empty())?
                 o.hook_target = take_value(a, inline, args, mut i, false)?
+            }
+            "--harness" => {
+                set_once(a, !o.setup_harness.is_empty())?
+                o.setup_harness = take_value(a, inline, args, mut i, false)?
+            }
+            "--without" => {
+                set_once(a, !o.setup_without.is_empty())?
+                o.setup_without = take_value(a, inline, args, mut i, false)?
             }
             "--pretty" | "--lean" | "--once" => {
                 forbid_value(a, inline)?
@@ -752,7 +778,7 @@ priv fn resolve_types(o: Options, mut input: fallow.analysis.Input) needs { std.
 }
 
 /// Refuses an output file that is an input of the run or a file that the command itself writes.
-priv fn protect_inputs(o: Options) needs { std.sys.Fs } fails { fallow.project.Problem } {
+priv fn protect_inputs(o: Options) needs { std.sys.Fs, std.sys.Env } fails { fallow.project.Problem } {
     let outputs: Vec<str> = [o.files.primary.clone(), o.files.json.clone(), o.files.sarif.clone()]
     if o.save_baseline.is_empty() && !outputs.any({ path => !path.is_empty() }) { return }
     let inputs: Vec<str> = [o.from_file.clone(), o.plan.clone()]
@@ -766,7 +792,7 @@ priv fn protect_inputs(o: Options) needs { std.sys.Fs } fails { fallow.project.P
         baselines.push(from_root(o.root, c.baseline))
     }
     if o.command == "init" || o.command == "setup" {
-        for path in fallow.onboard.files() { inputs.push(fallow.project.join(o.root, path)) }
+        for path in fallow.onboard.protected_paths(o.root, o.setup_user) { inputs.push(path.clone()) }
     }
     // A run can write a new version of the baseline that it uses.
     fallow.report.check_files([o.save_baseline.clone()], inputs)?
@@ -794,7 +820,11 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
         return (fallow.report.replay(o.from_file, o.format, o.files, o.all)?, 0)
     }
     if o.command == "init" || o.command == "doctor" || o.command == "setup" || o.command == "schema" {
-        return fallow.onboard.run(o.command, o.operands, o.flags, o.hook_target, o.root, o.config, o.format)?
+        let setup_opts = fallow.onboard.SetupOptions {
+            target: o.hook_target.clone(), harness: o.setup_harness.clone(), without: o.setup_without.clone()
+            user: o.setup_user, dry_run: o.dry_run, force: o.setup_force
+        }
+        return fallow.onboard.run(o.command, o.operands, o.flags, setup_opts, o.root, o.config, o.format)?
     }
     if o.command == "mutation" { return mutation(o)? }
     if fallow.lookup.request(o.command, o.operands, o.query)? is .Some(q) { return (lookup(o, q)?, 0) }
@@ -849,7 +879,7 @@ priv fn full_command(o: Options) -> str {
     }
 }
 
-priv fn validate(o: Options) needs { std.sys.Fs } fails { fallow.project.Problem } {
+priv fn validate(o: Options) needs { std.sys.Fs, std.sys.Env } fails { fallow.project.Problem } {
     fallow.options.check(full_command(o), o.flags)?
     if o.command == "health" { fallow.health.view.check(o.health)? }
     if o.command == "report" {

@@ -1,0 +1,509 @@
+/// Generated from skills/blood-fallow by scripts/generate-agent-docs.mjs. Do not edit.
+namespace fallow.skill
+
+pub struct File { pub path: str, pub text: str }
+
+priv const FILE_0: str = r#"---
+name: blood-fallow
+description: Analyze Blood codebases for dead code, architecture cycles and boundaries, duplication, complexity hotspots, feature flags, security candidates, and mutation testing. Use when auditing a Blood change, tracing symbols, auto-fixing supported findings, or running blood-fallow.
+license: MIT
+compatibility: Requires a shell and the blood-fallow binary on PATH, or a connected blood-fallow MCP server.
+---
+
+# blood-fallow: keep Blood codebases clean
+
+`blood-fallow` analyzes Blood projects (`package.blood`, `workspace.blood`, `src/*.blood`) for dead code, namespace cycles, boundary violations, duplication, complexity hotspots, coverage gaps, feature flags, opt-in security candidates, and opt-in mutation testing.
+
+## When to Use
+
+- Find unused files, dead public or private definitions, test-only definitions, and unused or misplaced dependencies.
+- Check namespace cycles and boundary rules before or after edits (`blood-fallow guard`, `blood-fallow architecture`).
+- Detect exact, structural, or loose code duplication and near-clone groups (`blood-fallow duplication`).
+- Triage complexity, maintainability scores, Git hotspots, refactoring targets, and coverage gaps (`blood-fallow health`).
+- Audit findings introduced in a branch or pull request (`blood-fallow audit --base <ref>`).
+- Trace callers, callees, namespace paths, dependency sites, or clone groups (`blood-fallow trace`, `blood-fallow inspect`).
+- Apply supported dead-code, dependency, and stale-suppression edits through an approved plan (`blood-fallow fix --dry-run` then `blood-fallow fix --plan`).
+- Inspect feature flags (`blood-fallow flags`), surface opt-in security candidates (`blood-fallow security`), or plan mutation testing (`blood-fallow mutation --plan`).
+
+## When NOT to Use
+
+- Compiler type checking or borrow checking (use `blood check`).
+- Running the project test suite directly (use `blood test`).
+- Non-Blood repositories.
+
+## Agent Rules
+
+1. **Always pass `--format json --quiet`** and parse stdout as JSON. Keep compact JSON (do not pass `--pretty`) and do not merge stderr into stdout with `2>&1`.
+2. **Preserve and check the exit code.** Exit `0` means no enforced gate failed. Exit `1` means an enforced gate failed. Exit `2` means invalid input or an execution error. Use `--report-only` to inspect findings and `gate_outcomes` without failing on gates.
+3. **Check the root `kind` field** to distinguish JSON envelopes (`dead-code`, `architecture`, `duplication`, `health`, `combined`, `audit`, `security`, `trace`, `inspect-target`, `guard`, `fix`, `mutation-plan`, `mutation`, `flags`, `explain`, `doctor`, `hooks`, `agent-setup`, `init`). On exit `2`, parse the error document (`error: true`, `message`, `exit_code: 2`).
+4. **Preview fixes and wait for approval.** Run `blood-fallow fix --dry-run --format json --quiet > plan.json`, show the proposed edits, and apply only after approval with `blood-fallow fix --plan plan.json --format json --quiet`. Never run bare `blood-fallow fix` in a non-interactive shell.
+5. **Plan mutations before running tests.** Always run `blood-fallow mutation --plan --format json --quiet` first. Without `--plan`, `mutation` executes the project test suite against each mutant, so ask the user before running it.
+6. **Never run interactive `blood-fallow watch`.** It waits for file changes and does not exit. Use a single run command (or `watch --once` only when explicitly testing watch mode).
+7. **Inspect live capabilities with `blood-fallow schema`.** It prints the capability manifest and JSON Schema for protocol v1 output. Use `blood-fallow <command> --help` for live flags.
+8. **Use the right filter flag.** Use `--only-analyses` or `--skip-analyses` on bare runs and `audit`. Use `--only-rules` or `--skip-rules` on standalone analyses (`dead-code`, `architecture`, `duplication`, `health`, `security`) and `fix`. An option that cannot affect the chosen command exits `2`.
+9. **Treat default analysis as syntactic.** Add `--type-aware` on bare runs, `dead-code`, or `health` when you need compiler-resolved method callers. Treat unavailable `--type-aware` results as syntactic evidence, not deletion proof.
+10. **Verify before deleting.** Trace a symbol (`blood-fallow trace <symbol>`) or dependency (`blood-fallow trace --dependency <name>`) before removing it, and check `blood-fallow guard <files>` before editing shared namespaces.
+
+## Task Matrix
+
+Route by task before running a full scan.
+
+<!-- generated:task-matrix:start -->
+| Task | MCP Tool | Command | Notes |
+| --- | --- | --- | --- |
+| Run all default analyses without failing the exit code | `analyze` | `blood-fallow --format json --quiet --report-only` | Covers dead-code, architecture, duplication, and health. |
+| Audit findings introduced on the current branch | `audit` | `blood-fallow audit --base origin/main --format json --quiet --report-only` | Compares against the merge base with the base ref. |
+| Trace callers, callees, namespace paths, dependencies, or clones | `trace` | `blood-fallow trace SYMBOL --format json --quiet` | Also supports --path FROM TO, --dependency NAME, and duplication --trace ID. |
+| Inspect definitions, references, complexity, and findings of a file or symbol | `inspect` | `blood-fallow inspect --file PATH --format json --quiet` | Use --symbol SYMBOL to inspect one definition. |
+| Check architecture boundary rules before editing files | `guard` | `blood-fallow guard FILE... --format json --quiet` | Reports active rules and violations for the listed files. |
+| Explain rules and their recommended fixes | `explain` | `blood-fallow explain RULE... --format json --quiet` | Reads no project files. |
+| Scan for security candidates | `security` | `blood-fallow security --format json --quiet --report-only` | Pass --candidates for lower-confidence rules; a person must verify each finding. |
+| List environment variables, fixed switches, and feature flags | `flags` | `blood-fallow flags --format json --quiet` | Shows reachability and dead branches for each switch. |
+| Preview autofix edits without modifying source files | `fix_preview` | `blood-fallow fix --dry-run --format json --quiet` | Returns the edit plan and plan_id required before applying edits. |
+| Apply a reviewed autofix plan | `fix_apply` | `blood-fallow fix --plan FILE --format json --quiet` | Requires the exact plan_id from fix_preview in MCP or a saved preview file on CLI. |
+| Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` | Always runs with --plan in MCP; ask a person before running mutants against tests. |
+| Check project layout, configuration, hooks, CI, and Blood toolchain | `doctor` | `blood-fallow doctor --format json --quiet` | Returns exit code 2 when any check reports status error. |
+<!-- generated:task-matrix:end -->
+
+## Quick Commands
+
+```bash
+# Single-pass project analysis
+blood-fallow --format json --quiet
+
+# Branch diff audit
+blood-fallow audit --base origin/main --format json --quiet
+
+# Safe auto-fix workflow
+blood-fallow fix --dry-run --format json --quiet > plan.json
+blood-fallow fix --plan plan.json --format json --quiet
+
+# Plan-only mutation analysis
+blood-fallow mutation --plan --base origin/main --format json --quiet
+```
+
+## References
+
+- [CLI Reference](references/cli.md): commands, flags, and option scope rules
+- [Rules and Suppressions](references/rules.md): rule catalogue, rule groups, and inline ignore comments
+- [MCP Server](references/mcp.md): stdio MCP tools, two-step fix workflow, and static resources
+- [JSON Protocol v1](references/json.md): output envelopes, `gate_outcomes`, error documents, and exit codes
+- [Workflows](references/workflows.md): step-by-step recipes for pre-commit, PR audit, cleanup, guard, health, and security
+"#
+priv const FILE_1: str = r#"interface:
+  display_name: "blood-fallow"
+  short_description: "Analyze Blood codebases for dead code, architecture, and health"
+  default_prompt: "Use $blood-fallow to audit this Blood codebase for dead code, boundary violations, duplication, complexity hotspots, and security candidates."
+"#
+priv const FILE_2: str = r#"# CLI Reference
+
+Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machine-readable capability manifest.
+
+## Usage Notes
+
+- Running `blood-fallow` with no command executes `dead-code`, `architecture`, `duplication`, and `health` in one pass (`kind: "combined"`).
+- Every option is validated against the selected command. An option that cannot change the output of the command returns exit `2` and names the valid commands.
+- Always pass `--format json --quiet` in coding agents and keep stdout separate from stderr.
+- Do not pass `--pretty` when parsing JSON programmatically.
+- Pass `--root <dir>` when running from outside the Blood project directory.
+
+## Commands
+
+<!-- generated:commands:start -->
+| Command | Usage | Summary | Agent Use |
+| --- | --- | --- | --- |
+| `dead-code` | `blood-fallow dead-code [OPTIONS]` | Find unused code, unused files, and dependency hygiene issues. | run |
+| `architecture` | `blood-fallow architecture [OPTIONS]` | Find namespace cycles and boundary rule violations. | run |
+| `duplication` | `blood-fallow duplication [OPTIONS]` | Find exact, structural, loose, and near code duplication. | run |
+| `health` | `blood-fallow health [OPTIONS]` | Measure health score, complexity, file scores, hotspots, targets, and coverage gaps. | run |
+| `combined` | `blood-fallow [OPTIONS]` | Run dead-code, architecture, duplication, and health analyses together. | run |
+| `audit` | `blood-fallow audit [OPTIONS]` | Report findings introduced since --changed-since or --base. | run |
+| `security` | `blood-fallow security [OPTIONS]` | Find security candidates that require human review. | run |
+| `watch` | `blood-fallow watch [OPTIONS]` | Repeat analyses when project files change. | never |
+| `report` | `blood-fallow report --from FILE [OPTIONS]` | Render a saved JSON report in another format without reading the project. | run |
+| `trace` | `blood-fallow trace SYMBOL \| --path FROM TO \| --dependency NAME` | Trace callers, callees, namespace paths, or dependency uses. | run |
+| `inspect` | `blood-fallow inspect --file PATH \| --symbol SYMBOL` | Show definitions, references, complexity, and findings for one file or symbol. | run |
+| `guard` | `blood-fallow guard FILE...` | Show boundary rules and active violations for source files. | run |
+| `fix` | `blood-fallow fix [--dry-run \| --plan FILE]` | Remove auto-fixable dead definitions, dependencies, and stale suppressions. | preview-first |
+| `mutation` | `blood-fallow mutation [--plan] [PATH...]` | Plan or run mutation tests against the test suite. | plan-first |
+| `flags` | `blood-fallow flags [OPTIONS]` | List environment variables, fixed switches, and flag checks with reachability. | run |
+| `lsp` | `blood-fallow lsp [OPTIONS]` | Serve an editor over stdin and stdout using the Language Server Protocol. | never |
+| `mcp` | `blood-fallow mcp [OPTIONS]` | Serve a coding tool over stdin and stdout using the Model Context Protocol. | never |
+| `explain` | `blood-fallow explain RULE...` | Explain one or more rules and their fixes. | run |
+| `init` | `blood-fallow init [--guide] [--agents] [--hooks]` | Create blood-fallow.json with optional AGENTS.md guide, agent setup, and Git hooks. | ask-first |
+| `doctor` | `blood-fallow doctor [OPTIONS]` | Check the project, configuration, toolchain, coding-agent setup, hooks, and CI. | run |
+| `setup` | `blood-fallow setup agent [ACTION] \| setup hooks [TARGET] [ACTION]` | Install, check, or remove coding-agent integrations and Git/agent hooks. | ask-first |
+| `schema` | `blood-fallow schema` | Print the protocol v1 JSON Schema and CLI capability manifest. | run |
+| `help` | `blood-fallow --help` | Print CLI usage and options. | run |
+| `version` | `blood-fallow --version` | Print the blood-fallow version. | run |
+<!-- generated:commands:end -->
+
+## Flags
+
+<!-- generated:flags:start -->
+| Flag | Aliases | Value | Commands | Description |
+| --- | --- | --- | --- | --- |
+| `--root` | `-r` | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema, lsp, mcp, setup hooks run | Project folder (default: current folder). |
+| `--config` | `-c` | `FILE` | combined, dead-code, architecture, duplication, health, security, audit, watch, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, doctor, lsp, mcp | Path to a blood-fallow.json configuration file. |
+| `--quiet` | `-q` | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema, lsp, mcp | Suppress progress output. |
+| `--format` | `-f` | `FORMAT` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema | Output format. |
+| `--output-file` | `-o` | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema | Write the primary report to PATH instead of stdout. |
+| `--pretty` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema | Indent JSON output. |
+| `--json-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write the full JSON report to PATH. |
+| `--sarif-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write SARIF output to PATH. |
+| `--report-path-prefix` | none | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Project folder relative to the repository root for CI reports. |
+| `--lean` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Share repeated actions in _meta.actions in JSON output. |
+| `--from` | none | `FILE` | report | Read a saved JSON report file to render in another format. |
+| `--once` | none | none | watch | Run watch once and return the gate exit code. |
+| `--all` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, mutation | Show every finding in human output, or mutate all production code. |
+| `--only-analyses` | none | `LIST` | combined, audit, watch | Run only the listed analyses. |
+| `--skip-analyses` | none | `LIST` | combined, audit, watch | Skip the listed analyses. |
+| `--only-rules` | none | `LIST` | dead-code, architecture, duplication, health, security, fix | Report or fix only the listed rules or rule groups. |
+| `--skip-rules` | none | `LIST` | dead-code, architecture, duplication, health, security, fix | Exclude the listed rules or rule groups. |
+| `--changed-since` | `--base` | `REF` | audit, mutation | Git base ref for audit and mutation (default: origin/main). |
+| `--save-baseline` | none | `FILE` | combined, dead-code, architecture, duplication, health, security | Write current findings to a baseline file. |
+| `--baseline` | none | `FILE` | combined, dead-code, architecture, duplication, health, security, watch, inspect, guard | Omit findings present in the baseline file. |
+| `--no-baseline` | none | none | combined, dead-code, architecture, duplication, health, security, watch, inspect, guard | Ignore a baseline configured in blood-fallow.json. |
+| `--report-only` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, mutation | Print findings and gate verdicts with exit code 0. |
+| `--fail-on-findings` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch | Promote warnings and fail the gate on any finding. |
+| `--ci` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch | Equivalent to --format sarif --fail-on-findings --quiet. |
+| `--mode` | none | `MODE` | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Duplication mode: exact, structural, or loose. |
+| `--min-tokens` | none | `N` | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Minimum token count for a clone group. |
+| `--min-lines` | none | `N` | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Minimum line count for a clone group. |
+| `--min-occurrences` | none | `N` | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Minimum copies per clone group (default: 2). |
+| `--skip-local` | none | none | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Report only clone groups that span directories. |
+| `--near` | none | none | combined, duplication, audit, watch | Show similar functions as advisory near matches. |
+| `--type-aware` | none | none | combined, dead-code, health, watch | Resolve method calls with the Blood compiler. |
+| `--max-cyclomatic` | none | `N` | combined, health, audit, watch, inspect, fix | Maximum cyclomatic complexity before reporting. |
+| `--max-cognitive` | none | `N` | combined, health, audit, watch, inspect, fix | Maximum cognitive complexity before reporting. |
+| `--max-crap` | none | `N` | combined, health, audit, watch, inspect, fix | Maximum CRAP score before reporting (default: 30; 0 disables). |
+| `--coverage` | none | `FILE` | combined, health, watch, inspect, fix | LCOV coverage file for CRAP scores. |
+| `--score` | none | none | health | Show only the project health score section. |
+| `--complexity` | none | none | health | Show only function complexity findings. |
+| `--file-scores` | none | none | health | Show only per-file maintainability scores. |
+| `--hotspots` | none | none | health | Show only complex files with high Git churn. |
+| `--targets` | none | none | health | Show only ranked refactoring targets. |
+| `--coverage-gaps` | none | none | health | Show only production files and exports not reached by tests. |
+| `--top` | none | `N` | health | Show only the first N functions, files, hotspots, and targets. |
+| `--sort` | none | `KEY` | health | Sort functions by cyclomatic, cognitive, lines, or severity. |
+| `--since` | none | `WINDOW` | health | Git history window for hotspots (default: 12m). |
+| `--min-commits` | none | `N` | health | Minimum commits for a hotspot (default: 3). |
+| `--candidates` | none | none | security | Include lower-confidence security candidate rules. |
+| `--file` | none | `PATH` | inspect | Inspect one source file. |
+| `--symbol` | none | `SYMBOL` | inspect | Inspect one symbol. |
+| `--path` | none | `FROM TO` | trace, trace --path | Find the shortest directed path between two namespaces. |
+| `--dependency` | none | `NAME` | trace, trace --dependency | List declarations and uses of a package. |
+| `--trace` | none | `ID` | duplication, duplication --trace | Show all locations of a clone group. |
+| `--dry-run` | none | none | fix, setup | Preview autofix edits or setup agent changes without modifying files. |
+| `--plan` | none | `[FILE]` | fix, mutation | Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan). |
+| `--skipped` | none | none | mutation | Include equivalent skipped mutants in mutation --plan output. |
+| `--max-mutants` | none | `N` | mutation | Test at most N mutants. |
+| `--mutant-time-cap` | none | `TIME` | mutation | Maximum time for one mutant (default: 3m). |
+| `--guide` | none | none | init | Add or update the coding agent guide in AGENTS.md. |
+| `--agents` | none | none | init | Create blood-fallow.json and install coding-agent integrations via setup agent. |
+| `--hooks` | none | none | init | Install the Git pre-commit hook. |
+| `--harness` | none | `LIST` | setup | Select coding-agent hosts for setup agent: auto, claude, codex, opencode, cursor, gemini, copilot, or all. |
+| `--without` | none | `LIST` | setup | Skip setup agent steps: guide, skill, mcp, or hooks. |
+| `--user` | none | none | setup | Install or inspect coding-agent integrations at user scope. |
+| `--force` | none | none | setup | Back up and replace edited or foreign files during setup agent. |
+| `--target` | none | `TARGET` | setup | Select hook target (git, claude, codex, all) or setup agent host. |
+| `--status` | none | none | setup | Show hook or agent setup status without modifying files. |
+| `--check` | none | none | setup | Return exit code 1 if any selected hook or agent integration is missing or stale. |
+| `--remove` | none | none | setup | Remove recognized blood-fallow hooks or agent integrations. |
+| `--version` | `-v`, `-V` | none |  | Print the blood-fallow version. |
+| `--help` | `-h` | none |  | Print CLI usage and options. |
+<!-- generated:flags:end -->
+"#
+priv const FILE_3: str = r#"# JSON Protocol v1
+
+Every `--format json` command prints a single JSON object to stdout. Validate output documents against `blood-fallow schema`.
+
+## Shared Protocol Header
+
+Every non-baseline JSON response includes the protocol header:
+
+- `protocol_version`: `1`
+- `schema_version`: `1`
+- `version`: `blood-fallow` semantic version string
+- `language`: `"blood"`
+- `type_aware`: `{ "enabled": false, "version": null }`, `{ "enabled": false, "version": null, "reason": "..." }`, or `{ "enabled": true, "version": "..." }`
+
+## Envelope Fields
+
+- **Standard command documents** add `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `audit`, `security`, `trace`, `inspect-target`, `guard`, `fix`, `mutation-plan`, `mutation`, `flags`, `explain`, `doctor`, `hooks`, `agent-setup`, `init`).
+- All standard command documents except `explain` also include `exit_code` (`0`, `1`, or `2`).
+- **Error documents** omit `kind` and include `error: true`, `message`, and `exit_code: 2`.
+
+## Gate Outcomes
+
+Analysis reports and mutation runs include `gate_outcomes`:
+
+```json
+{
+  "gate_outcomes": {
+    "dead-code": {
+      "status": "fail",
+      "enforced": true,
+      "observed": 2,
+      "threshold": 0
+    }
+  }
+}
+```
+
+Pass `--report-only` to keep `status` and `observed` while setting `enforced: false` and returning exit code `0`.
+
+Pass `--lean` on analysis reports to deduplicate repeated finding `actions` into `_meta.actions`.
+
+## Error Document
+
+On invalid CLI arguments, invalid configuration, or execution errors, `--format json` emits an error document on stdout and exits `2`:
+
+```json
+{
+  "protocol_version": 1,
+  "schema_version": 1,
+  "version": "0.1.0",
+  "language": "blood",
+  "type_aware": { "enabled": false, "version": null },
+  "error": true,
+  "message": "there is no option `--bogus`; see --help",
+  "exit_code": 2
+}
+```
+
+## Exit Codes
+
+<!-- generated:exit-codes:start -->
+| Exit Code | Meaning |
+| --- | --- |
+| `0` | pass |
+| `1` | gate failed |
+| `2` | invalid input or execution error |
+<!-- generated:exit-codes:end -->
+"#
+priv const FILE_4: str = r#"# MCP Server
+
+`blood-fallow mcp` exposes a stdio Model Context Protocol server over the same analysis engine as the CLI. Start it with `--root <dir>` when the workspace differs from the current directory.
+
+## Capability Discovery
+
+Inspect `initialize` capabilities and `tools/list` before invoking optional v3 tools or resources:
+
+- **v2 servers** expose read-only tools (`check`, `trace`, `inspect`, `guard`, `explain`, `security`, `flags`) and do not advertise `resources`.
+- **v3 servers** add `analyze`, `audit`, `doctor`, two-step `fix_preview` / `fix_apply`, plan-only `mutation`, static `blood-fallow://` resources, and the `skill://blood-fallow/{path}` resource template.
+
+## Tool Guidelines
+
+- Prefer MCP tools over shelling out when `blood-fallow mcp` is connected.
+- Parse `structuredContent` from tool results. A failed tool call returns `isError: true` with an error message so the caller can correct arguments.
+- **Two-step fix workflow (v3):** Call `fix_preview` first to inspect proposed edits and obtain a `plan_id`. Show the proposed edits to the user. After approval, call `fix_apply` with the exact `plan_id` and matching scope. `fix_apply` fails closed if the `plan_id` is unknown, the scope differs, or any target file changed on disk after preview.
+- **Plan-only mutation (v3):** The `mutation` MCP tool only builds a mutation plan and never runs the project test suite.
+- Read-only tools (`analyze`, `audit`, `check`, `trace`, `inspect`, `guard`, `explain`, `security`, `flags`, `fix_preview`, `mutation`, `doctor`) never modify project files.
+
+## MCP Tools
+
+<!-- generated:mcp-tools:start -->
+| Tool | Title | Read Only | Modifies Source | CLI Equivalent | Description |
+| --- | --- | --- | --- | --- | --- |
+| `analyze` | Analyze Blood project | yes | no | `blood-fallow --report-only \| blood-fallow {kind} --report-only` | Finds dead code, broken boundaries, repeated code, and complex functions in the project. |
+| `audit` | Audit changes since base ref | yes | no | `blood-fallow audit --report-only` | Reports findings introduced since a Git base ref. |
+| `trace` | Trace symbol, path, dependency, or clone | yes | no | `blood-fallow trace {symbol} \| blood-fallow trace --path {from} {to} \| blood-fallow trace --dependency {dependency} \| blood-fallow duplication --trace {clone}` | Shows the callers, callees, and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group. |
+| `inspect` | Inspect file or symbol | yes | no | `blood-fallow inspect --file {file} \| blood-fallow inspect --symbol {symbol}` | Shows the definitions, references, complexity, and findings of a file or a symbol. |
+| `guard` | Check architecture boundaries for files | yes | no | `blood-fallow guard {files}` | Shows the boundary rules and violations of source files. Use it before an edit. |
+| `explain` | Explain rules and fixes | yes | no | `blood-fallow explain {rules}` | Explains rules and their fixes. |
+| `security` | Find security candidates | yes | no | `blood-fallow security --report-only` | Finds security candidates. A person must verify each one. |
+| `flags` | List feature flags and switches | yes | no | `blood-fallow flags` | Lists environment variables, fixed switches, and flag checks, with their reachability. |
+| `mutation` | Plan mutation tests | yes | no | `blood-fallow mutation --plan \| blood-fallow mutation --plan {paths}` | Plans mutation tests without running the test suite. |
+| `fix_preview` | Preview autofix edits | yes | no | `blood-fallow fix --dry-run` | Previews auto-fixable edits and returns a plan_id without modifying files. |
+| `fix_apply` | Apply approved autofix plan | no | yes | `blood-fallow fix --plan FILE` | Applies the exact autofix plan identified by plan_id from fix_preview. |
+| `doctor` | Check project and toolchain setup | yes | no | `blood-fallow doctor` | Checks the project, configuration, hooks, CI, and Blood toolchain. |
+<!-- generated:mcp-tools:end -->
+
+## MCP Resources
+
+<!-- generated:mcp-resources:start -->
+| URI | Name | MIME Type | Template | Description |
+| --- | --- | --- | --- | --- |
+| `blood-fallow://schema` | schema | `application/schema+json` | no | Protocol v1 JSON Schema and CLI capability manifest. |
+| `blood-fallow://rules` | rules | `application/json` | no | All analysis rules with default severity, meaning, fix guidance, and fixability. |
+| `blood-fallow://tools` | tools | `application/json` | no | MCP tool catalog with safety metadata, CLI mapping, and input schemas. |
+| `blood-fallow://tasks` | tasks | `application/json` | no | Coding agent task matrix, safety rules, exit codes, and rule groups. |
+| `blood-fallow://explain/{rule}` | explain | `application/json` | yes | Explanation and fix guidance for a rule or rule group. |
+| `skill://blood-fallow/{path}` | skill | `text/markdown` | yes | Embedded blood-fallow coding-agent skill Markdown and reference files. |
+<!-- generated:mcp-resources:end -->
+"#
+priv const FILE_5: str = r#"# Rules and Suppressions
+
+Use `blood-fallow explain <rule> --format json --quiet` to inspect the meaning and recommended fix of any rule.
+
+## Filtering Rules
+
+- Use `--only-analyses` or `--skip-analyses` on bare runs, `audit`, and `watch` (`dead-code`, `architecture`, `duplication`, `health`).
+- Use `--only-rules` or `--skip-rules` on standalone analyses (`dead-code`, `architecture`, `duplication`, `health`, `security`) and `fix`.
+- Rule names accept optional `fallow/` prefixes and `_` or `-` separators.
+- Rule groups expand automatically:
+  - `unused-deps`: `unused-dependency`
+  - `misplaced-deps`: `test-only-dependency`
+  - `suppressions`: `stale-suppression`
+- Lower-confidence security rules require `blood-fallow security --candidates`.
+
+## Inline Suppressions
+
+Suppress a finding on the next line or across a file with explicit rule names in Blood line comments:
+
+```blood
+// fallow-ignore-next-line dead-private
+priv fn helper() {}
+
+// fallow-ignore-file unused-file
+```
+
+Always name one or more rules after the directive; an unnamed directive creates no suppression record. An inline suppression that matches no finding triggers `stale-suppression`, which `blood-fallow fix` can remove.
+
+## Rule Catalogue
+
+<!-- generated:rules:start -->
+| Rule | Analysis | Default Severity | Fixable | Meaning |
+| --- | --- | --- | --- | --- |
+| `parse-error` | `parse` | `error` | no | blood-fallow cannot read the file or the folder, so the report can miss its findings. |
+| `unused-file` | `dead-code` | `error` | no | No entry point, test or public API reaches a definition of the file. |
+| `dead-public` | `dead-code` | `error` | yes | No entry point, test or public API reaches the public definition. |
+| `dead-private` | `dead-code` | `error` | yes | No entry point, test or public API reaches the private definition. |
+| `test-only` | `dead-code` | `warn` | no | No code outside tests reaches the definition, and it is not in a test file. |
+| `unused-dependency` | `dead-code` | `error` | yes | No code of the package names something from the dependency. |
+| `test-only-dependency` | `dead-code` | `warn` | yes | Only test files use the dependency, but it is in `deps`. |
+| `circular-dependency` | `architecture` | `warn` | no | Namespaces use each other in a cycle, so no part can change on its own. |
+| `boundary-violation` | `architecture` | `error` | no | Code uses a namespace that a boundary rule in blood-fallow.json forbids. |
+| `large-function` | `health` | `warn` | no | The function has more lines than the limit. |
+| `complexity` | `health` | `warn` | no | The function is over the cyclomatic or the cognitive limit. |
+| `high-crap-score` | `health` | `warn` | no | The function is complex and has low test coverage, so a change to it is a risk. |
+| `code-duplication` | `duplication` | `warn` | no | The same sequence of tokens is in more than one place. |
+| `hardcoded-secret` | `security` | `error` | no | A string has the format of a real key, token or private key. |
+| `cleartext-transport` | `security` | `warn` | no | A request goes to another machine without encryption, so others can read or change it. |
+| `capability-overgrant` | `security` | `warn` | no | `caps` in package.blood permits host access that no code of the package or its dependencies needs. |
+| `ffi-overgrant` | `security` | `warn` | no | `ffi.symbols` in package.blood permits a C symbol that no code of the package names. Needs `--candidates`. |
+| `unsafe-c-function` | `security` | `warn` | no | An `extern service` binds a C function that can overflow a buffer, race on a file name or start a shell. |
+| `cleartext-url` | `security` | `warn` | no | The source has an `http://`, `ws://` or `ftp://` URL to another machine, and its use is not known. Needs `--candidates`. |
+| `secret-like-value` | `security` | `warn` | no | A fixed value has the name of a secret, or a URL contains a password. Needs `--candidates`. |
+| `unsafe-block` | `security` | `warn` | no | The code provides `std.Unsafe`, so the compiler does not check its pointers. Needs `--candidates`. |
+| `shell-interpolation` | `security` | `warn` | no | A script for `sh -c` contains an interpolated value. Needs `--candidates`. |
+| `unlimited-capabilities` | `security` | `warn` | no | The package has no `caps` field, so Blood permits all host access. Needs `--candidates`. |
+| `test-only-capability` | `security` | `warn` | no | Only tests need a capability in `caps`. Needs `--candidates`. |
+| `stale-suppression` | `suppressions` | `warn` | yes | A fallow-ignore comment matches no finding. |
+<!-- generated:rules:end -->
+"#
+priv const FILE_6: str = r#"# Agent Workflows
+
+Run all commands from the Blood project root (or pass `--root <dir>`). Always pass `--format json --quiet` and inspect the process exit code.
+
+## 1. Pre-Commit Check
+
+Run the combined single-pass check before committing:
+
+```bash
+blood-fallow --format json --quiet
+```
+
+- Exit `0`: no enforced gate failed.
+- Exit `1`: inspect `gate_outcomes` and `findings`, fix introduced issues, and re-run.
+- Exit `2`: inspect `message` in the error JSON document and fix the command or config.
+
+## 2. Pull Request Audit
+
+Scope findings to changes introduced since the base branch:
+
+```bash
+blood-fallow audit --base origin/main --format json --quiet
+```
+
+Use `--only-analyses` to focus on specific checks (for example `--only-analyses dead-code,architecture`). On `audit`, `dead-code` pairs with `architecture` automatically.
+
+## 3. Safe Dead-Code Cleanup (`fix --dry-run` -> `fix --plan`)
+
+1. Inspect candidates first:
+
+```bash
+blood-fallow dead-code --format json --quiet
+```
+
+2. Trace any symbol or dependency before removing it:
+
+```bash
+blood-fallow trace <symbol> --format json --quiet
+blood-fallow trace --dependency <pkg> --format json --quiet
+```
+
+3. Generate a JSON fix preview without touching files:
+
+```bash
+blood-fallow fix --dry-run --format json --quiet > plan.json
+```
+
+4. Present the proposed edits from `plan.json` to the user and wait for explicit approval.
+5. Apply the exact approved plan:
+
+```bash
+blood-fallow fix --plan plan.json --format json --quiet
+```
+
+`fix --plan` verifies file content hashes and policy before writing. If any file changed since preview, re-run step 3.
+
+## 4. Architecture Guard Before Editing
+
+Check which boundary rules apply to target files before modifying namespaces:
+
+```bash
+blood-fallow guard src/foo.blood src/bar.blood --format json --quiet
+```
+
+To find how one namespace reaches another, trace the shortest path:
+
+```bash
+blood-fallow trace --path app.api app.storage --format json --quiet
+```
+
+## 5. Hotspot and Complexity Triage
+
+Rank complex files that change frequently in Git and list refactoring targets:
+
+```bash
+blood-fallow health --hotspots --targets --format json --quiet
+```
+
+Inspect one file in detail (definitions, references, complexity, and findings):
+
+```bash
+blood-fallow inspect --file src/complex.blood --format json --quiet
+```
+
+## 6. Security Review
+
+Run high-confidence security checks first:
+
+```bash
+blood-fallow security --format json --quiet
+```
+
+Include lower-confidence candidates when performing a broader audit:
+
+```bash
+blood-fallow security --candidates --format json --quiet
+```
+
+Every security finding is a local candidate that requires human verification.
+"#
+
+pub fn files() -> Vec<File> {
+    [
+        File { path: "SKILL.md", text: FILE_0 }
+        File { path: "agents/openai.yaml", text: FILE_1 }
+        File { path: "references/cli.md", text: FILE_2 }
+        File { path: "references/json.md", text: FILE_3 }
+        File { path: "references/mcp.md", text: FILE_4 }
+        File { path: "references/rules.md", text: FILE_5 }
+        File { path: "references/workflows.md", text: FILE_6 }
+    ]
+}
+
+pub fn tree_hash() -> str { "ddc4227da57b3c257fe159bdd0f4b42003f2ee60931a2675fbc71bf4c2af95b1" }

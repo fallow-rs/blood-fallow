@@ -24,14 +24,6 @@ struct Change { result: Status, edit: Edit }
 
 priv fn problem(move message: str) -> fallow.project.Problem { fallow.project.Problem { message } }
 
-/// Exclusive creation also protects a dangling link at the destination.
-pub fn create(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
-    let result = try std.sys.Fs.write_all(fd, text)
-    std.sys.Fs.close(move fd)?
-    if result is .Err(e) { fail e }
-}
-
 pub fn executable(stat: std.sys.Stat) -> bool {
     // Virtual files have no mode bits.
     stat.kind is .File && (stat.mode == 0 || (stat.mode & 0o111) != 0)
@@ -72,33 +64,13 @@ priv fn git(root: str, path: str, action: Action) -> (str, Edit) needs { std.sys
     ("installed", .Keep)
 }
 
-/// Preserve every other key, including its position and its original numeric values.
-priv fn replace_field(obj: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
-    let out = std.json.ObjectBuilder { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
-    let found = false
-    if obj is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] == name {
-                found = true
-                if value.len() > 0 { out.push(name, value) }
-            } else {
-                out.push(keys[i], values[i])
-            }
-        }
-    }
-    if !found && value.len() > 0 { out.push(name, value) }
-    out.finish()
+priv fn replace_non_empty(obj: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    fallow.jsonfile.set_member(obj, name, if value.len() > 0 { .Some(value.clone()) } else { .None })
 }
 
 priv fn field(obj: std.json.Value, name: str, fallback: std.json.Value, path: str) -> std.json.Value fails { fallow.project.Problem } {
-    let .Object { keys, values } = obj else { fail problem("$path needs a JSON object") }
-    let result: Option<std.json.Value> = .None
-    for i in 0..keys.len() {
-        if keys[i] != name { continue }
-        if result.is_some() { fail problem("$path has a duplicate $name key") }
-        result = .Some(values[i].clone())
-    }
-    result ?? fallback.clone()
+    if !(obj is .Object { .. }) { fail problem("$path needs a JSON object") }
+    if obj.get_view(name) is .Some(v) { v.to_owned() } else { fallback.clone() }
 }
 
 /// A settings editor can reorder keys or add timeouts and other handlers to the group.
@@ -128,7 +100,7 @@ priv fn without_handler(group: std.json.Value, mut keep: Vec<std.json.Value>) ->
         keep.push(group.clone())
         return false
     }
-    if !rest.is_empty() { keep.push(replace_field(group, "hooks", .List { items: rest.items })) }
+    if !rest.is_empty() { keep.push(replace_non_empty(group, "hooks", .List { items: rest.items })) }
     true
 }
 
@@ -138,8 +110,11 @@ priv fn handler(target: str) -> std.json.Value fails { fallow.project.Problem } 
     std.json.Value.parse(row) ?? { fail problem("invalid hook definition") }
 }
 
-priv fn settings(text: str, path: str, target: str, action: Action) -> (str, Edit) fails { fallow.project.Problem } {
-    let doc = std.json.Value.parse(text) ?? { fail problem("invalid JSON in $path") }
+priv fn settings(text: str, existing: Option<str>, path: str, target: str, action: Action) -> (str, Edit) fails { fallow.project.Problem } {
+    let doc = match fallow.jsonfile.parse_object(text) {
+        .Ok(d) => d
+        .Err(why) => fail problem("$why in $path")
+    }
     let hooks = field(doc, "hooks", .Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }, path)?
     let entries = field(hooks, EVENT, .List { items: Vec.new<std.json.Value>().items }, path)?
     let .List { items } = entries else { fail problem("$path needs an array at hooks.$EVENT") }
@@ -161,21 +136,19 @@ priv fn settings(text: str, path: str, target: str, action: Action) -> (str, Edi
         .Remove if found => "removed"
         _ => return (if active { working } else if found { "inactive: the matcher does not cover Bash" } else { "missing" }, .Keep)
     }
-    let changed = replace_field(hooks, EVENT, .List { items: keep.items })
-    let next = replace_field(doc, "hooks", changed)
+    let changed = replace_non_empty(hooks, EVENT, .List { items: keep.items })
+    let next = replace_non_empty(doc, "hooks", changed)
     if next.len() == 0 { return ("removed", .Remove) }
-    (status, .Replace("${std.json.encode_pretty(next)}\n"))
+    (status, .Replace(fallow.jsonfile.format_like(next, existing)))
 }
 
 priv fn settings_file(path: str, target: str, action: Action) -> (str, Edit) needs { std.sys.Fs } fails { std.sys.IoError, fallow.project.Problem } {
     let exists = std.sys.Fs.exists(path)?
     if exists && !(std.sys.Fs.stat(path)?.kind is .File) { fail problem("$path is not a regular file") }
     let text = if exists { std.sys.Fs.read_text(path) ?? { fail problem("cannot read $path as UTF-8") } } else { "{}" }
-    // The new text keeps a byte order mark of the file.
-    let from = fallow.lex.text_start(text)
-    let (state, change) = settings(text[from..text.len()], path, target, action)?
+    let (state, change) = settings(text, if exists { .Some(text.clone()) } else { .None }, path, target, action)?
     if change is .Replace(body) {
-        (state, if exists { Edit.Replace("${text[0..from]}$body") } else { Edit.Create(body.clone(), 0o600) })
+        (state, if exists { Edit.Replace(body.clone()) } else { Edit.Create(body.clone(), 0o600) })
     } else {
         (state, change)
     }
@@ -218,30 +191,12 @@ priv fn prepare(root: str, target: str, action: Action) -> Change needs { std.sy
     Change { result, edit }
 }
 
-/// Replaces a file in one step and keeps its mode.
-pub fn replace(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let mode = std.sys.Fs.stat(path)?.mode & 0o777
-    let temp = "$path.blood-fallow.tmp"
-    create(temp, body, if mode == 0 { 0o600 } else { mode.to_u32() })?
-    try {
-        std.sys.Fs.rename(temp, path)?
-    } catch {
-        std.sys.IoError { path: at, kind } => {
-            let _ = (try std.sys.Fs.remove(temp)).ok()
-            fail std.sys.IoError { path: at, kind }
-        }
-    }
-}
-
 priv fn apply(change: Change) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = change.result.path
     match change.edit {
         .Keep => {}
-        .Create(body, mode) => {
-            std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
-            create(path, body, mode)?
-        }
-        .Replace(body) => replace(path, body)?
+        .Create(body, mode) => fallow.jsonfile.write_file(path, false, body, mode)?
+        .Replace(body) => fallow.jsonfile.replace(path, body)?
         .Remove => std.sys.Fs.remove(path)?
     }
 }

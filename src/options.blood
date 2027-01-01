@@ -53,9 +53,9 @@ pub fn commands() -> Vec<Command> {
         Command { name: "lsp", usage: "blood-fallow lsp [OPTIONS]", summary: "Serve an editor over stdin and stdout using the Language Server Protocol.", agent_use: "never" }
         Command { name: "mcp", usage: "blood-fallow mcp [OPTIONS]", summary: "Serve a coding tool over stdin and stdout using the Model Context Protocol.", agent_use: "never" }
         Command { name: "explain", usage: "blood-fallow explain RULE...", summary: "Explain one or more rules and their fixes.", agent_use: "run" }
-        Command { name: "init", usage: "blood-fallow init [--guide] [--hooks]", summary: "Create blood-fallow.json with optional AGENTS.md guide and Git hooks.", agent_use: "ask-first" }
-        Command { name: "doctor", usage: "blood-fallow doctor [OPTIONS]", summary: "Check the project, configuration, toolchain, hooks, and CI setup.", agent_use: "run" }
-        Command { name: "setup", usage: "blood-fallow setup hooks [TARGET] [ACTION]", summary: "Install, check, or remove Git, Claude Code, and Codex hooks.", agent_use: "ask-first" }
+        Command { name: "init", usage: "blood-fallow init [--guide] [--agents] [--hooks]", summary: "Create blood-fallow.json with optional AGENTS.md guide, agent setup, and Git hooks.", agent_use: "ask-first" }
+        Command { name: "doctor", usage: "blood-fallow doctor [OPTIONS]", summary: "Check the project, configuration, toolchain, coding-agent setup, hooks, and CI.", agent_use: "run" }
+        Command { name: "setup", usage: "blood-fallow setup agent [ACTION] | setup hooks [TARGET] [ACTION]", summary: "Install, check, or remove coding-agent integrations and Git/agent hooks.", agent_use: "ask-first" }
         Command { name: "schema", usage: "blood-fallow schema", summary: "Print the protocol v1 JSON Schema and CLI capability manifest.", agent_use: "run" }
         Command { name: "help", usage: "blood-fallow --help", summary: "Print CLI usage and options.", agent_use: "run" }
         Command { name: "version", usage: "blood-fallow --version", summary: "Print the blood-fallow version.", agent_use: "run" }
@@ -64,7 +64,7 @@ pub fn commands() -> Vec<Command> {
 
 /// Subcommand hierarchy as JSON for the schema manifest.
 pub fn subcommands_json() -> str {
-    "{\"setup\":[\"hooks\"],\"setup hooks\":[\"install\",\"status\",\"uninstall\",\"run\"]}"
+    "{\"setup\":[\"agent\",\"hooks\"],\"setup agent\":[\"install\",\"status\",\"uninstall\"],\"setup hooks\":[\"install\",\"status\",\"uninstall\",\"run\"]}"
 }
 
 /// `combined` is a run without a command. A lookup with a target option has a name with that option.
@@ -131,17 +131,22 @@ priv fn command_options() -> Vec<OptionRow> {
         row("--path", [], "FROM TO", "trace, trace --path", "Find the shortest directed path between two namespaces.")
         row("--dependency", [], "NAME", "trace, trace --dependency", "List declarations and uses of a package.")
         row("--trace", [], "ID", "duplication, duplication --trace", "Show all locations of a clone group.")
-        row("--dry-run", [], "", "fix", "Preview autofix edits without modifying files.")
+        row("--dry-run", [], "", "fix, setup", "Preview autofix edits or setup agent changes without modifying files.")
         row("--plan", [], "[FILE]", "fix, mutation", "Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan).")
         row("--skipped", [], "", "mutation", "Include equivalent skipped mutants in mutation --plan output.")
         row("--max-mutants", [], "N", "mutation", "Test at most N mutants.")
         row("--mutant-time-cap", [], "TIME", "mutation", "Maximum time for one mutant (default: 3m).")
-        row("--guide", ["--agents"], "", "init", "Add the coding agent guide to AGENTS.md.")
+        row("--guide", [], "", "init", "Add or update the coding agent guide in AGENTS.md.")
+        row("--agents", [], "", "init", "Create blood-fallow.json and install coding-agent integrations via setup agent.")
         row("--hooks", [], "", "init", "Install the Git pre-commit hook.")
-        row("--target", [], "TARGET", "setup", "Select hook target: git, claude, codex, or all.")
-        row("--status", [], "", "setup", "Show hook status without modifying files.")
-        row("--check", [], "", "setup", "Return exit code 1 if any selected hook is missing or inactive.")
-        row("--remove", [], "", "setup", "Remove recognized blood-fallow hooks.")
+        row("--harness", [], "LIST", "setup", "Select coding-agent hosts for setup agent: auto, claude, codex, opencode, cursor, gemini, copilot, or all.")
+        row("--without", [], "LIST", "setup", "Skip setup agent steps: guide, skill, mcp, or hooks.")
+        row("--user", [], "", "setup", "Install or inspect coding-agent integrations at user scope.")
+        row("--force", [], "", "setup", "Back up and replace edited or foreign files during setup agent.")
+        row("--target", [], "TARGET", "setup", "Select hook target (git, claude, codex, all) or setup agent host.")
+        row("--status", [], "", "setup", "Show hook or agent setup status without modifying files.")
+        row("--check", [], "", "setup", "Return exit code 1 if any selected hook or agent integration is missing or stale.")
+        row("--remove", [], "", "setup", "Remove recognized blood-fallow hooks or agent integrations.")
         row("--version", ["-v", "-V"], "", "", "Print the blood-fallow version.")
         row("--help", ["-h"], "", "", "Print CLI usage and options.")
     ]

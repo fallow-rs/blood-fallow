@@ -42,6 +42,8 @@ const VALUE_FLAGS = new Set([
   "--dependency",
   "--trace",
   "--target",
+  "--harness",
+  "--without",
 ]);
 
 const DEFAULT_AGENT_USE = {

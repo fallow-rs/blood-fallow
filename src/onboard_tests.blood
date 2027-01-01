@@ -387,7 +387,7 @@ test "a hook that never runs is inactive, and an install repairs it" {
         assert invoke(["setup", "hooks", "claude", "--check"], 1)?.contains("inactive")
         let _ = invoke(["setup", "hooks", "claude"], 0)?
         let _ = invoke(["setup", "hooks", "claude", "--check"], 0)?
-        std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("{\n  \"hooks\"", "{\n  \"disableAllHooks\": true,\n  \"hooks\""))?
+        std.sys.write_text(path, std.sys.Fs.read_text(path)?.replace("\"hooks\":", "\"disableAllHooks\":true,\"hooks\":"))?
         assert invoke(["setup", "hooks", "claude", "--check"], 1)?.contains("disableAllHooks")
         assert std.sys.Fs.list("/p/.claude")?.len() == 1
     }
@@ -412,7 +412,9 @@ test "setup agent installs, checks, reports JSON and uninstalls detected hosts t
         assert !doc.field("dry_run")?.as_bool()?
         assert doc.field("harnesses")?.decode<Vec<str>>()? == ["claude", "codex"]
         assert doc.field("evidence")?.index(0)?.field("harness")?.as_str()? == "claude"
-        assert std.sys.Fs.read_text("/p/AGENTS.md")?.contains("blood-fallow doctor")
+        assert std.sys.Fs.read_text("/p/AGENTS.md")?.contains("## Safety rules")
+        assert std.sys.Fs.read_text("/p/.claude/skills/blood-fallow/SKILL.md")?.contains("<!-- blood-fallow:agent-install v1 skill=blood-fallow")
+        assert std.sys.Fs.read_text("/p/.agents/skills/blood-fallow/SKILL.md")?.contains("<!-- blood-fallow:agent-install v1 skill=blood-fallow")
         assert std.sys.Fs.read_text("/p/.mcp.json")?.contains("\"blood-fallow\"")
         assert std.sys.Fs.read_text("/p/.codex/config.toml")?.contains("[mcp_servers.blood-fallow]")
         assert std.sys.Fs.read_text("/p/.claude/settings.json")?.contains("blood-fallow setup hooks run")
@@ -421,14 +423,62 @@ test "setup agent installs, checks, reports JSON and uninstalls detected hosts t
         let check_ok = invoke(["setup", "agent", "--check", "-fjson"], 0)?
         assert std.json.Cursor.new(check_ok).field("exit_code")?.as_u64()? == 0
 
+        let doctor_after = invoke(["doctor", "-fjson"], 0)?
+        assert doctor_after.contains("agent:claude") && doctor_after.contains("agent:codex")
+        assert doctor_after.contains("skill=installed, mcp=installed, hooks=installed, guide=installed")
+
         let human = invoke(["setup", "agent", "--status"], 0)?
         assert human.contains("mode: status") && human.contains("[installed] mcp (claude): .mcp.json")
 
         let removed = invoke(["setup", "agent", "uninstall", "-fjson"], 0)?
         assert std.json.Cursor.new(removed).field("mode")?.as_str()? == "uninstall"
         assert !std.sys.Fs.exists("/p/AGENTS.md")?
+        assert !std.sys.Fs.exists("/p/.claude/skills/blood-fallow")?
+        assert !std.sys.Fs.exists("/p/.agents/skills/blood-fallow")?
         assert !std.sys.Fs.exists("/p/.mcp.json")?
         assert !std.sys.Fs.exists("/p/.codex/config.toml")?
+    }
+}
+
+test "init --agents initializes config and installs detected agent integrations" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        std.sys.Fs.make_dir_all("/p/.claude")?
+        let out = invoke(["init", "--agents", "-fjson"], 0)?
+        let doc = std.json.Cursor.new(out)
+        assert doc.field("kind")?.as_str()? == "init"
+        assert doc.field("exit_code")?.as_u64()? == 0
+        assert doc.field("agent_setup")?.field("harnesses")?.decode<Vec<str>>()? == ["claude"]
+        assert std.sys.Fs.exists("/p/blood-fallow.json")?
+        assert std.sys.Fs.exists("/p/AGENTS.md")?
+        assert std.sys.Fs.exists("/p/.claude/skills/blood-fallow/SKILL.md")?
+        assert std.sys.Fs.exists("/p/.mcp.json")?
+    }
+}
+
+test "setup agent supports --harness, --without, --dry-run, --force and rejects bad combinations" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let dry = invoke(["setup", "agent", "install", "--harness", "claude", "--without", "hooks,guide", "--dry-run", "-fjson"], 0)?
+        assert std.json.Cursor.new(dry).field("dry_run")?.as_bool()?
+        assert !std.sys.Fs.exists("/p/.mcp.json")?
+        assert !std.sys.Fs.exists("/p/.claude/skills/blood-fallow/SKILL.md")?
+
+        let inst = invoke(["setup", "agent", "install", "--harness", "claude", "--without", "hooks,guide", "-fjson"], 0)?
+        assert std.json.Cursor.new(inst).field("exit_code")?.as_u64()? == 0
+        assert !std.sys.Fs.exists("/p/AGENTS.md")?
+        assert !std.sys.Fs.exists("/p/.claude/settings.json")?
+        assert std.sys.Fs.exists("/p/.mcp.json")?
+        assert std.sys.Fs.exists("/p/.claude/skills/blood-fallow/SKILL.md")?
+
+        // Editing the skill causes refusal without --force and backup+replace with --force.
+        let skill_md = "/p/.claude/skills/blood-fallow/SKILL.md"
+        std.sys.write_text(skill_md, "${std.sys.Fs.read_text(skill_md)?}\nlocal note\n")?
+        let refused = invoke(["setup", "agent", "install", "--harness", "claude", "--without", "hooks,guide", "-fjson"], 1)?
+        assert refused.contains("\"status\":\"refused\"")
+        let forced = invoke(["setup", "agent", "install", "--harness", "claude", "--without", "hooks,guide", "--force", "-fjson"], 0)?
+        assert std.json.Cursor.new(forced).field("exit_code")?.as_u64()? == 0
+        assert std.sys.Fs.read_text("/p/.claude/skills/blood-fallow.blood-fallow-bak/SKILL.md")?.contains("local note")
     }
 }
 
@@ -437,14 +487,36 @@ test "setup agent rejects unknown targets, conflicting actions and colliding out
         fixture()?
         let cases: Vec<Vec<str>> = [
             ["setup", "agent", "--target", "bogus"],
+            ["setup", "agent", "--harness", "bogus"],
+            ["setup", "agent", "--harness", "auto,claude"],
+            ["setup", "agent", "--harness", "claude", "--target", "claude"],
+            ["setup", "agent", "--without", "bogus"],
+            ["setup", "hooks", "--user"],
+            ["setup", "hooks", "--harness", "claude"],
+            ["setup", "hooks", "--without", "mcp"],
+            ["setup", "hooks", "--dry-run"],
+            ["setup", "hooks", "--force"],
             ["setup", "agent", "install", "--remove"],
             ["setup", "agent", "--check", "--remove"],
+            ["setup", "agent", "status", "--force"],
+            ["setup", "agent", "status", "--dry-run"],
+            ["setup", "agent", "--check", "--force"],
+            ["setup", "agent", "--check", "--dry-run"],
             ["setup", "agent", ""],
             ["setup", "agent", "-o", "/p/.mcp.json"],
+            ["setup", "agent", "-o", "/p/.mcp.json.blood-fallow-bak"],
+            ["setup", "agent", "-o", "/p/.claude/skills/blood-fallow/SKILL.md"],
+            ["setup", "agent", "-o", "/p/.claude/skills/blood-fallow.blood-fallow-bak/SKILL.md"],
             ["setup", "agent", "status", "opencode", "-o", "/p/opencode.jsonc"]
         ]
         for bad in cases {
             let _ = invoke(bad, 2)?
+        }
+        // User-scope destinations are also protected against colliding -o paths.
+        provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("HOME", "/home/u")
+            std.sys.Fs.make_dir_all("/home/u/.cursor")?
+            assert fallow.cli.command(["--root", "/p", "setup", "agent", "install", "--user", "--harness", "cursor", "-o", "/home/u/.cursor/mcp.json"]) == 2
         }
     }
 }

@@ -252,6 +252,7 @@ describe("check-contract-surfaces", () => {
   it("detects missing gate wiring in ci.yml, hk.pkl, and verify-repo.mjs", () => {
     const goodCi = [
       "        run: npm run check:agent-adapters",
+      "        run: npm run check:agent-embed",
       '        run: node scripts/generate-agent-docs.mjs --check --bin "$BIN"',
       '        run: node scripts/check-contract-surfaces.mjs --bin "$BIN"',
       '        run: node scripts/skill-eval.mjs --verify-cases --bin "$BIN"',
@@ -261,9 +262,14 @@ describe("check-contract-surfaces", () => {
       '        glob = List("skills/**", ".agents/**")',
       '        check = "npm run --silent check:agent-adapters"',
       "      }",
+      '      ["agent-embed"] {',
+      '        glob = List("skills/**", "src/skill.generated.blood")',
+      '        check = "npm run --silent check:agent-embed"',
+      "      }",
     ].join("\n");
     const goodVerify = [
       '    args: ["run", "check:agent-adapters"],',
+      '    args: ["run", "check:agent-embed"],',
       '    args: ["scripts/generate-agent-docs.mjs", "--check", "--bin", "./blood-fallow"],',
       '    args: ["scripts/check-contract-surfaces.mjs", "--bin", "./blood-fallow"],',
       '    args: ["scripts/skill-eval.mjs", "--verify-cases", "--bin", "./blood-fallow"],',

@@ -147,20 +147,20 @@
     },
     {
       "name": "init",
-      "usage": "blood-fallow init [--guide] [--hooks]",
-      "summary": "Create blood-fallow.json with optional AGENTS.md guide and Git hooks.",
+      "usage": "blood-fallow init [--guide] [--agents] [--hooks]",
+      "summary": "Create blood-fallow.json with optional AGENTS.md guide, agent setup, and Git hooks.",
       "agent_use": "ask-first"
     },
     {
       "name": "doctor",
       "usage": "blood-fallow doctor [OPTIONS]",
-      "summary": "Check the project, configuration, toolchain, hooks, and CI setup.",
+      "summary": "Check the project, configuration, toolchain, coding-agent setup, hooks, and CI.",
       "agent_use": "run"
     },
     {
       "name": "setup",
-      "usage": "blood-fallow setup hooks [TARGET] [ACTION]",
-      "summary": "Install, check, or remove Git, Claude Code, and Codex hooks.",
+      "usage": "blood-fallow setup agent [ACTION] | setup hooks [TARGET] [ACTION]",
+      "summary": "Install, check, or remove coding-agent integrations and Git/agent hooks.",
       "agent_use": "ask-first"
     },
     {
@@ -245,9 +245,13 @@
     "--skipped",
     "--max-mutants",
     "--mutant-time-cap",
-    "--agents",
     "--guide",
+    "--agents",
     "--hooks",
+    "--harness",
+    "--without",
+    "--user",
+    "--force",
     "--target",
     "--status",
     "--check",
@@ -1031,9 +1035,10 @@
       "aliases": [],
       "value": "",
       "commands": [
-        "fix"
+        "fix",
+        "setup"
       ],
-      "description": "Preview autofix edits without modifying files."
+      "description": "Preview autofix edits or setup agent changes without modifying files."
     },
     {
       "name": "--plan",
@@ -1074,14 +1079,21 @@
     },
     {
       "name": "--guide",
-      "aliases": [
-        "--agents"
-      ],
+      "aliases": [],
       "value": "",
       "commands": [
         "init"
       ],
-      "description": "Add the coding agent guide to AGENTS.md."
+      "description": "Add or update the coding agent guide in AGENTS.md."
+    },
+    {
+      "name": "--agents",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "init"
+      ],
+      "description": "Create blood-fallow.json and install coding-agent integrations via setup agent."
     },
     {
       "name": "--hooks",
@@ -1093,13 +1105,49 @@
       "description": "Install the Git pre-commit hook."
     },
     {
+      "name": "--harness",
+      "aliases": [],
+      "value": "LIST",
+      "commands": [
+        "setup"
+      ],
+      "description": "Select coding-agent hosts for setup agent: auto, claude, codex, opencode, cursor, gemini, copilot, or all."
+    },
+    {
+      "name": "--without",
+      "aliases": [],
+      "value": "LIST",
+      "commands": [
+        "setup"
+      ],
+      "description": "Skip setup agent steps: guide, skill, mcp, or hooks."
+    },
+    {
+      "name": "--user",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "setup"
+      ],
+      "description": "Install or inspect coding-agent integrations at user scope."
+    },
+    {
+      "name": "--force",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "setup"
+      ],
+      "description": "Back up and replace edited or foreign files during setup agent."
+    },
+    {
       "name": "--target",
       "aliases": [],
       "value": "TARGET",
       "commands": [
         "setup"
       ],
-      "description": "Select hook target: git, claude, codex, or all."
+      "description": "Select hook target (git, claude, codex, all) or setup agent host."
     },
     {
       "name": "--status",
@@ -1108,7 +1156,7 @@
       "commands": [
         "setup"
       ],
-      "description": "Show hook status without modifying files."
+      "description": "Show hook or agent setup status without modifying files."
     },
     {
       "name": "--check",
@@ -1117,7 +1165,7 @@
       "commands": [
         "setup"
       ],
-      "description": "Return exit code 1 if any selected hook is missing or inactive."
+      "description": "Return exit code 1 if any selected hook or agent integration is missing or stale."
     },
     {
       "name": "--remove",
@@ -1126,7 +1174,7 @@
       "commands": [
         "setup"
       ],
-      "description": "Remove recognized blood-fallow hooks."
+      "description": "Remove recognized blood-fallow hooks or agent integrations."
     },
     {
       "name": "--version",
@@ -1150,7 +1198,13 @@
   ],
   "subcommands": {
     "setup": [
+      "agent",
       "hooks"
+    ],
+    "setup agent": [
+      "install",
+      "status",
+      "uninstall"
     ],
     "setup hooks": [
       "install",
@@ -1164,6 +1218,44 @@
     "claude",
     "codex",
     "all"
+  ],
+  "agent_hosts": [
+    {
+      "name": "claude",
+      "title": "Claude Code",
+      "mcp_file": ".mcp.json",
+      "skills_dir": ".claude/skills/"
+    },
+    {
+      "name": "codex",
+      "title": "OpenAI Codex",
+      "mcp_file": ".codex/config.toml",
+      "skills_dir": ".agents/skills/"
+    },
+    {
+      "name": "opencode",
+      "title": "OpenCode",
+      "mcp_file": "opencode.json",
+      "skills_dir": ".agents/skills/"
+    },
+    {
+      "name": "cursor",
+      "title": "Cursor",
+      "mcp_file": ".cursor/mcp.json",
+      "skills_dir": ".agents/skills/"
+    },
+    {
+      "name": "gemini",
+      "title": "Gemini CLI",
+      "mcp_file": ".gemini/settings.json",
+      "skills_dir": ".agents/skills/"
+    },
+    {
+      "name": "copilot",
+      "title": "GitHub Copilot",
+      "mcp_file": ".mcp.json",
+      "skills_dir": ".agents/skills/"
+    }
   ],
   "output_formats": [
     "human",
@@ -2182,6 +2274,13 @@
       "name": "explain",
       "description": "Explanation and fix guidance for a rule or rule group.",
       "mime_type": "application/json",
+      "template": true
+    },
+    {
+      "uri": "skill://blood-fallow/{path}",
+      "name": "skill",
+      "description": "Embedded blood-fallow coding-agent skill Markdown and reference files.",
+      "mime_type": "text/markdown",
       "template": true
     }
   ],
@@ -3853,6 +3952,80 @@
         }
       }
     },
+    "agent-evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "harness",
+          "evidence"
+        ],
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "evidence": {
+            "$ref": "#/$defs/strings"
+          }
+        }
+      }
+    },
+    "agent-steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "harness",
+          "step",
+          "scope",
+          "path",
+          "status"
+        ],
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "step": {
+            "enum": [
+              "guide",
+              "skill",
+              "mcp",
+              "hooks"
+            ]
+          },
+          "scope": {
+            "enum": [
+              "project",
+              "user"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "installed",
+              "stale",
+              "edited",
+              "absent",
+              "foreign",
+              "written",
+              "removed",
+              "unchanged",
+              "skipped",
+              "refused",
+              "failed"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "init": {
       "required": [
         "kind",
@@ -3864,10 +4037,48 @@
           "const": "init"
         },
         "exit_code": {
-          "const": 0
+          "enum": [
+            0,
+            1
+          ]
         },
         "files": {
           "$ref": "#/$defs/strings"
+        },
+        "agent_setup": {
+          "type": "object",
+          "required": [
+            "mode",
+            "dry_run",
+            "harnesses",
+            "evidence",
+            "steps",
+            "next_actions"
+          ],
+          "properties": {
+            "mode": {
+              "enum": [
+                "install",
+                "status",
+                "uninstall"
+              ]
+            },
+            "dry_run": {
+              "type": "boolean"
+            },
+            "harnesses": {
+              "$ref": "#/$defs/strings"
+            },
+            "evidence": {
+              "$ref": "#/$defs/agent-evidence"
+            },
+            "steps": {
+              "$ref": "#/$defs/agent-steps"
+            },
+            "next_actions": {
+              "$ref": "#/$defs/strings"
+            }
+          }
         }
       }
     },
@@ -3985,28 +4196,23 @@
           ]
         },
         "mode": {
-          "type": "string"
+          "enum": [
+            "install",
+            "status",
+            "uninstall"
+          ]
         },
         "dry_run": {
           "type": "boolean"
         },
         "harnesses": {
-          "type": "array",
-          "items": {
-            "type": "object"
-          }
+          "$ref": "#/$defs/strings"
         },
         "evidence": {
-          "type": "array",
-          "items": {
-            "type": "object"
-          }
+          "$ref": "#/$defs/agent-evidence"
         },
         "steps": {
-          "type": "array",
-          "items": {
-            "type": "object"
-          }
+          "$ref": "#/$defs/agent-steps"
         },
         "next_actions": {
           "$ref": "#/$defs/strings"

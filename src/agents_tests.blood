@@ -54,6 +54,7 @@ test "escaping symlinks are skipped and never modified during install in TempDir
         std.sys.Fs.symlink(fallow.project.join(outside, "secret.json"), fallow.project.join(proj, ".mcp.json"))?
         std.sys.Fs.symlink(fallow.project.join(outside, "agents.md"), fallow.project.join(proj, "AGENTS.md"))?
         std.sys.Fs.symlink(outside, fallow.project.join(proj, ".claude"))?
+        std.sys.Fs.symlink(outside, fallow.project.join(proj, ".agents"))?
 
         provide { std.sys.Env.Test } {
             let out = fallow.agents.run(fallow.agents.Request { root: proj.clone(), mode: .Install, targets: ["claude", "cursor"] })?
@@ -62,6 +63,7 @@ test "escaping symlinks are skipped and never modified during install in TempDir
             assert std.sys.Fs.read_text(fallow.project.join(outside, "agents.md"))? == "outside\n"
             assert !std.sys.Fs.exists(fallow.project.join(outside, "mcp.json"))?
             assert !std.sys.Fs.exists(fallow.project.join(outside, "settings.json"))?
+            assert !std.sys.Fs.exists(fallow.project.join(outside, "skills"))?
         }
     }
 }
@@ -199,6 +201,121 @@ test "user scope reports manual claude command and writes home-scoped configs us
 
             let rem = fallow.agents.run(fallow.agents.Request { root: proj.clone(), mode: .Uninstall, targets: ["claude"], user: true })?
             assert rem.next_actions.any({ a => a.contains("claude mcp remove --scope user") })
+            assert !std.sys.Fs.exists(fallow.project.join(home, ".claude/skills/blood-fallow"))?
+            assert std.sys.Fs.exists(fallow.project.join(home, ".agents/skills/blood-fallow/SKILL.md"))?
+        }
+    }
+}
+
+test "skill step deduplicates .agents/skills, injects marker, handles stale/edited/foreign and safe uninstall" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fallow-skill-step")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(dir.join(".codex")?)?
+        std.sys.Fs.make_dir_all(dir.join(".cursor")?)?
+
+        provide { std.sys.Env.Test } {
+            // Install writes .agents/skills/blood-fallow once covering both codex and cursor.
+            let inst = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, without: ["mcp", "hooks", "guide"] })?
+            assert inst.exit_code == 0
+            assert inst.steps.len() == 1
+            assert inst.steps[0].step == "skill" && inst.steps[0].harness == "codex,cursor"
+            assert inst.steps[0].path == ".agents/skills/blood-fallow" && inst.steps[0].status == "written"
+
+            let md_path = dir.join(".agents/skills/blood-fallow/SKILL.md")?
+            let md = std.sys.Fs.read_text(md_path)?
+            let expected_marker = "<!-- blood-fallow:agent-install v1 skill=blood-fallow version=${fallow.report.VERSION} sha256=${fallow.skill.tree_hash()} -->"
+            assert md.contains("---\n$expected_marker\n")
+
+            // Selective uninstall of codex keeps .agents/skills/blood-fallow because cursor is still detected.
+            let partial = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Uninstall, targets: ["codex"], without: ["mcp", "hooks", "guide"] })?
+            assert partial.exit_code == 0
+            assert partial.steps.any({ s => s.step == "skill" && s.status == "skipped" && s.reason == "shared_target" })
+            assert std.sys.Fs.exists(md_path)?
+
+            // Older version marker WITH local edits reports edited and is refused without --force.
+            let stale_md = md.replace("version=${fallow.report.VERSION}", "version=0.0.1")
+            let stale_edited = "$stale_md\n# old-version edit\n"
+            std.sys.write_text(md_path, stale_edited)?
+            let st_stale_edited = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Status, without: ["mcp", "hooks", "guide"] })?
+            assert st_stale_edited.steps[0].status == "edited"
+            let ref_stale_edited = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, without: ["mcp", "hooks", "guide"] })?
+            assert ref_stale_edited.exit_code == 1 && ref_stale_edited.steps[0].status == "refused"
+            assert std.sys.Fs.read_text(md_path)? == stale_edited
+
+            // Unmodified older version marker (matching recorded tree hash) reports stale and upgrades cleanly.
+            std.sys.write_text(md_path, stale_md)?
+            let st_stale = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Status, without: ["mcp", "hooks", "guide"] })?
+            assert st_stale.steps[0].status == "stale"
+            let upgraded = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, without: ["mcp", "hooks", "guide"] })?
+            assert upgraded.exit_code == 0 && upgraded.steps[0].status == "written"
+            assert std.sys.Fs.read_text(md_path)? == md
+
+            // Editing SKILL.md reports edited, refuses install without --force, and refuses uninstall non-mutating without --force.
+            let edited_md = "$md\n# local note\n"
+            std.sys.write_text(md_path, edited_md)?
+            let st_edited = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Status, without: ["mcp", "hooks", "guide"] })?
+            assert st_edited.steps[0].status == "edited"
+            let ref_inst = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, without: ["mcp", "hooks", "guide"] })?
+            assert ref_inst.exit_code == 1 && ref_inst.steps[0].status == "refused"
+            assert std.sys.Fs.read_text(md_path)? == edited_md
+
+            let ref_uninst = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Uninstall, without: ["mcp", "hooks", "guide"] })?
+            assert ref_uninst.exit_code == 1 && ref_uninst.steps[0].status == "refused"
+            assert std.sys.Fs.read_text(md_path)? == edited_md
+            assert std.sys.Fs.exists(dir.join(".agents/skills/blood-fallow/references/cli.md")?)?
+
+            // Install with --force backs up and restores full clean skill.
+            let forced = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, without: ["mcp", "hooks", "guide"], force: true })?
+            assert forced.exit_code == 0 && forced.steps[0].status == "written"
+            assert std.sys.Fs.read_text(dir.join(".agents/skills/blood-fallow.blood-fallow-bak/SKILL.md")?)? == edited_md
+            assert std.sys.Fs.read_text(md_path)? == md
+
+            // Foreign directory without marker is refused without --force and replaced with --force.
+            std.sys.write_text(md_path, "# custom skill\n")?
+            let st_foreign = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Status, without: ["mcp", "hooks", "guide"] })?
+            assert st_foreign.steps[0].status == "foreign"
+            let ref_foreign = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Uninstall, without: ["mcp", "hooks", "guide"] })?
+            assert ref_foreign.exit_code == 1 && ref_foreign.steps[0].status == "refused"
+            assert std.sys.Fs.read_text(md_path)? == "# custom skill\n"
+
+            let force_rm = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Uninstall, without: ["mcp", "hooks", "guide"], force: true })?
+            assert force_rm.exit_code == 0 && force_rm.steps[0].status == "removed"
+            assert !std.sys.Fs.exists(dir.join(".agents/skills/blood-fallow")?)?
+            assert std.sys.Fs.read_text(dir.join(".agents/skills/blood-fallow.blood-fallow-bak/SKILL.md")?)? == "# custom skill\n"
+        }
+    }
+}
+
+test "in-root symlink inside skill directory is never followed or deleted and empty HOME is rejected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fallow-skill-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(dir.join("src")?)?
+        std.sys.write_text(dir.join("src/keep.blood")?, "namespace keep\n")?
+        std.sys.Fs.make_dir_all(dir.join(".claude/skills/blood-fallow")?)?
+        std.sys.Fs.symlink(dir.join("src")?, dir.join(".claude/skills/blood-fallow/sub")?)?
+
+        provide { std.sys.Env.Test } {
+            let forced_inst = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, targets: ["claude"], without: ["mcp", "hooks", "guide"], force: true })?
+            assert forced_inst.steps[0].status == "skipped" && forced_inst.steps[0].reason == "symlinked_path"
+            let forced_rm = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Uninstall, targets: ["claude"], without: ["mcp", "hooks", "guide"], force: true })?
+            assert forced_rm.steps[0].status == "skipped" && forced_rm.steps[0].reason == "symlinked_path"
+            assert std.sys.Fs.read_text(dir.join("src/keep.blood")?)? == "namespace keep\n"
+
+            // Empty or relative HOME must never write to the current checkout in --user mode.
+            for bad_home in ["", "relative/home"] {
+                std.sys.Env.Test.set("HOME", bad_home)
+                let out = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, targets: ["cursor"], user: true })?
+                assert out.steps.all({ s => s.status == "skipped" && s.reason == "no_home" })
+            }
+            assert !std.sys.Fs.exists(dir.join(".cursor/mcp.json")?)?
+
+            // Human dry-run header clearly marks preview mode.
+            let dry = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, targets: ["cursor"], dry_run: true })?
+            assert fallow.agents.render_human(dry).starts_with("mode: install (dry-run; no files changed)\n")
         }
     }
 }

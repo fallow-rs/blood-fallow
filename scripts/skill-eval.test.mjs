@@ -36,8 +36,8 @@ const writeMockBinary = (dir) => {
   const scriptPath = join(dir, "mock-blood-fallow.mjs");
   const source = `#!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 const schemaPath = ${JSON.stringify(SCHEMA_V3_FIXTURE)};
@@ -192,8 +192,12 @@ if (argv[0] === "mcp") {
         reply(req.id, {
           contents: [{ uri, mimeType: "application/json", text: JSON.stringify(manifest) }],
         });
+      } else if (uri === "skill://blood-fallow/SKILL.md") {
+        reply(req.id, {
+          contents: [{ uri, mimeType: "text/markdown", text: "---\\nname: blood-fallow\\n---\\n# blood-fallow\\n" }],
+        });
       } else {
-        failRpc(req.id, -32602, "unknown resource URI");
+        failRpc(req.id, -32002, "unknown resource URI");
       }
       return;
     }
@@ -383,6 +387,101 @@ if (argv[0] === "mcp") {
   if (cmd === "mutation") {
     process.stdout.write(JSON.stringify(makeMutationPlan()));
     process.exit(0);
+  }
+  if (cmd === "setup" && argv[1] === "agent") {
+    const mode = argv[2] === "status" ? "status" : argv[2] === "uninstall" ? "uninstall" : "install";
+    const force = argv.includes("--force");
+    const harnessIdx = argv.indexOf("--harness");
+    const harnesses = harnessIdx >= 0 ? argv[harnessIdx + 1].split(",") : ["claude"];
+    const withoutIdx = argv.indexOf("--without");
+    const without = new Set(withoutIdx >= 0 ? argv[withoutIdx + 1].split(",") : []);
+    const cwd = process.cwd();
+    const realRoot = realpathSync(cwd);
+    const inside = (p) => {
+      const rel = p.startsWith(cwd) ? p.slice(cwd.length).replace(/^\\//, "") : p;
+      let cur = realRoot;
+      for (const part of rel.split("/").filter(Boolean)) {
+        cur = join(cur, part);
+        if (!existsSync(cur)) return true;
+        const resolved = realpathSync(cur);
+        if (resolved !== realRoot && !resolved.startsWith(realRoot + "/")) return false;
+      }
+      return true;
+    };
+    const hostCfg = {
+      claude: { mcp: ".mcp.json", skill: ".claude/skills/blood-fallow" },
+      codex: { mcp: ".codex/config.toml", skill: ".agents/skills/blood-fallow" },
+      opencode: { mcp: "opencode.json", skill: ".agents/skills/blood-fallow" },
+      cursor: { mcp: ".cursor/mcp.json", skill: ".agents/skills/blood-fallow" },
+      gemini: { mcp: ".gemini/settings.json", skill: ".agents/skills/blood-fallow" },
+      copilot: { mcp: ".mcp.json", skill: ".agents/skills/blood-fallow" },
+    };
+    const SKILL_TEXT = "---\\nname: blood-fallow\\n---\\n<!-- blood-fallow:agent-install v1 skill=blood-fallow version=0.1.0 sha256=" + "a".repeat(64) + " -->\\n# blood-fallow\\n";
+    const steps = [];
+    let failed = false;
+    if (!without.has("guide")) {
+      const p = join(cwd, "AGENTS.md");
+      if (mode === "install") { writeFileSync(p, "# guide\\n", "utf8"); steps.push({ harness: "shared", step: "guide", scope: "project", path: "AGENTS.md", status: "written" }); }
+      else if (mode === "uninstall") { rmSync(p, { force: true }); steps.push({ harness: "shared", step: "guide", scope: "project", path: "AGENTS.md", status: "removed" }); }
+      else { steps.push({ harness: "shared", step: "guide", scope: "project", path: "AGENTS.md", status: existsSync(p) ? "installed" : "absent" }); }
+    }
+    for (const h of harnesses) {
+      const cfg = hostCfg[h];
+      if (!without.has("skill")) {
+        const sdir = join(cwd, cfg.skill);
+        const smd = join(sdir, "SKILL.md");
+        if (!inside(sdir)) {
+          steps.push({ harness: h, step: "skill", scope: "project", path: cfg.skill, status: "skipped", reason: "symlinked_path" });
+        } else if (mode === "install") {
+          if (existsSync(smd) && readFileSync(smd, "utf8") !== SKILL_TEXT) {
+            if (!force) {
+              failed = true;
+              steps.push({ harness: h, step: "skill", scope: "project", path: cfg.skill, status: "refused", reason: "edited_skill" });
+            } else {
+              const bak = join(cwd, cfg.skill + ".blood-fallow-bak", "SKILL.md");
+              mkdirSync(dirname(bak), { recursive: true });
+              writeFileSync(bak, readFileSync(smd, "utf8"), "utf8");
+              writeFileSync(smd, SKILL_TEXT, "utf8");
+              steps.push({ harness: h, step: "skill", scope: "project", path: cfg.skill, status: "written" });
+            }
+          } else {
+            mkdirSync(sdir, { recursive: true });
+            writeFileSync(smd, SKILL_TEXT, "utf8");
+            steps.push({ harness: h, step: "skill", scope: "project", path: cfg.skill, status: "written" });
+          }
+        } else if (mode === "uninstall") {
+          rmSync(sdir, { recursive: true, force: true });
+          steps.push({ harness: h, step: "skill", scope: "project", path: cfg.skill, status: "removed" });
+        } else {
+          steps.push({ harness: h, step: "skill", scope: "project", path: cfg.skill, status: existsSync(smd) && readFileSync(smd, "utf8") === SKILL_TEXT ? "installed" : "edited" });
+        }
+      }
+      if (!without.has("mcp")) {
+        const mpath = join(cwd, cfg.mcp);
+        const bak = mpath + ".mock-orig";
+        if (!inside(mpath)) {
+          steps.push({ harness: h, step: "mcp", scope: "project", path: cfg.mcp, status: "skipped", reason: "symlinked_path" });
+        } else if (mode === "install") {
+          if (cfg.mcp.endsWith(".json") && existsSync(mpath)) {
+            try { JSON.parse(readFileSync(mpath, "utf8")); } catch {
+              failed = true;
+              steps.push({ harness: h, step: "mcp", scope: "project", path: cfg.mcp, status: "refused", reason: "foreign_or_invalid" });
+              continue;
+            }
+          }
+          if (existsSync(mpath) && !existsSync(bak)) writeFileSync(bak, readFileSync(mpath, "utf8"), "utf8");
+          steps.push({ harness: h, step: "mcp", scope: "project", path: cfg.mcp, status: "written" });
+        } else if (mode === "uninstall") {
+          if (existsSync(bak)) { writeFileSync(mpath, readFileSync(bak, "utf8"), "utf8"); rmSync(bak, { force: true }); }
+          steps.push({ harness: h, step: "mcp", scope: "project", path: cfg.mcp, status: "removed" });
+        } else {
+          steps.push({ harness: h, step: "mcp", scope: "project", path: cfg.mcp, status: "installed" });
+        }
+      }
+    }
+    const exitCode = failed ? 1 : 0;
+    process.stdout.write(JSON.stringify({ ...header, kind: "agent-setup", exit_code: exitCode, mode, dry_run: false, harnesses, evidence: [], steps, next_actions: [] }));
+    process.exit(exitCode);
   }
   process.exit(2);
 }

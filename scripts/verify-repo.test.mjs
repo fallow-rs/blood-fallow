@@ -62,7 +62,7 @@ test("runVerification stops on the first failing command and returns its exit co
     write: () => {},
   });
   assert.equal(code, 3);
-  assert.deepEqual(ran, ["Agent adapter drift", "JavaScript linting"]);
+  assert.deepEqual(ran, ["Agent adapter drift", "Embedded skill", "JavaScript linting"]);
 });
 
 test("runVerification skips platform-specific commands on other platforms", () => {
@@ -86,6 +86,7 @@ test("runVerification skips platform-specific commands on other platforms", () =
 test("full mode includes fast checks plus script, Blood, contract, and integration checks", () => {
   const labels = new Set(commandsForMode("full").map((item) => item.label));
   assert.ok(labels.has("Agent adapter drift"));
+  assert.ok(labels.has("Embedded skill"));
   assert.ok(labels.has("Hidden Unicode (agent surface)"));
   assert.ok(labels.has("Script and hook tests"));
   assert.ok(labels.has("Blood lint"));

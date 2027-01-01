@@ -104,16 +104,27 @@ test "resources/list, resources/templates/list, and resources/read serve catalog
         input.push(request(9, "resources/read", "{\"uri\":\"blood-fallow://unknown\"}"))
         input.push(request(10, "resources/read", "{\"uri\":\"blood-fallow://explain/no-such-rule\"}"))
         input.push(request(11, "resources/read", "{}"))
+        input.push(request(12, "resources/read", "{\"uri\":\"skill://blood-fallow/SKILL.md\"}"))
+        input.push(request(13, "resources/read", "{\"uri\":\"skill://blood-fallow/references/cli.md\"}"))
+        input.push(request(14, "resources/read", "{\"uri\":\"skill://blood-fallow/agents/openai.yaml\"}"))
+        input.push(request(15, "resources/read", "{\"uri\":\"skill://blood-fallow/../etc/passwd\"}"))
+        input.push(request(16, "resources/read", "{\"uri\":\"skill://blood-fallow/%2e%2e/etc/passwd\"}"))
+        input.push(request(17, "resources/read", "{\"uri\":\"skill://blood-fallow/references/../SKILL.md\"}"))
+        input.push(request(18, "resources/read", "{\"uri\":\"skill://blood-fallow/missing.md\"}"))
         let m = session(input, 0)?
-        assert m.len() == 11
+        assert m.len() == 18
         let list = get(m[0], "result.resources")
         let uris = [text(list, "$i.uri") for i in 0..list.len()]
         assert uris == ["blood-fallow://schema", "blood-fallow://rules", "blood-fallow://tools", "blood-fallow://tasks"]
         let templates = get(m[1], "result.resourceTemplates")
-        assert templates.len() == 1 && text(templates, "0.uriTemplate") == "blood-fallow://explain/{rule}"
+        assert templates.len() == 2
+        assert text(templates, "0.uriTemplate") == "blood-fallow://explain/{rule}"
+        assert text(templates, "1.uriTemplate") == "skill://blood-fallow/{path}"
+        assert text(templates, "1.mimeType") == "text/markdown"
         let schema = std.json.Value.parse(text(m[2], "result.contents.0.text"))?
         assert text(m[2], "result.contents.0.mimeType") == "application/schema+json"
         assert text(schema, "manifest_version") == "3"
+        assert get(schema, "agent_hosts").len() == 6
         let rules = std.json.Value.parse(text(m[3], "result.contents.0.text"))?
         assert get(rules, "rules").len() > 0
         let tools = std.json.Value.parse(text(m[4], "result.contents.0.text"))?
@@ -127,6 +138,15 @@ test "resources/list, resources/templates/list, and resources/read serve catalog
         assert get(m[8], "error.code").as_i64() == .Some(-32002)
         assert get(m[9], "error.code").as_i64() == .Some(-32002)
         assert get(m[10], "error.code").as_i64() == .Some(-32602)
+        assert text(m[11], "result.contents.0.mimeType") == "text/markdown"
+        assert text(m[11], "result.contents.0.text").contains("# blood-fallow")
+        assert text(m[12], "result.contents.0.mimeType") == "text/markdown"
+        assert text(m[12], "result.contents.0.text").contains("# CLI Reference")
+        assert text(m[13], "result.contents.0.mimeType") == "text/yaml"
+        assert get(m[14], "error.code").as_i64() == .Some(-32002)
+        assert get(m[15], "error.code").as_i64() == .Some(-32002)
+        assert get(m[16], "error.code").as_i64() == .Some(-32002)
+        assert get(m[17], "error.code").as_i64() == .Some(-32002)
     }
 }
 

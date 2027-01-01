@@ -25,6 +25,7 @@ struct RuleRow {
 }
 
 priv const EXPLAIN_PREFIX: str = "blood-fallow://explain/"
+priv const SKILL_PREFIX: str = "skill://blood-fallow/"
 
 /// All MCP resources and resource templates in deterministic order.
 pub fn all() -> Vec<Resource> {
@@ -53,6 +54,11 @@ pub fn all() -> Vec<Resource> {
             uri: "blood-fallow://explain/{rule}", name: "explain"
             description: "Explanation and fix guidance for a rule or rule group."
             mime_type: "application/json", template: true
+        }
+        Resource {
+            uri: "skill://blood-fallow/{path}", name: "skill"
+            description: "Embedded blood-fallow coding-agent skill Markdown and reference files."
+            mime_type: "text/markdown", template: true
         }
     ]
 }
@@ -99,6 +105,30 @@ priv fn explain_resource(uri: str, encoded_rule: str) -> Content fails { NotFoun
     Content { uri: uri.clone(), mime_type: "application/json", text: fallow.report.explain_json(matched) }
 }
 
+priv fn is_safe_skill_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn skill_resource(uri: str, encoded_path: str) -> Content fails { NotFound } {
+    if encoded_path.is_empty() { fail NotFound { message: "there is no resource `$uri`" } }
+    let decoded = ""
+    try { std.enc.push_percent_decode(mut decoded, encoded_path)? } catch {
+        std.Malformed { .. } => fail NotFound { message: "there is no resource `$uri`" }
+    }
+    if !is_safe_skill_path(decoded) { fail NotFound { message: "there is no resource `$uri`" } }
+    for f in fallow.skill.files() {
+        if f.path == decoded {
+            let mime = if f.path.ends_with(".yaml") || f.path.ends_with(".yml") { "text/yaml" } else { "text/markdown" }
+            return Content { uri: uri.clone(), mime_type: mime, text: f.text.clone() }
+        }
+    }
+    fail NotFound { message: "there is no resource `$uri`" }
+}
+
 /// Reads one MCP resource by URI. `schema_doc` supplies `blood-fallow://schema` without creating a module cycle.
 pub fn read(uri: str, schema_doc: () -> str) -> Content fails { NotFound } {
     if uri == "blood-fallow://schema" {
@@ -116,6 +146,9 @@ pub fn read(uri: str, schema_doc: () -> str) -> Content fails { NotFound } {
     }
     if uri.starts_with(EXPLAIN_PREFIX) {
         return explain_resource(uri, uri[EXPLAIN_PREFIX.len()..uri.len()])?
+    }
+    if uri.starts_with(SKILL_PREFIX) {
+        return skill_resource(uri, uri[SKILL_PREFIX.len()..uri.len()])?
     }
     fail NotFound { message: "there is no resource `$uri`" }
 }

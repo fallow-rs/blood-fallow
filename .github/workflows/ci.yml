@@ -136,6 +136,8 @@ jobs:
         run: node scripts/check-comment-quality.mjs --all
       - name: Agent adapters
         run: npm run check:agent-adapters
+      - name: Embedded skill
+        run: npm run check:agent-embed
       - name: Script tests
         run: npm run test:scripts
       - name: Ledger and summary
