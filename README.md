@@ -468,6 +468,7 @@ blood-fallow mutation inspect <mutant-id>     # inspect one mutant by full ID or
 | `--all` | takes all functions of production code |
 | `--max-mutants <N>` | tests only the first N mutants |
 | `--mutant-time-cap <TIME>` | stops a mutant after this time, for example `90s` or `10m` (default `3m`) |
+| `--workers <N>` | parallel worker benches from `1` to `64` (default `clamp(cores / 4, 1, 4)`) |
 | `--mutants <FILE>` | reads a JSON array of authored mutants (`id`, `source`, `find`, `replace`, optional `intent`, `author`, `source_hash`) |
 | `--no-cache` | skips saving `.blood-fallow/cache/mutation/last.json` |
 | `--report <FILE>` | saved mutation JSON report for `mutation tasks` and `mutation inspect` |

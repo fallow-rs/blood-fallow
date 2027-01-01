@@ -315,7 +315,7 @@ test "a mutant over the time cap leaves no process and no folder" {
 
             """
         health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", code.clone()), ("a_tests.blood", "namespace app\ntest \"t\" { provide { std.sys.Host } { assert f(true) == 8 } }\n")])?
-        let (json, status) = mutation_run(dir, ["--all", "--max-mutants", "1", "--mutant-time-cap", "6s", "-f", "json"])?
+        let (json, status) = mutation_run(dir, ["--all", "--max-mutants", "1", "--mutant-time-cap", "4s", "-f", "json"])?
         assert status == 0 && mutation_has(json, 4, "negate-condition", "pending") && json.contains("mutant-time-cap")
         let ps = std.sys.command("ps")
         ps.args = ["-A", "-ww", "-o", "args="]
@@ -348,5 +348,155 @@ test "a test that leaves a read-only folder does not stop the run" {
         health_write(dir, [("package.blood", "Package { name: \"app\" }\n"), ("a.blood", "namespace app\npub fn f(a: u64) -> bool { a > 3 }\n"), ("a_tests.blood", checks)])?
         let (text, code) = mutation_run(dir, ["--all"])?
         assert code == 0 && text.contains("4 killed")
+    }
+}
+
+test "staged execution orders nearest fastest tests first, partitions stages, and scales 128 KB fallback timeout" {
+    let reaching: Vec<fallow.mutation.blood.ReachingTest> = [
+        fallow.mutation.blood.ReachingTest { name: "t.slow_d1", depth: 1 }
+        fallow.mutation.blood.ReachingTest { name: "t.fast_d2", depth: 2 }
+        fallow.mutation.blood.ReachingTest { name: "t.fast_d1_b", depth: 1 }
+        fallow.mutation.blood.ReachingTest { name: "t.fast_d1_a", depth: 1 }
+        fallow.mutation.blood.ReachingTest { name: "t.med_d2", depth: 2 }
+        fallow.mutation.blood.ReachingTest { name: "t.huge_d3", depth: 3 }
+    ]
+    let timings: Map<str, u64> = Map.new()
+    timings.insert("t.slow_d1", 900)
+    timings.insert("t.fast_d2", 200)
+    timings.insert("t.fast_d1_b", 50)
+    timings.insert("t.fast_d1_a", 50)
+    timings.insert("t.med_d2", 4000)
+    timings.insert("t.huge_d3", 12000)
+    let ordered = fallow.mutation.run.order_tests(reaching, timings)
+    assert [t.name.clone() for t in ordered] == ["t.fast_d1_a", "t.fast_d1_b", "t.slow_d1", "t.fast_d2", "t.med_d2", "t.huge_d3"]
+    let stages = fallow.mutation.run.partition_stages(ordered)
+    assert stages.len() == 3
+    assert stages[0].names == ["t.fast_d1_a", "t.fast_d1_b", "t.slow_d1"] && stages[0].baseline_ms == 1000
+    assert stages[1].names == ["t.fast_d2", "t.med_d2"] && stages[1].baseline_ms == 4200
+    assert stages[2].names == ["t.huge_d3"] && stages[2].baseline_ms == 12000
+    // Empty middle buckets are omitted when cumulative time jumps past 8 s.
+    let two = fallow.mutation.run.partition_stages([
+        fallow.mutation.run.OrderedTest { name: "a", depth: 1, elapsed_ms: 100 }
+        fallow.mutation.run.OrderedTest { name: "b", depth: 2, elapsed_ms: 9000 }
+    ])
+    assert two.len() == 2 && two[0].names == ["a"] && two[1].names == ["b"]
+    // Per-stage timeout follows min(remaining_cap, stage_ms * 3 / 2000 + 5).
+    assert fallow.mutation.run.stage_timeout(180, 100) == 5
+    assert fallow.mutation.run.stage_timeout(180, 8000) == 17
+    assert fallow.mutation.run.stage_timeout(10, 8000) == 10
+    // When stage names exceed 128 KB, fallback uses the summed baseline across all stages.
+    let pad = std.text.repeat("x", 700)
+    let huge_names: Vec<str> = []
+    for k in 0..200 { huge_names.push("t.$k.$pad") }
+    let huge_stage = fallow.mutation.run.Stage { names: huge_names, baseline_ms: 200 }
+    let (fb_args, used_fb) = fallow.mutation.run.stage_args(huge_stage, ["app.target"], 180, 12000)
+    assert used_fb && fb_args == ["-x", "--timeout", "23", "app.target"]
+}
+
+test "snapshot isolation skips root cache, seeds fresh extra workers, and falls back to copy mode on dirty writes" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-lab")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let project = "${temp.path()}/app"
+        health_write(project, [("package.blood", MUTATION_APP), ("a.blood", MUTATION_CODE)])?
+        health_write("$project/.blood-fallow/cache", [("last.json", "{}")])?
+        let lab_dir = "${temp.path()}/lab"
+        let clean = "$lab_dir/clean/app"
+        std.sys.Fs.make_dir_all(lab_dir)?
+        fallow.mutation.lab.copy_project(project, clean)?
+        assert !std.sys.Fs.exists("$clean/.blood-fallow")?
+        assert std.sys.Fs.exists("$clean/a.blood")?
+
+        let layout = fallow.mutation.lab.Layout { dir: lab_dir.clone(), clean: clean.clone(), base_name: "app", prefix: "" }
+        let b = fallow.mutation.lab.bench(layout, 0, .Snapshot)
+        fallow.mutation.lab.prepare_clean(mut b)?
+        assert b.isolation is .Snapshot
+
+        // Clean single-file swap and tmp rotation preserve Snapshot isolation.
+        let mutated = MUTATION_CODE.replace(">=", ">")
+        fallow.mutation.lab.prepare_mutant(mut b, "a.blood", mutated)?
+        assert std.sys.Fs.read_text("${b.tree}/a.blood")? == mutated
+        std.sys.write_text("${b.tmp}/scratch.txt", "ok")?
+        fallow.mutation.lab.verify_after_call(mut b)?
+        assert b.isolation is .Snapshot
+        fallow.mutation.lab.prepare_stage(mut b, "a.blood", mutated)?
+        assert !std.sys.Fs.exists("${b.tmp}/scratch.txt")?
+        fallow.mutation.lab.restore_after_mutant(mut b)?
+        assert b.isolation is .Snapshot && std.sys.Fs.read_text("${b.tree}/a.blood")? == MUTATION_CODE
+
+        // A fresh extra worker bench seeds its store before renew and stays in Snapshot mode after its first mutant.
+        let seed_store = "$lab_dir/seed"
+        health_write(seed_store, [("marker", "warm")])?
+        let b1 = fallow.mutation.lab.bench(layout, 1, .Snapshot)
+        fallow.mutation.lab.ensure_seeded(mut b1, seed_store, 10)
+        assert std.sys.Fs.exists("${b1.store}/marker")?
+        fallow.mutation.lab.prepare_mutant(mut b1, "a.blood", mutated)?
+        fallow.mutation.lab.verify_after_call(mut b1)?
+        assert b1.isolation is .Snapshot && std.sys.Fs.exists("${b1.store}/marker")?
+        fallow.mutation.lab.restore_after_mutant(mut b1)?
+        assert b1.isolation is .Snapshot && std.sys.Fs.read_text("${b1.tree}/a.blood")? == MUTATION_CODE
+
+        // An unexpected write in the tree triggers full renew and Copy fallback.
+        std.sys.write_text("${b.tree}/dirty.txt", "leak")?
+        fallow.mutation.lab.verify_after_call(mut b)?
+        assert b.isolation is .Copy && !std.sys.Fs.exists("${b.tree}/dirty.txt")?
+    }
+}
+
+test "mutation validates --workers bounds and command scope" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [("package.blood", MUTATION_APP), ("a.blood", MUTATION_CODE)])?
+        for bad in ["0", "65", "999", "abc"] {
+            assert mutation_problem("/p", ["--plan", "--all", "--workers", bad.clone()])?.contains("1 to 64")
+        }
+        assert mutation_problem("/p", ["--plan", "--all", "--workers=-1"])?.contains("1 to 64")
+        assert mutation_problem("/p", ["--plan", "--all", "--workers", "-1"])? != ""
+        assert mutation_run("/p", ["--plan", "--all", "--workers", "1"])?.1 == 0
+        assert mutation_run("/p", ["--plan", "--all", "--workers", "64"])?.1 == 0
+        assert command(["health", "--root", "/p", "--workers", "2"]) == 2
+    }
+}
+
+@timeout(ms: 180000)
+test "parallel workers preserve deterministic mutant order and verdicts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-workers")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", MUTATION_LIVE), ("a_tests.blood", MUTATION_LIVE_TESTS)])?
+        let (serial, code1) = mutation_run(dir, ["--all", "--workers", "1", "--no-cache", "-f", "json"])?
+        let (parallel, code2) = mutation_run(dir, ["--all", "--workers", "2", "--no-cache", "-f", "json"])?
+        assert code1 == 1 && code2 == 1 && parallel == serial
+    }
+}
+
+@timeout(ms: 180000)
+test "false-timeout guard re-runs parallel timeouts alone and uses the serial verdict" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-recheck")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        let marker = "${temp.path()}/once.flag"
+        let code = "namespace app\npub fn main() {}\npub fn a(x: u64) -> bool { x >= 10 }\npub fn b(x: u64) -> bool { x >= 5 }\n"
+        let checks = """
+            namespace app
+            test "t a" {
+                provide { std.sys.Host } {
+                    if !a(10) && !std.sys.Fs.exists("$marker")? {
+                        std.sys.write_text("$marker", "first")?
+                        let n: u64 = 0
+                        while n == 0 {}
+                    }
+                    assert a(10)
+                }
+            }
+            test "t b" { assert b(5) }
+
+            """
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", code), ("a_tests.blood", checks)])?
+        let (json, status) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--workers", "2", "--no-cache", "-f", "json"])?
+        assert status == 0 && std.sys.Fs.exists(marker)?
+        assert mutation_has(json, 3, "relational-operator", "killed")
+        assert !json.contains("\"status\":\"timeout\"")
     }
 }

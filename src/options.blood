@@ -111,6 +111,7 @@ priv fn run_rows() -> Vec<OptionRow> {
         row("--skipped", [], "", "mutation", "Include equivalent skipped mutants in mutation --plan output.")
         row("--max-mutants", [], "N", "mutation", "Test at most N mutants.")
         row("--mutant-time-cap", [], "TIME", "mutation", "Maximum time for one mutant (default: 3m).")
+        row("--workers", [], "N", "mutation", "Number of parallel worker benches for mutation runs (1 to 64; default: auto).")
     ]
 }
 

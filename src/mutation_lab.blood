@@ -1,17 +1,64 @@
-/// Isolated temporary copy of a project for running mutation tests. The project itself stays untouched.
+/// Isolated temporary project copies and worker benches for running mutation tests.
+/// The user project stays untouched.
 namespace fallow.mutation.lab
 
-/// The temporary folder of a run.
-pub struct Lab {
+/// How a worker bench keeps the project tree clean between `blood` calls.
+@derive(Copy)
+pub enum Isolation {
+    /// Reuse the tree across runs, verifying after every `blood` call that nothing else changed.
+    Snapshot
+    /// Wipe and re-copy the project tree before every run.
+    Copy
+}
+
+/// Shared folder layout of a temporary mutation lab.
+pub struct Layout {
     pub dir: str
-    /// The copy of the workspace that no test sees.
     pub clean: str
-    /// The workspace for one run of the tests, and the project in it.
-    pub tree: str
-    pub tmp: str
-    pub store: str
+    pub base_name: str
     pub prefix: str
 }
+
+struct Entry {
+    kind: u8
+    len: u64
+    mtime_ns: i64
+    mode: u16
+    link: str
+}
+
+/// One worker bench inside a temporary mutation lab.
+pub struct Bench {
+    pub id: u64
+    /// Worker directory (`<lab>/w<id>`).
+    pub root: str
+    /// Untouched clean copy of the workspace (`<lab>/clean/<base>`).
+    pub clean: str
+    /// Run parent directory (`<lab>/w<id>/run`).
+    pub run_dir: str
+    /// Project tree inside the worker (`<lab>/w<id>/run/tree/<base>`).
+    pub tree: str
+    /// Relative path of `tree` inside `run_dir`.
+    tree_rel: str
+    /// Temporary directory passed as `TMPDIR` to each `blood` call (`<lab>/w<id>/run/tmp`).
+    pub tmp: str
+    /// Blood store path (`<lab>/w<id>/store`).
+    pub store: str
+    /// Relative path from workspace root to the selected project root.
+    pub prefix: str
+    pub isolation: Isolation
+    seeded: bool
+    seed_kb: u64
+    jobs_since_budget: u64
+    mutated: Option<str>
+    workspace_entry: Option<Entry>
+    snapshot: Map<str, Entry>
+}
+
+/// 2 GiB in KiB, used for store growth budgeting (`du -sk`).
+priv const TWO_GIB_KB: u64 = 2_097_152
+/// Check store size at least once every N mutants per bench, even for fast 1- or 2-stage suites.
+priv const BUDGET_INTERVAL: u64 = 16
 
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
 
@@ -23,12 +70,38 @@ priv fn is_repository(name: str) -> bool { name == ".git" || name == ".hg" || na
 /// Tells what the copy leaves out, also with `--quiet`, because a test can need it.
 priv fn warn(text: str) needs { std.sys.Stdio } { fallow.text.say(fallow.text.line(text)) }
 
-/// A link into the project gets its target in the copy. A linked file from another place becomes a copy. A
-/// linked folder from another place stays out, because a test could write to the real folder.
-priv fn copy_link(from: str, to: str, base: str, tree: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn kind_code(k: std.sys.FileKind) -> u8 {
+    match k {
+        .File => 1
+        .Dir => 2
+        .Symlink => 3
+        .Other => 4
+    }
+}
+
+priv fn entry_eq(a: Entry, b: Entry) -> bool {
+    a.kind == b.kind && a.len == b.len && a.mtime_ns == b.mtime_ns && a.mode == b.mode && a.link == b.link
+}
+
+priv fn stat_entry(path: str) -> Entry needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    let link = if st.kind is .Symlink { std.sys.Fs.read_link(path)? } else { "" }
+    Entry { kind: kind_code(st.kind), len: st.len, mtime_ns: st.modified.ns, mode: st.mode, link }
+}
+
+priv fn parent_key(key: str) -> str {
+    let last: Option<u64> = .None
+    for i in 0..key.len() { if key.byte(i) == '/' { last = .Some(i) } }
+    if last is .Some(at) { key[0..at].clone() } else { "" }
+}
+
+/// A link into the project points into `clean` so each worker bench can rewrite it to its own `tree`.
+/// A linked file from outside becomes a copy. A linked folder from outside stays out.
+priv fn copy_link(from: str, to: str, roots: (str, str)) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let (base, clean) = roots
     let target = std.sys.Fs.resolve(from) ?? { return }
     if is_below(target, base) {
-        std.sys.Fs.symlink(fallow.project.join(tree, std.path.relative(base, target)), to)?
+        std.sys.Fs.symlink(fallow.project.join(clean, std.path.relative(base, target)), to)?
     } else if std.sys.Fs.stat(target)?.kind is .File {
         let _ = std.sys.Fs.copy_file_with(target, to, std.sys.CopyOptions {})?
     } else {
@@ -36,8 +109,8 @@ priv fn copy_link(from: str, to: str, base: str, tree: str) needs { std.sys.Fs, 
     }
 }
 
-/// Copies the project to `clean`. The links in it are for the place `tree`.
-pub fn copy_project(base: str, clean: str, tree: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+/// Copies the project to `clean`, skipping VCS directories and the root `.blood-fallow/` cache.
+pub fn copy_project(base: str, clean: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let open: Vec<str> = [""]
     while (try open.pop()).ok() is .Some(dir) {
         std.sys.Fs.make_dir_all(fallow.project.join(clean, dir))?
@@ -47,6 +120,7 @@ pub fn copy_project(base: str, clean: str, tree: str) needs { std.sys.Fs, std.sy
         }
         for e in listing.entries {
             if is_repository(e.name) { continue }
+            if dir.is_empty() && e.name == ".blood-fallow" { continue }
             let path = fallow.project.join(dir, e.name)
             let (from, to) = (fallow.project.join(base, path), fallow.project.join(clean, path))
             match e.kind {
@@ -54,7 +128,7 @@ pub fn copy_project(base: str, clean: str, tree: str) needs { std.sys.Fs, std.sy
                 .File => {
                     let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
                 }
-                .Symlink => copy_link(from, to, base, tree)?
+                .Symlink => copy_link(from, to, (base.clone(), clean.clone()))?
                 .Other => {}
             }
         }
@@ -71,36 +145,294 @@ pub fn discard(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     (try std.sys.Fs.remove_tree(path)).is_ok()
 }
 
-/// Gives the next run a project and a temporary folder without the files of the run before it.
-pub fn renew(lab: Lab) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+/// Creates a new bench configuration under `<layout.dir>/w<id>`.
+pub fn bench(layout: Layout, id: u64, isolation: Isolation) -> Bench {
+    let root = "${layout.dir}/w$id"
+    let run_dir = "$root/run"
+    let tree_rel = if layout.base_name.is_empty() { "tree" } else { "tree/${layout.base_name}" }
+    Bench {
+        id, root: root.clone(), clean: layout.clean.clone(), run_dir: run_dir.clone()
+        tree: "$run_dir/$tree_rel", tree_rel, tmp: "$run_dir/tmp", store: "$root/store", prefix: layout.prefix.clone()
+        isolation, seeded: id == 0, seed_kb: 0, jobs_since_budget: 0, mutated: .None, workspace_entry: .None, snapshot: Map.new()
+    }
+}
+
+/// Records metadata for every entry under `b.run_dir` (excluding `tmp`) and `workspace.blood`.
+priv fn record_snapshot(mut b: Bench) needs { std.sys.Fs } fails { std.sys.IoError } {
+    b.workspace_entry = .Some(stat_entry("${b.root}/workspace.blood")?)
+    let snap: Map<str, Entry> = Map.new()
+    let open: Vec<str> = [""]
+    while (try open.pop()).ok() is .Some(dir) {
+        let listing = std.sys.Fs.list_lossless(fallow.project.join(b.run_dir, dir))?
+        for e in listing.entries {
+            if dir.is_empty() && e.name == "tmp" { continue }
+            let rel = fallow.project.join(dir, e.name)
+            let full = fallow.project.join(b.run_dir, rel)
+            let entry = stat_entry(full)?
+            if entry.kind == 2 { open.push(rel.clone()) }
+            snap.insert(rel, entry)
+        }
+    }
+    b.snapshot = snap
+}
+
+/// Checks that `b.root` holds only `workspace.blood`, `run`, and `store`, and that `b.run_dir` matches `b.snapshot`.
+priv fn is_clean(b: Bench) -> bool needs { std.sys.Fs } {
+    try {
+        let root_listing = std.sys.Fs.list_lossless(b.root)?
+        if !root_listing.invalid.is_empty() { return false }
+        for e in root_listing.entries {
+            if e.name != "workspace.blood" && e.name != "run" && e.name != "store" { return false }
+        }
+        let .Some(expected_ws) = b.workspace_entry else { return false }
+        if !entry_eq(stat_entry("${b.root}/workspace.blood")?, expected_ws) { return false }
+        let seen: u64 = 0
+        let open: Vec<str> = [""]
+        while (try open.pop()).ok() is .Some(dir) {
+            let listing = std.sys.Fs.list_lossless(fallow.project.join(b.run_dir, dir))?
+            if !listing.invalid.is_empty() { return false }
+            for e in listing.entries {
+                if dir.is_empty() && e.name == "tmp" { continue }
+                let rel = fallow.project.join(dir, e.name)
+                let .Some(expected) = b.snapshot.get_view(rel) else { return false }
+                let full = fallow.project.join(b.run_dir, rel)
+                let actual = stat_entry(full)?
+                if !entry_eq(actual, expected) { return false }
+                seen += 1
+                if actual.kind == 2 { open.push(rel) }
+            }
+        }
+        seen == b.snapshot.len()
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Gives `b` a fresh project tree and temporary folder without files from any previous run.
+pub fn renew(mut b: Bench) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(b.root)?
     // A test can also write next to its project.
-    for e in std.sys.Fs.list(lab.dir)? {
-        let path = fallow.project.join(lab.dir, e.name)
-        if path == lab.clean || path == lab.store { continue }
+    for e in std.sys.Fs.list(b.root)? {
+        let path = fallow.project.join(b.root, e.name)
+        if path == b.store { continue }
         if e.name.starts_with("old-") {
             let _ = discard(path)
             continue
         }
         // A program that a test started can still write in the folder, so it first gets another name.
         let n: u64 = 0
-        while std.sys.Fs.exists("${lab.dir}/old-$n")? { n += 1 }
-        std.sys.Fs.rename(path, "${lab.dir}/old-$n")?
-        let _ = discard("${lab.dir}/old-$n")
+        while std.sys.Fs.exists("${b.root}/old-$n")? { n += 1 }
+        std.sys.Fs.rename(path, "${b.root}/old-$n")?
+        let _ = discard("${b.root}/old-$n")
     }
-    std.sys.Fs.make_dir_all(lab.tmp)?
-    // It ends the search of Blood for a workspace, so a file in the temporary folder of the system has no effect.
-    std.sys.write_text("${lab.dir}/workspace.blood", "Workspace { members: [] }\n")?
+    std.sys.Fs.make_dir_all(b.tmp)?
+    // Ends Blood's upward workspace search so files in the system temporary folder have no effect.
+    std.sys.write_text("${b.root}/workspace.blood", "Workspace { members: [] }\n")?
     let open: Vec<str> = [""]
     while (try open.pop()).ok() is .Some(dir) {
-        std.sys.Fs.make_dir_all(fallow.project.join(lab.tree, dir))?
-        for e in std.sys.Fs.list(fallow.project.join(lab.clean, dir))? {
+        std.sys.Fs.make_dir_all(fallow.project.join(b.tree, dir))?
+        for e in std.sys.Fs.list(fallow.project.join(b.clean, dir))? {
             let path = fallow.project.join(dir, e.name)
-            let (from, to) = (fallow.project.join(lab.clean, path), fallow.project.join(lab.tree, path))
-            if e.kind is .Dir { open.push(path) } else if e.kind is .Symlink { std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)? } else {
+            let (from, to) = (fallow.project.join(b.clean, path), fallow.project.join(b.tree, path))
+            if e.kind is .Dir {
+                open.push(path)
+            } else if e.kind is .Symlink {
+                let raw = std.sys.Fs.read_link(from)?
+                let target = if is_below(raw, b.clean) { fallow.project.join(b.tree, std.path.relative(b.clean, raw)) } else { raw }
+                std.sys.Fs.symlink(target, to)?
+            } else {
                 let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
             }
         }
     }
+    b.mutated = .None
+    if b.isolation is .Snapshot { record_snapshot(mut b)? }
+}
+
+/// Replaces `b.tmp` with a fresh empty folder before a `blood` call.
+pub fn rotate_tmp(b: Bench) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(b.tmp)? {
+        let n: u64 = 0
+        while std.sys.Fs.exists("${b.root}/old-tmp-$n")? { n += 1 }
+        let old = "${b.root}/old-tmp-$n"
+        std.sys.Fs.rename(b.tmp, old)?
+        let _ = discard(old)
+    }
+    std.sys.Fs.make_dir_all(b.tmp)?
+}
+
+/// Replaces a file of the copy. The old file can be read-only.
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path)?
+    std.sys.write_text(path, text)?
+}
+
+/// Refreshes the snapshot entry of a single swapped file and its parent directory.
+priv fn refresh_file_snapshot(mut b: Bench, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key = fallow.project.join(b.tree_rel, rel)
+    b.snapshot.insert(key.clone(), stat_entry(fallow.project.join(b.run_dir, key))?)
+    let parent = parent_key(key)
+    if !parent.is_empty() && b.snapshot.contains(parent) {
+        b.snapshot.insert(parent.clone(), stat_entry(fallow.project.join(b.run_dir, parent))?)
+    }
+}
+
+/// Restores one swapped file from `b.clean` and updates its snapshot entry.
+priv fn restore_file(mut b: Bench, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = fallow.project.join(b.clean, rel)
+    let dst = fallow.project.join(b.tree, rel)
+    let _ = (try std.sys.Fs.remove(dst)).ok()
+    let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {})?
+    refresh_file_snapshot(mut b, rel)?
+}
+
+/// Ensures `b` has a clean tree and fresh `tmp` before a baseline or reach call.
+pub fn prepare_clean(mut b: Bench) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if b.isolation is .Copy || !(try std.sys.Fs.exists(b.tree)).unwrap_or(false) {
+        renew(mut b)?
+        return
+    }
+    if b.mutated is .Some(prev) {
+        if (try restore_file(mut b, prev)).is_err() {
+            b.isolation = .Copy
+            renew(mut b)?
+            return
+        }
+        b.mutated = .None
+    }
+    rotate_tmp(b)?
+}
+
+priv fn copy_fallback_mutant(mut b: Bench, rel: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    b.isolation = .Copy
+    renew(mut b)?
+    put(fallow.project.join(b.tree, rel), text)?
+    b.mutated = .Some(rel.clone())
+}
+
+/// Prepares `b` for a mutant edit on `rel` (relative to `b.tree`).
+pub fn prepare_mutant(mut b: Bench, rel: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let renewed = false
+    if b.isolation is .Copy || !(try std.sys.Fs.exists(b.tree)).unwrap_or(false) {
+        renew(mut b)?
+        renewed = true
+    }
+    if b.isolation is .Copy {
+        put(fallow.project.join(b.tree, rel), text)?
+        b.mutated = .Some(rel.clone())
+        return
+    }
+    if b.mutated is .Some(prev) && prev != rel {
+        if (try restore_file(mut b, prev)).is_err() {
+            copy_fallback_mutant(mut b, rel, text)?
+            return
+        }
+        b.mutated = .None
+    }
+    if (try {
+        put(fallow.project.join(b.tree, rel), text)?
+        refresh_file_snapshot(mut b, rel)?
+    }).is_err() {
+        copy_fallback_mutant(mut b, rel, text)?
+        return
+    }
+    b.mutated = .Some(rel.clone())
+    if !renewed { rotate_tmp(b)? }
+}
+
+/// Prepares `b` for a subsequent stage of the same mutant edit.
+pub fn prepare_stage(mut b: Bench, rel: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if b.isolation is .Copy || b.mutated != .Some(rel.clone()) {
+        prepare_mutant(mut b, rel, text)?
+        return
+    }
+    rotate_tmp(b)?
+}
+
+/// Verifies after a `blood` call that nothing outside `tmp` and `store` changed.
+/// On any unexpected dirty write, switches `b` to `Isolation.Copy` and runs a full `renew`.
+pub fn verify_after_call(mut b: Bench) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if b.isolation is .Copy { return }
+    if !is_clean(b) {
+        b.isolation = .Copy
+        renew(mut b)?
+    }
+}
+
+/// Restores the clean file after a mutant finishes in `Snapshot` mode.
+pub fn restore_after_mutant(mut b: Bench) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if b.isolation is .Copy { return }
+    let rel = match b.mutated {
+        .Some(r) => r.clone()
+        .None => return
+    }
+    b.mutated = .None
+    if (try restore_file(mut b, rel)).is_err() {
+        b.isolation = .Copy
+        renew(mut b)?
+    }
+}
+
+priv fn run_cp(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("cp")
+    cmd.args = args.clone()
+    (try std.sys.Process.run_status(cmd)).ok() is .Some(out) && out.status is .Code(0)
+}
+
+/// Clones a Blood store directory using copy-on-write when supported, falling back to plain `cp -R`.
+pub fn clone_store(from: str, to: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !(try std.sys.Fs.exists(from)).unwrap_or(false) { return false }
+    let _ = discard(to)
+    let fast_args: Vec<str> = if std.os.linux() { ["-R", "--reflink=auto", from.clone(), to.clone()] } else { ["-Rc", from.clone(), to.clone()] }
+    if run_cp(fast_args) { return true }
+    let _ = discard(to)
+    if run_cp(["-R", from.clone(), to.clone()]) { return true }
+    let _ = discard(to)
+    false
+}
+
+/// Returns the disk usage of `path` in KiB via `du -sk`, or 0 on error.
+pub fn store_size_kb(path: str) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.command("du")
+    cmd.args = ["-sk", path.clone()]
+    let .Some(out) = (try std.sys.Process.run_status(cmd)).ok() else { return 0 }
+    if !(out.status is .Code(0)) { return 0 }
+    for word in out.stdout.trim().split("\t") {
+        for part in word.split(" ") {
+            if !part.is_empty() { return std.num.parse_u64(part) ?? 0 }
+        }
+    }
+    0
+}
+
+/// Seeds `b.store` from `seed_store` on `b`'s first job, creating `b.root` first if needed.
+pub fn ensure_seeded(mut b: Bench, seed_store: str, seed_kb: u64) needs { std.sys.Fs, std.sys.Process } {
+    if b.seeded { return }
+    b.seeded = true
+    b.seed_kb = seed_kb
+    if b.id == 0 || seed_store.is_empty() { return }
+    let _ = (try std.sys.Fs.make_dir_all(b.root)).ok()
+    let _ = clone_store(seed_store, b.store)
+}
+
+/// Records the baseline store size on bench 0.
+pub fn set_seed_kb(mut b: Bench, seed_kb: u64) {
+    b.seed_kb = seed_kb
+}
+
+/// Checks store disk usage after a stage-3 run or every `BUDGET_INTERVAL` mutants, discarding
+/// and re-seeding `b.store` when it exceeds `max(3 * seed, seed + 2 GiB)`.
+pub fn check_store_budget(mut b: Bench, seed_store: str, force: bool) needs { std.sys.Fs, std.sys.Process } {
+    if !force {
+        b.jobs_since_budget += 1
+        if b.jobs_since_budget < BUDGET_INTERVAL { return }
+    }
+    b.jobs_since_budget = 0
+    let cur = store_size_kb(b.store)
+    let limit = std.num.max(3 * b.seed_kb, b.seed_kb + TWO_GIB_KB)
+    if cur <= limit { return }
+    let _ = discard(b.store)
+    if !seed_store.is_empty() { let _ = clone_store(seed_store, b.store) }
 }
 
 /// Makes a folder that no other user can read or prepare. 448 is mode 0700.
@@ -121,10 +453,4 @@ pub fn create(base: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env
         }
         n += 1
     }
-}
-
-/// Replaces a file of the copy. The old file can be read-only.
-pub fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.remove(path)?
-    std.sys.write_text(path, text)?
 }
