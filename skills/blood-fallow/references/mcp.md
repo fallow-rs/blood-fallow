@@ -7,7 +7,7 @@
 Inspect `initialize` capabilities and `tools/list` before invoking optional v3 tools or resources:
 
 - **v2 servers** expose read-only tools (`check`, `trace`, `inspect`, `guard`, `explain`, `security`, `flags`) and do not advertise `resources`.
-- **v3 servers** add `analyze`, two-step `fix_preview` / `fix_apply`, plan-only `mutation`, and static `blood-fallow://` resources.
+- **v3 servers** add `analyze`, `audit`, `doctor`, two-step `fix_preview` / `fix_apply`, plan-only `mutation`, and static `blood-fallow://` resources.
 
 ## Tool Guidelines
 
@@ -15,20 +15,25 @@ Inspect `initialize` capabilities and `tools/list` before invoking optional v3 t
 - Parse `structuredContent` from tool results. A failed tool call returns `isError: true` with an error message so the caller can correct arguments.
 - **Two-step fix workflow (v3):** Call `fix_preview` first to inspect proposed edits and obtain a `plan_id`. Show the proposed edits to the user. After approval, call `fix_apply` with the exact `plan_id` and matching scope. `fix_apply` fails closed if the `plan_id` is unknown, the scope differs, or any target file changed on disk after preview.
 - **Plan-only mutation (v3):** The `mutation` MCP tool only builds a mutation plan and never runs the project test suite.
-- Read-only tools (`analyze`, `check`, `trace`, `inspect`, `guard`, `explain`, `security`, `flags`, `fix_preview`, `mutation`) never modify project files.
+- Read-only tools (`analyze`, `audit`, `check`, `trace`, `inspect`, `guard`, `explain`, `security`, `flags`, `fix_preview`, `mutation`, `doctor`) never modify project files.
 
 ## MCP Tools
 
 <!-- generated:mcp-tools:start -->
 | Tool | Title | Read Only | Modifies Source | CLI Equivalent | Description |
 | --- | --- | --- | --- | --- | --- |
-| `analyze` | Analyze project | yes | no | `blood-fallow --report-only` | Run dead-code, architecture, duplication, or health analysis. |
-| `fix_preview` | Preview fixes | yes | no | `blood-fallow fix --dry-run` | Compute a fix plan and return a plan_id without editing files. |
-| `fix_apply` | Apply fix plan | no | yes | `blood-fallow fix --plan <FILE>` | Apply a previously previewed fix plan by plan_id. |
-| `mutation` | Plan mutations | yes | no | `blood-fallow mutation --plan` | List candidate mutants without executing project tests. |
-| `trace` | Trace symbol or path | yes | no | `blood-fallow trace` | Show callers, callees, namespace paths, dependency sites, or clone groups. |
-| `guard` | Guard files | yes | no | `blood-fallow guard` | Show boundary rules and violations for source files. |
-| `explain` | Explain rules | yes | no | `blood-fallow explain` | Explain rules and recommended fixes. |
+| `analyze` | Analyze Blood project | yes | no | `blood-fallow --report-only \| blood-fallow {kind} --report-only` | Finds dead code, broken boundaries, repeated code, and complex functions in the project. |
+| `audit` | Audit changes since base ref | yes | no | `blood-fallow audit --report-only` | Reports findings introduced since a Git base ref. |
+| `trace` | Trace symbol, path, dependency, or clone | yes | no | `blood-fallow trace {symbol} \| blood-fallow trace --path {from} {to} \| blood-fallow trace --dependency {dependency} \| blood-fallow duplication --trace {clone}` | Shows the callers, callees, and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group. |
+| `inspect` | Inspect file or symbol | yes | no | `blood-fallow inspect --file {file} \| blood-fallow inspect --symbol {symbol}` | Shows the definitions, references, complexity, and findings of a file or a symbol. |
+| `guard` | Check architecture boundaries for files | yes | no | `blood-fallow guard {files}` | Shows the boundary rules and violations of source files. Use it before an edit. |
+| `explain` | Explain rules and fixes | yes | no | `blood-fallow explain {rules}` | Explains rules and their fixes. |
+| `security` | Find security candidates | yes | no | `blood-fallow security --report-only` | Finds security candidates. A person must verify each one. |
+| `flags` | List feature flags and switches | yes | no | `blood-fallow flags` | Lists environment variables, fixed switches, and flag checks, with their reachability. |
+| `mutation` | Plan mutation tests | yes | no | `blood-fallow mutation --plan \| blood-fallow mutation --plan {paths}` | Plans mutation tests without running the test suite. |
+| `fix_preview` | Preview autofix edits | yes | no | `blood-fallow fix --dry-run` | Previews auto-fixable edits and returns a plan_id without modifying files. |
+| `fix_apply` | Apply approved autofix plan | no | yes | `blood-fallow fix --plan FILE` | Applies the exact autofix plan identified by plan_id from fix_preview. |
+| `doctor` | Check project and toolchain setup | yes | no | `blood-fallow doctor` | Checks the project, configuration, hooks, CI, and Blood toolchain. |
 <!-- generated:mcp-tools:end -->
 
 ## MCP Resources
@@ -36,7 +41,9 @@ Inspect `initialize` capabilities and `tools/list` before invoking optional v3 t
 <!-- generated:mcp-resources:start -->
 | URI | Name | MIME Type | Template | Description |
 | --- | --- | --- | --- | --- |
-| `blood-fallow://schema` | Capability manifest and JSON Schema | `application/json` | no | Full protocol v1 manifest and output schema. |
-| `blood-fallow://rules` | Rule catalogue | `application/json` | no | All analysis rules, default severities, and fixability. |
-| `blood-fallow://task-matrix` | Task routing matrix | `application/json` | no | Intent-to-command routing table for coding agents. |
+| `blood-fallow://schema` | schema | `application/schema+json` | no | Protocol v1 JSON Schema and CLI capability manifest. |
+| `blood-fallow://rules` | rules | `application/json` | no | All analysis rules with default severity, meaning, fix guidance, and fixability. |
+| `blood-fallow://tools` | tools | `application/json` | no | MCP tool catalog with safety metadata, CLI mapping, and input schemas. |
+| `blood-fallow://tasks` | tasks | `application/json` | no | Coding agent task matrix, safety rules, exit codes, and rule groups. |
+| `blood-fallow://explain/{rule}` | explain | `application/json` | yes | Explanation and fix guidance for a rule or rule group. |
 <!-- generated:mcp-resources:end -->

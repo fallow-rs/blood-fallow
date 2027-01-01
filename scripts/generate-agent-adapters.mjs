@@ -23,10 +23,11 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const PUBLIC_SKILL_GENERATED_MARKER = "<!-- Generated from skills. Do not edit. -->";
 const SKILL_GENERATED_MARKER = "<!-- Generated from .agents/skills. Do not edit. -->";
 const AGENT_GENERATED_MARKER = "<!-- Generated from .agents/agents. Do not edit. -->";
 const CODEX_AGENT_GENERATED_MARKER = "# Generated from .agents/agents. Do not edit.";
-const ADAPTER_ROOTS = [".claude", ".codex"];
+const ADAPTER_ROOTS = [".agents/skills", ".claude", ".codex"];
 const AGENT_TEMPLATE_NAME = "_template.md";
 
 const plainYamlScalarHazard = (value) => {
@@ -119,13 +120,19 @@ const repoPath = (repoRoot, path) => relative(repoRoot, path).replaceAll("\\", "
  */
 const isTracked = (tracked, relativePath) => tracked === null || tracked.has(relativePath);
 
-const canonicalSkills = (repoRoot = REPO_ROOT) => {
-  const sourceRoot = join(repoRoot, ".agents", "skills");
+const readSkillsFromRoot = (
+  repoRoot,
+  sourceRoot,
+  { required = true, skipNames = new Set() } = {},
+) => {
   if (!existsSync(sourceRoot)) {
-    throw new Error(`missing canonical skill root: ${relative(repoRoot, sourceRoot)}`);
+    if (required) {
+      throw new Error(`missing canonical skill root: ${relative(repoRoot, sourceRoot)}`);
+    }
+    return [];
   }
   return readdirSync(sourceRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+    .filter((entry) => entry.isDirectory() && !skipNames.has(entry.name))
     .map((entry) => {
       const sourcePath = join(sourceRoot, entry.name, "SKILL.md");
       if (!existsSync(sourcePath)) {
@@ -143,20 +150,42 @@ const canonicalSkills = (repoRoot = REPO_ROOT) => {
     .toSorted((left, right) => left.name.localeCompare(right.name));
 };
 
+const publicSkills = (repoRoot = REPO_ROOT) =>
+  readSkillsFromRoot(repoRoot, join(repoRoot, "skills"), { required: false });
+
+const canonicalSkills = (repoRoot = REPO_ROOT, skipNames = new Set()) =>
+  readSkillsFromRoot(repoRoot, join(repoRoot, ".agents", "skills"), {
+    required: true,
+    skipNames,
+  });
+
+const stripLeadingMarker = (body, marker) => {
+  const prefix = `${marker}\n`;
+  return body.startsWith(prefix) ? body.slice(prefix.length) : body;
+};
+
+const agentSkillPath = (repoRoot, name) => join(repoRoot, ".agents", "skills", name, "SKILL.md");
 const skillAdapterPath = (repoRoot, name) => join(repoRoot, ".claude", "skills", name, "SKILL.md");
 
-const staleGeneratedSkillAdapters = (repoRoot, names) => {
-  const root = join(repoRoot, ".claude", "skills");
+const staleGeneratedSkillsInRoot = (root, names, marker) => {
   if (!existsSync(root)) {
     return [];
   }
   return readdirSync(root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && !names.has(entry.name))
     .map((entry) => join(root, entry.name, "SKILL.md"))
-    .filter(
-      (path) => existsSync(path) && readFileSync(path, "utf8").includes(SKILL_GENERATED_MARKER),
-    );
+    .filter((path) => existsSync(path) && readFileSync(path, "utf8").includes(marker));
 };
+
+const staleGeneratedSkillAdapters = (repoRoot, names) =>
+  staleGeneratedSkillsInRoot(join(repoRoot, ".claude", "skills"), names, SKILL_GENERATED_MARKER);
+
+const staleMirroredPublicSkills = (repoRoot, names) =>
+  staleGeneratedSkillsInRoot(
+    join(repoRoot, ".agents", "skills"),
+    names,
+    PUBLIC_SKILL_GENERATED_MARKER,
+  );
 
 // Files a skill ships alongside its SKILL.md, relative to the skill directory.
 // A skill whose SKILL.md links to `references/x.md` breaks in the adapter tree
@@ -192,9 +221,9 @@ const pruneEmptyDirs = (dir) => {
  * is gone. An untracked file in that folder is local work: it stays, and the
  * caller hears about it through `onSkip`.
  */
-const retireStaleSkillAdapters = (repoRoot, names, check, tracked, onSkip) => {
+const retireStaleSkillTree = (repoRoot, stalePaths, check, tracked, onSkip) => {
   const drifted = [];
-  for (const stalePath of staleGeneratedSkillAdapters(repoRoot, names)) {
+  for (const stalePath of stalePaths) {
     const staleRelative = repoPath(repoRoot, stalePath);
     if (!isTracked(tracked, staleRelative)) {
       onSkip(staleRelative);
@@ -223,12 +252,21 @@ const retireStaleSkillAdapters = (repoRoot, names, check, tracked, onSkip) => {
   return drifted;
 };
 
-const generateSkillAdapters = (repoRoot, check, tracked, onSkip) => {
-  const skills = canonicalSkills(repoRoot);
+const syncSkillTree = ({
+  repoRoot,
+  skills,
+  destinationFor,
+  marker,
+  stalePaths,
+  check,
+  tracked,
+  onSkip,
+}) => {
   const drifted = [];
   for (const skill of skills) {
-    const destination = skillAdapterPath(repoRoot, skill.name);
-    const expected = renderAdapter(skill, SKILL_GENERATED_MARKER);
+    const destination = destinationFor(repoRoot, skill.name);
+    const body = stripLeadingMarker(skill.body, PUBLIC_SKILL_GENERATED_MARKER);
+    const expected = renderAdapter({ body, frontmatter: skill.frontmatter }, marker);
     const current = existsSync(destination) ? readFileSync(destination, "utf8") : null;
     if (current !== expected) {
       drifted.push(repoPath(repoRoot, destination));
@@ -277,9 +315,68 @@ const generateSkillAdapters = (repoRoot, check, tracked, onSkip) => {
     }
   }
 
-  const names = new Set(skills.map(({ name }) => name));
-  drifted.push(...retireStaleSkillAdapters(repoRoot, names, check, tracked, onSkip));
+  drifted.push(...retireStaleSkillTree(repoRoot, stalePaths, check, tracked, onSkip));
   return drifted;
+};
+
+const mirrorPublicSkills = (repoRoot, check, tracked, onSkip) => {
+  const skills = publicSkills(repoRoot);
+  // Refuse collisions before any writes so a public skill cannot overwrite a
+  // hand-authored maintainer skill under `.agents/skills/`.
+  for (const skill of skills) {
+    const destination = agentSkillPath(repoRoot, skill.name);
+    if (existsSync(destination)) {
+      const existing = readFileSync(destination, "utf8");
+      if (!existing.includes(PUBLIC_SKILL_GENERATED_MARKER)) {
+        throw new Error(
+          `${repoPath(repoRoot, destination)}: conflicts with canonical skill skills/${skill.name} (missing generated marker)`,
+        );
+      }
+    }
+  }
+
+  const names = new Set(skills.map(({ name }) => name));
+  const stalePaths = staleMirroredPublicSkills(repoRoot, names);
+  const staleNames = new Set(stalePaths.map((path) => basename(dirname(path))));
+  const drifted = syncSkillTree({
+    repoRoot,
+    skills,
+    destinationFor: agentSkillPath,
+    marker: PUBLIC_SKILL_GENERATED_MARKER,
+    stalePaths,
+    check,
+    tracked,
+    onSkip,
+  });
+  return { drifted, publicList: skills, staleNames };
+};
+
+const generateSkillAdapters = (repoRoot, check, tracked, onSkip, { publicList, staleNames }) => {
+  // Overlay live `skills/` onto `.agents/skills/` so `--check` reports
+  // `.claude/skills/` drift accurately even before `.agents/skills/` is rewritten.
+  // Exclude stale mirrored folders (both retired and untracked-skipped) so they
+  // neither throw on missing `SKILL.md` nor leak into `.claude/skills/`.
+  const effectiveByName = new Map();
+  for (const skill of canonicalSkills(repoRoot, staleNames)) {
+    effectiveByName.set(skill.name, skill);
+  }
+  for (const skill of publicList) {
+    effectiveByName.set(skill.name, skill);
+  }
+  const skills = [...effectiveByName.values()].toSorted((left, right) =>
+    left.name.localeCompare(right.name),
+  );
+  const names = new Set(skills.map(({ name }) => name));
+  return syncSkillTree({
+    repoRoot,
+    skills,
+    destinationFor: skillAdapterPath,
+    marker: SKILL_GENERATED_MARKER,
+    stalePaths: staleGeneratedSkillAdapters(repoRoot, names),
+    check,
+    tracked,
+    onSkip,
+  });
 };
 
 const canonicalAgents = (repoRoot = REPO_ROOT) => {
@@ -425,8 +522,10 @@ export const generateAgentAdapters = ({
   repoRoot = REPO_ROOT,
 } = {}) => {
   const tracked = trackedAdapterPaths(repoRoot);
+  const mirrored = mirrorPublicSkills(repoRoot, check, tracked, onSkip);
   const drifted = [
-    ...generateSkillAdapters(repoRoot, check, tracked, onSkip),
+    ...mirrored.drifted,
+    ...generateSkillAdapters(repoRoot, check, tracked, onSkip, mirrored),
     ...generateAgentDefinitionAdapters(repoRoot, check, tracked, onSkip),
   ];
   return drifted.toSorted();

@@ -44,16 +44,20 @@ compatibility: Requires a shell and the blood-fallow binary on PATH, or a connec
 Route by task before running a full scan.
 
 <!-- generated:task-matrix:start -->
-| Task | Command | Notes |
-| --- | --- | --- |
-| Full project check | `blood-fallow --format json --quiet` | Runs dead-code, architecture, duplication, and health in one pass. |
-| Audit branch changes | `blood-fallow audit --base origin/main --format json --quiet` | Reports findings introduced since the base ref. |
-| Trace a symbol before deletion | `blood-fallow trace <symbol> --format json --quiet` | Lists callers, callees, and reachability status. |
-| Check boundary rules before editing | `blood-fallow guard <files> --format json --quiet` | Lists active boundary rules and violations for each file. |
-| Preview safe auto-fixes | `blood-fallow fix --dry-run --format json --quiet` | Produces a JSON plan without modifying files. |
-| Apply an approved fix plan | `blood-fallow fix --plan <file> --format json --quiet` | Fails closed if files or policy changed since preview. |
-| Plan mutation testing | `blood-fallow mutation --plan --format json --quiet` | Lists mutants without running the project test suite. |
-| Explain a rule | `blood-fallow explain <rule> --format json --quiet` | Prints rule meaning and recommended fix. |
+| Task | MCP Tool | Command | Notes |
+| --- | --- | --- | --- |
+| Run all default analyses without failing the exit code | `analyze` | `blood-fallow --format json --quiet --report-only` | Covers dead-code, architecture, duplication, and health. |
+| Audit findings introduced on the current branch | `audit` | `blood-fallow audit --base origin/main --format json --quiet --report-only` | Compares against the merge base with the base ref. |
+| Trace callers, callees, namespace paths, dependencies, or clones | `trace` | `blood-fallow trace SYMBOL --format json --quiet` | Also supports --path FROM TO, --dependency NAME, and duplication --trace ID. |
+| Inspect definitions, references, complexity, and findings of a file or symbol | `inspect` | `blood-fallow inspect --file PATH --format json --quiet` | Use --symbol SYMBOL to inspect one definition. |
+| Check architecture boundary rules before editing files | `guard` | `blood-fallow guard FILE... --format json --quiet` | Reports active rules and violations for the listed files. |
+| Explain rules and their recommended fixes | `explain` | `blood-fallow explain RULE... --format json --quiet` | Reads no project files. |
+| Scan for security candidates | `security` | `blood-fallow security --format json --quiet --report-only` | Pass --candidates for lower-confidence rules; a person must verify each finding. |
+| List environment variables, fixed switches, and feature flags | `flags` | `blood-fallow flags --format json --quiet` | Shows reachability and dead branches for each switch. |
+| Preview autofix edits without modifying source files | `fix_preview` | `blood-fallow fix --dry-run --format json --quiet` | Returns the edit plan and plan_id required before applying edits. |
+| Apply a reviewed autofix plan | `fix_apply` | `blood-fallow fix --plan FILE --format json --quiet` | Requires the exact plan_id from fix_preview in MCP or a saved preview file on CLI. |
+| Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` | Always runs with --plan in MCP; ask a person before running mutants against tests. |
+| Check project layout, configuration, hooks, CI, and Blood toolchain | `doctor` | `blood-fallow doctor --format json --quiet` | Returns exit code 2 when any check reports status error. |
 <!-- generated:task-matrix:end -->
 
 ## Quick Commands

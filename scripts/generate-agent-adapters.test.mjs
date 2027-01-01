@@ -243,3 +243,129 @@ test("the CLI rejects an unknown argument with exit code 1", () => {
   assert.equal(result.stdout, "");
   assert.equal(result.stderr, "generate-agent-adapters: unknown argument: --no-such-flag\n");
 });
+
+test("mirrors skills/<name>/** into .agents/skills and .claude/skills and detects drift", () => {
+  const repoRoot = createTrackedRepo();
+  const publicSkillDir = join(repoRoot, "skills", "blood-fallow");
+  mkdirSync(join(publicSkillDir, "references"), { recursive: true });
+  writeFileSync(
+    join(publicSkillDir, "SKILL.md"),
+    "---\nname: blood-fallow\ndescription: Analyze Blood codebases.\n---\n\n# blood-fallow\n",
+  );
+  writeFileSync(join(publicSkillDir, "references", "cli.md"), "# CLI\n");
+
+  const initialCheck = generateAgentAdapters({ check: true, repoRoot });
+  assert.ok(initialCheck.includes(".agents/skills/blood-fallow/SKILL.md"));
+  assert.ok(initialCheck.includes(".agents/skills/blood-fallow/references/cli.md"));
+  assert.ok(initialCheck.includes(".claude/skills/blood-fallow/SKILL.md"));
+  assert.ok(initialCheck.includes(".claude/skills/blood-fallow/references/cli.md"));
+
+  generateAgentAdapters({ repoRoot });
+  assert.deepEqual(generateAgentAdapters({ check: true, repoRoot }), []);
+
+  const mirroredAgentSkill = readFileSync(
+    join(repoRoot, ".agents", "skills", "blood-fallow", "SKILL.md"),
+    "utf8",
+  );
+  assert.match(mirroredAgentSkill, /<!-- Generated from skills\. Do not edit\. -->/u);
+  assert.match(mirroredAgentSkill, /# blood-fallow/u);
+
+  const claudeSkill = readFileSync(
+    join(repoRoot, ".claude", "skills", "blood-fallow", "SKILL.md"),
+    "utf8",
+  );
+  assert.match(claudeSkill, /<!-- Generated from \.agents\/skills\. Do not edit\. -->/u);
+  assert.doesNotMatch(claudeSkill, /<!-- Generated from skills\. Do not edit\. -->/u);
+
+  // Hand-editing the mirrored .agents/skills copy is caught by --check.
+  const mirroredTarget = join(repoRoot, ".agents", "skills", "blood-fallow", "SKILL.md");
+  writeFileSync(mirroredTarget, `${mirroredAgentSkill}\nhand edit\n`);
+  assert.deepEqual(generateAgentAdapters({ check: true, repoRoot }), [
+    ".agents/skills/blood-fallow/SKILL.md",
+  ]);
+  generateAgentAdapters({ repoRoot });
+  assert.deepEqual(generateAgentAdapters({ check: true, repoRoot }), []);
+
+  // Hand-editing a mirrored companion file is also caught by --check.
+  const mirroredRef = join(repoRoot, ".agents", "skills", "blood-fallow", "references", "cli.md");
+  writeFileSync(mirroredRef, "# Edited\n");
+  assert.deepEqual(generateAgentAdapters({ check: true, repoRoot }), [
+    ".agents/skills/blood-fallow/references/cli.md",
+  ]);
+  generateAgentAdapters({ repoRoot });
+  assert.deepEqual(generateAgentAdapters({ check: true, repoRoot }), []);
+
+  // Tracked mirrored copies retire when skills/<name> is removed, leaving maintainer skills intact.
+  git(repoRoot, ["add", "-f", "--", "skills", ".agents", ".claude", ".codex"]);
+  rmSync(publicSkillDir, { recursive: true });
+  const staleCheck = generateAgentAdapters({ check: true, repoRoot });
+  assert.deepEqual(staleCheck, [
+    ".agents/skills/blood-fallow/SKILL.md",
+    ".agents/skills/blood-fallow/references/cli.md",
+    ".claude/skills/blood-fallow/SKILL.md",
+    ".claude/skills/blood-fallow/references/cli.md",
+  ]);
+
+  generateAgentAdapters({ repoRoot });
+  assert.equal(existsSync(join(repoRoot, ".agents", "skills", "blood-fallow")), false);
+  assert.equal(existsSync(join(repoRoot, ".claude", "skills", "blood-fallow")), false);
+  assert.equal(existsSync(join(repoRoot, ".agents", "skills", "review", "SKILL.md")), true);
+  assert.equal(existsSync(join(repoRoot, ".claude", "skills", "review", "SKILL.md")), true);
+  assert.deepEqual(generateAgentAdapters({ check: true, repoRoot }), []);
+});
+
+test("refuses collision between skills/<name> and a hand-authored .agents/skills/<name>", () => {
+  const repoRoot = createTrackedRepo();
+  const maintainerRef = join(repoRoot, ".agents", "skills", "review", "references", "keep.md");
+  mkdirSync(dirname(maintainerRef), { recursive: true });
+  writeFileSync(maintainerRef, "maintainer reference\n");
+  git(repoRoot, ["add", "-f", "--", ".agents"]);
+
+  const colliding = join(repoRoot, "skills", "review");
+  mkdirSync(colliding, { recursive: true });
+  writeFileSync(
+    join(colliding, "SKILL.md"),
+    "---\nname: review\ndescription: Colliding public skill.\n---\n\n# Collide\n",
+  );
+
+  assert.throws(
+    () => generateAgentAdapters({ repoRoot }),
+    /conflicts with canonical skill skills\/review/u,
+  );
+  assert.equal(readFileSync(maintainerRef, "utf8"), "maintainer reference\n");
+});
+
+test("retires mirrored skill cleanly when untracked local files remain and ignores untracked stale mirrors", () => {
+  const repoRoot = createTrackedRepo();
+  const publicSkillDir = join(repoRoot, "skills", "blood-fallow");
+  mkdirSync(publicSkillDir, { recursive: true });
+  writeFileSync(
+    join(publicSkillDir, "SKILL.md"),
+    "---\nname: blood-fallow\ndescription: Analyze Blood codebases.\n---\n\n# blood-fallow\n",
+  );
+  generateAgentAdapters({ repoRoot });
+  git(repoRoot, ["add", "-f", "--", "skills", ".agents", ".claude", ".codex"]);
+
+  // Leave an untracked local note inside the mirrored folder, plus an untracked stale mirror.
+  const localNote = join(repoRoot, ".agents", "skills", "blood-fallow", "notes", "local.md");
+  mkdirSync(dirname(localNote), { recursive: true });
+  writeFileSync(localNote, "local note\n");
+
+  const staleUntracked = join(repoRoot, ".agents", "skills", "old-mirror", "SKILL.md");
+  mkdirSync(dirname(staleUntracked), { recursive: true });
+  writeFileSync(
+    staleUntracked,
+    "---\nname: old-mirror\ndescription: Old mirror.\n---\n<!-- Generated from skills. Do not edit. -->\n\n# Old\n",
+  );
+
+  rmSync(publicSkillDir, { recursive: true });
+  const skipped = [];
+  generateAgentAdapters({ repoRoot, onSkip: (path) => skipped.push(path) });
+
+  assert.equal(existsSync(join(repoRoot, ".agents", "skills", "blood-fallow", "SKILL.md")), false);
+  assert.equal(existsSync(join(repoRoot, ".claude", "skills", "blood-fallow")), false);
+  assert.equal(readFileSync(localNote, "utf8"), "local note\n");
+  assert.equal(existsSync(join(repoRoot, ".claude", "skills", "old-mirror")), false);
+  assert.ok(skipped.includes(".agents/skills/blood-fallow/notes/local.md"));
+  assert.ok(skipped.includes(".agents/skills/old-mirror/SKILL.md"));
+});

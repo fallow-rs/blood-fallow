@@ -19,6 +19,7 @@ const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SKILL_REL_DIR = "skills/blood-fallow";
 const EMBED_REL_PATH = "src/skill.generated.blood";
 const EDITORS_DOC_REL_PATH = "docs/editors.md";
+const REQUIRED_EDITORS_BLOCKS = ["mcp-tools", "mcp-resources"];
 
 const MARKER_CANDIDATE_RE = /<!--\s*generated:/u;
 const MARKER_RE = /^<!--\s*generated:([a-z0-9-]+):(start|end)\s*-->$/u;
@@ -77,10 +78,22 @@ const requireArray = (manifest, field) => {
 
 const renderTaskMatrix = (manifest) => {
   const items = requireArray(manifest, "task_matrix");
+  const hasMcpTool = items.some(
+    (item) => typeof item.mcp_tool === "string" && item.mcp_tool.trim() !== "",
+  );
+  if (hasMcpTool) {
+    const rows = items.map((item) => [
+      escapeCell(item.task ?? item.intent ?? ""),
+      formatCode(item.mcp_tool ?? ""),
+      formatCode(item.cli ?? item.command ?? ""),
+      escapeCell(item.note ?? item.notes ?? item.description ?? ""),
+    ]);
+    return renderTable(["Task", "MCP Tool", "Command", "Notes"], rows);
+  }
   const rows = items.map((item) => [
     escapeCell(item.task ?? item.intent ?? ""),
-    formatCode(item.command ?? ""),
-    escapeCell(item.notes ?? item.description ?? ""),
+    formatCode(item.cli ?? item.command ?? ""),
+    escapeCell(item.note ?? item.notes ?? item.description ?? ""),
   ]);
   return renderTable(["Task", "Command", "Notes"], rows);
 };
@@ -317,6 +330,7 @@ export const runTablesPhase = ({
   const stale = [];
   const updated = [];
   const coveredBlocks = new Set();
+  const blocksByFile = new Map();
 
   for (const filePath of targets) {
     const relPath = relative(rootDir, filePath).replaceAll("\\", "/");
@@ -326,6 +340,7 @@ export const runTablesPhase = ({
       blockCount,
       seenBlocks,
     } = rewriteGeneratedBlocks(original, manifest, relPath);
+    blocksByFile.set(relPath, seenBlocks);
     for (const id of seenBlocks) coveredBlocks.add(id);
     if (blockCount === 0) continue;
     if (rewritten !== original) {
@@ -341,6 +356,15 @@ export const runTablesPhase = ({
     const missing = [...KNOWN_BLOCK_IDS].filter((id) => !coveredBlocks.has(id)).toSorted();
     if (missing.length > 0) {
       throw new Error(`Missing required generated block(s): ${missing.join(", ")}`);
+    }
+    if (blocksByFile.has(EDITORS_DOC_REL_PATH)) {
+      const editorBlocks = blocksByFile.get(EDITORS_DOC_REL_PATH);
+      const missingInEditors = REQUIRED_EDITORS_BLOCKS.filter((id) => !editorBlocks.has(id));
+      if (missingInEditors.length > 0) {
+        throw new Error(
+          `${EDITORS_DOC_REL_PATH} is missing required generated block(s): ${missingInEditors.join(", ")}`,
+        );
+      }
     }
   }
 

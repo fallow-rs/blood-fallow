@@ -23,6 +23,7 @@ Options:
   --schema-file <path>  Optional schema JSON file override (defaults to "<bin> schema")
   --surface <name>      Surface to verify: cli, mcp, or all (default: all)
   --case <id>           Filter to one case ID
+  --allow-skip          Allow skipped MCP cases when server lacks v3 capabilities
   --format <fmt>        Output format: human or json (default: human)
   --list                List available eval cases and exit 0
   -h, --help            Print this help message
@@ -150,6 +151,7 @@ export const verifyCases = async ({
   schemaFile = null,
   surface = "all",
   caseId = null,
+  allowSkip = false,
   mcpSpawn = null,
 }) => {
   if (!binPath || !existsSync(resolve(binPath))) {
@@ -174,7 +176,7 @@ export const verifyCases = async ({
           surface: evalCase.surface,
           skipped: true,
           skipReason: reasons.join("; "),
-          passed: true,
+          passed: allowSkip,
           checks: [],
           negativeControls: [],
         });
@@ -283,6 +285,7 @@ const parseCliArgs = (argv) => {
     schemaFile: null,
     surface: "all",
     caseId: null,
+    allowSkip: false,
     format: "human",
     list: false,
     help: false,
@@ -293,6 +296,8 @@ const parseCliArgs = (argv) => {
       opts.help = true;
     } else if (arg === "--verify-cases") {
       opts.verifyCases = true;
+    } else if (arg === "--allow-skip") {
+      opts.allowSkip = true;
     } else if (arg === "--list") {
       opts.list = true;
     } else if (arg === "--bin") {
@@ -340,6 +345,7 @@ export const main = async (argv = process.argv.slice(2)) => {
     schemaFile: opts.schemaFile,
     surface: opts.surface,
     caseId: opts.caseId,
+    allowSkip: opts.allowSkip,
   });
   if (opts.format === "json") {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);

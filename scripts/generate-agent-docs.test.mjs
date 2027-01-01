@@ -54,6 +54,9 @@ describe("generate-agent-docs tables phase", () => {
           "<!-- generated:mcp-tools:start -->",
           "stale content",
           "<!-- generated:mcp-tools:end -->",
+          "<!-- generated:mcp-resources:start -->",
+          "stale resources",
+          "<!-- generated:mcp-resources:end -->",
           "",
         ].join("\n"),
         "utf8",
@@ -144,6 +147,16 @@ describe("generate-agent-docs tables phase", () => {
       assert.throws(
         () => runTablesPhase({ rootDir, manifest, check: true }),
         /Missing required generated block/u,
+      );
+    });
+
+    withTempDir((rootDir) => {
+      cpSync(join(REPO_ROOT, "skills"), join(rootDir, "skills"), { recursive: true });
+      mkdirSync(join(rootDir, "docs"), { recursive: true });
+      writeFileSync(join(rootDir, "docs", "editors.md"), "# Editors\nNo blocks here.\n", "utf8");
+      assert.throws(
+        () => runTablesPhase({ rootDir, manifest, check: true }),
+        /docs\/editors\.md is missing required generated block\(s\): mcp-tools, mcp-resources/u,
       );
     });
   });

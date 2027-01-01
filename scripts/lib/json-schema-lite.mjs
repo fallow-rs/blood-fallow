@@ -62,6 +62,7 @@ const KNOWN_MANIFEST_ROOT_KEYS = new Set([
   "mcp_resources",
   "task_matrix",
   "agent_rules",
+  "agent_guide",
 ]);
 
 const VALID_TYPES = new Set(["null", "boolean", "integer", "number", "string", "array", "object"]);

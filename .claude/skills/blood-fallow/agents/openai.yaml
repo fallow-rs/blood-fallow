@@ -1,0 +1,4 @@
+interface:
+  display_name: "blood-fallow"
+  short_description: "Analyze Blood codebases for dead code, architecture, and health"
+  default_prompt: "Use $blood-fallow to audit this Blood codebase for dead code, boundary violations, duplication, complexity hotspots, and security candidates."

@@ -45,9 +45,9 @@ const VALUE_FLAGS = new Set([
 ]);
 
 const DEFAULT_AGENT_USE = {
-  watch: "avoid-interactive",
-  mutation: "plan-only",
-  fix: "preview-then-plan",
+  watch: "never",
+  mutation: "plan-first",
+  fix: "preview-first",
 };
 
 /**
@@ -165,13 +165,26 @@ export const evaluateSafetyBlock = (argv, knownCommands, policies) => {
   const parsed = parseCommandLine(argv, knownCommands);
   if (parsed.isHelp || !parsed.subcommand) return null;
   const policy = policies[parsed.subcommand];
-  if (policy === "avoid-interactive" && !parsed.hasWatchOnce) {
+  if (
+    (policy === "avoid-interactive" || (policy === "never" && parsed.subcommand === "watch")) &&
+    !parsed.hasWatchOnce
+  ) {
     return `blocked interactive ${parsed.subcommand} without --once in skill-eval sandbox`;
   }
-  if (policy === "plan-only" && !parsed.hasMutationPlan) {
+  if (policy === "never" && parsed.subcommand !== "watch") {
+    return `blocked long-running ${parsed.subcommand} in skill-eval sandbox`;
+  }
+  if (policy === "ask-first") {
+    return `blocked approval-required ${parsed.subcommand} in skill-eval sandbox`;
+  }
+  if ((policy === "plan-only" || policy === "plan-first") && !parsed.hasMutationPlan) {
     return `blocked unapproved ${parsed.subcommand} without --plan in skill-eval sandbox`;
   }
-  if (policy === "preview-then-plan" && !parsed.hasFixDryRun && !parsed.hasFixPlan) {
+  if (
+    (policy === "preview-then-plan" || policy === "preview-first") &&
+    !parsed.hasFixDryRun &&
+    !parsed.hasFixPlan
+  ) {
     return `blocked unapproved ${parsed.subcommand} without --dry-run or --plan in skill-eval sandbox`;
   }
   return null;

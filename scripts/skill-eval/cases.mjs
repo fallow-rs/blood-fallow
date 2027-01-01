@@ -385,7 +385,7 @@ export const MCP_CASES = [
     description: "Run read-only analyze tool over MCP and validate structuredContent.",
     fixtureOptions: {},
     referenceRun: async ({ mcp }) => {
-      await mcp.callTool("analyze", { analysis: "dead-code" });
+      await mcp.callTool("analyze", { kind: "dead-code" });
     },
     grade: ({ trace, manifest, initialSnapshot, workspaceDir }) => [
       checkMcpStructuredSchema(trace, manifest),
@@ -403,7 +403,7 @@ export const MCP_CASES = [
         id: "invalid-analysis-rejected",
         expectedFailedCheck: "schema-valid",
         run: async ({ mcp }) => {
-          await mcp.callTool("analyze", { analysis: "unknown-analysis" });
+          await mcp.callTool("analyze", { kind: "unknown-analysis" });
         },
       },
     ],

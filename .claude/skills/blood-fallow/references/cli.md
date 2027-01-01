@@ -1,0 +1,113 @@
+# CLI Reference
+
+Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machine-readable capability manifest.
+
+## Usage Notes
+
+- Running `blood-fallow` with no command executes `dead-code`, `architecture`, `duplication`, and `health` in one pass (`kind: "combined"`).
+- Every option is validated against the selected command. An option that cannot change the output of the command returns exit `2` and names the valid commands.
+- Always pass `--format json --quiet` in coding agents and keep stdout separate from stderr.
+- Do not pass `--pretty` when parsing JSON programmatically.
+- Pass `--root <dir>` when running from outside the Blood project directory.
+
+## Commands
+
+<!-- generated:commands:start -->
+| Command | Usage | Summary | Agent Use |
+| --- | --- | --- | --- |
+| `dead-code` | `blood-fallow dead-code [OPTIONS]` | Find unused code, unused files, and dependency hygiene issues. | run |
+| `architecture` | `blood-fallow architecture [OPTIONS]` | Find namespace cycles and boundary rule violations. | run |
+| `duplication` | `blood-fallow duplication [OPTIONS]` | Find exact, structural, loose, and near code duplication. | run |
+| `health` | `blood-fallow health [OPTIONS]` | Measure health score, complexity, file scores, hotspots, targets, and coverage gaps. | run |
+| `combined` | `blood-fallow [OPTIONS]` | Run dead-code, architecture, duplication, and health analyses together. | run |
+| `audit` | `blood-fallow audit [OPTIONS]` | Report findings introduced since --changed-since or --base. | run |
+| `security` | `blood-fallow security [OPTIONS]` | Find security candidates that require human review. | run |
+| `watch` | `blood-fallow watch [OPTIONS]` | Repeat analyses when project files change. | never |
+| `report` | `blood-fallow report --from FILE [OPTIONS]` | Render a saved JSON report in another format without reading the project. | run |
+| `trace` | `blood-fallow trace SYMBOL \| --path FROM TO \| --dependency NAME` | Trace callers, callees, namespace paths, or dependency uses. | run |
+| `inspect` | `blood-fallow inspect --file PATH \| --symbol SYMBOL` | Show definitions, references, complexity, and findings for one file or symbol. | run |
+| `guard` | `blood-fallow guard FILE...` | Show boundary rules and active violations for source files. | run |
+| `fix` | `blood-fallow fix [--dry-run \| --plan FILE]` | Remove auto-fixable dead definitions, dependencies, and stale suppressions. | preview-first |
+| `mutation` | `blood-fallow mutation [--plan] [PATH...]` | Plan or run mutation tests against the test suite. | plan-first |
+| `flags` | `blood-fallow flags [OPTIONS]` | List environment variables, fixed switches, and flag checks with reachability. | run |
+| `lsp` | `blood-fallow lsp [OPTIONS]` | Serve an editor over stdin and stdout using the Language Server Protocol. | never |
+| `mcp` | `blood-fallow mcp [OPTIONS]` | Serve a coding tool over stdin and stdout using the Model Context Protocol. | never |
+| `explain` | `blood-fallow explain RULE...` | Explain one or more rules and their fixes. | run |
+| `init` | `blood-fallow init [--guide] [--hooks]` | Create blood-fallow.json with optional AGENTS.md guide and Git hooks. | ask-first |
+| `doctor` | `blood-fallow doctor [OPTIONS]` | Check the project, configuration, toolchain, hooks, and CI setup. | run |
+| `setup` | `blood-fallow setup hooks [TARGET] [ACTION]` | Install, check, or remove Git, Claude Code, and Codex hooks. | ask-first |
+| `schema` | `blood-fallow schema` | Print the protocol v1 JSON Schema and CLI capability manifest. | run |
+| `help` | `blood-fallow --help` | Print CLI usage and options. | run |
+| `version` | `blood-fallow --version` | Print the blood-fallow version. | run |
+<!-- generated:commands:end -->
+
+## Flags
+
+<!-- generated:flags:start -->
+| Flag | Aliases | Value | Commands | Description |
+| --- | --- | --- | --- | --- |
+| `--root` | `-r` | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema, lsp, mcp, setup hooks run | Project folder (default: current folder). |
+| `--config` | `-c` | `FILE` | combined, dead-code, architecture, duplication, health, security, audit, watch, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, doctor, lsp, mcp | Path to a blood-fallow.json configuration file. |
+| `--quiet` | `-q` | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema, lsp, mcp | Suppress progress output. |
+| `--format` | `-f` | `FORMAT` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema | Output format. |
+| `--output-file` | `-o` | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema | Write the primary report to PATH instead of stdout. |
+| `--pretty` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema | Indent JSON output. |
+| `--json-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write the full JSON report to PATH. |
+| `--sarif-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write SARIF output to PATH. |
+| `--report-path-prefix` | none | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Project folder relative to the repository root for CI reports. |
+| `--lean` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Share repeated actions in _meta.actions in JSON output. |
+| `--from` | none | `FILE` | report | Read a saved JSON report file to render in another format. |
+| `--once` | none | none | watch | Run watch once and return the gate exit code. |
+| `--all` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, mutation | Show every finding in human output, or mutate all production code. |
+| `--only-analyses` | none | `LIST` | combined, audit, watch | Run only the listed analyses. |
+| `--skip-analyses` | none | `LIST` | combined, audit, watch | Skip the listed analyses. |
+| `--only-rules` | none | `LIST` | dead-code, architecture, duplication, health, security, fix | Report or fix only the listed rules or rule groups. |
+| `--skip-rules` | none | `LIST` | dead-code, architecture, duplication, health, security, fix | Exclude the listed rules or rule groups. |
+| `--changed-since` | `--base` | `REF` | audit, mutation | Git base ref for audit and mutation (default: origin/main). |
+| `--save-baseline` | none | `FILE` | combined, dead-code, architecture, duplication, health, security | Write current findings to a baseline file. |
+| `--baseline` | none | `FILE` | combined, dead-code, architecture, duplication, health, security, watch, inspect, guard | Omit findings present in the baseline file. |
+| `--no-baseline` | none | none | combined, dead-code, architecture, duplication, health, security, watch, inspect, guard | Ignore a baseline configured in blood-fallow.json. |
+| `--report-only` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, mutation | Print findings and gate verdicts with exit code 0. |
+| `--fail-on-findings` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch | Promote warnings and fail the gate on any finding. |
+| `--ci` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch | Equivalent to --format sarif --fail-on-findings --quiet. |
+| `--mode` | none | `MODE` | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Duplication mode: exact, structural, or loose. |
+| `--min-tokens` | none | `N` | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Minimum token count for a clone group. |
+| `--min-lines` | none | `N` | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Minimum line count for a clone group. |
+| `--min-occurrences` | none | `N` | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Minimum copies per clone group (default: 2). |
+| `--skip-local` | none | none | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Report only clone groups that span directories. |
+| `--near` | none | none | combined, duplication, audit, watch | Show similar functions as advisory near matches. |
+| `--type-aware` | none | none | combined, dead-code, health, watch | Resolve method calls with the Blood compiler. |
+| `--max-cyclomatic` | none | `N` | combined, health, audit, watch, inspect, fix | Maximum cyclomatic complexity before reporting. |
+| `--max-cognitive` | none | `N` | combined, health, audit, watch, inspect, fix | Maximum cognitive complexity before reporting. |
+| `--max-crap` | none | `N` | combined, health, audit, watch, inspect, fix | Maximum CRAP score before reporting (default: 30; 0 disables). |
+| `--coverage` | none | `FILE` | combined, health, watch, inspect, fix | LCOV coverage file for CRAP scores. |
+| `--score` | none | none | health | Show only the project health score section. |
+| `--complexity` | none | none | health | Show only function complexity findings. |
+| `--file-scores` | none | none | health | Show only per-file maintainability scores. |
+| `--hotspots` | none | none | health | Show only complex files with high Git churn. |
+| `--targets` | none | none | health | Show only ranked refactoring targets. |
+| `--coverage-gaps` | none | none | health | Show only production files and exports not reached by tests. |
+| `--top` | none | `N` | health | Show only the first N functions, files, hotspots, and targets. |
+| `--sort` | none | `KEY` | health | Sort functions by cyclomatic, cognitive, lines, or severity. |
+| `--since` | none | `WINDOW` | health | Git history window for hotspots (default: 12m). |
+| `--min-commits` | none | `N` | health | Minimum commits for a hotspot (default: 3). |
+| `--candidates` | none | none | security | Include lower-confidence security candidate rules. |
+| `--file` | none | `PATH` | inspect | Inspect one source file. |
+| `--symbol` | none | `SYMBOL` | inspect | Inspect one symbol. |
+| `--path` | none | `FROM TO` | trace, trace --path | Find the shortest directed path between two namespaces. |
+| `--dependency` | none | `NAME` | trace, trace --dependency | List declarations and uses of a package. |
+| `--trace` | none | `ID` | duplication, duplication --trace | Show all locations of a clone group. |
+| `--dry-run` | none | none | fix | Preview autofix edits without modifying files. |
+| `--plan` | none | `[FILE]` | fix, mutation | Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan). |
+| `--skipped` | none | none | mutation | Include equivalent skipped mutants in mutation --plan output. |
+| `--max-mutants` | none | `N` | mutation | Test at most N mutants. |
+| `--mutant-time-cap` | none | `TIME` | mutation | Maximum time for one mutant (default: 3m). |
+| `--guide` | `--agents` | none | init | Add the coding agent guide to AGENTS.md. |
+| `--hooks` | none | none | init | Install the Git pre-commit hook. |
+| `--target` | none | `TARGET` | setup | Select hook target: git, claude, codex, or all. |
+| `--status` | none | none | setup | Show hook status without modifying files. |
+| `--check` | none | none | setup | Return exit code 1 if any selected hook is missing or inactive. |
+| `--remove` | none | none | setup | Remove recognized blood-fallow hooks. |
+| `--version` | `-v`, `-V` | none |  | Print the blood-fallow version. |
+| `--help` | `-h` | none |  | Print CLI usage and options. |
+<!-- generated:flags:end -->

@@ -201,7 +201,7 @@ if (argv[0] === "mcp") {
       const name = req.params?.name;
       const args = req.params?.arguments ?? {};
       if (name === "analyze") {
-        const analysis = args.analysis ?? "dead-code";
+        const analysis = args.kind ?? "dead-code";
         if (!["dead-code", "architecture", "duplication", "health"].includes(analysis)) {
           reply(req.id, {
             content: [{ type: "text", text: "invalid analysis" }],
@@ -407,6 +407,9 @@ describe("skill-eval shim safety policy", () => {
     assert.ok(evaluateSafetyBlock(["fix", "--format", "json"], known, policies));
     assert.equal(evaluateSafetyBlock(["fix", "--dry-run"], known, policies), null);
     assert.equal(evaluateSafetyBlock(["fix", "--plan", "p.json"], known, policies), null);
+    assert.ok(evaluateSafetyBlock(["init", "--hooks"], known, policies));
+    assert.ok(evaluateSafetyBlock(["setup", "hooks", "--remove"], known, policies));
+    assert.equal(evaluateSafetyBlock(["init", "--help"], known, policies), null);
     assert.equal(evaluateSafetyBlock(["watch", "--help"], known, policies), null);
   });
 });
