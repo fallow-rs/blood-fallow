@@ -4,7 +4,7 @@ namespace fallow.report
 @derive(Copy, Eq, Show)
 pub enum Format { Human, Json, Compact, Github, Sarif, Markdown, Codeclimate, Summary, PrGithub, PrGitlab, Badge }
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 /// Canonical output format names, in the order exposed by the CLI and schema manifest.
 pub const FORMATS: [str; 11] = [
@@ -156,7 +156,7 @@ pub fn explain_json(rules: Vec<fallow.finding.Rule>) -> str {
     "{$HEADER,\"kind\":\"explain\",\"rules\":[${std.text.join(items, ",")}]}\n"
 }
 
-priv const PROTOCOL: str = "\"protocol_version\":1,\"schema_version\":1,\"version\":\"0.1.0\",\"language\":\"blood\",\"type_aware\":"
+priv const PROTOCOL: str = "\"protocol_version\":1,\"schema_version\":1,\"version\":\"0.2.0\",\"language\":\"blood\",\"type_aware\":"
 
 pub const HEADER: str = "$PROTOCOL{\"enabled\":false,\"version\":null}"
 
