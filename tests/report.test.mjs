@@ -1172,7 +1172,7 @@ test("doctor and mutation accept a damaged file that Blood does not load", (t) =
   const { cwd, run, write } = project(t);
   const accepts = () => {
     run(0, "doctor", "--root=app");
-    assert.match(run(0, "mutation", "--plan", "--all", "--root=app"), /2 mutants/);
+    assert.match(run(0, "mutation", "--plan", "--all", "--root=app"), /4 mutants/);
   };
   write("app/main.blood", clean + "pub fn f(a: u64) -> bool { a > 1 }\n");
   write("app/bad_tests.blood", Buffer.from("namespace app\n// \xff\n", "latin1"));
@@ -3284,7 +3284,24 @@ test("schema manifest v3 derives commands, flags, tools, resources, and agent ca
   assert.equal(schema.command_details.find((c) => c.name === "watch").agent_use, "never");
   assert.ok(
     Array.isArray(schema.flags) &&
-      schema.flags.some((f) => f.name === "--root" && f.aliases.includes("-r")),
+      schema.flags.some((f) => f.name === "--root" && f.aliases.includes("-r")) &&
+      schema.flags.some((f) => f.name === "--operators" && f.commands.includes("mutation")) &&
+      schema.flags.some((f) => f.name === "--exclude-operators" && f.commands.includes("mutation")),
+  );
+  assert.ok(
+    Array.isArray(schema.mutation_operators) &&
+      schema.mutation_operators.length === 11 &&
+      schema.mutation_operators.every(
+        (op) =>
+          typeof op.name === "string" &&
+          op.tier === "default" &&
+          typeof op.summary === "string" &&
+          op.summary.length > 0,
+      ),
+  );
+  assert.deepEqual(
+    schema.$defs.mutant.properties.operator.enum,
+    schema.mutation_operators.map((op) => op.name),
   );
   assert.ok(Array.isArray(schema.task_matrix) && schema.task_matrix.length > 0);
   assert.ok(Array.isArray(schema.agent_rules) && schema.agent_rules.length > 0);
@@ -3360,7 +3377,14 @@ test("mcp server exposes expanded tools, resources, and safe two-step fix_previe
       jsonrpc: "2.0",
       id: 9,
       method: "tools/call",
-      params: { name: "mutation", arguments: { all: true } },
+      params: {
+        name: "mutation",
+        arguments: {
+          all: true,
+          operators: ["default"],
+          exclude_operators: ["return-value"],
+        },
+      },
     },
     {
       jsonrpc: "2.0",

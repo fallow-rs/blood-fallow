@@ -64,6 +64,7 @@ priv fn manifest() -> str {
     "output_formats":${std.json.encode(formats)},
     "exit_codes":${fallow.agent.exit_codes_json()},
     "security_candidates":${std.json.encode([c.clone() for c in fallow.security.CANDIDATES])},
+    "mutation_operators":${std.json.encode(fallow.mutation.catalog())},
     "severity_levels":${std.json.encode(severities)},
     "rules":${fallow.resources.rules_array_json()},
     "rule_groups":${fallow.agent.rule_groups_json()},
@@ -289,7 +290,7 @@ priv const SETUP: str = """
     """
 
 priv fn plan_defs() -> str {
-    let operators = std.json.encode([o.clone() for o in fallow.mutation.OPERATORS])
+    let operators = std.json.encode([o.name.clone() for o in fallow.mutation.catalog()])
     let reasons = std.json.encode([r.clone() for r in fallow.mutation.REASONS])
     """
     "mutation_scope":{"type":"object","required":["mode","base","commit","paths","functions"],"properties":{

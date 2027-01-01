@@ -104,6 +104,8 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--skipped` | none | none | mutation | Include equivalent skipped mutants in mutation --plan output. |
 | `--max-mutants` | none | `N` | mutation | Test at most N mutants. |
 | `--mutant-time-cap` | none | `TIME` | mutation | Maximum time for one mutant (default: 3m). |
+| `--operators` | none | `LIST` | mutation | Run only these mutation operators or groups (default, opt-in, all). |
+| `--exclude-operators` | none | `LIST` | mutation | Exclude these mutation operators or groups. |
 | `--report` | none | `FILE` | mutation tasks, mutation inspect | Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json). |
 | `--no-cache` | none | none | mutation | Do not save .blood-fallow/cache/mutation/last.json. |
 | `--guide` | none | none | init | Add or update the coding agent guide in AGENTS.md. |

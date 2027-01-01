@@ -1,0 +1,596 @@
+/// Additional default-tier mutation operators: arithmetic, logical, unary, range boundary, and return value.
+namespace fallow.mutation.ops
+
+@derive(Copy, Eq)
+pub enum ReturnKind { None, Bool, Int, Float, Str, Option, Vec, Map, Set }
+
+/// Per-function traversal state keeping chain, unary-run, and closure tracking linear in token count.
+pub struct State {
+    logical_block: u64 = 0
+    logical_until: u64 = 0
+    logical_binds: bool = false
+    unary_until: u64 = 0
+    owners: Vec<fallow.sign.Sign> = [.Other]
+    closures: Vec<bool> = [false]
+    matches: Vec<bool> = [false]
+    closure_depth: u64 = 0
+}
+
+pub fn init_state() -> State { State {} }
+
+priv fn word(s: fallow.mutation.Site, i: u64) -> view str from { s } { fallow.mutation.word(s, i) }
+
+/// Previous token outside string interpolation, or `.None` at the start of the function body.
+priv fn prev_outer(s: fallow.mutation.Site, i: u64) -> Option<u64> {
+    let k = i
+    while k > s.body.open + 1 {
+        k -= 1
+        if !s.tokens[k].inner { return .Some(k) }
+    }
+    .None
+}
+
+/// Whether the token at `p` can end the left operand of a binary operator at `op_idx`.
+priv fn is_value_end(s: fallow.mutation.Site, p: u64, op_idx: u64) -> bool {
+    let pt = s.tokens[p]
+    if pt.kind is .Number | .Text | .Char { return true }
+    if pt.kind is .Word { return !fallow.sign.is_keyword(pt.sign) || pt.sign == .View }
+    let pw = word(s, p)
+    if pw == ")" || pw == "]" || pw == "?" { return true }
+    pw == "}" && !s.tokens[op_idx].nl
+}
+
+/// Whether `-` at the start of a line inside a `match` block opens a negative arm pattern (such as `-1 =>`).
+priv fn starts_match_arm_minus(s: fallow.mutation.Site, i: u64, state: State) -> bool {
+    if !state.matches[state.matches.len() - 1] || !s.tokens[i].nl { return false }
+    let k = i + 1
+    let steps: u64 = 0
+    while k < s.body.close && steps < 16 {
+        if s.tokens[k].nl { return false }
+        let sign = s.tokens[k].sign
+        if sign == .Case || sign == .Bar { return true }
+        if sign == .Brace || sign == .BraceEnd || sign == .Semicolon { return false }
+        k = fallow.mutation.after(s, k)
+        steps += 1
+    }
+    false
+}
+
+priv fn is_binary_prev(s: fallow.mutation.Site, i: u64) -> bool {
+    let .Some(p) = prev_outer(s, i) else { return false }
+    is_value_end(s, p, i)
+}
+
+/// Whether `text` is a numeric literal equal to zero (`0`, `0u64`, `0.0`, `0.0f64`, etc.).
+priv fn is_zero_text(text: str) -> bool {
+    if text.is_empty() || text.starts_with("0x") || text.starts_with("0b") || text.starts_with("0o") { return false }
+    let has_digit = false
+    let dots: u64 = 0
+    for k in 0..text.len() {
+        let c = text.byte(k)
+        if c == '_' { continue }
+        if c == '0' {
+            has_digit = true
+        } else if c == '.' && dots == 0 {
+            dots += 1
+        } else if c == 'u' || c == 'i' || c == 'f' {
+            break
+        } else {
+            return false
+        }
+    }
+    has_digit
+}
+
+/// Whether `text` is a numeric literal equal to one (`1`, `1u64`, `1.0`, `1.0f64`, etc.).
+priv fn is_one_text(text: str) -> bool {
+    if text.is_empty() || text.starts_with("0x") || text.starts_with("0b") || text.starts_with("0o") { return false }
+    let seen_one = false
+    let after_dot = false
+    for k in 0..text.len() {
+        let c = text.byte(k)
+        if c == '_' { continue }
+        if c == 'u' || c == 'i' || c == 'f' { break }
+        if c == '.' {
+            if after_dot { return false }
+            after_dot = true
+            continue
+        }
+        if !after_dot {
+            if c == '0' && !seen_one { continue }
+            if c == '1' && !seen_one {
+                seen_one = true
+                continue
+            }
+            return false
+        }
+        if c != '0' { return false }
+    }
+    seen_one
+}
+
+priv fn is_zero_lit(s: fallow.mutation.Site, i: u64) -> bool {
+    i < s.body.close && s.tokens[i].kind is .Number && is_zero_text(word(s, i))
+}
+
+priv fn is_one_lit(s: fallow.mutation.Site, i: u64) -> bool {
+    i < s.body.close && s.tokens[i].kind is .Number && is_one_text(word(s, i))
+}
+
+/// Whether the token is inside an argument list of `reserve` or `with_capacity`.
+priv fn in_capacity_hint(s: fallow.mutation.Site, blocks: Vec<u64>) -> bool {
+    let k = blocks.len()
+    while k > 0 {
+        k -= 1
+        let b = blocks[k]
+        let bw = word(s, b)
+        if bw == "{" { return false }
+        if bw != "(" { continue }
+        let name = b - 1
+        if word(s, name) == ">" {
+            while name > s.body.open && word(s, name) != "<" { name -= 1 }
+            name -= 1
+        }
+        if fallow.mutation.reserves(s, name) { return true }
+    }
+    false
+}
+
+/// Whether the literal at `r` is a standalone right operand of `+`, `-`, `*`, or `/`.
+priv fn standalone_rhs(s: fallow.mutation.Site, r: u64, is_mul: bool) -> bool {
+    if r + 1 >= s.body.close { return true }
+    let nw = word(s, r + 1)
+    if nw == "." { return false }
+    is_mul || (nw != "*" && nw != "/" && nw != "%")
+}
+
+/// Only right-hand identities stay equivalent when the operator flips (`x + 0` -> `x - 0`, `x * 1` -> `x / 1`).
+/// Compound assignments require the literal to be the whole right side (`t += 0`, not `t += 0 + b`).
+priv fn is_identity_arithmetic(s: fallow.mutation.Site, i: u64, w: str, compound: bool) -> bool {
+    let r = i + 1
+    if compound && fallow.mutation.statement_end(s, r) != r + 1 { return false }
+    match w {
+        "+" | "-" | "+=" | "-=" => is_zero_lit(s, r) && (compound || standalone_rhs(s, r, false))
+        "*" | "/" | "*=" | "/=" => is_one_lit(s, r) && (compound || standalone_rhs(s, r, true))
+        _ => false
+    }
+}
+
+priv fn is_unit_step_duplicate(s: fallow.mutation.Site, i: u64, w: str, blocks: Vec<u64>) -> bool {
+    if (w != "+=" && w != "-=") || !s.enabled.contains("removed-assignment") { return false }
+    if word(s, blocks[blocks.len() - 1]) != "{" { return false }
+    is_one_lit(s, i + 1) && fallow.mutation.statement_end(s, i + 1) == i + 2
+}
+
+priv fn arithmetic(mut s: fallow.mutation.Site, i: u64, blocks: Vec<u64>, state: State) {
+    let w = word(s, i).to_owned()
+    let (replacement, compound) = match w {
+        "+" => ("-", false)
+        "-" => ("+", false)
+        "*" => ("/", false)
+        "/" => ("*", false)
+        "%" => ("*", false)
+        "+=" => ("-=", true)
+        "-=" => ("+=", true)
+        "*=" => ("/=", true)
+        "/=" => ("*=", true)
+        "%=" => ("*=", true)
+        _ => return
+    }
+    if !compound && (!is_binary_prev(s, i) || (w == "-" && starts_match_arm_minus(s, i, state))) { return }
+    let reason = if is_identity_arithmetic(s, i, w, compound) {
+        "identity-operand"
+    } else if in_capacity_hint(s, blocks) {
+        "capacity-hint"
+    } else if is_unit_step_duplicate(s, i, w, blocks) {
+        "duplicate"
+    } else {
+        ""
+    }
+    let t = s.tokens[i]
+    fallow.mutation.add(mut s, "arithmetic-operator", t.lo, t.hi, t.line, replacement, reason)
+}
+
+priv fn is_clause_start(sign: fallow.sign.Sign) -> bool {
+    match sign {
+        .Semicolon | .Comma | .Equal | .Case | .If | .While | .Return | .Assert | .Let | .In | .For => true
+        _ => false
+    }
+}
+
+priv fn logical_start(s: fallow.mutation.Site, at: u64, block: u64) -> u64 {
+    let from = at
+    while from > block + 1 {
+        let p = from - 1
+        if s.tokens[p].inner {
+            from = p
+            continue
+        }
+        let ps = s.tokens[p].sign
+        if ps is .ParenEnd | .SquareEnd | .BraceEnd {
+            let span = s.tokens[p].span
+            if span > 0 && p >= span && p - span > block {
+                from = p - span
+                continue
+            }
+            break
+        }
+        if is_clause_start(ps) { break }
+        if s.tokens[from].nl && fallow.mutation.is_closed(s, from) && !fallow.mutation.goes_on(s, from) { break }
+        from = p
+    }
+    from
+}
+
+priv fn logical_end(s: fallow.mutation.Site, at: u64) -> u64 {
+    let to = at + 1
+    while to < s.body.close {
+        let w = fallow.mutation.outer_word(s, to)
+        if w == "{" || w == "}" || w == ")" || w == "]" || w == ";" || w == "," || w == "=>" { break }
+        if s.tokens[to].nl && fallow.mutation.is_closed(s, to) && !fallow.mutation.goes_on(s, to) { break }
+        to = fallow.mutation.after(s, to)
+    }
+    to
+}
+
+priv fn logical(mut s: fallow.mutation.Site, i: u64, block: u64, mut state: State) {
+    let w = word(s, i)
+    let replacement = if w == "&&" { "||" } else if w == "||" { "&&" } else { return }
+    let has_binds = if block == state.logical_block && i < state.logical_until {
+        state.logical_binds
+    } else {
+        let from = logical_start(s, i, block)
+        let to = logical_end(s, i)
+        let b = fallow.mutation.binds(s, from, to)
+        state.logical_block = block
+        state.logical_until = to
+        state.logical_binds = b
+        b
+    }
+    if has_binds { return }
+    let t = s.tokens[i]
+    fallow.mutation.add(mut s, "logical-operator", t.lo, t.hi, t.line, replacement, "")
+}
+
+/// Token index after the prefix run of `!` and `-` tokens starting at `at`.
+priv fn unary_prefix_end(s: fallow.mutation.Site, at: u64) -> u64 {
+    let cur = at + 1
+    while cur < s.body.close && !s.tokens[cur].inner && (word(s, cur) == "!" || word(s, cur) == "-") { cur += 1 }
+    cur
+}
+
+/// Token index after the primary atom starting at `cur`, or `at` if none starts there.
+priv fn unary_atom_end(s: fallow.mutation.Site, at: u64, cur: u64) -> u64 {
+    if cur >= s.body.close || s.tokens[cur].inner { return at }
+    let w = word(s, cur)
+    if w == "(" || w == "[" { return fallow.syntax.skip_brackets(s.tokens, cur) }
+    if s.tokens[cur].kind is .Number | .Text | .Char { return cur + 1 }
+    if s.tokens[cur].kind is .Word {
+        if fallow.sign.is_keyword(s.tokens[cur].sign) && !fallow.sign.is_name(s.tokens[cur].sign) { return at }
+        return cur + 1
+    }
+    at
+}
+
+/// Advances past postfix field, index, call, generic, and `?` operations after a unary atom.
+priv fn unary_postfix_end(s: fallow.mutation.Site, from: u64) -> u64 {
+    let cur = from
+    while cur < s.body.close {
+        let nw = word(s, cur)
+        let starts = s.tokens[cur].nl
+        if nw == "." && !(starts && fallow.syntax.is_upper(word(s, cur + 1))) {
+            cur += 2
+        } else if nw == "?" {
+            cur += 1
+        } else if starts {
+            break
+        } else if nw == "(" || nw == "[" {
+            cur = fallow.syntax.skip_brackets(s.tokens, cur)
+        } else if nw == "<" && !fallow.mutation.is_spaced(s, cur) && fallow.mutation.angle_end(s, cur) > cur {
+            cur = fallow.mutation.angle_end(s, cur)
+        } else {
+            break
+        }
+    }
+    std.num.min(cur, s.body.close)
+}
+
+priv fn unary(mut s: fallow.mutation.Site, i: u64, mut state: State) {
+    let w = word(s, i)
+    let is_unary_minus = w == "-" && (!is_binary_prev(s, i) || starts_match_arm_minus(s, i, state))
+    if w != "!" && !is_unary_minus { return }
+    if i < state.unary_until { return }
+    let prefix_end = unary_prefix_end(s, i)
+    state.unary_until = prefix_end
+    let atom = unary_atom_end(s, i, prefix_end)
+    if atom <= i + 1 { return }
+    let end = unary_postfix_end(s, atom)
+    let reason = if w == "!" && s.enabled.contains("negate-condition") && i > s.body.open + 1 && (word(s, i - 1) == "if" || word(s, i - 1) == "while") && word(s, i - 2) != "." {
+        let cend = fallow.mutation.condition_end(s, i)
+        if end == cend && !fallow.mutation.binds(s, i, cend) { "duplicate" } else { "" }
+    } else if w == "-" && end == i + 2 && is_zero_lit(s, i + 1) {
+        "identity-operand"
+    } else {
+        ""
+    }
+    let lo = s.tokens[i].lo
+    let hi = fallow.mutation.text_end(s, i, end)
+    let replacement = s.source[s.tokens[i + 1].lo..hi].clone()
+    fallow.mutation.add(mut s, "unary-operator", lo, hi, s.tokens[i].line, replacement, reason)
+}
+
+priv fn starts_range_bound(s: fallow.mutation.Site, rhs: u64) -> bool {
+    if rhs >= s.body.close || s.tokens[rhs].inner { return false }
+    let t = s.tokens[rhs]
+    if t.kind is .Number | .Char | .Text { return true }
+    if t.kind is .Word { return !fallow.sign.is_keyword(t.sign) || fallow.sign.is_name(t.sign) }
+    let w = word(s, rhs)
+    w == "(" || w == "[" || w == "-" || w == "!" || w == "."
+}
+
+/// Swaps `a..b` and `a..=b`, accepting both single `..=` tokens and adjacent `..` + `=` tokens.
+pub fn range_boundary(mut s: fallow.mutation.Site, i: u64) {
+    let w = word(s, i)
+    if w != ".." && w != "..=" { return }
+    if !is_binary_prev(s, i) { return }
+    let t = s.tokens[i]
+    let (hi, rhs, replacement) = if w == "..=" {
+        (t.hi, i + 1, "..")
+    } else if i + 1 < s.body.close && word(s, i + 1) == "=" && s.tokens[i + 1].lo == t.hi {
+        (s.tokens[i + 1].hi, i + 2, "..")
+    } else {
+        (t.hi, i + 1, "..=")
+    }
+    if !starts_range_bound(s, rhs) { return }
+    fallow.mutation.add(mut s, "range-boundary", t.lo, hi, t.line, replacement, "")
+}
+
+/// Checks that angle brackets at `open` close exactly at `last`.
+priv fn balanced_angles(s: fallow.mutation.Site, open: u64, last: u64) -> bool {
+    if open >= last || word(s, open) != "<" || word(s, last) != ">" { return false }
+    let depth: u64 = 0
+    for k in open..last + 1 {
+        let w = word(s, k)
+        if w == "<" { depth += 1 } else if w == ">" {
+            if depth == 0 { return false }
+            depth -= 1
+            if depth == 0 { return k == last }
+        }
+    }
+    false
+}
+
+priv fn return_type_span(s: fallow.mutation.Site) -> Option<(u64, u64)> {
+    let arrow = s.body.open
+    let i = s.body.head
+    while i < s.body.open {
+        let w = word(s, i)
+        if w == "->" {
+            arrow = i
+            break
+        }
+        i = if w == "(" || w == "[" || w == "{" { fallow.syntax.skip_brackets(s.tokens, i) } else { i + 1 }
+    }
+    if arrow >= s.body.open { return .None }
+    let t_start = arrow + 1
+    let t_end = t_start
+    while t_end < s.body.open {
+        let w = word(s, t_end)
+        if w == "needs" || w == "fails" || w == "requires" || w == "ensures" || w == "where" || w == "{" { break }
+        t_end = if w == "(" || w == "[" || w == "{" { fallow.syntax.skip_brackets(s.tokens, t_end) } else { t_end + 1 }
+    }
+    if t_start >= t_end { .None } else { .Some((t_start, t_end)) }
+}
+
+priv fn simple_return_kind(first: str) -> ReturnKind {
+    match first {
+        "bool" => .Bool
+        "u8" | "u16" | "u32" | "u64" | "u128" | "i8" | "i16" | "i32" | "i64" | "i128" => .Int
+        "f32" | "f64" => .Float
+        "str" => .Str
+        _ => .None
+    }
+}
+
+/// Parses the declared return type after `->` up to `needs`, `fails`, `requires`, `ensures`, `where`, or `{`.
+pub fn return_kind(s: fallow.mutation.Site) -> ReturnKind {
+    if !s.body.returns { return .None }
+    let .Some((t_start, t_end)) = return_type_span(s) else { return .None }
+    let first = word(s, t_start)
+    if first == "view" || first == "(" { return .None }
+    if t_end == t_start + 1 { return simple_return_kind(first) }
+    if !balanced_angles(s, t_start + 1, t_end - 1) { return .None }
+    match first {
+        "Option" => .Option
+        "Vec" => .Vec
+        "Map" => .Map
+        "Set" => .Set
+        _ => .None
+    }
+}
+
+priv fn is_block_owner(sign: fallow.sign.Sign) -> bool {
+    match sign {
+        .Match | .Catch | .If | .Else | .For | .While | .Loop | .Try | .Provide => true
+        _ => false
+    }
+}
+
+/// Whether brace `b` begins with a closure parameter list followed by `=>`.
+priv fn has_closure_arrow(s: fallow.mutation.Site, b: u64) -> bool {
+    let limit = fallow.syntax.skip_brackets(s.tokens, b) - 1
+    let k = b + 1
+    while k < limit {
+        let w = word(s, k)
+        if w == "=>" { return true }
+        if w == ";" || w == "{" || (s.tokens[k].kind is .Word && fallow.sign.is_keyword(s.tokens[k].sign) && w != "mut" && w != "move") { return false }
+        k = fallow.mutation.after(s, k)
+    }
+    false
+}
+
+/// Updates closure and match block tracking when entering an opening bracket at `i`.
+pub fn push_bracket(s: fallow.mutation.Site, i: u64, mut state: State) {
+    let owner = state.owners[state.owners.len() - 1]
+    let is_brace = word(s, i) == "{"
+    let is_match = is_brace && (owner is .Match | .Catch)
+    let is_closure = is_brace && !is_match && has_closure_arrow(s, i)
+    state.owners.push(.Other)
+    state.matches.push(is_match)
+    state.closures.push(is_closure)
+    if is_closure { state.closure_depth += 1 }
+}
+
+/// Restores closure and match block tracking when leaving a closing bracket.
+pub fn pop_bracket(mut state: State) {
+    if state.owners.len() > 1 { let _ = state.owners.pop() ?? .Other }
+    if state.matches.len() > 1 { let _ = state.matches.pop() ?? false }
+    if state.closures.len() > 1 {
+        if state.closures.pop() ?? false && state.closure_depth > 0 { state.closure_depth -= 1 }
+    }
+}
+
+priv fn contains_move(s: fallow.mutation.Site, from: u64, to: u64) -> bool {
+    for k in from..to {
+        if !s.tokens[k].inner && s.tokens[k].sign == .Move && word(s, k - 1) != "." { return true }
+    }
+    false
+}
+
+/// Token index after a `return` expression, also stopping at `,` for single-line `match` arms.
+priv fn return_expr_end(s: fallow.mutation.Site, from: u64) -> u64 {
+    let i = from
+    while i < s.body.close {
+        let w = fallow.sign.at(s.tokens, if s.tokens[i].inner { s.tokens.len() } else { i })
+        if w == .BraceEnd || w == .ParenEnd || w == .SquareEnd || w == .Semicolon || w == .Comma { break }
+        if i > from && s.tokens[i].nl && fallow.mutation.is_closed(s, i) && !fallow.mutation.goes_on(s, i) { break }
+        i = if w == .Brace || w == .Paren || w == .Square { fallow.syntax.skip_brackets(s.tokens, i) } else { i + 1 }
+    }
+    std.num.min(i, s.body.close)
+}
+
+priv fn emit_bool_return(mut s: fallow.mutation.Site, lo: u64, hi: u64, line: u64, text: str, single: bool) {
+    let is_bool = single && (text == "true" || text == "false")
+    let dup = if is_bool && s.enabled.contains("boolean-literal") { "duplicate" } else { "" }
+    for repl in ["true", "false"] {
+        if text != repl { fallow.mutation.add(mut s, "return-value", lo, hi, line, repl, dup) }
+    }
+}
+
+/// Whether `numeric-literal` mutates `text` to the same numeric value as `repl`.
+priv fn same_numeric_mutant(text: str, repl: str) -> bool {
+    let .Some(alt) = fallow.mutation.other_number(text) else { return false }
+    if repl == "1" { is_one_text(alt) } else { is_zero_text(alt) }
+}
+
+priv fn emit_num_return(mut s: fallow.mutation.Site, kind: ReturnKind, lo: u64, hi: u64, line: u64, text: str, is_num: bool) {
+    if kind is .Int {
+        let repl = if is_num && is_zero_text(text) { "1" } else { "0" }
+        let dup = if is_num && s.enabled.contains("numeric-literal") && same_numeric_mutant(text, repl) { "duplicate" } else { "" }
+        if text != repl { fallow.mutation.add(mut s, "return-value", lo, hi, line, repl, dup) }
+        return
+    }
+    if !(is_num && is_zero_text(text)) {
+        let dup = if is_num && s.enabled.contains("numeric-literal") && same_numeric_mutant(text, "0.0") { "duplicate" } else { "" }
+        fallow.mutation.add(mut s, "return-value", lo, hi, line, "0.0", dup)
+    }
+}
+
+priv fn is_empty_ctor(text: str, prefix: str) -> bool {
+    text == "${prefix}()" || (text.starts_with("$prefix<") && text.ends_with(">()"))
+}
+
+priv fn emit_container_return(mut s: fallow.mutation.Site, kind: ReturnKind, lo: u64, hi: u64, line: u64, text: str, is_str: bool) {
+    match kind {
+        .Str => if text != "\"\"" {
+            let dup = if is_str && s.enabled.contains("string-literal") { "duplicate" } else { "" }
+            fallow.mutation.add(mut s, "return-value", lo, hi, line, "\"\"", dup)
+        }
+        .Option => if text != ".None" && text != "Option.None" { fallow.mutation.add(mut s, "return-value", lo, hi, line, ".None", "") }
+        .Vec => if text != "[]" && !is_empty_ctor(text, "Vec.new") { fallow.mutation.add(mut s, "return-value", lo, hi, line, "[]", "") }
+        .Map => if !is_empty_ctor(text, "Map.new") { fallow.mutation.add(mut s, "return-value", lo, hi, line, "Map.new()", "") }
+        .Set => if !is_empty_ctor(text, "Set.new") { fallow.mutation.add(mut s, "return-value", lo, hi, line, "Set.new()", "") }
+        _ => {}
+    }
+}
+
+priv fn emit_return_expr(mut s: fallow.mutation.Site, kind: ReturnKind, from: u64, to: u64) {
+    if kind is .None || from >= to || contains_move(s, from, to) { return }
+    let lo = s.tokens[from].lo
+    let hi = fallow.mutation.text_end(s, from, to)
+    let line = s.tokens[from].line
+    let text = s.source[lo..hi].clone()
+    let single = to == from + 1
+    match kind {
+        .Bool => emit_bool_return(mut s, lo, hi, line, text, single)
+        .Int | .Float => emit_num_return(mut s, kind, lo, hi, line, text, single && s.tokens[from].kind is .Number)
+        _ => emit_container_return(mut s, kind, lo, hi, line, text, single && s.tokens[from].kind is .Text)
+    }
+}
+
+priv fn return_stmt(mut s: fallow.mutation.Site, i: u64, kind: ReturnKind, state: State) {
+    if kind is .None || word(s, i - 1) == "." || state.closure_depth > 0 { return }
+    let from = i + 1
+    if from >= s.body.close || s.tokens[from].nl { return }
+    let to = return_expr_end(s, from)
+    emit_return_expr(mut s, kind, from, to)
+}
+
+/// Visits one token for the additional default-tier operators.
+pub fn visit_token(mut s: fallow.mutation.Site, i: u64, blocks: Vec<u64>, in_attr: bool, kind: ReturnKind, mut state: State) {
+    let t = s.tokens[i]
+    let top = state.owners.len() - 1
+    if t.kind is .Word && word(s, i - 1) != "." && is_block_owner(t.sign) {
+        state.owners[top] = t.sign
+    } else if t.sign == .Semicolon || t.sign == .Case {
+        state.owners[top] = .Other
+    }
+    if in_attr { return }
+    if t.kind is .Punct {
+        arithmetic(mut s, i, blocks, state)
+        logical(mut s, i, blocks[blocks.len() - 1], mut state)
+        unary(mut s, i, mut state)
+        range_boundary(mut s, i)
+        return
+    }
+    if t.kind is .Word && t.sign == .Return {
+        return_stmt(mut s, i, kind, state)
+    }
+}
+
+/// Whether the statement in `from..to` is an assignment (`x = y`, `x += y`, ...).
+priv fn is_stmt_assignment(s: fallow.mutation.Site, from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let w = fallow.mutation.outer_word(s, i)
+        if fallow.mutation.is_assignment(w) { return true }
+        i = fallow.mutation.after(s, i)
+    }
+    false
+}
+
+/// Emits `return-value` for a plain tail expression of a function body with a supported declared return type.
+pub fn visit_tail(mut s: fallow.mutation.Site, kind: ReturnKind) {
+    if kind is .None { return }
+    let start = s.body.open + 1
+    let last_start = start
+    let last_end = start
+    while start < s.body.close {
+        if word(s, start) == ";" {
+            start += 1
+            continue
+        }
+        let end = fallow.mutation.statement_end(s, start)
+        if end <= start { break }
+        last_start = start
+        last_end = end
+        start = if end < s.body.close && word(s, end) == ";" { end + 1 } else { end }
+    }
+    if last_start >= last_end { return }
+    if last_end < s.body.close && word(s, last_end) == ";" { return }
+    let first = word(s, last_start)
+    let first_sign = s.tokens[last_start].sign
+    if first == "{" || first == "@" || fallow.sign.is_keyword(first_sign) || fallow.syntax.starts_item(s.source, s.tokens, last_start) { return }
+    if is_stmt_assignment(s, last_start, last_end) { return }
+    emit_return_expr(mut s, kind, last_start, last_end)
+}

@@ -10,6 +10,17 @@ priv fn of(source: str) -> Vec<str> {
     out
 }
 
+priv fn of_ops(source: str, ops: [str]) -> Vec<str> {
+    let enabled: Set<str> = Set.new()
+    for name in ops { let _ = enabled.insert(name.clone()) }
+    let (list, _) = fallow.mutation.plan("a.blood", "namespace app\n$source", { _, _ => true }, enabled)
+    let out: Vec<str> = []
+    for m in list { out.push("${m.operator} ${m.original} -> ${m.replacement}${if m.skip_reason.is_empty() { "" } else { " [${m.skip_reason}]" }}") }
+    out
+}
+
+priv fn mutants_ops(body: str, ops: [str]) -> Vec<str> { of_ops("pub fn f(a: u64, b: u64) {\n$body\n}\n", ops) }
+
 test "comparisons flip and type arguments stay" {
     assert mutants("let x = a < b") == ["relational-operator < -> <="]
     assert mutants("let x = a >= b") == ["relational-operator >= -> >"]
@@ -23,7 +34,7 @@ test "comparisons flip and type arguments stay" {
 }
 
 test "conditions become their negation" {
-    assert mutants("if g(a) && h(b) { return }") == ["negate-condition g(a) && h(b) -> !(g(a) && h(b))"]
+    assert mutants("if g(a) && h(b) { return }") == ["negate-condition g(a) && h(b) -> !(g(a) && h(b))", "logical-operator && -> ||"]
     assert mutants("while a.more() { return }") == ["negate-condition a.more() -> !(a.more())"]
     assert mutants("let x = [i for i in a if g(i)]") == ["negate-condition g(i) -> !(g(i))"]
     assert mutants("match a { x if g(x) => 'a', _ => 'b' }") == ["negate-condition g(x) -> !(g(x))"]
@@ -55,7 +66,7 @@ test "statements with an effect go away" {
     assert mutants("a.push(b)?") == ["removed-call a.push(b)? -> "]
     assert mutants("for x in a { save(x) }") == ["removed-call save(x) -> "]
     assert mutants("a.b[c] = d") == ["removed-assignment a.b[c] = d -> "]
-    assert mutants("a += b\nreturn") == ["removed-assignment a += b -> "]
+    assert mutants("a += b\nreturn") == ["removed-assignment a += b -> ", "arithmetic-operator += -> -="]
     assert mutants("a = g()\n    .h()\nb.i()") == ["removed-assignment a = g()\n    .h() -> ", "removed-call b.i() -> "]
     assert mutants("run<u64>(a)\nlet x = g(a)") == ["removed-call run<u64>(a) -> "]
     assert mutants("a.each { x => x }\neach(a) { x => x }") == ["removed-call each(a) { x => x } -> "]
@@ -65,10 +76,10 @@ test "values and declarations are not statements with an effect" {
     assert mutants("let x = g(a)\nreturn (x)") == []
     assert mutants("let x = [\n    g(a)\n    g(b)\n]") == []
     assert mutants("match a {\n    .A => g(a)\n    B.C(x) => g(x)\n}") == []
-    assert of("pub fn f() -> u64 { g() }\n") == []
+    assert of("pub fn f() -> u64 { g() }\n") == ["return-value g() -> 0"]
     assert mutants("let x = try { g(a)? } catch { E { .. } => return }") == []
-    assert of("pub fn f() -> u64 {\n    h()\n    g()\n}\n") == ["removed-call h() -> "]
-    assert of("pub fn f() -> Option<u64> {\n    h()\n    .Some(g())\n}\n") == ["removed-call h() -> "]
+    assert of("pub fn f() -> u64 {\n    h()\n    g()\n}\n") == ["removed-call h() -> ", "return-value g() -> 0"]
+    assert of("pub fn f() -> Option<u64> {\n    h()\n    .Some(g())\n}\n") == ["removed-call h() -> ", "return-value .Some(g()) -> .None"]
 }
 
 test "a call that gives the value of a branch stays" {
@@ -79,13 +90,13 @@ test "a call that gives the value of a branch stays" {
     assert mutants("v.with { x =>\n    g(x)\n    h(x)\n    i(x)\n}\nreturn") == ["removed-call h(x) -> "]
     assert mutants("defer { g(a) }\nreturn") == ["removed-call g(a) -> "]
     assert mutants("if a { g() } else { h() }") == ["negate-condition a -> !(a)", "removed-call g() -> ", "removed-call h() -> "]
-    assert of("pub fn f(a: E) -> u64 {\n    match a { .A => { g() }, .B => { h() } }\n    for x in a { i(x) }\n    1\n}\n") == ["removed-call g() -> ", "removed-call h() -> ", "removed-call i(x) -> ", "numeric-literal 1 -> 0"]
+    assert of("pub fn f(a: E) -> u64 {\n    match a { .A => { g() }, .B => { h() } }\n    for x in a { i(x) }\n    1\n}\n") == ["removed-call g() -> ", "removed-call h() -> ", "removed-call i(x) -> ", "numeric-literal 1 -> 0", "return-value 1 -> 0 [duplicate]"]
 }
 
 test "a mutant has the whole string with its code" {
     assert mutants("a = \"x $$b\"\nreturn") == ["removed-assignment a = \"x $$b\" -> "]
     assert mutants("g(\"$${h(b)}\")\nreturn") == ["removed-call g(\"$${h(b)}\") -> "]
-    assert mutants("a = \"$${h(b)}\" + c\nreturn") == ["removed-assignment a = \"$${h(b)}\" + c -> "]
+    assert mutants("a = \"$${h(b)}\" + c\nreturn") == ["removed-assignment a = \"$${h(b)}\" + c -> ", "arithmetic-operator + -> -"]
     assert mutants("if a.c(b) && b == \"$$b\" { return }")[0] == "negate-condition a.c(b) && b == \"$$b\" -> !(a.c(b) && b == \"$$b\")"
 }
 
@@ -94,7 +105,7 @@ test "equivalent mutants have a reason" {
     assert mutants("if a > b { b = a }") == ["negate-condition a > b -> !(a > b)", "relational-operator > -> >= [equal-branches]", "removed-assignment b = a -> "]
     assert mutants("let x = if a < b { b } else { c }") == ["negate-condition a < b -> !(a < b)", "relational-operator < -> <="]
     assert mutants("if a == b { return }") == ["negate-condition a == b -> !(a == b) [duplicate]", "relational-operator == -> !="]
-    assert mutants("if g(a) && a == b { return }").len() == 2
+    assert mutants("if g(a) && a == b { return }").len() == 3
     assert mutants("while true { return }") == ["boolean-literal true -> false", "negate-condition true -> !(true) [duplicate]"]
     assert mutants("let x = Vec.with_capacity<u64>(16)") == ["numeric-literal 16 -> 17 [capacity-hint]"]
     assert mutants("p.reserve(16)") == ["removed-call p.reserve(16) -> ", "numeric-literal 16 -> 17"]
@@ -105,17 +116,20 @@ test "equivalent mutants have a reason" {
 
 test "only function bodies have mutants" {
     assert of("const N: u64 = 5\nstruct S { n: u64 = 3 }\ntest \"t\" { assert 1 < 2 }\n") == []
-    assert of("@budget(max_heap_allocs: 0)\npub fn f(x: u64) -> u64 needs { A } fails { B } { x }\n") == []
-    assert of("pub fn f(x: u64) -> u64\n    requires x > 0\n    ensures { r => r > 0 }\n{ x }\n") == []
-    assert of("impl Show for P {\n    fn show(p: P) -> bool { p.n > 3 }\n    fn n(p: P) -> u64 { 2 }\n}\n") == ["relational-operator > -> >=", "numeric-literal 3 -> 4", "numeric-literal 2 -> 3"]
+    assert of("@budget(max_heap_allocs: 0)\npub fn f(x: u64) -> u64 needs { A } fails { B } { x }\n") == ["return-value x -> 0"]
+    assert of("pub fn f(x: u64) -> u64\n    requires x > 0\n    ensures { r => r > 0 }\n{ x }\n") == ["return-value x -> 0"]
+    assert of("impl Show for P {\n    fn show(p: P) -> bool { p.n > 3 }\n    fn n(p: P) -> u64 { 2 }\n}\n") == [
+        "return-value p.n > 3 -> true", "return-value p.n > 3 -> false", "relational-operator > -> >=", "numeric-literal 3 -> 4"
+        "numeric-literal 2 -> 3", "return-value 2 -> 0"
+    ]
 }
 
 test "a mutant names its place, its tests and its change" {
     let source = "namespace app\n\nimpl Sz for P {\n    fn sz(p: P) -> bool { p.n > q }\n}\n"
     let (list, functions) = fallow.mutation.plan("src/a.blood", source, { _, _ => true })
-    assert functions == 1 && list.len() == 1
-    let m = list[0]
-    assert m.function == "app.P.sz" && m.line == 4 && m.column == 31
+    assert functions == 1 && list.len() == 3
+    let m = list[2]
+    assert m.operator == "relational-operator" && m.function == "app.P.sz" && m.line == 4 && m.column == 31
     assert m.targets == ["app.P", "app.Sz", "./src/a.blood"]
     assert m.apply(source).contains("p.n >= q")
     assert m.diff(source) == "@@ -4,1 +4,1 @@\n-    fn sz(p: P) -> bool { p.n > q }\n+    fn sz(p: P) -> bool { p.n >= q }\n"
@@ -126,7 +140,7 @@ test "a change of an attribute selects its function" {
     let cases: Vec<(u64, str)> = [(2, "app.a"), (5, "app.P.b"), (6, "app.P.c"), (7, "app.P.c")]
     for (line, name) in cases {
         let (list, _) = fallow.mutation.plan("a.blood", source, { first, last => first <= line && last >= line })
-        assert [m.function.clone() for m in list] == [name.clone()]
+        assert [m.function.clone() for m in list if m.operator == "numeric-literal"] == [name.clone()]
     }
 }
 
@@ -149,9 +163,205 @@ test "only the processes that the run started are stopped" {
 test "the lines select the functions, and ids stay when other code moves" {
     let one = "namespace app\npub fn f(a: u64) -> bool { a > g }\npub fn h(a: u64) -> bool { a > g }\n"
     let (list, functions) = fallow.mutation.plan("a.blood", one, { from, to => from <= 3 && to >= 3 })
-    assert functions == 1 && list.len() == 1 && list[0].function == "app.h"
+    assert functions == 1 && list.len() == 3 && list[0].function == "app.h"
     let (moved, _) = fallow.mutation.plan("a.blood", one.replace("namespace app\n", "namespace app\n\n// New.\n"), { _, _ => true })
-    assert moved.len() == 2 && moved[1].id == list[0].id && moved[0].id != moved[1].id
+    assert moved.len() == 6 && moved[3].id == list[0].id && moved[4].id == list[1].id && moved[5].id == list[2].id && moved[0].id != moved[3].id
+}
+
+test "v0.2.0 mutant ids stay stable with new operators and filtering" {
+    let source = """
+        namespace app
+
+        pub fn check(a: u64, b: u64, flag: bool) -> bool {
+            let n = a + b
+            let x = 0
+            for i in 0..n { x += i }
+            if flag && a >= b {
+                notify(x)
+                return true
+            }
+            x = 1
+            !flag && a < b
+        }
+        """
+    let (all, functions) = fallow.mutation.plan("golden.blood", source, { _, _ => true })
+    assert functions == 1
+    let v020_ops: Vec<str> = ["relational-operator", "negate-condition", "boolean-literal", "numeric-literal", "removed-call", "removed-assignment"]
+    let got = ["${m.operator}:${m.id}" for m in all if v020_ops.contains(m.operator)]
+    let expected: Vec<str> = [
+        "numeric-literal:de3c32fdba598d2b"
+        "numeric-literal:de4032fdba5d7602"
+        "removed-assignment:faf8fc4327ca8a48"
+        "negate-condition:0de4320a928fdf7d"
+        "relational-operator:e0bf73ef115ac004"
+        "removed-call:3829a7b72dda46c2"
+        "boolean-literal:8badb45050af489a"
+        "removed-assignment:27c013ae88155fdb"
+        "numeric-literal:a7f3ee1fcff0f7b3"
+        "relational-operator:ceb4f845f473463e"
+    ]
+    assert got == expected
+    // Filtering to one operator preserves its exact ids without changing `nth`.
+    let only_num = fallow.mutation.select(["numeric-literal"], true, [])?
+    let (nums, _) = fallow.mutation.plan("golden.blood", source, { _, _ => true }, only_num)
+    assert [m.id.clone() for m in nums] == ["de3c32fdba598d2b", "de4032fdba5d7602", "a7f3ee1fcff0f7b3"]
+}
+
+test "arithmetic operators swap binary operations and skip equivalent sites" {
+    assert mutants_ops("let x = a + b\nlet y = a - b\nlet z = a * b\nlet w = a / b\nlet r = a % b", ["arithmetic-operator"]) == [
+        "arithmetic-operator + -> -", "arithmetic-operator - -> +", "arithmetic-operator * -> /", "arithmetic-operator / -> *", "arithmetic-operator % -> *"
+    ]
+    assert mutants_ops("a += b\na -= b\na *= b\na /= b\na %= b", ["arithmetic-operator"]) == [
+        "arithmetic-operator += -> -=", "arithmetic-operator -= -> +=", "arithmetic-operator *= -> /=", "arithmetic-operator /= -> *=", "arithmetic-operator %= -> *="
+    ]
+    // Binary minus after `from` or `?` is arithmetic, while unary minus is not.
+    assert of_ops("pub fn f(from: u64) -> u64 { let x = from - 1\n let y = g()? - 1\n x + y }\n", ["arithmetic-operator"]) == [
+        "arithmetic-operator - -> +", "arithmetic-operator - -> +", "arithmetic-operator + -> -"
+    ]
+    assert mutants_ops("let x = -a\nlet y = (-1)", ["arithmetic-operator"]) == []
+    // Right-hand identities get `identity-operand`; left-hand `0 + a` and `1 * a` change the result and stay active.
+    assert mutants_ops("let c1 = a + 0\nlet c2 = a - 0\nlet c3 = 0 + a\nlet c4 = a * 1\nlet c5 = 1 * a\nlet c6 = a / 1", ["arithmetic-operator"]) == [
+        "arithmetic-operator + -> - [identity-operand]", "arithmetic-operator - -> + [identity-operand]", "arithmetic-operator + -> -"
+        "arithmetic-operator * -> / [identity-operand]", "arithmetic-operator * -> /", "arithmetic-operator / -> * [identity-operand]"
+    ]
+    // Compound assignment identity requires the literal to be the whole right side.
+    assert mutants_ops("a += 0\na += 0 + b\na *= 1\na *= 1 + b", ["arithmetic-operator"]) == [
+        "arithmetic-operator += -> -= [identity-operand]", "arithmetic-operator += -> -=", "arithmetic-operator + -> -"
+        "arithmetic-operator *= -> /= [identity-operand]", "arithmetic-operator *= -> /=", "arithmetic-operator + -> -"
+    ]
+    assert mutants_ops("let x = p.0 + a\nlet y = -1 * a\nlet z = a / 1 * b", ["arithmetic-operator"]) == [
+        "arithmetic-operator + -> -", "arithmetic-operator * -> /", "arithmetic-operator / -> * [identity-operand]", "arithmetic-operator * -> /"
+    ]
+    // Negative match arms are unary, not binary subtraction from the previous arm.
+    assert mutants_ops("let s = match a {\n    0 => \"z\"\n    -1 => \"n\"\n    _ => \"p\"\n}", ["arithmetic-operator"]) == []
+    // Capacity hints and unit-step duplicate checks.
+    assert mutants_ops("let xs: Vec<u64> = Vec.with_capacity<u64>(a * 2)\nxs.reserve(a + b)", ["arithmetic-operator"]) == [
+        "arithmetic-operator * -> / [capacity-hint]", "arithmetic-operator + -> - [capacity-hint]"
+    ]
+    let step_both = mutants_ops("a += 1\nb -= 1\na += 2", ["arithmetic-operator", "removed-assignment"])
+    assert step_both.contains("arithmetic-operator += -> -= [duplicate]") && step_both.contains("arithmetic-operator -= -> += [duplicate]") && step_both.contains("arithmetic-operator += -> -=")
+    assert mutants_ops("a += 1\nb -= 1", ["arithmetic-operator"]) == ["arithmetic-operator += -> -=", "arithmetic-operator -= -> +="]
+    // Interpolated strings and attributes are never mutated.
+    assert mutants_ops("let s = \"$${a + b}\"\n@attr(a + b)\nlet x = a", ["arithmetic-operator"]) == []
+}
+
+test "logical operators swap and skip pattern bindings" {
+    assert mutants_ops("let x = a && b || c", ["logical-operator"]) == ["logical-operator && -> ||", "logical-operator || -> &&"]
+    assert mutants_ops("if x is .Some(v) && v > 0 { return }", ["logical-operator"]) == []
+    assert mutants_ops("while x is .Timeout { ms } && ms > 0 { return }", ["logical-operator"]) == []
+    assert mutants_ops("let ok = x is .Some(v) && v > 0", ["logical-operator"]) == []
+    assert mutants_ops("if x is .Some(_) && b > 0 { return }", ["logical-operator"]) == ["logical-operator && -> ||"]
+    assert mutants_ops("if a && xs.any({ y => y is .Some(k) }) { return }", ["logical-operator"]) == ["logical-operator && -> ||"]
+}
+
+test "unary operators drop negation and skip condition duplicates" {
+    assert mutants_ops("let x = !a\nlet y = !a.is_empty()\nlet z = !(a && b)\nlet n = -a\nlet m = - 1\nlet eq = a != b", ["unary-operator"]) == [
+        "unary-operator !a -> a", "unary-operator !a.is_empty() -> a.is_empty()", "unary-operator !(a && b) -> (a && b)"
+        "unary-operator -a -> a", "unary-operator - 1 -> 1"
+    ]
+    assert mutants_ops("if !a { return }\nwhile !b.more() { return }\nif !a && b { return }", ["unary-operator", "negate-condition"]) == [
+        "negate-condition !a -> !(!a)", "unary-operator !a -> a [duplicate]"
+        "negate-condition !b.more() -> !(!b.more())", "unary-operator !b.more() -> b.more() [duplicate]"
+        "unary-operator !a -> a", "negate-condition !a && b -> !(!a && b)"
+    ]
+    // Without `negate-condition`, `!a` in `if !a` is no longer a duplicate.
+    assert mutants_ops("if !a { return }", ["unary-operator"]) == ["unary-operator !a -> a"]
+    // Binary minus is never treated as unary; negative match arm patterns are unary.
+    assert of_ops("pub fn f(from: u64) -> u64 { from - 1 }\n", ["unary-operator"]) == []
+    assert mutants_ops("let s = match a {\n    0 => \"z\"\n    -1 => \"n\"\n    _ => \"p\"\n}", ["unary-operator"]) == ["unary-operator -1 -> 1"]
+    // A flat run of unary operators emits once for the run.
+    assert mutants_ops("let x = !!!!a", ["unary-operator"]) == ["unary-operator !!!!a -> !!!a"]
+}
+
+test "range boundaries swap exclusive and inclusive forms" {
+    assert mutants_ops("for i in 0..a { }\nfor j in 0..=b { }\nlet x = s[a..b]\nlet y = s[a..=b]", ["range-boundary"]) == [
+        "range-boundary .. -> ..=", "range-boundary ..= -> ..", "range-boundary .. -> ..=", "range-boundary ..= -> .."
+    ]
+    assert mutants_ops("let Row { a, .. } = r\nlet x = s[a..]\nlet y = s[..b]\nlet z = s[..]", ["range-boundary"]) == []
+    // Also verify the single `..=` token shape directly.
+    let src = "namespace app\npub fn f(n: u64) { for i in 0..=n { } }\n"
+    let lexed = fallow.lex.lex(src)
+    let merged: Vec<fallow.lex.Token> = []
+    let idx: u64 = 0
+    while idx < lexed.tokens.len() {
+        let t = lexed.tokens[idx]
+        if idx + 1 < lexed.tokens.len() && src[t.lo..t.hi] == ".." && src[lexed.tokens[idx + 1].lo..lexed.tokens[idx + 1].hi] == "=" {
+            let single = t
+            single.hi = lexed.tokens[idx + 1].hi
+            merged.push(single)
+            idx += 2
+            continue
+        }
+        merged.push(t)
+        idx += 1
+    }
+    let open: u64 = 0
+    let close: u64 = merged.len() - 1
+    for k in 0..merged.len() {
+        if src[merged[k].lo..merged[k].hi] == "{" {
+            open = k
+            break
+        }
+    }
+    let body = fallow.mutation.Body { name: "app.f", targets: ["app.f"], line: 2, end_line: 2, head: 3, open, close, returns: false, exact: true }
+    let s = fallow.mutation.Site { path: "a.blood", source: src, tokens: merged, body, out: [], seen: Map.new(), enabled: fallow.mutation.select(["range-boundary"], true, [])? }
+    for k in open + 1..close { fallow.mutation.ops.range_boundary(mut s, k) }
+    assert s.out.len() == 1 && s.out[0].original == "..=" && s.out[0].replacement == ".."
+}
+
+test "return values replace supported return types and skip unsafe sites" {
+    assert of_ops("pub fn f(a: u64) -> bool { if a > 0 { return a > 1 }\n a == 2 }\n", ["return-value"]) == [
+        "return-value a > 1 -> true", "return-value a > 1 -> false", "return-value a == 2 -> true", "return-value a == 2 -> false"
+    ]
+    assert of_ops("pub fn f(a: u64) -> bool { return true }\n", ["return-value", "boolean-literal"]) == [
+        "boolean-literal true -> false", "return-value true -> false [duplicate]"
+    ]
+    assert of_ops("pub fn f(a: u64) -> bool { return true }\n", ["return-value"]) == ["return-value true -> false"]
+    assert of_ops("pub fn f(x: i64) -> i64 { if x == 0 { return 0 }\n x + 1 }\n", ["return-value", "numeric-literal"]) == [
+        "numeric-literal 0 -> 1", "numeric-literal 0 -> 1", "return-value 0 -> 1 [duplicate]", "return-value x + 1 -> 0", "numeric-literal 1 -> 0"
+    ]
+    assert of_ops("pub fn f(x: u64) -> u64 { if x == 0 { return 5 }\n if x == 1 { return 0xff }\n 1 }\n", ["return-value", "numeric-literal"]) == [
+        "numeric-literal 0 -> 1", "numeric-literal 5 -> 6", "return-value 5 -> 0", "numeric-literal 1 -> 0", "return-value 0xff -> 0"
+        "numeric-literal 1 -> 0", "return-value 1 -> 0 [duplicate]"
+    ]
+    assert of_ops("pub fn f(x: i64) -> i64 { return 0 }\n", ["return-value"]) == ["return-value 0 -> 1"]
+    assert of_ops("pub fn f(x: f64) -> f64 { if x > 1.0 { return 2.5 }\n x }\n", ["return-value"]) == ["return-value 2.5 -> 0.0", "return-value x -> 0.0"]
+    assert of_ops("pub fn f(x: f64) -> f64 { return 2.5 }\n", ["return-value", "numeric-literal"]) == ["numeric-literal 2.5 -> 0.0", "return-value 2.5 -> 0.0 [duplicate]"]
+    assert of_ops("pub fn f(s: str) -> str { if s.is_empty() { return \"x\" }\n s }\n", ["return-value"]) == ["return-value \"x\" -> \"\"", "return-value s -> \"\""]
+    assert of_ops("pub fn f(x: u64) -> Option<u64> { if x == 0 { return .None }\n .Some(x) }\n", ["return-value"]) == ["return-value .Some(x) -> .None"]
+    assert of_ops("pub fn f(x: u64) -> Vec<u64> { if x == 0 { return [] }\n [x] }\n", ["return-value"]) == ["return-value [x] -> []"]
+    assert of_ops("pub fn f(m: Map<str, u64>) -> Map<str, u64> { if m.is_empty() { return Map.new() }\n m }\n", ["return-value"]) == ["return-value m -> Map.new()"]
+    assert of_ops("pub fn f(s: Set<str>) -> Set<str> { if s.is_empty() { return Set.new() }\n s }\n", ["return-value"]) == ["return-value s -> Set.new()"]
+    // Skipped tails, closures, `move`, unsupported return types, and match arms with commas.
+    assert of_ops("pub fn f(a: bool) -> u64 { if a { 1 } else { 2 } }\n", ["return-value"]) == []
+    assert of_ops("pub fn f(a: E) -> u64 { match a { .A => return x, _ => 0 } }\n", ["return-value"]) == ["return-value x -> 0"]
+    assert of_ops("pub fn f(xs: Vec<u64>) -> str { xs.sort_by { a, b => if a == b { return .Equal }\n a.cmp(b) }\n \"ok\" }\n", ["return-value"]) == ["return-value \"ok\" -> \"\""]
+    assert of_ops("pub fn f(move x: u64) -> u64 { move x }\n", ["return-value"]) == []
+    assert of_ops("pub fn f(s: str) -> view str from { s } { s }\n", ["return-value"]) == []
+    assert of_ops("pub fn f(x: u64) -> Result<u64, str> { .Ok(x) }\n", ["return-value"]) == []
+    assert of_ops("pub fn f(x: u64) -> (u64, u64) { (x, x) }\n", ["return-value"]) == []
+    assert of_ops("pub fn f(x: Foo) -> Foo { x }\n", ["return-value"]) == []
+}
+
+test "operator selection parses groups, rejects unknown names, and scopes duplicates" {
+    assert fallow.mutation.parse_operator_list("--operators", "default")?.len() == 11
+    assert fallow.mutation.parse_operator_list("--operators", "all")?.len() == 11
+    assert fallow.mutation.parse_operator_list("--operators", "opt-in")?.is_empty()
+    assert fallow.mutation.parse_operator_list("--operators", "arithmetic-operator, return-value")? == ["arithmetic-operator", "return-value"]
+    let bad = try {
+        let _ = fallow.mutation.parse_operator_list("--operators", "bogus")?
+        ""
+    } catch { fallow.project.Problem { message } => message }
+    assert bad.contains("there is no mutation operator `bogus`") && bad.contains("arithmetic-operator")
+    assert (try fallow.mutation.parse_operator_list("--operators", " , ")).is_err()
+    // Empty operator selection fails instead of passing silently.
+    assert (try fallow.mutation.select([], true, [])).is_err()
+    assert (try fallow.mutation.select([], false, [o.clone() for o in fallow.mutation.OPERATORS])).is_err()
+    // Duplicate skips only apply when the referenced operator is enabled.
+    assert mutants_ops("if a == b { return }", ["negate-condition"]) == ["negate-condition a == b -> !(a == b)"]
+    assert mutants_ops("if a == b { return }", ["negate-condition", "relational-operator"]) == ["negate-condition a == b -> !(a == b) [duplicate]", "relational-operator == -> !="]
+    assert mutants_ops("while true { return }", ["negate-condition"]) == ["negate-condition true -> !(true)"]
+    assert fallow.mutation.reason_text("identity-operand") == "the operand does not change the result"
 }
 
 test "Git hunks and file lists give the changed lines" {

@@ -245,6 +245,8 @@
     "--skipped",
     "--max-mutants",
     "--mutant-time-cap",
+    "--operators",
+    "--exclude-operators",
     "--report",
     "--no-cache",
     "--guide",
@@ -1090,6 +1092,24 @@
       "description": "Maximum time for one mutant (default: 3m)."
     },
     {
+      "name": "--operators",
+      "aliases": [],
+      "value": "LIST",
+      "commands": [
+        "mutation"
+      ],
+      "description": "Run only these mutation operators or groups (default, opt-in, all)."
+    },
+    {
+      "name": "--exclude-operators",
+      "aliases": [],
+      "value": "LIST",
+      "commands": [
+        "mutation"
+      ],
+      "description": "Exclude these mutation operators or groups."
+    },
+    {
       "name": "--report",
       "aliases": [],
       "value": "FILE",
@@ -1332,6 +1352,63 @@
     "shell-interpolation",
     "unlimited-capabilities",
     "test-only-capability"
+  ],
+  "mutation_operators": [
+    {
+      "name": "relational-operator",
+      "tier": "default",
+      "summary": "Replace a relational comparison operator with its boundary or inverse."
+    },
+    {
+      "name": "negate-condition",
+      "tier": "default",
+      "summary": "Negate an if or while condition."
+    },
+    {
+      "name": "boolean-literal",
+      "tier": "default",
+      "summary": "Flip a boolean literal between true and false."
+    },
+    {
+      "name": "numeric-literal",
+      "tier": "default",
+      "summary": "Change a numeric literal to another value of the same type."
+    },
+    {
+      "name": "removed-call",
+      "tier": "default",
+      "summary": "Remove a standalone call statement."
+    },
+    {
+      "name": "removed-assignment",
+      "tier": "default",
+      "summary": "Remove an assignment statement."
+    },
+    {
+      "name": "arithmetic-operator",
+      "tier": "default",
+      "summary": "Swap binary arithmetic operators and compound assignments."
+    },
+    {
+      "name": "logical-operator",
+      "tier": "default",
+      "summary": "Swap && and || logical operators."
+    },
+    {
+      "name": "unary-operator",
+      "tier": "default",
+      "summary": "Remove a unary ! or - operator."
+    },
+    {
+      "name": "range-boundary",
+      "tier": "default",
+      "summary": "Swap exclusive .. and inclusive ..= range boundaries."
+    },
+    {
+      "name": "return-value",
+      "tier": "default",
+      "summary": "Replace a returned expression with the default value of the declared type."
+    }
   ],
   "severity_levels": [
     "error",
@@ -2216,6 +2293,22 @@
           "skipped": {
             "type": "boolean",
             "description": "Include equivalent skipped mutants."
+          },
+          "operators": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            },
+            "description": "Run only these mutation operators or groups (default, opt-in, all)."
+          },
+          "exclude_operators": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            },
+            "description": "Exclude these mutation operators or groups."
           }
         },
         "additionalProperties": false
@@ -3858,7 +3951,12 @@
             "boolean-literal",
             "numeric-literal",
             "removed-call",
-            "removed-assignment"
+            "removed-assignment",
+            "arithmetic-operator",
+            "logical-operator",
+            "unary-operator",
+            "range-boundary",
+            "return-value"
           ]
         },
         "span": {
@@ -3968,7 +4066,8 @@
                       "duplicate",
                       "equal-branches",
                       "capacity-hint",
-                      "debug-output"
+                      "debug-output",
+                      "identity-operand"
                     ]
                   }
                 }
@@ -4180,7 +4279,12 @@
             "boolean-literal",
             "numeric-literal",
             "removed-call",
-            "removed-assignment"
+            "removed-assignment",
+            "arithmetic-operator",
+            "logical-operator",
+            "unary-operator",
+            "range-boundary",
+            "return-value"
           ]
         },
         "function": {
@@ -4357,7 +4461,12 @@
             "boolean-literal",
             "numeric-literal",
             "removed-call",
-            "removed-assignment"
+            "removed-assignment",
+            "arithmetic-operator",
+            "logical-operator",
+            "unary-operator",
+            "range-boundary",
+            "return-value"
           ]
         },
         "function": {

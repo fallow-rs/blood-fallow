@@ -187,6 +187,8 @@ priv fn mutation_plan_tool() -> Tool {
             opt("base", .Text, "--changed-since", "Git base ref for changed functions.")
             opt("all", .Flag, "--all", "Plan mutants for all production code.")
             opt("skipped", .Flag, "--skipped", "Include equivalent skipped mutants.")
+            opt("operators", .Texts, "--operators", "Run only these mutation operators or groups (default, opt-in, all).")
+            opt("exclude_operators", .Texts, "--exclude-operators", "Exclude these mutation operators or groups.")
         ]
     }
 }
