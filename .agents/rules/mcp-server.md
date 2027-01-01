@@ -20,7 +20,8 @@ paths:
   `openWorldHint: false`). It must require an exact `plan_id` from
   `fix_preview`, fail with `isError: true` and modify no files on mismatch, and
   stay excluded from `src/lsp.blood` (`fallow.tools.reads()`).
-- Keep `mutation` restricted to `--plan` in every MCP form so MCP never runs
+- Keep `mutation` restricted to `--plan`, `tasks`, or `inspect` in every MCP
+  form (`mutation`, `mutation_tasks`, `mutation_inspect`) so MCP never runs
   arbitrary test suites, and keep `watch`, `lsp`, `mcp`, `init`, `setup`, and
   `report` unreachable from MCP.
 - Serve `resources/list`, `resources/templates/list`, and `resources/read`

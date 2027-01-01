@@ -191,8 +191,31 @@ priv fn mutation_plan_tool() -> Tool {
     }
 }
 
+priv fn mutation_tasks_tool() -> Tool {
+    Tool {
+        name: "mutation_tasks", title: "List open mutation tasks"
+        about: "Lists surviving and uncovered mutants from a saved mutation report with source context without running tests."
+        effect: .Reads
+        forms: [Form { needs: [], argv: ["mutation", "tasks"] }]
+        args: [opt("report", .Text, "--report", "Saved mutation JSON report path (default: .blood-fallow/cache/mutation/last.json).")]
+    }
+}
+
+priv fn mutation_inspect_tool() -> Tool {
+    Tool {
+        name: "mutation_inspect", title: "Inspect saved mutant"
+        about: "Shows full details and source context for one mutant from a saved mutation report without running tests."
+        effect: .Reads
+        forms: [Form { needs: ["mutant_id"], argv: ["mutation", "inspect", "{mutant_id}"] }]
+        args: [
+            placed("mutant_id", .Text, "Full mutant_id or unique prefix of at least 6 characters.")
+            opt("report", .Text, "--report", "Saved mutation JSON report path (default: .blood-fallow/cache/mutation/last.json).")
+        ]
+    }
+}
+
 priv fn mutation_tools() -> Vec<Tool> {
-    [mutation_plan_tool()]
+    [mutation_plan_tool(), mutation_tasks_tool(), mutation_inspect_tool()]
 }
 
 priv fn extra_tools() -> Vec<Tool> {

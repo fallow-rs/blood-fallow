@@ -8,6 +8,8 @@ pub struct Outcome {
     pub detail: str
     /// The number of tests that Blood selects for the function, or 0 when the command did not ask.
     pub tests: u64
+    /// Up to 5 nearest reaching test names for a surviving mutant.
+    pub covering_tests: Vec<str> = []
 }
 
 struct Baseline { evaluated: str, test_seconds: u64 }
@@ -121,6 +123,7 @@ priv fn run_in(lab: fallow.mutation.lab.Lab, mutants: Vec<fallow.mutation.Mutant
             called.insert(key, known_call)
             if !known_call { o = Outcome { status: "no_coverage", detail: "", tests: 0 } }
         }
+        if o.status == "survived" { o.covering_tests = r.covering.clone() }
         say(quiet, "[${i + 1}/$count] ${o.status} ${m.path}:${m.line} ${m.operator}")
         out.push(o)
     }

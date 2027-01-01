@@ -62,9 +62,17 @@ pub fn commands() -> Vec<Command> {
     ]
 }
 
+/// Subcommands with their own usage, summary, and coding-agent policy.
+pub fn subcommands() -> Vec<Command> {
+    [
+        Command { name: "mutation tasks", usage: "blood-fallow mutation tasks [--report FILE]", summary: "List surviving and uncovered mutants from a saved mutation report with source context.", agent_use: "run" }
+        Command { name: "mutation inspect", usage: "blood-fallow mutation inspect MUTANT_ID [--report FILE]", summary: "Show full details and source context for one mutant from a saved mutation report.", agent_use: "run" }
+    ]
+}
+
 /// Subcommand hierarchy as JSON for the schema manifest.
 pub fn subcommands_json() -> str {
-    "{\"setup\":[\"agent\",\"hooks\"],\"setup agent\":[\"install\",\"status\",\"uninstall\"],\"setup hooks\":[\"install\",\"status\",\"uninstall\",\"run\"]}"
+    "{\"mutation\":[\"tasks\",\"inspect\"],\"setup\":[\"agent\",\"hooks\"],\"setup agent\":[\"install\",\"status\",\"uninstall\"],\"setup hooks\":[\"install\",\"status\",\"uninstall\",\"run\"]}"
 }
 
 /// `combined` is a run without a command. A lookup with a target option has a name with that option.
@@ -108,7 +116,12 @@ priv fn run_rows() -> Vec<OptionRow> {
 
 priv fn operator_rows() -> Vec<OptionRow> { [] }
 
-priv fn saved_rows() -> Vec<OptionRow> { [] }
+priv fn saved_rows() -> Vec<OptionRow> {
+    [
+        row("--report", [], "FILE", "mutation tasks, mutation inspect", "Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json).")
+        row("--no-cache", [], "", "mutation", "Do not save .blood-fallow/cache/mutation/last.json.")
+    ]
+}
 
 priv fn gate_rows() -> Vec<OptionRow> { [] }
 
@@ -181,7 +194,7 @@ pub fn table() -> Vec<OptionRow> {
     let single = "dead-code, architecture, duplication, health, security"
     let runs = "combined, $single, audit, watch"
     let lookups = "trace, trace --path, trace --dependency, duplication --trace, inspect, guard"
-    let answers = "$runs, report, $lookups, fix, mutation, flags, explain, init, doctor, setup, schema"
+    let answers = "$runs, report, $lookups, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema"
     let out = core_options(single, runs, answers)
     for r in command_options() { out.push(r.clone()) }
     out

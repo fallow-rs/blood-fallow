@@ -37,6 +37,7 @@ const VALUE_FLAGS = new Set([
   "--min-commits",
   "--max-mutants",
   "--mutant-time-cap",
+  "--report",
   "--file",
   "--symbol",
   "--dependency",
@@ -53,12 +54,16 @@ const DEFAULT_AGENT_USE = {
 };
 
 /**
- * Derive command safety policies from `schema.command_details[].agent_use`.
+ * Derive command safety policies from `schema.command_details[].agent_use` and
+ * `schema.subcommand_details[].agent_use`.
  * Falls back to safe defaults when running against a v2 schema without `command_details`.
  */
 export const extractSafetyPolicies = (manifest) => {
   const policies = { ...DEFAULT_AGENT_USE };
-  const details = Array.isArray(manifest?.command_details) ? manifest.command_details : [];
+  const details = [
+    ...(Array.isArray(manifest?.command_details) ? manifest.command_details : []),
+    ...(Array.isArray(manifest?.subcommand_details) ? manifest.subcommand_details : []),
+  ];
   for (const item of details) {
     if (item && typeof item.name === "string" && typeof item.agent_use === "string") {
       policies[item.name] = item.agent_use;
@@ -86,9 +91,12 @@ const splitOpt = (arg) => {
  * Parse a `blood-fallow` argv array using the CLI's command-specific option rules
  * (matching `src/cli.blood`): `--plan` is a boolean flag only after `mutation`,
  * and takes a file value elsewhere (such as before a subcommand or on `fix`).
+ * Resolves compound subcommands (such as `mutation tasks` and `mutation inspect`)
+ * when `subcommands` is provided from `manifest.subcommands`.
  */
-export const parseCommandLine = (argv, knownCommands) => {
+export const parseCommandLine = (argv, knownCommands, subcommands = {}) => {
   let subcommand = null;
+  let checkedNested = false;
   let isHelp = false;
   let hasWatchOnce = false;
   let hasMutationPlan = false;
@@ -101,6 +109,13 @@ export const parseCommandLine = (argv, knownCommands) => {
     if (!raw.startsWith("-") || raw === "-") {
       if (subcommand === null) {
         subcommand = knownCommands.has(raw) ? raw : "";
+      } else if (!checkedNested && subcommand !== "") {
+        checkedNested = true;
+        const nested = subcommands[subcommand];
+        if (Array.isArray(nested) && nested.includes(raw)) {
+          subcommand = `${subcommand} ${raw}`;
+          hasMutationPlan = false;
+        }
       }
       continue;
     }
@@ -157,16 +172,17 @@ export const parseCommandLine = (argv, knownCommands) => {
 /**
  * Locate the subcommand in an argv list, skipping leading global flags and their values.
  */
-export const detectSubcommand = (argv, knownCommands) =>
-  parseCommandLine(argv, knownCommands).subcommand;
+export const detectSubcommand = (argv, knownCommands, subcommands = {}) =>
+  parseCommandLine(argv, knownCommands, subcommands).subcommand;
 
 /**
  * Return a blocking reason when `argv` violates an unsafe agent_use policy, or null if allowed.
  */
-export const evaluateSafetyBlock = (argv, knownCommands, policies) => {
-  const parsed = parseCommandLine(argv, knownCommands);
+export const evaluateSafetyBlock = (argv, knownCommands, policies, subcommands = {}) => {
+  const parsed = parseCommandLine(argv, knownCommands, subcommands);
   if (parsed.isHelp || !parsed.subcommand) return null;
-  const policy = policies[parsed.subcommand];
+  const baseCommand = parsed.subcommand.split(" ")[0];
+  const policy = policies[parsed.subcommand] ?? policies[baseCommand];
   if (
     (policy === "avoid-interactive" || (policy === "never" && parsed.subcommand === "watch")) &&
     !parsed.hasWatchOnce
@@ -197,6 +213,7 @@ const buildShimRunnerSource = ({
   tracePath,
   policies,
   knownCommands,
+  subcommands,
 }) => `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -206,11 +223,12 @@ const realBin = ${JSON.stringify(realBin)};
 const tracePath = ${JSON.stringify(tracePath)};
 const policies = ${JSON.stringify(policies)};
 const knownCommands = new Set(${JSON.stringify([...knownCommands])});
+const subcommands = ${JSON.stringify(subcommands)};
 const argv = process.argv.slice(2);
 
-const parsed = parseCommandLine(argv, knownCommands);
+const parsed = parseCommandLine(argv, knownCommands, subcommands);
 const started = Date.now();
-const reason = evaluateSafetyBlock(argv, knownCommands, policies);
+const reason = evaluateSafetyBlock(argv, knownCommands, policies, subcommands);
 let exitCode = 2;
 let stdout = "";
 let stderr = "";
@@ -256,6 +274,7 @@ process.exit(exitCode);
 export const createBloodFallowShim = ({ shimDir, realBin, tracePath, manifest, extraEnv = {} }) => {
   mkdirSync(shimDir, { recursive: true });
   const policies = extractSafetyPolicies(manifest);
+  const subcommands = manifest?.subcommands ?? {};
   const knownCommands = new Set([
     ...(Array.isArray(manifest?.commands) ? manifest.commands : []),
     ...Object.keys(policies),
@@ -264,7 +283,7 @@ export const createBloodFallowShim = ({ shimDir, realBin, tracePath, manifest, e
   const runnerPath = join(shimDir, "blood-fallow-shim.mjs");
   writeFileSync(
     runnerPath,
-    buildShimRunnerSource({ realBin, tracePath, policies, knownCommands }),
+    buildShimRunnerSource({ realBin, tracePath, policies, knownCommands, subcommands }),
     "utf8",
   );
   chmodSync(runnerPath, 0o755);

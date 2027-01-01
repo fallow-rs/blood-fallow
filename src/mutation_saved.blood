@@ -1,0 +1,492 @@
+/// Read-only queries over a saved mutation report (`mutation tasks` and `mutation inspect`).
+/// Every public function declares `needs { std.sys.Fs }` only so the compiler forbids process execution.
+namespace fallow.mutation.saved
+
+/// Maximum size of a saved mutation report or source file read by saved queries (64 MiB).
+priv const MAX_BYTES: u64 = 67_108_864
+
+/// Minimum prefix length for selecting a mutant by prefix in `mutation inspect`.
+priv const MIN_PREFIX: u64 = 6
+
+@derive(std.Json)
+struct SavedScope { mode: str, base: str, commit: str, paths: Vec<str>, functions: u64 }
+
+@derive(std.Json)
+struct SavedMutant {
+    mutant_id: str
+    file: str
+    line: u64
+    column: u64
+    span: Vec<u64>
+    operator: str
+    function: str
+    original: str
+    replacement: str
+    diff: str
+    status: str
+    tests: u64
+    killed_by: str = ""
+    reason: str = ""
+    covering_tests: Vec<str> = []
+}
+
+@derive(std.Json)
+struct SavedReport {
+    protocol_version: u64
+    schema_version: u64
+    language: str
+    kind: str
+    completion: str
+    scope: SavedScope
+    files: Map<str, str> = Map.new()
+    mutants: Vec<SavedMutant>
+}
+
+@derive(std.Json)
+struct ReportRef { path: str, completion: str, scope: SavedScope }
+
+@derive(std.Json)
+struct Context {
+    start_line: u64
+    before: Vec<str>
+    original_lines: Vec<str>
+    mutated_lines: Vec<str>
+    after: Vec<str>
+}
+
+@derive(Copy, std.Json)
+struct TasksSummary { tasks: u64, survived: u64, no_coverage: u64, stale: u64 }
+
+struct TaskItem {
+    mutant_id: str
+    status: str
+    state: str
+    stale_reason: str
+    file: str
+    line: u64
+    column: u64
+    operator: str
+    function: str
+    original: str
+    replacement: str
+    context: Option<Context>
+    tests: u64
+    covering_tests: Vec<str>
+}
+
+enum FileContent {
+    Missing
+    Present(str, str, Vec<str>)
+}
+
+struct FileCache {
+    root_resolved: str
+    files: Map<str, FileContent>
+    planned: Map<str, Map<str, fallow.mutation.Mutant>>
+}
+
+enum Freshness {
+    Fresh(Context)
+    Relocated(u64, u64, Vec<u64>, str, Context)
+    Stale(str)
+}
+
+priv fn is_valid_status(status: str) -> bool {
+    match status {
+        "killed" | "timeout" | "survived" | "no_coverage" | "compile_error" | "runtime_error" | "pending" => true
+        _ => false
+    }
+}
+
+priv fn is_valid_operator(op: str) -> bool {
+    for known in fallow.mutation.OPERATORS { if known == op { return true } }
+    false
+}
+
+priv fn safe_prefix(s: str, max_bytes: u64) -> str {
+    let n = std.num.min(max_bytes, s.len())
+    while n > 0 && !s.is_char_boundary(n) { n -= 1 }
+    s[0..n].clone()
+}
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+/// Operator priority for `mutation tasks`. Literal operators sort last.
+priv fn operator_rank(op: str) -> u64 {
+    match op {
+        "authored" => 0
+        "relational-operator" => 1
+        "negate-condition" => 2
+        "arithmetic-operator" => 3
+        "logical-operator" => 4
+        "unary-operator" => 5
+        "range-boundary" => 6
+        "return-value" => 7
+        "removed-call" => 8
+        "removed-assignment" => 9
+        "predicate-pair" => 10
+        "coalesce-fallback" => 11
+        "match-arm" => 12
+        "block-statement" => 13
+        "boolean-literal" => 100
+        "numeric-literal" => 101
+        "string-literal" => 102
+        _ => 50
+    }
+}
+
+priv fn is_safe_rel(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn is_inside(path: str, root: str) -> bool {
+    if root == "/" { return path.starts_with("/") && path != "/" }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    path.starts_with(prefix)
+}
+
+priv fn read_bounded(path: str, shown: str, missing_hint: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let bytes = try {
+        let resolved = std.sys.Fs.resolve(path)?
+        let stat = std.sys.Fs.stat(resolved)?
+        if !(stat.kind is .File) { fail problem("$shown is not a regular file") }
+        if stat.len > MAX_BYTES { fail problem("$shown is larger than 64 MiB") }
+        std.sys.Fs.read(resolved)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if missing_hint && kind is .NotFound {
+                fail problem("no saved mutation report at $shown; run `blood-fallow mutation` first or pass `--report FILE`")
+            }
+            fail problem("cannot read $shown: ${kind.message()}")
+        }
+        fallow.project.Problem { message } => fail problem(message)
+    }
+    if bytes.len() > MAX_BYTES { fail problem("$shown is larger than 64 MiB") }
+    let from = fallow.lex.text_start(bytes)
+    let slice = if from > 0 { bytes.slice(from, bytes.len()) } else { bytes }
+    std.text.from_utf8(slice) ?? { fail problem("$shown is not UTF-8 text") }
+}
+
+priv fn load_report(root: str, report_arg: str) -> (SavedReport, str) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let shown = if report_arg.is_empty() { fallow.mutation.cache.LAST_REL.clone() } else { report_arg.clone() }
+    let path = if report_arg.is_empty() {
+        fallow.mutation.cache.last_path(root)
+    } else if report_arg.starts_with("/") {
+        report_arg.clone()
+    } else {
+        fallow.project.join(root, report_arg)
+    }
+    let text = read_bounded(path, shown, report_arg.is_empty())?
+    let value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail problem("$shown is not valid JSON")
+    }
+    let kind = if value.get_view("kind") is .Some(v) { v.as_str() ?? "" } else { "" }
+    if kind == "mutation-plan" {
+        fail problem("$shown is a mutation plan (`mutation-plan`) and has no test results; run `blood-fallow mutation` first")
+    }
+    if kind != "mutation" {
+        fail problem("$shown is not a blood-fallow mutation report (expected `kind: \"mutation\"`)")
+    }
+    let saved = try { std.json.decode<SavedReport>(text)? } catch {
+        std.json.Bad { .. } => fail problem("$shown is not a valid blood-fallow protocol v1 mutation report")
+    }
+    if saved.protocol_version != 1 || saved.schema_version != 1 || saved.language != "blood" {
+        fail problem("$shown is not a valid blood-fallow protocol v1 mutation report")
+    }
+    if saved.completion != "complete" && saved.completion != "partial" {
+        fail problem("$shown has invalid completion `${saved.completion}`")
+    }
+    for m in saved.mutants {
+        if m.span.len() != 2 || m.span[0] > m.span[1] {
+            fail problem("$shown has an invalid span for mutant `${m.mutant_id}`")
+        }
+        if !is_valid_status(m.status) {
+            fail problem("$shown has invalid status `${m.status}` for mutant `${m.mutant_id}`")
+        }
+        if !is_valid_operator(m.operator) {
+            fail problem("$shown has unknown operator `${m.operator}` for mutant `${m.mutant_id}`")
+        }
+    }
+    (saved, shown)
+}
+
+priv fn FileCache.new(root: str) -> FileCache needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let root_resolved = std.sys.Fs.resolve(root) ?? { fail problem("cannot resolve `$root`") }
+    FileCache { root_resolved, files: Map.new(), planned: Map.new() }
+}
+
+priv fn FileCache.load(mut c: FileCache, file: str) -> FileContent needs { std.sys.Fs } fails { fallow.project.Problem } {
+    if c.files.get_cloned(file) is .Some(cached) { return cached }
+    if !is_safe_rel(file) { fail problem("source path `$file` in report resolves outside the project root") }
+    let candidate = fallow.project.join(c.root_resolved, file)
+    let .Some(real) = (try std.sys.Fs.resolve(candidate)).ok() else {
+        c.files.insert(file.clone(), .Missing)
+        return .Missing
+    }
+    if !is_inside(real, c.root_resolved) {
+        fail problem("source path `$file` in report resolves outside the project root")
+    }
+    let .Some(stat) = (try std.sys.Fs.stat(real)).ok() else {
+        c.files.insert(file.clone(), .Missing)
+        return .Missing
+    }
+    if !(stat.kind is .File) || stat.len > MAX_BYTES {
+        c.files.insert(file.clone(), .Missing)
+        return .Missing
+    }
+    let .Some(bytes) = (try std.sys.Fs.read(real)).ok() else {
+        c.files.insert(file.clone(), .Missing)
+        return .Missing
+    }
+    if bytes.len() > MAX_BYTES {
+        c.files.insert(file.clone(), .Missing)
+        return .Missing
+    }
+    // Keep source bytes exact (including any UTF-8 BOM) so digests and byte spans match `mutation`.
+    let .Some(text) = (try std.text.from_utf8(bytes)).ok() else {
+        c.files.insert(file.clone(), .Missing)
+        return .Missing
+    }
+    let digest = fallow.mutation.cache.digest(text)
+    let lines = split_lines(text)
+    let entry = FileContent.Present(text, digest, lines)
+    c.files.insert(file.clone(), entry.clone())
+    entry
+}
+
+priv fn FileCache.mutant_by_id(mut c: FileCache, file: str, text: str, id: str) -> Option<fallow.mutation.Mutant> {
+    if !c.planned.contains(file) {
+        let (all, _) = fallow.mutation.plan(file, text, { _, _ => true })
+        let by_id: Map<str, fallow.mutation.Mutant> = Map.new()
+        for m in all {
+            if m.skip_reason.is_empty() && !by_id.contains(m.id) { by_id.insert(m.id.clone(), m.clone()) }
+        }
+        c.planned.insert(file.clone(), by_id)
+    }
+    if c.planned.get_view(file) is .Some(by_id) { by_id.get_cloned(id) } else { .None }
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let clean = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        out.push(clean)
+    }
+    out
+}
+
+priv fn build_context(source: str, all: Vec<str>, lo: u64, hi: u64, replacement: str) -> Context {
+    let orig_lo = fallow.edit.line_start(source, lo)
+    let orig_hi = if hi > orig_lo && source.byte(hi - 1) == '\n' { hi } else { fallow.edit.line_end(source, hi) }
+    let first_idx: u64 = 0
+    for i in 0..orig_lo { if source.byte(i) == '\n' { first_idx += 1 } }
+    let original_lines = split_lines(source[orig_lo..orig_hi])
+    let mutated_text = "${source[orig_lo..lo]}$replacement${source[hi..orig_hi]}"
+    let mutated_lines = split_lines(mutated_text)
+    let before_start = if first_idx >= 3 { first_idx - 3 } else { 0 }
+    let before: Vec<str> = [all[i].clone() for i in before_start..std.num.min(first_idx, all.len())]
+    let after_start = std.num.min(first_idx + original_lines.len(), all.len())
+    let after_end = std.num.min(after_start + 3, all.len())
+    let after: Vec<str> = [all[i].clone() for i in after_start..after_end]
+    Context { start_line: before_start + 1, before, original_lines, mutated_lines, after }
+}
+
+priv fn resolve_mutant(m: SavedMutant, saved: SavedReport, mut cache: FileCache) -> Freshness needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let content = cache.load(m.file)?
+    let .Present(text, digest, lines) = content else { return .Stale("file-missing") }
+    if saved.files.get_view(m.file) is .Some(expected) && expected == digest {
+        let (lo, hi) = (m.span[0], m.span[1])
+        if lo <= hi && hi <= text.len() && text.is_char_boundary(lo) && text.is_char_boundary(hi) && text[lo..hi] == m.original {
+            return .Fresh(build_context(text, lines, lo, hi, m.replacement))
+        }
+    }
+    if cache.mutant_by_id(m.file, text, m.mutant_id) is .Some(curr) {
+        return .Relocated(curr.line, curr.column, [curr.lo, curr.hi], curr.diff(text), build_context(text, lines, curr.lo, curr.hi, curr.replacement))
+    }
+    .Stale("mutant-gone")
+}
+
+priv fn short_id(id: str) -> str { safe_prefix(id, 8) }
+
+priv fn render_context_human(mut out: str, ctx: Context) {
+    let line_no = ctx.start_line
+    for line in ctx.before {
+        out.push("    $line_no | ${fallow.text.line(line)}\n")
+        line_no += 1
+    }
+    let orig_no = line_no
+    for line in ctx.original_lines {
+        out.push("  - $orig_no | ${fallow.text.line(line)}\n")
+        orig_no += 1
+    }
+    let mut_no = line_no
+    for line in ctx.mutated_lines {
+        out.push("  + $mut_no | ${fallow.text.line(line)}\n")
+        mut_no += 1
+    }
+    let after_no = orig_no
+    for line in ctx.after {
+        out.push("    $after_no | ${fallow.text.line(line)}\n")
+        after_no += 1
+    }
+}
+
+priv fn encode_task_json(t: TaskItem) -> str {
+    let out = "{\"mutant_id\":${std.json.encode(t.mutant_id)},\"status\":${std.json.encode(t.status)},\"state\":${std.json.encode(t.state)}"
+    if !t.stale_reason.is_empty() { out.push(",\"stale_reason\":${std.json.encode(t.stale_reason)}") }
+    out.push(",\"file\":${std.json.encode(t.file)},\"line\":${t.line},\"column\":${t.column},\"operator\":${std.json.encode(t.operator)},\"function\":${std.json.encode(t.function)},\"original\":${std.json.encode(t.original)},\"replacement\":${std.json.encode(t.replacement)}")
+    if t.context is .Some(ctx) { out.push(",\"context\":${std.json.encode(ctx)}") }
+    out.push(",\"tests\":${t.tests},\"covering_tests\":${std.json.encode(t.covering_tests)}}")
+    out
+}
+
+priv fn tasks_json(report: ReportRef, summary: TasksSummary, items: Vec<TaskItem>) -> str {
+    let out = "{${fallow.report.HEADER},\"kind\":\"mutation-tasks\",\"exit_code\":0,\"report\":${std.json.encode(report)},\"summary\":${std.json.encode(summary)},\"tasks\":["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(encode_task_json(items[i]))
+    }
+    out.push("]}\n")
+    out
+}
+
+priv fn tasks_human(report: ReportRef, summary: TasksSummary, items: Vec<TaskItem>) -> str {
+    let out = "blood-fallow mutation tasks\nreport: ${fallow.text.line(report.path)} (${report.completion})\n"
+    if items.is_empty() {
+        out.push("\nno open mutation tasks\n")
+        return out
+    }
+    for i in 0..items.len() {
+        let t = items[i]
+        let state_label = if t.stale_reason.is_empty() { t.state.clone() } else { "${t.state}: ${t.stale_reason}" }
+        out.push("\n[${i + 1}/${items.len()}] ${fallow.text.line(t.status)} (${fallow.text.line(state_label)})  ${fallow.text.line(t.file)}:${t.line}:${t.column}  ${fallow.text.line(t.operator)} in ${fallow.text.line(t.function)}  [${fallow.text.line(short_id(t.mutant_id))}]\n")
+        if t.state == "relocated" {
+            out.push("  note: file changed since the run; verdict may be out of date\n")
+        }
+        if t.context is .Some(ctx) { render_context_human(mut out, ctx) }
+        if !t.covering_tests.is_empty() {
+            let names = [fallow.text.line(n) for n in t.covering_tests]
+            out.push("  tests (${t.tests}): ${std.text.join(names, ", ")}\n")
+        } else if t.tests > 0 {
+            out.push("  tests: ${t.tests}\n")
+        }
+    }
+    out.push("\n${plural(summary.tasks, "task")} (${summary.survived} survived, ${summary.no_coverage} no coverage, ${summary.stale} stale)\n")
+    out
+}
+
+/// Lists surviving and uncovered mutants from a saved mutation report with source context.
+pub fn tasks(root: str, report_arg: str, json: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let (saved, shown) = load_report(root, report_arg)?
+    let cache = FileCache.new(root)?
+    let items: Vec<TaskItem> = []
+    let (survived, no_coverage, stale) = (0u64, 0u64, 0u64)
+    for m in saved.mutants {
+        if m.status != "survived" && m.status != "no_coverage" { continue }
+        if m.status == "survived" { survived += 1 } else { no_coverage += 1 }
+        match resolve_mutant(m, saved, mut cache)? {
+            .Fresh(ctx) => {
+                items.push(TaskItem {
+                    mutant_id: m.mutant_id.clone(), status: m.status.clone(), state: "fresh", stale_reason: ""
+                    file: m.file.clone(), line: m.line, column: m.column, operator: m.operator.clone(), function: m.function.clone()
+                    original: m.original.clone(), replacement: m.replacement.clone(), context: .Some(ctx), tests: m.tests, covering_tests: m.covering_tests.clone()
+                })
+            }
+            .Relocated(line, column, _, _, ctx) => {
+                items.push(TaskItem {
+                    mutant_id: m.mutant_id.clone(), status: m.status.clone(), state: "relocated", stale_reason: ""
+                    file: m.file.clone(), line, column, operator: m.operator.clone(), function: m.function.clone()
+                    original: m.original.clone(), replacement: m.replacement.clone(), context: .Some(ctx), tests: m.tests, covering_tests: m.covering_tests.clone()
+                })
+            }
+            .Stale(reason) => {
+                stale += 1
+                items.push(TaskItem {
+                    mutant_id: m.mutant_id.clone(), status: m.status.clone(), state: "stale", stale_reason: reason
+                    file: m.file.clone(), line: m.line, column: m.column, operator: m.operator.clone(), function: m.function.clone()
+                    original: m.original.clone(), replacement: m.replacement.clone(), context: .None, tests: m.tests, covering_tests: m.covering_tests.clone()
+                })
+            }
+        }
+    }
+    items.sort_by { a, b =>
+        let (ra, rb) = (operator_rank(a.operator), operator_rank(b.operator))
+        if ra != rb { ra.cmp(rb) }
+        else if a.file != b.file { a.file.cmp(b.file) }
+        else if a.line != b.line { a.line.cmp(b.line) }
+        else if a.column != b.column { a.column.cmp(b.column) }
+        else { a.mutant_id.cmp(b.mutant_id) }
+    }
+    let summary = TasksSummary { tasks: items.len(), survived, no_coverage, stale }
+    let report = ReportRef { path: shown, completion: saved.completion.clone(), scope: saved.scope.clone() }
+    if json { tasks_json(report, summary, items) } else { tasks_human(report, summary, items) }
+}
+
+priv fn select_mutant(mutants: Vec<SavedMutant>, query: str, shown: str) -> SavedMutant fails { fallow.project.Problem } {
+    if query.is_empty() { fail problem("`mutation inspect` needs a mutant id or prefix") }
+    for m in mutants { if m.mutant_id == query { return m.clone() } }
+    if query.len() < MIN_PREFIX {
+        let matches = [m.mutant_id.clone() for m in mutants if m.mutant_id.starts_with(query)]
+        let hint = if matches.is_empty() { "" } else { "; matching ids: ${std.text.join(matches, ", ")}" }
+        fail problem("mutant id prefix `$query` must be at least $MIN_PREFIX characters$hint")
+    }
+    let matches: Vec<SavedMutant> = [m.clone() for m in mutants if m.mutant_id.starts_with(query)]
+    if matches.len() == 1 { return matches[0].clone() }
+    if matches.len() > 1 {
+        let ids = [m.mutant_id.clone() for m in matches]
+        fail problem("mutant id prefix `$query` is ambiguous; matching ids: ${std.text.join(ids, ", ")}")
+    }
+    let shared = safe_prefix(query, 4)
+    let near = if shared.is_empty() { [] } else { [m.mutant_id.clone() for m in mutants if m.mutant_id.starts_with(shared)] }
+    let hint = if near.is_empty() { "" } else { "; matching prefix `$shared`: ${std.text.join(near, ", ")}" }
+    fail problem("no mutant matches `$query` in $shown$hint")
+}
+
+/// Shows full details and source context for one mutant from a saved mutation report.
+pub fn inspect(root: str, report_arg: str, query: str, json: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let (saved, shown) = load_report(root, report_arg)?
+    let m = select_mutant(saved.mutants, query, shown)?
+    let cache = FileCache.new(root)?
+    let freshness = resolve_mutant(m, saved, mut cache)?
+    let (state, stale_reason, line, column, span, diff, ctx): (str, str, u64, u64, Vec<u64>, str, Option<Context>) = match freshness {
+        .Fresh(c) => ("fresh", "", m.line, m.column, m.span.clone(), m.diff.clone(), .Some(c))
+        .Relocated(l, col, sp, d, c) => ("relocated", "", l, col, sp, d, .Some(c))
+        .Stale(reason) => ("stale", reason, m.line, m.column, m.span.clone(), "", .None)
+    }
+    let report = ReportRef { path: shown, completion: saved.completion.clone(), scope: saved.scope.clone() }
+    if json {
+        let out = "{${fallow.report.HEADER},\"kind\":\"mutation-inspect\",\"exit_code\":0,\"report\":${std.json.encode(report)},\"mutant_id\":${std.json.encode(m.mutant_id)},\"state\":${std.json.encode(state)}"
+        if !stale_reason.is_empty() { out.push(",\"stale_reason\":${std.json.encode(stale_reason)}") }
+        out.push(",\"status\":${std.json.encode(m.status)}")
+        if !m.killed_by.is_empty() { out.push(",\"killed_by\":${std.json.encode(m.killed_by)}") }
+        if !m.reason.is_empty() { out.push(",\"reason\":${std.json.encode(m.reason)}") }
+        out.push(",\"file\":${std.json.encode(m.file)},\"line\":$line,\"column\":$column,\"span\":${std.json.encode(span)},\"operator\":${std.json.encode(m.operator)},\"function\":${std.json.encode(m.function)},\"original\":${std.json.encode(m.original)},\"replacement\":${std.json.encode(m.replacement)},\"diff\":${std.json.encode(diff)},\"tests\":${m.tests},\"covering_tests\":${std.json.encode(m.covering_tests)}")
+        if ctx is .Some(c) { out.push(",\"context\":${std.json.encode(c)}") }
+        out.push("}\n")
+        return out
+    }
+    let state_label = if stale_reason.is_empty() { state.clone() } else { "$state: $stale_reason" }
+    let out = "blood-fallow mutation inspect\nreport: ${fallow.text.line(report.path)} (${fallow.text.line(report.completion)})\nmutant: ${fallow.text.line(m.mutant_id)}\nstatus: ${fallow.text.line(m.status)} (${fallow.text.line(state_label)})\n"
+    if state == "relocated" { out.push("note: file changed since the run; verdict may be out of date\n") }
+    out.push("location: ${fallow.text.line(m.file)}:$line:$column in ${fallow.text.line(m.function)}\noperator: ${fallow.text.line(m.operator)}\n")
+    if !m.killed_by.is_empty() { out.push("killed by: ${fallow.text.line(m.killed_by)}\n") }
+    if !m.reason.is_empty() { out.push("reason: ${fallow.text.line(m.reason)}\n") }
+    if !m.covering_tests.is_empty() {
+        let names = [fallow.text.line(n) for n in m.covering_tests]
+        out.push("tests (${m.tests}): ${std.text.join(names, ", ")}\n")
+    } else {
+        out.push("tests: ${m.tests}\n")
+    }
+    if ctx is .Some(c) {
+        out.push("\n")
+        render_context_human(mut out, c)
+    }
+    out
+}

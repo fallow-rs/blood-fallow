@@ -36,11 +36,97 @@ const runGit = (cwd, args) => {
   }
 };
 
+export const SAMPLE_MUTATION_DIGEST = "511815fa1f852bf644794b3c303d4187";
+export const SAMPLE_SURVIVED_MUTANT_ID = "1c46bb601e146b87";
+export const SAMPLE_KILLED_MUTANT_ID = "31d74d710513dcba";
+export const SAMPLE_UNCOVERED_MUTANT_ID = "1faf06ef787c59ca";
+
+const makeSavedMutationReport = () =>
+  `${JSON.stringify({
+    protocol_version: 1,
+    schema_version: 1,
+    version: "0.2.0",
+    language: "blood",
+    type_aware: { enabled: false, version: null },
+    kind: "mutation",
+    exit_code: 1,
+    scope: { mode: "all", base: "origin/main", commit: "", paths: [], functions: 4 },
+    completion: "complete",
+    files: { "src/main.blood": SAMPLE_MUTATION_DIGEST },
+    summary: {
+      counts: {
+        total: 3,
+        killed: 1,
+        timeout: 0,
+        survived: 1,
+        no_coverage: 1,
+        compile_error: 0,
+        runtime_error: 0,
+        pending: 0,
+      },
+      score: 0.5,
+      coverage: 0.6667,
+    },
+    mutants: [
+      {
+        mutant_id: SAMPLE_KILLED_MUTANT_ID,
+        file: "src/main.blood",
+        line: 4,
+        column: 8,
+        span: [61, 66],
+        operator: "negate-condition",
+        function: "sample.add",
+        original: "a > 0",
+        replacement: "!(a > 0)",
+        diff: "@@ -4,1 +4,1 @@\n-    if a > 0 { a + b } else { b }\n+    if !(a > 0) { a + b } else { b }\n",
+        status: "killed",
+        tests: 1,
+        killed_by: "sample.t_add",
+      },
+      {
+        mutant_id: SAMPLE_SURVIVED_MUTANT_ID,
+        file: "src/main.blood",
+        line: 4,
+        column: 10,
+        span: [63, 64],
+        operator: "relational-operator",
+        function: "sample.add",
+        original: ">",
+        replacement: ">=",
+        diff: "@@ -4,1 +4,1 @@\n-    if a > 0 { a + b } else { b }\n+    if a >= 0 { a + b } else { b }\n",
+        status: "survived",
+        tests: 1,
+        covering_tests: ["sample.t_add"],
+      },
+      {
+        mutant_id: SAMPLE_UNCOVERED_MUTANT_ID,
+        file: "src/main.blood",
+        line: 12,
+        column: 5,
+        span: [175, 177],
+        operator: "numeric-literal",
+        function: "sample.unused_helper",
+        original: "42",
+        replacement: "43",
+        diff: "@@ -12,1 +12,1 @@\n-    42\n+    43\n",
+        status: "no_coverage",
+        tests: 0,
+        covering_tests: [],
+      },
+    ],
+    gate_outcomes: {
+      "mutation-survivors": { status: "fail", enforced: true, observed: 1, threshold: 0 },
+    },
+  })}\n`;
+
 /**
  * Copy the sample Blood fixture project into `workspaceDir` and initialize a Git repo
  * with an `origin/main` ref so `audit` and `mutation --plan` run deterministically.
  */
-export const createFixtureWorkspace = (workspaceDir, { withBranchChange = false } = {}) => {
+export const createFixtureWorkspace = (
+  workspaceDir,
+  { withBranchChange = false, withMutationReport = false } = {},
+) => {
   mkdirSync(workspaceDir, { recursive: true });
   cpSync(SAMPLE_PROJECT_DIR, workspaceDir, { recursive: true });
   runGit(workspaceDir, ["init", "-q", "-b", "main"]);
@@ -55,6 +141,13 @@ export const createFixtureWorkspace = (workspaceDir, { withBranchChange = false 
       "namespace sample\n\npriv fn added_dead() -> i64 {\n    7\n}\n",
       "utf8",
     );
+  }
+
+  if (withMutationReport) {
+    const cacheDir = join(workspaceDir, ".blood-fallow", "cache", "mutation");
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(join(workspaceDir, ".blood-fallow", ".gitignore"), "*\n", "utf8");
+    writeFileSync(join(cacheDir, "last.json"), makeSavedMutationReport(), "utf8");
   }
 };
 

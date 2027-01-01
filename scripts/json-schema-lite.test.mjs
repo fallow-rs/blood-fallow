@@ -150,6 +150,7 @@ describe("json-schema-lite", () => {
       title: "blood-fallow JSON output",
       manifest_version: "3",
       commands: ["dead-code"],
+      subcommand_details: [],
       type: "object",
       required: ["kind"],
       properties: { kind: { const: "dead-code" } },

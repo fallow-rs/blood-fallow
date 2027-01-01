@@ -35,6 +35,8 @@ LSP exposes only read-only tools (`fix_apply` stays MCP-only).
 | `security` | read-only | optional `candidates`, `only_rules`, `skip_rules` |
 | `flags` | read-only | none |
 | `mutation` | read-only | optional `paths`, `base`, `all`, `skipped` (always runs `--plan`, never executes tests) |
+| `mutation_tasks` | read-only | optional `report` (reads saved mutation report, never executes tests) |
+| `mutation_inspect` | read-only | required `mutant_id`, optional `report` (reads saved mutation report, never executes tests) |
 | `fix_preview` | read-only | optional `only_rules`, `skip_rules` (returns edit preview and `plan_id`) |
 | `fix_apply` (MCP only) | writes | required `plan_id`, optional `only_rules`, `skip_rules` |
 | `doctor` | read-only | none |
@@ -157,9 +159,10 @@ zed::register_extension!(Fallow);
 
 ## MCP server
 
-The server exposes the 12 tools below. Eleven tools are read-only
+The server exposes the 14 tools below. Thirteen tools are read-only
 (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`)
-and never change project files. `mutation` always passes `--plan` and never executes project tests.
+and never change project files. `mutation` always passes `--plan`, and `mutation_tasks` and
+`mutation_inspect` read saved reports only, so MCP never executes project tests.
 
 `fix_apply` is the single mutating tool (`readOnlyHint: false`, `destructiveHint: true`,
 `idempotentHint: false`, `openWorldHint: false`). Run `fix_preview` first, review its edits and
@@ -186,6 +189,8 @@ versions do not have batches.
 | `security` | Find security candidates | yes | no | `blood-fallow security --report-only` | Finds security candidates. A person must verify each one. |
 | `flags` | List feature flags and switches | yes | no | `blood-fallow flags` | Lists environment variables, fixed switches, and flag checks, with their reachability. |
 | `mutation` | Plan mutation tests | yes | no | `blood-fallow mutation --plan \| blood-fallow mutation --plan {paths}` | Plans mutation tests without running the test suite. |
+| `mutation_tasks` | List open mutation tasks | yes | no | `blood-fallow mutation tasks` | Lists surviving and uncovered mutants from a saved mutation report with source context without running tests. |
+| `mutation_inspect` | Inspect saved mutant | yes | no | `blood-fallow mutation inspect {mutant_id}` | Shows full details and source context for one mutant from a saved mutation report without running tests. |
 | `fix_preview` | Preview autofix edits | yes | no | `blood-fallow fix --dry-run` | Previews auto-fixable edits and returns a plan_id without modifying files. |
 | `fix_apply` | Apply approved autofix plan | no | yes | `blood-fallow fix --plan FILE` | Applies the exact autofix plan identified by plan_id from fix_preview. |
 | `doctor` | Check project and toolchain setup | yes | no | `blood-fallow doctor` | Checks the project, configuration, hooks, CI, and Blood toolchain. |

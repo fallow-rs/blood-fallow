@@ -39,6 +39,8 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `schema` | `blood-fallow schema` | Print the protocol v1 JSON Schema and CLI capability manifest. | run |
 | `help` | `blood-fallow --help` | Print CLI usage and options. | run |
 | `version` | `blood-fallow --version` | Print the blood-fallow version. | run |
+| `mutation tasks` | `blood-fallow mutation tasks [--report FILE]` | List surviving and uncovered mutants from a saved mutation report with source context. | run |
+| `mutation inspect` | `blood-fallow mutation inspect MUTANT_ID [--report FILE]` | Show full details and source context for one mutant from a saved mutation report. | run |
 <!-- generated:commands:end -->
 
 ## Flags
@@ -46,12 +48,12 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 <!-- generated:flags:start -->
 | Flag | Aliases | Value | Commands | Description |
 | --- | --- | --- | --- | --- |
-| `--root` | `-r` | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema, lsp, mcp, setup hooks run | Project folder (default: current folder). |
+| `--root` | `-r` | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema, lsp, mcp, setup hooks run | Project folder (default: current folder). |
 | `--config` | `-c` | `FILE` | combined, dead-code, architecture, duplication, health, security, audit, watch, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, doctor, lsp, mcp | Path to a blood-fallow.json configuration file. |
-| `--quiet` | `-q` | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema, lsp, mcp | Suppress progress output. |
-| `--format` | `-f` | `FORMAT` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema | Output format. |
-| `--output-file` | `-o` | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema | Write the primary report to PATH instead of stdout. |
-| `--pretty` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, explain, init, doctor, setup, schema | Indent JSON output. |
+| `--quiet` | `-q` | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema, lsp, mcp | Suppress progress output. |
+| `--format` | `-f` | `FORMAT` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema | Output format. |
+| `--output-file` | `-o` | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema | Write the primary report to PATH instead of stdout. |
+| `--pretty` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema | Indent JSON output. |
 | `--json-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write the full JSON report to PATH. |
 | `--sarif-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write SARIF output to PATH. |
 | `--report-path-prefix` | none | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Project folder relative to the repository root for CI reports. |
@@ -102,6 +104,8 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--skipped` | none | none | mutation | Include equivalent skipped mutants in mutation --plan output. |
 | `--max-mutants` | none | `N` | mutation | Test at most N mutants. |
 | `--mutant-time-cap` | none | `TIME` | mutation | Maximum time for one mutant (default: 3m). |
+| `--report` | none | `FILE` | mutation tasks, mutation inspect | Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json). |
+| `--no-cache` | none | none | mutation | Do not save .blood-fallow/cache/mutation/last.json. |
 | `--guide` | none | none | init | Add or update the coding agent guide in AGENTS.md. |
 | `--agents` | none | none | init | Create blood-fallow.json and install coding-agent integrations via setup agent. |
 | `--hooks` | none | none | init | Install the Git pre-commit hook. |

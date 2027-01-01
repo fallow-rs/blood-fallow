@@ -12,7 +12,7 @@ priv const STOP: i32 = if std.os.linux() { 19 } else { 17 }
 pub struct Observation { pub stop: str }
 
 @derive(std.Json)
-pub struct Choice { pub name: str, pub observation: Option<Observation> = .None }
+pub struct Choice { pub name: str, pub depth: u64 = 0, pub observation: Option<Observation> = .None }
 
 @derive(std.Json)
 pub struct Refusal { name: str, pub why: str }
@@ -24,7 +24,7 @@ pub struct Answer { pub evaluated: str, pub choices: Vec<Choice>, pub refusals: 
 pub enum Reply { Done(Answer, u64), TooSlow, Broken(str) }
 
 /// The tests that reach a function, as names for `blood test`. No test does when `names` is empty.
-pub struct Reach { pub names: Vec<str>, pub tests: u64 }
+pub struct Reach { pub names: Vec<str>, pub tests: u64, pub covering: Vec<str> = [] }
 
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
 
@@ -139,7 +139,7 @@ pub fn first_line(text: str) -> str {
 /// type and its trait, so only the tests that reach all known targets count.
 pub fn reach(lab: fallow.mutation.lab.Lab, targets: Vec<str>, signals: std.sys.SignalWatcher) -> Reach needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
     let found: Option<Reach> = .None
-    let common: Vec<str> = []
+    let common: Vec<(u64, str)> = []
     for t in targets {
         let is_file = t.starts_with("./")
         // The file selects more tests than the names in it.
@@ -154,13 +154,17 @@ pub fn reach(lab: fallow.mutation.lab.Lab, targets: Vec<str>, signals: std.sys.S
                 }
                 if a.refusals.any({ r => r.why == "unknown test target" }) { continue }
                 let tests = [c.name.clone() for c in a.choices]
-                common = if found.is_none() { tests.clone() } else { [c.clone() for c in common if tests.contains(c)] }
+                let ranked: Vec<(u64, str)> = [(c.depth, c.name.clone()) for c in a.choices]
+                common = if found.is_none() { ranked } else { [(d, n.clone()) for (d, n) in common if tests.contains(n)] }
+                common.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+                let test_names = [n.clone() for (_, n) in common]
                 // One name is shorter than the names of all its tests.
-                let names: Vec<str> = if common.is_empty() { [] } else if common.len() == tests.len() { [name.clone()] } else { common.clone() }
-                if found is .Some(before) { if common.len() == before.tests { names = before.names.clone() } }
-                found = .Some(Reach { names, tests: common.len() })
+                let names: Vec<str> = if test_names.is_empty() { [] } else if test_names.len() == tests.len() { [name.clone()] } else { test_names.clone() }
+                if found is .Some(before) { if test_names.len() == before.tests { names = before.names.clone() } }
+                let covering = test_names.slice(0, std.num.min(test_names.len(), 5))
+                found = .Some(Reach { names, tests: test_names.len(), covering })
             }
         }
     }
-    found ?? Reach { names: [], tests: 0 }
+    found ?? Reach { names: [], tests: 0, covering: [] }
 }

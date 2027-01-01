@@ -6,9 +6,19 @@ pub struct Options {
     pub given: Vec<str> = []
     pub plan: bool = false
     pub skipped: bool = false
+    pub no_cache: bool = false
+    pub report: str = ""
     max_mutants: u64 = std.u64.MAX
     /// Seconds.
     time_cap: u64 = 180
+}
+
+/// The action selected for the `mutation` command.
+pub enum Action {
+    Run
+    Plan
+    Tasks
+    Inspect(str)
 }
 
 /// What the command line asks for.
@@ -69,19 +79,48 @@ pub enum FlagKind {
 pub fn flag_kind(flag: str, for_mutation: bool) -> Option<FlagKind> {
     match flag {
         "--plan" if for_mutation => .Some(.Bool)
-        "--skipped" => .Some(.Bool)
-        "--max-mutants" | "--mutant-time-cap" => .Some(.Value)
+        "--skipped" | "--no-cache" => .Some(.Bool)
+        "--max-mutants" | "--mutant-time-cap" | "--report" => .Some(.Value)
         _ => .None
     }
 }
 
+/// Returns the mutation subcommand name when the first operand selects one (`tasks` or `inspect`).
+/// Paths such as `./tasks` do not match and remain file operands.
+pub fn subcommand(operands: Vec<str>) -> Option<str> {
+    if operands.is_empty() { return .None }
+    if operands[0] == "tasks" || operands[0] == "inspect" { .Some(operands[0].clone()) } else { .None }
+}
+
+/// Resolves the `mutation` action from options and positional operands.
+pub fn action(o: Options, operands: Vec<str>) -> Action fails { fallow.project.Problem } {
+    if !operands.is_empty() && operands[0] == "tasks" {
+        if operands.len() > 1 { fail problem("unexpected argument `${operands[1]}` for `mutation tasks`") }
+        return .Tasks
+    }
+    if !operands.is_empty() && operands[0] == "inspect" {
+        if operands.len() < 2 { fail problem("`mutation inspect` needs a mutant id or prefix") }
+        if operands.len() > 2 { fail problem("unexpected argument `${operands[2]}` for `mutation inspect`") }
+        return .Inspect(operands[1].clone())
+    }
+    if o.plan { .Plan } else { .Run }
+}
+
 pub fn Options.ask(mut o: Options, flag: str) {
     o.given.push(flag.clone())
-    if flag == "--plan" { o.plan = true } else { o.skipped = true }
+    match flag {
+        "--plan" => o.plan = true
+        "--no-cache" => o.no_cache = true
+        _ => o.skipped = true
+    }
 }
 
 pub fn Options.set(mut o: Options, flag: str, value: str) fails { fallow.project.Problem } {
     o.given.push(flag.clone())
+    if flag == "--report" {
+        o.report = value.clone()
+        return
+    }
     if flag == "--mutant-time-cap" {
         o.time_cap = seconds(value) ?? { fail problem("`$flag` needs a duration such as 90s, 10m or 1h (at most 24h), got `$value`") }
         return
@@ -93,6 +132,7 @@ pub fn Options.set(mut o: Options, flag: str, value: str) fails { fallow.project
 
 priv fn check(o: Options, r: Request) fails { fallow.project.Problem } {
     if o.skipped && !o.plan { fail problem("`--skipped` needs `--plan`") }
+    if o.no_cache && o.plan { fail problem("`--no-cache` cannot be combined with `--plan`") }
     if r.all && r.base_set { fail problem("`--all` and `--changed-since` cannot be combined") }
     if !r.paths.is_empty() && (r.all || r.base_set) { fail problem("paths cannot be combined with `--all` or `--changed-since`") }
 }
@@ -252,16 +292,28 @@ priv fn summarize(results: Vec<fallow.mutation.run.Outcome>) -> Summary {
     Summary { score: ratio(detected, detected + c.survived), coverage: ratio(known - c.no_coverage, known), counts: c }
 }
 
-priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary, enforced: bool, code: u8) -> str {
+priv fn file_digests(p: Plan) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for m in p.mutants {
+        if out.contains(m.path) { continue }
+        if p.sources.get_view(m.path) is .Some(src) {
+            out.insert(m.path.clone(), fallow.mutation.cache.digest(src))
+        }
+    }
+    out
+}
+
+priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, s: Summary, files: Map<str, str>, enforced: bool, code: u8) -> str {
     let completion = if s.counts.pending == 0 { "complete" } else { "partial" }
     let out = envelope(p, "mutation", code)
-    out.push("\"completion\":\"$completion\",\"summary\":${std.json.encode(s)},\"mutants\":[")
+    out.push("\"completion\":\"$completion\",\"files\":${std.json.encode(files)},\"summary\":${std.json.encode(s)},\"mutants\":[")
     for i in 0..results.len() {
         let r = results[i]
         if i > 0 { out.push(",") }
         let key = match r.status { "killed" | "timeout" => "killed_by", _ => "reason" }
         let detail = if r.detail.is_empty() { "" } else { ",\"$key\":${std.json.encode(r.detail)}" }
-        push_mutant(mut out, p.sources, p.mutants[i], ",\"status\":\"${r.status}\",\"tests\":${r.tests}$detail")
+        let covering = if r.status == "survived" || r.status == "no_coverage" { ",\"covering_tests\":${std.json.encode(r.covering_tests)}" } else { "" }
+        push_mutant(mut out, p.sources, p.mutants[i], ",\"status\":\"${r.status}\",\"tests\":${r.tests}$detail$covering")
     }
     let n = s.counts.survived
     let gate = "{\"mutation-survivors\":{\"status\":\"${if n == 0 { "pass" } else { "fail" }}\",\"enforced\":$enforced,\"observed\":$n,\"threshold\":0}}"
@@ -320,5 +372,7 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
         for x in results { if x.status == "runtime_error" { fail problem("no mutant has a test result: ${x.detail}") } }
     }
     let code: u8 = if r.enforced && s.counts.survived > 0 { 1 } else { 0 }
-    (if r.json { run_json(p, results, s, r.enforced, code) } else { run_human(p, results, s) }, code)
+    let json = if r.json || !o.no_cache { run_json(p, results, s, file_digests(p), r.enforced, code) } else { "" }
+    if !o.no_cache { fallow.mutation.cache.save_last(r.root, json) }
+    (if r.json { json } else { run_human(p, results, s) }, code)
 }
