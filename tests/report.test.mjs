@@ -3808,7 +3808,10 @@ test("mutation --mutants validates, plans, runs authored mutants, and feeds task
   assert.deepEqual(mcpPlanOut[1].result.structuredContent, plan);
 
   // Live run against tests: surviving authored mutant fails gate (exit 1), automated summary stays empty.
-  const report = JSON.parse(run(1, "mutation", "--mutants", "mutants.json", "-fjson", "-q"));
+  const report = JSON.parse(
+    spawned(1, ["mutation", "--mutants", "mutants.json", "-fjson", "-q"], { timeout: 60_000 })
+      .stdout,
+  );
   assert.equal(report.kind, "mutation");
   assert.equal(report.scope.mode, "authored");
   assert.equal(report.summary.counts.total, 0);
@@ -3823,7 +3826,9 @@ test("mutation --mutants validates, plans, runs authored mutants, and feeds task
 
   // --report-only returns exit 0 while keeping gate observations.
   const reportOnly = JSON.parse(
-    run(0, "mutation", "--mutants", "mutants.json", "--report-only", "-fjson", "-q"),
+    spawned(0, ["mutation", "--mutants", "mutants.json", "--report-only", "-fjson", "-q"], {
+      timeout: 60_000,
+    }).stdout,
   );
   assert.equal(reportOnly.gate_outcomes["mutation-authored-survivors"].enforced, false);
 
