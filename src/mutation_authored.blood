@@ -1,0 +1,294 @@
+/// Parses, validates, and resolves authored mutants supplied via `--mutants FILE`.
+namespace fallow.mutation.authored
+
+/// Maximum size of an authored mutants JSON file (16 MiB).
+priv const MAX_BYTES: u64 = 16_777_216
+
+/// One validated authored mutant specification from `--mutants FILE`.
+pub struct Spec {
+    pub id: str
+    pub source: str
+    pub find: str
+    pub replace: str
+    pub intent: str
+    pub author: str
+    pub source_hash: str
+}
+
+/// Outcome of locating a `find` snippet inside a source file's function bodies.
+pub enum Match {
+    Found(u64, u64, u64, u64, fallow.mutation.FunctionBody)
+    Missing
+    Ambiguous
+    OutsideFunction
+}
+
+/// Resolution outcome for one authored mutant entry.
+pub enum Resolution {
+    Applied(fallow.mutation.Mutant)
+    NotApplied(str)
+}
+
+/// One resolved authored mutant entry, preserving metadata for reports and saved queries.
+pub struct Entry {
+    pub id: str
+    pub mutant_id: str
+    pub source: str
+    pub find: str
+    pub replace: str
+    pub intent: str
+    pub author: str
+    pub resolution: Resolution
+}
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+priv fn is_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_valid_hash(hash: str) -> bool {
+    if hash.len() != 32 { return false }
+    for i in 0..32 {
+        let c = hash.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_allowed_key(key: str) -> bool {
+    match key {
+        "id" | "source" | "find" | "replace" | "intent" | "author" | "source_hash" => true
+        _ => false
+    }
+}
+
+priv fn is_inside(path: str, root: str) -> bool {
+    if root == "/" { return path.starts_with("/") && path != "/" }
+    let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    path.starts_with(prefix)
+}
+
+priv fn validate_source_path(root_resolved: str, source: str, known: Set<str>, idx: u64) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    if source.is_empty() { fail problem("mutants entry $idx: `source` must not be empty") }
+    if source.starts_with("/") { fail problem("mutants entry $idx: `source` must be a relative path, got `$source`") }
+    if source.contains("\\") { fail problem("mutants entry $idx: `source` must use `/` separators, got `$source`") }
+    for part in source.split("/") {
+        if part == ".." { fail problem("mutants entry $idx: `source` must not contain `..`, got `$source`") }
+        if part.is_empty() || part == "." { fail problem("mutants entry $idx: `source` must be a clean relative path, got `$source`") }
+    }
+    let candidate = fallow.project.join(root_resolved, source)
+    let .Some(real) = (try std.sys.Fs.resolve(candidate)).ok() else {
+        fail problem("mutants entry $idx: `source` `$source` is not a production source file of the project")
+    }
+    if !is_inside(real, root_resolved) {
+        fail problem("mutants entry $idx: `source` `$source` resolves outside the project root")
+    }
+    let rel = std.path.relative(root_resolved, real)
+    if rel != source || !known.contains(rel) {
+        fail problem("mutants entry $idx: `source` `$source` is not a production source file of the project (test files and ignored files cannot get mutants)")
+    }
+}
+
+priv fn read_mutants_file(root: str, file_arg: str) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let path = if file_arg.starts_with("/") { file_arg.clone() } else { fallow.project.join(root, file_arg) }
+    let bytes = try {
+        let resolved = std.sys.Fs.resolve(path)?
+        let stat = std.sys.Fs.stat(resolved)?
+        if !(stat.kind is .File) { fail problem("$file_arg is not a regular file") }
+        if stat.len > MAX_BYTES { fail problem("$file_arg is larger than 16 MiB") }
+        std.sys.Fs.read(resolved)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot read $file_arg: ${kind.message()}")
+        fallow.project.Problem { message } => fail problem(message)
+    }
+    if bytes.len() > MAX_BYTES { fail problem("$file_arg is larger than 16 MiB") }
+    let from = fallow.lex.text_start(bytes)
+    let slice = if from > 0 { bytes.slice(from, bytes.len()) } else { bytes }
+    std.text.from_utf8(slice) ?? { fail problem("$file_arg is not UTF-8 text") }
+}
+
+priv fn require_str(fields: Map<str, std.json.Value>, key: str, idx: u64) -> str fails { fallow.project.Problem } {
+    let .Some(v) = fields.get_cloned(key) else { fail problem("mutants entry $idx: missing required `$key`") }
+    let .Some(text) = v.as_str() else { fail problem("mutants entry $idx: `$key` must be a string") }
+    text
+}
+
+priv fn optional_str(fields: Map<str, std.json.Value>, key: str, idx: u64) -> Option<str> fails { fallow.project.Problem } {
+    let .Some(v) = fields.get_cloned(key) else { return .None }
+    let .Some(text) = v.as_str() else { fail problem("mutants entry $idx: `$key` must be a string") }
+    .Some(text)
+}
+
+/// Reads and validates an authored mutants JSON file. Any document or schema error fails with `Problem`.
+pub fn load(root: str, file_arg: str, known: Vec<str>) -> Vec<Spec> needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let root_resolved = std.sys.Fs.resolve(root) ?? { fail problem("cannot resolve `$root`") }
+    let text = read_mutants_file(root, file_arg)?
+    let doc = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail problem("$file_arg is not valid JSON")
+    }
+    let .List { items } = doc else { fail problem("$file_arg must be a JSON array") }
+    let allowed_sources: Set<str> = Set.new()
+    for path in known { let _ = allowed_sources.insert(path.clone()) }
+    let seen_ids: Set<str> = Set.new()
+    let out: Vec<Spec> = []
+    for idx in 0..items.len() {
+        let .Object { keys, values } = items[idx] else {
+            fail problem("mutants entry $idx must be a JSON object")
+        }
+        let fields: Map<str, std.json.Value> = Map.new()
+        for k in 0..keys.len() {
+            let key = keys[k]
+            if !is_allowed_key(key) {
+                fail problem("mutants entry $idx: unknown member `$key`")
+            }
+            if fields.contains(key) {
+                fail problem("mutants entry $idx: duplicate member `$key`")
+            }
+            fields.insert(key.clone(), values[k].clone())
+        }
+        let id = require_str(fields, "id", idx)?
+        if !is_valid_id(id) {
+            fail problem("mutants entry $idx: `id` `$id` must match [A-Za-z0-9._-]{1,64}")
+        }
+        if seen_ids.contains(id) {
+            fail problem("mutants entry $idx: duplicate `id` `$id`")
+        }
+        let _ = seen_ids.insert(id.clone())
+        let source = require_str(fields, "source", idx)?
+        validate_source_path(root_resolved, source, allowed_sources, idx)?
+        let find = require_str(fields, "find", idx)?
+        if find.is_empty() {
+            fail problem("mutants entry $idx: `find` must not be empty")
+        }
+        let replace = require_str(fields, "replace", idx)?
+        if replace == find {
+            fail problem("mutants entry $idx: `replace` must differ from `find`")
+        }
+        let intent = optional_str(fields, "intent", idx)? ?? ""
+        let author = optional_str(fields, "author", idx)? ?? ""
+        let source_hash = match optional_str(fields, "source_hash", idx)? {
+            .None => ""
+            .Some(hash) => {
+                if !is_valid_hash(hash) {
+                    fail problem("mutants entry $idx: `source_hash` must be 32 lowercase hexadecimal characters")
+                }
+                hash
+            }
+        }
+        out.push(Spec { id, source, find, replace, intent, author, source_hash })
+    }
+    out
+}
+
+priv fn build_line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { out.push(i + 1) }
+    }
+    out
+}
+
+priv fn line_col_from(starts: [u64], lo: u64) -> (u64, u64) {
+    let line = starts.partition_point({ s => s <= lo })
+    let start = if line > 0 { starts[line - 1] } else { 0 }
+    (if line == 0 { 1 } else { line }, lo - start + 1)
+}
+
+priv fn find_body(bodies: [fallow.mutation.FunctionBody], lo: u64, hi: u64) -> Option<fallow.mutation.FunctionBody> {
+    let idx = bodies.partition_point({ b => b.body_lo <= lo })
+    if idx == 0 { return .None }
+    let b = bodies[idx - 1]
+    if lo >= b.body_lo && hi <= b.body_hi { .Some(b.clone()) } else { .None }
+}
+
+priv fn locate_indexed(text: str, find: str, bodies: [fallow.mutation.FunctionBody], starts: [u64]) -> Match {
+    if find.is_empty() { return .Missing }
+    let .Some(lo) = (try text.find(find)).ok() else { return .Missing }
+    let next = lo + 1
+    while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+    if next < text.len() && (try text[next..text.len()].find(find)).ok().is_some() {
+        return .Ambiguous
+    }
+    let hi = lo + find.len()
+    let .Some(body) = find_body(bodies, lo, hi) else { return .OutsideFunction }
+    let (line, column) = line_col_from(starts, lo)
+    .Found(lo, hi, line, column, body)
+}
+
+/// Locates a unique occurrence of `find` inside one function body of `text`.
+pub fn locate(text: str, find: str, bodies: Vec<fallow.mutation.FunctionBody>) -> Match {
+    let sorted = bodies.clone()
+    sorted.sort_by { a, b => a.body_lo.cmp(b.body_lo) }
+    locate_indexed(text, find, sorted, build_line_starts(text))
+}
+
+/// Computes the deterministic `mutant_id` for an authored mutant entry.
+priv fn mutant_id(spec: Spec) -> str {
+    fallow.finding.fingerprint(["authored", spec.id.clone(), spec.source.clone(), spec.find.clone(), spec.replace.clone()])
+}
+
+struct IndexedSource {
+    digest: str
+    bodies: Vec<fallow.mutation.FunctionBody>
+    line_starts: Vec<u64>
+}
+
+/// Resolves validated authored specs against loaded source texts into executable mutants or `not_applied` entries.
+pub fn resolve(specs: Vec<Spec>, sources: Map<str, str>) -> Vec<Entry> {
+    let index: Map<str, IndexedSource> = Map.new()
+    let out: Vec<Entry> = []
+    for spec in specs {
+        let mid = mutant_id(spec)
+        let .Some(text) = sources.get_view(spec.source) else {
+            out.push(Entry {
+                id: spec.id.clone(), mutant_id: mid, source: spec.source.clone()
+                find: spec.find.clone(), replace: spec.replace.clone()
+                intent: spec.intent.clone(), author: spec.author.clone()
+                resolution: .NotApplied("find-missing")
+            })
+            continue
+        }
+        if !index.contains(spec.source) {
+            let bodies = fallow.mutation.function_bodies(spec.source, text)
+            bodies.sort_by { a, b => a.body_lo.cmp(b.body_lo) }
+            index.insert(spec.source.clone(), IndexedSource {
+                digest: fallow.mutation.cache.digest(text), bodies, line_starts: build_line_starts(text)
+            })
+        }
+        let .Some(cached) = index.get_view(spec.source) else { continue }
+        if !spec.source_hash.is_empty() && cached.digest != spec.source_hash {
+            out.push(Entry {
+                id: spec.id.clone(), mutant_id: mid, source: spec.source.clone()
+                find: spec.find.clone(), replace: spec.replace.clone()
+                intent: spec.intent.clone(), author: spec.author.clone()
+                resolution: .NotApplied("hash-mismatch")
+            })
+            continue
+        }
+        let resolution: Resolution = match locate_indexed(text, spec.find, cached.bodies, cached.line_starts) {
+            .Missing => .NotApplied("find-missing")
+            .Ambiguous => .NotApplied("find-ambiguous")
+            .OutsideFunction => .NotApplied("outside-function")
+            .Found(lo, hi, line, column, body) => .Applied(fallow.mutation.Mutant {
+                id: mid.clone(), operator: "authored", path: spec.source.clone(), function: body.name.clone()
+                targets: body.targets.clone(), line, column, lo, hi
+                original: spec.find.clone(), replacement: spec.replace.clone(), skip_reason: "", enter: body.enter
+            })
+        }
+        out.push(Entry {
+            id: spec.id.clone(), mutant_id: mid, source: spec.source.clone()
+            find: spec.find.clone(), replace: spec.replace.clone()
+            intent: spec.intent.clone(), author: spec.author.clone()
+            resolution
+        })
+    }
+    out
+}

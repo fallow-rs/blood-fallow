@@ -130,12 +130,17 @@ priv fn saved_rows() -> Vec<OptionRow> {
 
 priv fn gate_rows() -> Vec<OptionRow> { [] }
 
+priv fn authored_rows() -> Vec<OptionRow> {
+    [row("--mutants", [], "FILE", "mutation", "JSON file of authored mutants to plan or run.")]
+}
+
 priv fn mutation_rows() -> Vec<OptionRow> {
     let out: Vec<OptionRow> = []
     for r in run_rows() { out.push(r.clone()) }
     for r in operator_rows() { out.push(r.clone()) }
     for r in saved_rows() { out.push(r.clone()) }
     for r in gate_rows() { out.push(r.clone()) }
+    for r in authored_rows() { out.push(r.clone()) }
     out
 }
 

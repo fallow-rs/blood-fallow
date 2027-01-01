@@ -118,12 +118,13 @@ Find the first incorrect stage before editing:
 - `src/security.blood`: opt-in `security` candidate rules (`--candidates`).
 - `src/flags.blood`: environment variables, fixed switches, and flag checks.
 - `src/mutation.blood`, `src/mutation_ops.blood`, `src/mutation_scope.blood`,
-  `src/mutation_lab.blood`, `src/mutation_blood.blood`, `src/mutation_run.blood`,
+  `src/mutation_authored.blood`, `src/mutation_lab.blood`,
+  `src/mutation_blood.blood`, `src/mutation_run.blood`,
   `src/mutation_cache.blood`, `src/mutation_saved.blood`,
-  `src/mutation_view.blood`: token-based mutant planning and operators, temporary
-  lab isolation, `blood test` execution, persistent `last.json` cache storage,
-  read-only `mutation tasks` and `mutation inspect` queries, and mutation
-  reporting.
+  `src/mutation_view.blood`: token-based mutant planning and operators, authored
+  mutant validation and resolution (`--mutants FILE`), temporary lab isolation,
+  `blood test` execution, persistent `last.json` cache storage, read-only
+  `mutation tasks` and `mutation inspect` queries, and mutation reporting.
 
 ### Fix, reporting, and servers
 

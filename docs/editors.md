@@ -34,7 +34,7 @@ LSP exposes only read-only tools (`fix_apply` stays MCP-only).
 | `explain` | read-only | `rules` |
 | `security` | read-only | optional `candidates`, `only_rules`, `skip_rules` |
 | `flags` | read-only | none |
-| `mutation` | read-only | optional `paths`, `base`, `all`, `skipped` (always runs `--plan`, never executes tests) |
+| `mutation` | read-only | optional `paths`, `base`, `all`, `skipped`, `operators`, `exclude_operators`, `mutants` (always runs `--plan`, never executes tests) |
 | `mutation_tasks` | read-only | optional `report` (reads saved mutation report, never executes tests) |
 | `mutation_inspect` | read-only | required `mutant_id`, optional `report` (reads saved mutation report, never executes tests) |
 | `fix_preview` | read-only | optional `only_rules`, `skip_rules` (returns edit preview and `plan_id`) |

@@ -69,6 +69,7 @@ priv const MUTATION_HELP: str = """
           --exclude-operators LIST  exclude these mutation operators or groups
           --no-cache              do not save .blood-fallow/cache/mutation/last.json
           --report FILE           saved mutation JSON report for mutation tasks and mutation inspect
+          --mutants FILE          JSON file of authored mutants to plan or run
     """
 
 priv const HELP: str = """
@@ -801,6 +802,9 @@ priv fn protect_inputs(o: Options) needs { std.sys.Fs, std.sys.Env } fails { fal
     if o.command == "mutation" && fallow.mutation.view.subcommand(o.operands).is_some() {
         let report_path = if o.mutation.report.is_empty() { fallow.mutation.cache.last_path(o.root) } else { from_root(o.root, o.mutation.report) }
         inputs.push(report_path)
+    }
+    if o.command == "mutation" && !o.mutation.mutants.is_empty() {
+        inputs.push(from_root(o.root, o.mutation.mutants))
     }
     let baselines: Vec<str> = [o.baseline.clone()]
     if o.command != "report" {

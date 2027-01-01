@@ -209,6 +209,7 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--exclude-operators` | none | `LIST` | mutation | Exclude these mutation operators or groups. |
 | `--report` | none | `FILE` | mutation tasks, mutation inspect | Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json). |
 | `--no-cache` | none | none | mutation | Do not save .blood-fallow/cache/mutation/last.json. |
+| `--mutants` | none | `FILE` | mutation | JSON file of authored mutants to plan or run. |
 | `--guide` | none | none | init | Add or update the coding agent guide in AGENTS.md. |
 | `--agents` | none | none | init | Create blood-fallow.json and install coding-agent integrations via setup agent. |
 | `--hooks` | none | none | init | Install the Git pre-commit hook. |
@@ -267,7 +268,7 @@ Pass `--lean` on analysis reports to deduplicate repeated finding `actions` into
 
 ## Saved Mutation Reports
 
-`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant). `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants.
+`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant). When `--mutants FILE` is passed, `mutation-plan` and `mutation` reports also include `authored[]` outside `summary` and the automated mutation score, and `mutation` reports add the `mutation-authored-survivors` gate to `gate_outcomes`. `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants (including authored mutants with optional `authored_id`, `intent`, and `author`).
 
 ## Error Document
 
@@ -536,6 +537,14 @@ blood-fallow mutation inspect <mutant-id> --format json --quiet
 ```
 
 5. Pass `--report <file>` to `mutation tasks` or `mutation inspect` when reading a saved report from another path. To mutate a path literally named `tasks` or `inspect`, pass `./tasks` or `./inspect`. Add or strengthen tests to kill surviving mutants, then re-run step 2.
+
+6. To plan or run hand-authored mutants from a JSON array file (`id`, `source`, `find`, `replace`, optional `intent`, `author`, `source_hash`), pass `--mutants <file>`:
+
+```bash
+blood-fallow mutation --plan --mutants mutants.json --format json --quiet
+```
+
+With no path, no `--all`, and no `--changed-since`, `--mutants <file>` plans or runs only the authored mutants (`scope.mode: "authored"`). Combine it with paths, `--all`, or `--changed-since` to include both generated and authored mutants. Authored mutants appear in `authored[]` outside `summary`, and `mutation tasks` and `mutation inspect` read them from the saved report without `--mutants`.
 "#
 
 pub fn files() -> Vec<File> {
@@ -550,4 +559,4 @@ pub fn files() -> Vec<File> {
     ]
 }
 
-pub fn tree_hash() -> str { "5dc04ab3fff8b8e0a27401c59d1045110f5fb80554c2b586fde45eba023982e7" }
+pub fn tree_hash() -> str { "965aa18ec00771c7c5c17a4343c5406a175044e47139d2585528382cf0a53202" }

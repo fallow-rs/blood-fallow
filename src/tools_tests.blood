@@ -97,12 +97,15 @@ test "every mutation tool form uses --plan, tasks, or inspect" {
 }
 
 test "mutation always includes --plan and fix_apply puts plan_id only in approved" {
-    for raw in ["{}", "{\"all\":true,\"skipped\":true}", "{\"base\":\"main\"}", "{\"paths\":[\"src/a.blood\",\"src/b.blood\"]}", "{\"operators\":[\"arithmetic-operator\",\"return-value\"],\"exclude_operators\":[\"return-value\"]}"] {
+    for raw in ["{}", "{\"all\":true,\"skipped\":true}", "{\"base\":\"main\"}", "{\"paths\":[\"src/a.blood\",\"src/b.blood\"]}", "{\"operators\":[\"arithmetic-operator\",\"return-value\"],\"exclude_operators\":[\"return-value\"]}", "{\"mutants\":\"mutants.json\"}"] {
         let call = fallow.tools.arguments("mutation", parse_json(raw)?)?
         assert call.args[0] == "mutation" && call.args[1] == "--plan" && call.approved.is_none()
     }
     let filtered = fallow.tools.arguments("mutation", parse_json("{\"operators\":[\"default\"],\"exclude_operators\":[\"unary-operator\"]}")?)?
     assert filtered.args == ["mutation", "--plan", "--operators=default", "--exclude-operators=unary-operator"]
+    let with_mutants = fallow.tools.arguments("mutation", parse_json("{\"mutants\":\"mutants.json\"}")?)?
+    assert with_mutants.args == ["mutation", "--plan", "--mutants=mutants.json"]
+    assert (try fallow.tools.arguments("mutation", parse_json("{\"mutants\":\"--evil\"}")?)).is_err()
     let preview = fallow.tools.arguments("fix_preview", parse_json("{\"only_rules\":[\"dead-private\"]}")?)?
     assert preview.args == ["fix", "--dry-run", "--only-rules=dead-private"] && preview.approved.is_none()
     let apply = fallow.tools.arguments("fix_apply", parse_json("{\"plan_id\":\"sha256:abc\",\"only_rules\":[\"dead-private\"]}")?)?
