@@ -139,10 +139,19 @@ pub fn stage_args(stage: Stage, fallback: [str], remaining_cap: u64, total_stage
     (args, use_fallback)
 }
 
-priv fn nearest_five(ordered: [OrderedTest]) -> Vec<str> {
-    let n = std.num.min(ordered.len(), 5)
+/// Up to 5 nearest reaching test names sorted deterministically by `(depth, name)`.
+priv fn nearest_five(reaching: [fallow.mutation.blood.ReachingTest]) -> Vec<str> {
+    let sorted: Vec<fallow.mutation.blood.ReachingTest> = [t.clone() for t in reaching]
+    sorted.sort_by { a, b =>
+        if a.depth != b.depth {
+            if a.depth < b.depth { .Less } else { .Greater }
+        } else {
+            a.name.cmp(b.name)
+        }
+    }
+    let n = std.num.min(sorted.len(), 5)
     let out: Vec<str> = []
-    for i in 0..n { out.push(ordered[i].name.clone()) }
+    for i in 0..n { out.push(sorted[i].name.clone()) }
     out
 }
 
@@ -314,7 +323,7 @@ priv fn record_error(first_err: std.sync.Mutex<Option<WorkerErr>>, abort_flag: s
 priv fn run_one_mutant(mut bench: fallow.mutation.lab.Bench, m: fallow.mutation.Mutant, source: str, r: fallow.mutation.blood.Reach, timings: Map<str, u64>, original: str, cap: u64, seed_store: str, parallel: bool, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, called: std.sync.Mutex<Map<str, bool>>) -> (Outcome, bool) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     if r.tests_list.is_empty() { return (Outcome { status: "no_coverage", detail: "", tests: 0 }, false) }
     let ordered = order_tests(r.tests_list, timings)
-    let covering = nearest_five(ordered)
+    let covering = nearest_five(r.tests_list)
     let stages = partition_stages(ordered)
     let rel = fallow.project.join(bench.prefix, m.path)
     let o = attempt_staged(mut bench, rel, m.apply(source), stages, r.fallback, r.tests, covering, original, cap, seed_store, stop_flag, abort_flag)?

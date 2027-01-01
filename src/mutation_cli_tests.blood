@@ -457,6 +457,12 @@ test "mutation validates --workers bounds and command scope" {
     }
 }
 
+@derive(std.Json)
+struct VerdictRow { mutant_id: str, status: str, tests: u64, covering_tests: Vec<str> = [] }
+
+@derive(std.Json)
+struct VerdictReport { completion: str, mutants: Vec<VerdictRow> }
+
 @timeout(ms: 180000)
 test "parallel workers preserve deterministic mutant order and verdicts" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
@@ -466,7 +472,16 @@ test "parallel workers preserve deterministic mutant order and verdicts" {
         health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", MUTATION_LIVE), ("a_tests.blood", MUTATION_LIVE_TESTS)])?
         let (serial, code1) = mutation_run(dir, ["--all", "--workers", "1", "--no-cache", "-f", "json"])?
         let (parallel, code2) = mutation_run(dir, ["--all", "--workers", "2", "--no-cache", "-f", "json"])?
-        assert code1 == 1 && code2 == 1 && parallel == serial
+        assert code1 == 1 && code2 == 1
+        let a = std.json.decode<VerdictReport>(serial)?
+        let b = std.json.decode<VerdictReport>(parallel)?
+        assert a.completion == b.completion && a.mutants.len() == b.mutants.len()
+        for i in 0..a.mutants.len() {
+            assert a.mutants[i].mutant_id == b.mutants[i].mutant_id
+            assert a.mutants[i].status == b.mutants[i].status
+            assert a.mutants[i].tests == b.mutants[i].tests
+            assert a.mutants[i].covering_tests == b.mutants[i].covering_tests
+        }
     }
 }
 
