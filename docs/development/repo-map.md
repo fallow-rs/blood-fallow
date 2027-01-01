@@ -117,8 +117,10 @@ Find the first incorrect stage before editing:
 - `src/audit.blood`: diff-scoped findings against `--changed-since` / `--base`.
 - `src/security.blood`: opt-in `security` candidate rules (`--candidates`).
 - `src/flags.blood`: environment variables, fixed switches, and flag checks.
-- `src/mutation.blood`, `src/mutation_scope.blood`, `src/mutation_run.blood`,
-  `src/mutation_view.blood`: token-based mutant planning and isolated test runs.
+- `src/mutation.blood`, `src/mutation_scope.blood`, `src/mutation_lab.blood`,
+  `src/mutation_blood.blood`, `src/mutation_run.blood`,
+  `src/mutation_view.blood`: token-based mutant planning, temporary lab
+  isolation, `blood test` execution, and mutation reporting.
 
 ### Fix, reporting, and servers
 

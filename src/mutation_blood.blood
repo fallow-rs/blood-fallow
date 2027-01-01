@@ -1,0 +1,166 @@
+/// Runs `blood test` inside a temporary lab, watches deadlines and signals, and parses JSON output.
+namespace fallow.mutation.blood
+
+priv const SECOND: u64 = 1_000_000_000
+/// The limit for the steps before the first mutant.
+pub const SETUP_SECONDS: u64 = 600
+priv const KILL: i32 = 9
+/// SIGSTOP.
+priv const STOP: i32 = if std.os.linux() { 19 } else { 17 }
+
+@derive(std.Json)
+pub struct Observation { pub stop: str }
+
+@derive(std.Json)
+pub struct Choice { pub name: str, pub observation: Option<Observation> = .None }
+
+@derive(std.Json)
+pub struct Refusal { name: str, pub why: str }
+
+/// The fields of `blood test --json` that tell the result.
+@derive(std.Json)
+pub struct Answer { pub evaluated: str, pub choices: Vec<Choice>, pub refusals: Vec<Refusal>, pub passed: u64, pub failed: u64 }
+
+pub enum Reply { Done(Answer, u64), TooSlow, Broken(str) }
+
+/// The tests that reach a function, as names for `blood test`. No test does when `names` is empty.
+pub struct Reach { pub names: Vec<str>, pub tests: u64 }
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+pub fn parse(text: str) -> Option<Answer> {
+    let start = text.find("{") ?? { return .None }
+    (try std.json.decode<Answer>(text[start..text.len()])).ok()
+}
+
+/// The output of a system tool, or `""`.
+priv fn tool(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if (try std.sys.Process.run_status(cmd)).ok() is .Some(out) { out.stdout.clone() } else { "" }
+}
+
+/// The processes that Blood started for a run, in the output of `ps` with the columns pid, ppid, pgid and
+/// args. The first one is the child of `parent` with the store of the run. The others come from it, also
+/// when they have their own process group.
+pub fn started(list: str, parent: u64, store: str) -> Vec<u64> {
+    let rows: Vec<(u64, u64, u64)> = []
+    let out: Vec<u64> = []
+    for line in list.lines() {
+        let words = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        if words.len() < 4 { continue }
+        let row = (std.num.parse_u64(words[0]) ?? 0, std.num.parse_u64(words[1]) ?? 0, std.num.parse_u64(words[2]) ?? 0)
+        if row.0 < 2 { continue }
+        if row.1 == parent && line.contains(" --db $store test ") { out.push(row.0) }
+        rows.push(row)
+    }
+    let i: u64 = 0
+    while i < out.len() {
+        for (pid, ppid, group) in rows { if (ppid == out[i] || group == out[i]) && !out.contains(pid) { out.push(pid) } }
+        i += 1
+    }
+    out
+}
+
+/// Stops the processes of the run. A stopped process cannot start another one, so the list is complete
+/// when a new look finds nothing more.
+priv fn stop(store: str) needs { std.sys.Process } {
+    let known: Vec<u64> = []
+    for _ in 0..100 {
+        let more = false
+        for pid in started(tool("ps", ["-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "args="]), std.sys.Process.pid().to_u64(), store) {
+            if known.contains(pid) { continue }
+            known.push(pid)
+            more = true
+            let _ = (try std.sys.Process.kill(pid, STOP)).ok()
+        }
+        if !more { break }
+    }
+    for pid in known { let _ = (try std.sys.Process.kill(pid, KILL)).ok() }
+}
+
+/// Runs the command. Stops it after `seconds`, and when a signal comes.
+priv fn watch(lab: fallow.mutation.lab.Lab, cmd: std.sys.Command, seconds: u64, signals: std.sys.SignalWatcher) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    let end = std.perf.now_ns() + seconds * SECOND
+    let stopped = false
+    let late = false
+    let result = scope {
+        let task = fork { try std.sys.Process.run_status(cmd) }
+        while !task.is_finished() {
+            if (try std.sys.Signals.wait(signals, .Some(SECOND / 50))).ok() is .Some(.Some(_)) { stopped = true }
+            if !late && std.perf.now_ns() >= end { late = true }
+            if stopped || late { stop(lab.store) }
+        }
+        std.tasks.Task.join_ok(move task)
+    }
+    if stopped { fail problem("a signal stopped the command") }
+    if late { return .None }
+    match result {
+        .Ok(out) => if out.timed_out { .None } else { .Some(out) }
+        .Err(std.sys.IoError { kind, path }) => if kind is .TimedOut { .None } else { fail std.sys.IoError { kind, path } }
+    }
+}
+
+/// Runs `blood test` in the copy. The store and the files of the tests are also in the folder.
+pub fn run(lab: fallow.mutation.lab.Lab, args: [str], variables: [str], seconds: u64, signals: std.sys.SignalWatcher) -> Reply needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let cmd = std.sys.command("env")
+    cmd.cwd = lab.tree.clone()
+    cmd.args = []
+    // These variables can name the real project.
+    for name in ["OLDPWD", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"] {
+        cmd.args.push("-u")
+        cmd.args.push(name.clone())
+    }
+    cmd.args.push("PWD=${lab.tree}")
+    cmd.args.push("TMPDIR=${lab.tmp}")
+    // Git must not find a repository around the temporary folder.
+    cmd.args.push("GIT_CEILING_DIRECTORIES=${lab.dir}/run")
+    for v in variables { cmd.args.push(v.clone()) }
+    for a in ["blood", "--json", "--db", lab.store.clone(), "test", "--all-reaching"] { cmd.args.push(a.clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    // `watch` stops the command first, together with all programs that it started.
+    std.sys.timeout(mut cmd, (seconds + 30) * SECOND)
+    let done = try { watch(lab, cmd, seconds, signals)? } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot run blood: ${kind.message()}")
+        fallow.project.Problem { message } => fail problem(message)
+    }
+    let .Some(out) = done else { return .TooSlow }
+    if out.status is .Code(127) { fail problem("`mutation` needs `blood` on PATH to run the tests") }
+    if parse(out.stdout) is .Some(a) { return .Done(a.clone(), out.elapsed_ms) }
+    .Broken(first_line(if out.stderr.trim().is_empty() { "${out.status}" } else { out.stderr.clone() }))
+}
+
+pub fn first_line(text: str) -> str {
+    for line in text.lines() { if !line.trim().is_empty() { return line.trim().clone() } }
+    ""
+}
+
+/// Finds the tests that reach a function, without running them. A test that calls an operation reaches its
+/// type and its trait, so only the tests that reach all known targets count.
+pub fn reach(lab: fallow.mutation.lab.Lab, targets: Vec<str>, signals: std.sys.SignalWatcher) -> Reach needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let found: Option<Reach> = .None
+    let common: Vec<str> = []
+    for t in targets {
+        let is_file = t.starts_with("./")
+        // The file selects more tests than the names in it.
+        if is_file && found.is_some() { break }
+        let name = if is_file { fallow.project.join(lab.prefix, t[2..t.len()].clone()) } else { t.clone() }
+        match run(lab, ["--list", name.clone()], [], SETUP_SECONDS, signals)? {
+            .TooSlow => fail problem("`blood test --list` took more than $SETUP_SECONDS seconds")
+            .Broken(why) => fail problem("`blood test --list $name` failed: $why")
+            .Done(a, _) => {
+                for r in a.refusals {
+                    if r.why != "unknown test target" && r.why != "no matching tests" { fail problem("the project does not compile without a mutant: ${first_line(r.why)}") }
+                }
+                if a.refusals.any({ r => r.why == "unknown test target" }) { continue }
+                let tests = [c.name.clone() for c in a.choices]
+                common = if found.is_none() { tests.clone() } else { [c.clone() for c in common if tests.contains(c)] }
+                // One name is shorter than the names of all its tests.
+                let names: Vec<str> = if common.is_empty() { [] } else if common.len() == tests.len() { [name.clone()] } else { common.clone() }
+                if found is .Some(before) { if common.len() == before.tests { names = before.names.clone() } }
+                found = .Some(Reach { names, tests: common.len() })
+            }
+        }
+    }
+    found ?? Reach { names: [], tests: 0 }
+}

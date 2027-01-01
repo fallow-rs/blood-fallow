@@ -31,7 +31,8 @@ Review Blood code changes in the `blood-fallow` repository.
 7. **Autofix and mutation safety**: `fix` must honor `--dry-run` and `--plan`
    validation (`src/apply.blood`, `src/edit.blood`, `src/manifest.blood`) and
    refuse unsafe writes. `mutation` must run tests only inside isolated
-   temporary copies (`src/mutation_run.blood`).
+   temporary copies (`src/mutation_lab.blood`, `src/mutation_blood.blood`,
+   `src/mutation_run.blood`).
 
 ## Key files
 

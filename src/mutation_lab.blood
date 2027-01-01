@@ -1,0 +1,130 @@
+/// Isolated temporary copy of a project for running mutation tests. The project itself stays untouched.
+namespace fallow.mutation.lab
+
+/// The temporary folder of a run.
+pub struct Lab {
+    pub dir: str
+    /// The copy of the workspace that no test sees.
+    pub clean: str
+    /// The workspace for one run of the tests, and the project in it.
+    pub tree: str
+    pub tmp: str
+    pub store: str
+    pub prefix: str
+}
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+priv fn is_below(path: str, dir: str) -> bool { path == dir || path.starts_with(if dir.ends_with("/") { dir.clone() } else { "$dir/" }) }
+
+/// A repository folder can point back to the real checkout, so a test must not find it.
+priv fn is_repository(name: str) -> bool { name == ".git" || name == ".hg" || name == ".jj" || name == ".svn" }
+
+/// Tells what the copy leaves out, also with `--quiet`, because a test can need it.
+priv fn warn(text: str) needs { std.sys.Stdio } { fallow.text.say(fallow.text.line(text)) }
+
+/// A link into the project gets its target in the copy. A linked file from another place becomes a copy. A
+/// linked folder from another place stays out, because a test could write to the real folder.
+priv fn copy_link(from: str, to: str, base: str, tree: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(from) ?? { return }
+    if is_below(target, base) {
+        std.sys.Fs.symlink(fallow.project.join(tree, std.path.relative(base, target)), to)?
+    } else if std.sys.Fs.stat(target)?.kind is .File {
+        let _ = std.sys.Fs.copy_file_with(target, to, std.sys.CopyOptions {})?
+    } else {
+        warn("the copy has no $from, because this link goes to a folder outside the project")
+    }
+}
+
+/// Copies the project to `clean`. The links in it are for the place `tree`.
+pub fn copy_project(base: str, clean: str, tree: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let open: Vec<str> = [""]
+    while (try open.pop()).ok() is .Some(dir) {
+        std.sys.Fs.make_dir_all(fallow.project.join(clean, dir))?
+        let listing = std.sys.Fs.list_lossless(fallow.project.join(base, dir))?
+        for raw in listing.invalid {
+            warn("the copy has no ${fallow.project.join(fallow.project.join(base, dir), std.text.from_utf8_lossy(raw))}, because its name is not UTF-8 text")
+        }
+        for e in listing.entries {
+            if is_repository(e.name) { continue }
+            let path = fallow.project.join(dir, e.name)
+            let (from, to) = (fallow.project.join(base, path), fallow.project.join(clean, path))
+            match e.kind {
+                .Dir => open.push(path)
+                .File => {
+                    let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+                }
+                .Symlink => copy_link(from, to, base, tree)?
+                .Other => {}
+            }
+        }
+    }
+}
+
+/// Removes a folder of the run. A test can leave a folder without write permission. Returns whether it is gone.
+pub fn discard(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.remove_tree(path)).is_ok() { return true }
+    // With `-R`, `chmod` does not follow the links that it finds.
+    let cmd = std.sys.command("chmod")
+    cmd.args = ["-R", "u+rwX", path.clone()]
+    let _ = (try std.sys.Process.run_status(cmd)).ok()
+    (try std.sys.Fs.remove_tree(path)).is_ok()
+}
+
+/// Gives the next run a project and a temporary folder without the files of the run before it.
+pub fn renew(lab: Lab) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // A test can also write next to its project.
+    for e in std.sys.Fs.list(lab.dir)? {
+        let path = fallow.project.join(lab.dir, e.name)
+        if path == lab.clean || path == lab.store { continue }
+        if e.name.starts_with("old-") {
+            let _ = discard(path)
+            continue
+        }
+        // A program that a test started can still write in the folder, so it first gets another name.
+        let n: u64 = 0
+        while std.sys.Fs.exists("${lab.dir}/old-$n")? { n += 1 }
+        std.sys.Fs.rename(path, "${lab.dir}/old-$n")?
+        let _ = discard("${lab.dir}/old-$n")
+    }
+    std.sys.Fs.make_dir_all(lab.tmp)?
+    // It ends the search of Blood for a workspace, so a file in the temporary folder of the system has no effect.
+    std.sys.write_text("${lab.dir}/workspace.blood", "Workspace { members: [] }\n")?
+    let open: Vec<str> = [""]
+    while (try open.pop()).ok() is .Some(dir) {
+        std.sys.Fs.make_dir_all(fallow.project.join(lab.tree, dir))?
+        for e in std.sys.Fs.list(fallow.project.join(lab.clean, dir))? {
+            let path = fallow.project.join(dir, e.name)
+            let (from, to) = (fallow.project.join(lab.clean, path), fallow.project.join(lab.tree, path))
+            if e.kind is .Dir { open.push(path) } else if e.kind is .Symlink { std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)? } else {
+                let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+            }
+        }
+    }
+}
+
+/// Makes a folder that no other user can read or prepare. 448 is mode 0700.
+pub fn create(base: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { fallow.project.Problem } {
+    let wanted = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let temp = std.sys.Fs.resolve(if wanted.is_empty() { "/tmp" } else { wanted.clone() }) ?? { fail problem("cannot find the temporary folder `$wanted`") }
+    if is_below(temp, base) { fail problem("the temporary folder $temp is in the project; set `TMPDIR` to another folder") }
+    let n: u64 = 0
+    loop {
+        let dir = fallow.project.join(temp, "blood-fallow-mutation-${std.sys.Process.pid()}-$n")
+        try {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            return dir
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .Exists) || n == 100 { fail problem("cannot create $dir: ${kind.message()}") }
+            }
+        }
+        n += 1
+    }
+}
+
+/// Replaces a file of the copy. The old file can be read-only.
+pub fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(path)?
+    std.sys.write_text(path, text)?
+}

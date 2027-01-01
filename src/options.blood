@@ -98,10 +98,33 @@ priv fn core_options(single: str, runs: str, answers: str) -> Vec<OptionRow> {
     ]
 }
 
+priv fn run_rows() -> Vec<OptionRow> {
+    [
+        row("--skipped", [], "", "mutation", "Include equivalent skipped mutants in mutation --plan output.")
+        row("--max-mutants", [], "N", "mutation", "Test at most N mutants.")
+        row("--mutant-time-cap", [], "TIME", "mutation", "Maximum time for one mutant (default: 3m).")
+    ]
+}
+
+priv fn operator_rows() -> Vec<OptionRow> { [] }
+
+priv fn saved_rows() -> Vec<OptionRow> { [] }
+
+priv fn gate_rows() -> Vec<OptionRow> { [] }
+
+priv fn mutation_rows() -> Vec<OptionRow> {
+    let out: Vec<OptionRow> = []
+    for r in run_rows() { out.push(r.clone()) }
+    for r in operator_rows() { out.push(r.clone()) }
+    for r in saved_rows() { out.push(r.clone()) }
+    for r in gate_rows() { out.push(r.clone()) }
+    out
+}
+
 priv fn command_options() -> Vec<OptionRow> {
     let dupes = "combined, duplication, duplication --trace, health, audit, watch, inspect, fix"
     let health_limits = "combined, health, audit, watch, inspect, fix"
-    [
+    let out: Vec<OptionRow> = [
         // The health score counts copies. `fix` and `inspect` run all analyses.
         row("--mode", [], "MODE", dupes, "Duplication mode: exact, structural, or loose.")
         row("--min-tokens", [], "N", dupes, "Minimum token count for a clone group.")
@@ -133,9 +156,9 @@ priv fn command_options() -> Vec<OptionRow> {
         row("--trace", [], "ID", "duplication, duplication --trace", "Show all locations of a clone group.")
         row("--dry-run", [], "", "fix, setup", "Preview autofix edits or setup agent changes without modifying files.")
         row("--plan", [], "[FILE]", "fix, mutation", "Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan).")
-        row("--skipped", [], "", "mutation", "Include equivalent skipped mutants in mutation --plan output.")
-        row("--max-mutants", [], "N", "mutation", "Test at most N mutants.")
-        row("--mutant-time-cap", [], "TIME", "mutation", "Maximum time for one mutant (default: 3m).")
+    ]
+    for r in mutation_rows() { out.push(r.clone()) }
+    for r in [
         row("--guide", [], "", "init", "Add or update the coding agent guide in AGENTS.md.")
         row("--agents", [], "", "init", "Create blood-fallow.json and install coding-agent integrations via setup agent.")
         row("--hooks", [], "", "init", "Install the Git pre-commit hook.")
@@ -149,7 +172,8 @@ priv fn command_options() -> Vec<OptionRow> {
         row("--remove", [], "", "setup", "Remove recognized blood-fallow hooks or agent integrations.")
         row("--version", ["-v", "-V"], "", "", "Print the blood-fallow version.")
         row("--help", ["-h"], "", "", "Print CLI usage and options.")
-    ]
+    ] { out.push(r.clone()) }
+    out
 }
 
 /// Complete CLI option table.

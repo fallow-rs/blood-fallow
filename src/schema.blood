@@ -287,7 +287,7 @@ priv const SETUP: str = """
     }}
     """
 
-priv fn mutations() -> str {
+priv fn plan_defs() -> str {
     let operators = std.json.encode([o.clone() for o in fallow.mutation.OPERATORS])
     let reasons = std.json.encode([r.clone() for r in fallow.mutation.REASONS])
     """
@@ -310,7 +310,12 @@ priv fn mutations() -> str {
         "additionalProperties":{"$$ref":"#/$$defs/count"}},
       "mutants":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/mutant"},{"required":["disposition"]}]}},
       "skipped":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/mutant"},{"required":["reason"],"properties":{"reason":{"enum":$reasons}}}]}}
-    }},
+    }}
+    """
+}
+
+priv fn run_defs() -> str {
+    """
     "mutation":{"required":["kind","exit_code","scope","completion","summary","mutants","gate_outcomes"],"properties":{
       "kind":{"const":"mutation"},"exit_code":{"enum":[0,1]},"scope":{"$$ref":"#/$$defs/mutation_scope"},
       "completion":{"enum":["complete","partial"]},
@@ -322,6 +327,14 @@ priv fn mutations() -> str {
       "gate_outcomes":{"type":"object","required":["mutation-survivors"],"additionalProperties":{"$$ref":"#/$$defs/gate"}}
     }}
     """
+}
+
+priv fn saved_defs() -> str { "" }
+
+priv fn mutations() -> str {
+    let parts: Vec<str> = [plan_defs(), run_defs(), saved_defs()]
+    let active = [p.clone() for p in parts if !p.is_empty()]
+    std.text.join(active, ",\n")
 }
 
 pub fn document() -> str {
