@@ -1,7 +1,7 @@
 /// `blood-fallow`: codebase analysis for Blood projects.
 Package {
     name: "blood-fallow"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
     entry: "fallow.main"
     caps: [.Fs, .Process, .Env, .Stdio, .Scheduler]

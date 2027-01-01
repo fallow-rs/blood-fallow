@@ -141,7 +141,7 @@ Use `--fail-on-findings` to fail on warnings too. `--ci` also selects SARIF and 
 
 ## CI and release binaries
 
-After the first release, use a release tag in place of `v0.1.0` in these examples.
+Use a release tag such as `v0.2.0` in these examples.
 The GitHub Action verifies the checksum and the build provenance of the binary. It then prints file
 annotations and writes a job summary. The runner needs the GitHub CLI (`gh`), as GitHub-hosted runners have.
 Its `json` and `sarif` outputs give the report paths. It does not post comments.
@@ -149,7 +149,7 @@ Its `json` and `sarif` outputs give the report paths. It does not post comments.
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: fallow-rs/blood-fallow@v0.1.0
+  - uses: fallow-rs/blood-fallow@v0.2.0
     id: checks
     with:
       root: .
@@ -163,12 +163,12 @@ GitLab CI can include the template and publish the findings as a Code Quality re
 
 ```yaml
 include:
-  - remote: https://raw.githubusercontent.com/fallow-rs/blood-fallow/v0.1.0/ci/gitlab-ci.yml
+  - remote: https://raw.githubusercontent.com/fallow-rs/blood-fallow/v0.2.0/ci/gitlab-ci.yml
 
 blood-checks:
   extends: .blood-fallow
   variables:
-    BLOOD_FALLOW_VERSION: v0.1.0
+    BLOOD_FALLOW_VERSION: v0.2.0
     BLOOD_FALLOW_ROOT: .
 ```
 
