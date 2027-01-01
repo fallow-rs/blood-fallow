@@ -1,0 +1,493 @@
+/// Line-aware TOML table editor for Codex `.codex/config.toml`.
+namespace fallow.tomlfile
+
+pub const MANUAL: str = "codex mcp add blood-fallow -- blood-fallow mcp"
+
+pub enum Edit {
+    Write(str)
+    Delete
+    Keep
+    Refused(str)
+}
+
+pub enum State {
+    Installed
+    Foreign
+    Absent
+    Unsafe(str)
+}
+
+@derive(Copy)
+struct Span {
+    lo: u64
+    hi: u64
+    body_hi: u64
+}
+
+@derive(Copy)
+struct LineState {
+    ml: u8 = 0
+    brackets: u64 = 0
+}
+
+struct Scan {
+    found: bool = false
+    section_lo: u64 = 0
+    section_hi: u64 = 0
+    last_kv_hi: u64 = 0
+    command: Option<str> = .None
+    args: Option<Vec<str>> = .None
+    foreign: bool = false
+    unsafe_reason: str = ""
+}
+
+priv fn split_lines(text: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let lo: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            let body_hi = if i > lo && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            out.push(Span { lo, hi: i + 1, body_hi })
+            lo = i + 1
+        }
+        i += 1
+    }
+    if lo < text.len() {
+        let body_hi = if text.byte(text.len() - 1) == '\r' { text.len() - 1 } else { text.len() }
+        out.push(Span { lo, hi: text.len(), body_hi })
+    }
+    out
+}
+
+priv fn is_triple(line: str, at: u64, quote: u8) -> bool {
+    at + 2 < line.len() && line.byte(at) == quote && line.byte(at + 1) == quote && line.byte(at + 2) == quote
+}
+
+priv fn skip_basic(line: str, start: u64) -> u64 {
+    let i = start + 1
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' {
+            if i + 1 >= line.len() { return line.len() }
+            i += 2
+            continue
+        }
+        if b == '"' { return i + 1 }
+        i += 1
+    }
+    line.len()
+}
+
+priv fn skip_literal(line: str, start: u64) -> u64 {
+    let i = start + 1
+    while i < line.len() && line.byte(i) != '\'' { i += 1 }
+    if i < line.len() { i + 1 } else { i }
+}
+
+priv fn close_triple(line: str, start: u64, quote: u8) -> u64 {
+    let i = start
+    let quotes: u64 = 0
+    while i < line.len() && quotes < 5 && line.byte(i) == quote {
+        i += 1
+        quotes += 1
+    }
+    i
+}
+
+priv fn skip_ml_basic(line: str, mut i: u64) -> (u64, bool) {
+    while i < line.len() {
+        if line.byte(i) == '\\' {
+            if i + 1 >= line.len() { return (line.len(), false) }
+            i += 2
+        } else if is_triple(line, i, '"') {
+            return (close_triple(line, i, '"'), true)
+        } else {
+            i += 1
+        }
+    }
+    (line.len(), false)
+}
+
+priv fn skip_ml_literal(line: str, mut i: u64) -> (u64, bool) {
+    while i < line.len() {
+        if is_triple(line, i, '\'') { return (close_triple(line, i, '\''), true) }
+        i += 1
+    }
+    (i, false)
+}
+
+/// Updates multi-line string state (`0` none, `1` `"""`, `2` `'''`) and array bracket depth across one line.
+priv fn advance_state(line: str, prev: LineState) -> LineState {
+    let st = prev
+    let i: u64 = 0
+    while i < line.len() {
+        if st.ml == 1 {
+            let (next, closed) = skip_ml_basic(line, mut i)
+            i = next
+            if closed { st.ml = 0 }
+            continue
+        }
+        if st.ml == 2 {
+            let (next, closed) = skip_ml_literal(line, mut i)
+            i = next
+            if closed { st.ml = 0 }
+            continue
+        }
+        let b = line.byte(i)
+        if b == '#' { break }
+        if is_triple(line, i, '"') {
+            st.ml = 1
+            i += 3
+        } else if is_triple(line, i, '\'') {
+            st.ml = 2
+            i += 3
+        } else if b == '"' {
+            i = skip_basic(line, i)
+        } else if b == '\'' {
+            i = skip_literal(line, i)
+        } else {
+            if b == '[' { st.brackets += 1 }
+            if b == ']' && st.brackets > 0 { st.brackets -= 1 }
+            i += 1
+        }
+    }
+    st
+}
+
+/// Strips a trailing `#` comment outside TOML strings and trims surrounding whitespace.
+priv fn strip_comment(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '#' { return line[0..i].trim() }
+        if is_triple(line, i, '"') {
+            let (next, _) = skip_ml_basic(line, mut i + 3)
+            i = next
+        } else if is_triple(line, i, '\'') {
+            let (next, _) = skip_ml_literal(line, mut i + 3)
+            i = next
+        } else if b == '"' {
+            i = skip_basic(line, i)
+        } else if b == '\'' {
+            i = skip_literal(line, i)
+        } else {
+            i += 1
+        }
+    }
+    line.trim()
+}
+
+priv fn is_bare_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+/// Parses one TOML string token starting at `start` (basic `"..."` or literal `'...'`).
+priv fn parse_toml_string(s: str, start: u64) -> Option<(str, u64)> {
+    if start >= s.len() { return .None }
+    let q = s.byte(start)
+    if q == '\'' {
+        let i = start + 1
+        while i < s.len() && s.byte(i) != '\'' { i += 1 }
+        if i >= s.len() { return .None }
+        return .Some((s[start + 1..i].clone(), i + 1))
+    }
+    if q == '"' {
+        let after = skip_basic(s, start)
+        if after <= start + 1 || after > s.len() || s.byte(after - 1) != '"' { return .None }
+        let decoded = (try std.json.Value.parse(s[start..after])).ok()?
+        let text = decoded.as_str()?
+        return .Some((text, after))
+    }
+    .None
+}
+
+priv fn skip_ws(s: str, mut i: u64) -> u64 {
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn parse_key_segment(s: str, start: u64) -> Option<(str, u64)> {
+    if start >= s.len() { return .None }
+    let b = s.byte(start)
+    if b == '"' || b == '\'' { return parse_toml_string(s, start) }
+    let i = start
+    while i < s.len() && is_bare_byte(s.byte(i)) { i += 1 }
+    if i == start { .None } else { .Some((s[start..i].clone(), i)) }
+}
+
+/// Parses a dotted TOML key (bare, basic-quoted, or literal-quoted segments).
+priv fn parse_key_path(raw: str) -> Option<Vec<str>> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        i = skip_ws(s, mut i)
+        let .Some((seg, next)) = parse_key_segment(s, i) else { return .None }
+        parts.push(seg)
+        i = skip_ws(s, mut next)
+        if i >= s.len() { return .Some(parts) }
+        if s.byte(i) != '.' { return .None }
+        i += 1
+    }
+}
+
+/// Splits `key = value` at the first `=` outside quotes.
+priv fn split_kv(line: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '=' { return .Some((line[0..i].trim().clone(), line[i + 1..line.len()].trim().clone())) }
+        if b == '"' {
+            i = skip_basic(line, i)
+        } else if b == '\'' {
+            i = skip_literal(line, i)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Parses a single-line TOML array of strings such as `["mcp"]`.
+priv fn parse_string_array(raw: str) -> Option<Vec<str>> {
+    let s = raw.trim()
+    if s.len() < 2 || s.byte(0) != '[' || s.byte(s.len() - 1) != ']' { return .None }
+    let inner = s[1..s.len() - 1].trim()
+    let items: Vec<str> = []
+    if inner.is_empty() { return .Some(items) }
+    let i: u64 = 0
+    while i < inner.len() {
+        while i < inner.len() && (inner.byte(i) == ' ' || inner.byte(i) == '\t') { i += 1 }
+        if i >= inner.len() { break }
+        let .Some((item, next)) = parse_toml_string(inner, i) else { return .None }
+        items.push(item)
+        i = next
+        while i < inner.len() && (inner.byte(i) == ' ' || inner.byte(i) == '\t') { i += 1 }
+        if i >= inner.len() { break }
+        if inner.byte(i) != ',' { return .None }
+        i += 1
+    }
+    .Some(items)
+}
+
+priv fn refuse_msg(detail: str) -> str { "$detail; configure manually with: $MANUAL" }
+
+priv fn is_target_table(path: Vec<str>) -> bool {
+    path.len() == 2 && path[0] == "mcp_servers" && path[1] == "blood-fallow"
+}
+
+priv fn is_target_subtable(path: Vec<str>) -> bool {
+    path.len() > 2 && path[0] == "mcp_servers" && path[1] == "blood-fallow"
+}
+
+/// Records one key-value line inside `[mcp_servers.blood-fallow]`.
+priv fn record_section_kv(mut scan: Scan, lhs: Vec<str>, rhs: str, line_hi: u64) {
+    scan.last_kv_hi = line_hi
+    if lhs.len() != 1 {
+        scan.foreign = true
+        return
+    }
+    let key = lhs[0]
+    if key == "command" {
+        let .Some((val, after)) = parse_toml_string(rhs, 0) else {
+            scan.foreign = true
+            return
+        }
+        if scan.command.is_some() || after != rhs.len() {
+            scan.foreign = true
+            return
+        }
+        scan.command = .Some(val)
+    } else if key == "args" {
+        let .Some(items) = parse_string_array(rhs) else {
+            scan.foreign = true
+            return
+        }
+        if scan.args.is_some() {
+            scan.foreign = true
+            return
+        }
+        scan.args = .Some(items)
+    } else {
+        scan.foreign = true
+    }
+}
+
+priv fn handle_header(clean: str, span: Span, body_len: u64, mut scan: Scan, mut table: Vec<str>, mut in_target: bool) {
+    let is_array = clean.starts_with("[[") && clean.ends_with("]]")
+    let is_table = !is_array && clean.ends_with("]")
+    if !is_array && !is_table {
+        scan.unsafe_reason = refuse_msg("malformed TOML table header")
+        return
+    }
+    let inner = if is_array { clean[2..clean.len() - 2] } else { clean[1..clean.len() - 1] }
+    let .Some(path) = parse_key_path(inner) else {
+        scan.unsafe_reason = refuse_msg("unsupported TOML table header")
+        return
+    }
+    if is_array && (is_target_table(path) || is_target_subtable(path)) {
+        scan.unsafe_reason = refuse_msg("array table for mcp_servers.blood-fallow is not supported")
+        return
+    }
+    if is_target_subtable(path) {
+        scan.unsafe_reason = refuse_msg("sub-table under [mcp_servers.blood-fallow] is not supported")
+        return
+    }
+    if in_target {
+        scan.section_hi = span.lo
+        in_target = false
+    }
+    table = path.clone()
+    if !is_array && is_target_table(path) {
+        if scan.found {
+            scan.unsafe_reason = refuse_msg("duplicate [mcp_servers.blood-fallow] table")
+            return
+        }
+        scan.found = true
+        scan.section_lo = span.lo
+        scan.section_hi = body_len
+        scan.last_kv_hi = span.hi
+        in_target = true
+    }
+}
+
+priv fn handle_kv(clean: str, span: Span, table: Vec<str>, in_target: bool, mut scan: Scan) {
+    let .Some((lhs_raw, rhs)) = split_kv(clean) else {
+        scan.unsafe_reason = refuse_msg("unsupported TOML statement")
+        return
+    }
+    let .Some(lhs) = parse_key_path(lhs_raw) else {
+        scan.unsafe_reason = refuse_msg("unsupported TOML key syntax")
+        return
+    }
+    if table.is_empty() && lhs[0] == "mcp_servers" {
+        let why = if lhs.len() > 1 {
+            "dotted mcp_servers.* key is not supported"
+        } else {
+            "inline mcp_servers table is not supported"
+        }
+        scan.unsafe_reason = refuse_msg(why)
+        return
+    }
+    if table.len() == 1 && table[0] == "mcp_servers" && lhs[0] == "blood-fallow" {
+        scan.unsafe_reason = refuse_msg("inline or dotted mcp_servers.blood-fallow key is not supported")
+        return
+    }
+    if in_target { record_section_kv(mut scan, lhs, rhs, span.hi) }
+}
+
+/// Scans TOML `body` (without BOM) for `[mcp_servers.blood-fallow]` and unsafe constructs.
+priv fn scan_toml(body: str) -> Scan {
+    let scan = Scan {}
+    let st = LineState {}
+    let table: Vec<str> = []
+    let in_target = false
+    for span in split_lines(body) {
+        let raw = body[span.lo..span.body_hi]
+        let prev = st
+        st = advance_state(raw, prev)
+        if prev.ml != 0 || prev.brackets > 0 {
+            if in_target {
+                scan.foreign = true
+                scan.last_kv_hi = span.hi
+            }
+            continue
+        }
+        let clean = strip_comment(raw)
+        if clean.is_empty() { continue }
+        if clean.starts_with("[") {
+            handle_header(clean, span, body.len(), mut scan, mut table, mut in_target)
+        } else {
+            handle_kv(clean, span, table, in_target, mut scan)
+        }
+        if !scan.unsafe_reason.is_empty() { return scan }
+    }
+    if st.ml != 0 {
+        scan.unsafe_reason = refuse_msg("unclosed multi-line string in TOML")
+    } else if st.brackets != 0 {
+        scan.unsafe_reason = refuse_msg("unclosed array in TOML")
+    }
+    scan
+}
+
+priv fn is_exact_managed(scan: Scan) -> bool {
+    !scan.foreign && scan.command == .Some("blood-fallow") && scan.args == .Some(["mcp"])
+}
+
+priv fn entry_block(nl: str) -> str {
+    "[mcp_servers.blood-fallow]${nl}command = \"blood-fallow\"${nl}args = [\"mcp\"]$nl"
+}
+
+/// Inspects a `.codex/config.toml` document for `[mcp_servers.blood-fallow]`.
+pub fn inspect(text: str) -> State {
+    let from = fallow.lex.text_start(text)
+    let scan = scan_toml(text[from..text.len()])
+    if !scan.unsafe_reason.is_empty() { return .Unsafe(scan.unsafe_reason) }
+    if !scan.found { return .Absent }
+    if is_exact_managed(scan) { .Installed } else { .Foreign }
+}
+
+struct Doc {
+    bom: str
+    body: str
+    nl: str
+    scan: Scan
+}
+
+priv fn parse_doc(text: str) -> Doc {
+    let from = fallow.lex.text_start(text)
+    let bom = text[0..from].clone()
+    let body = text[from..text.len()].clone()
+    let nl = if body.contains("\r\n") { "\r\n" } else { "\n" }
+    let scan = scan_toml(body)
+    Doc { bom, body, nl, scan }
+}
+
+/// Appends or updates `[mcp_servers.blood-fallow]` in `existing`, preserving all other content byte-for-byte.
+pub fn set_server(existing: Option<str>, force: bool) -> Edit {
+    let .Some(text) = existing else { return .Write(entry_block("\n")) }
+    let doc = parse_doc(text)
+    if !doc.scan.unsafe_reason.is_empty() { return .Refused(doc.scan.unsafe_reason) }
+    let block = entry_block(doc.nl)
+    if doc.scan.found {
+        if is_exact_managed(doc.scan) { return .Keep }
+        if !force { return .Refused(refuse_msg("foreign [mcp_servers.blood-fallow] entry")) }
+        let before = doc.body[0..doc.scan.section_lo]
+        let after = doc.body[doc.scan.last_kv_hi..doc.body.len()]
+        return .Write("${doc.bom}$before$block$after")
+    }
+    if doc.body.is_empty() { return .Write("${doc.bom}$block") }
+    let sep = if doc.body.ends_with("${doc.nl}${doc.nl}") {
+        ""
+    } else if doc.body.ends_with(doc.nl) {
+        doc.nl.clone()
+    } else {
+        "${doc.nl}${doc.nl}"
+    }
+    .Write("${doc.bom}${doc.body}$sep$block")
+}
+
+/// Removes `[mcp_servers.blood-fallow]` from `existing`, preserving surrounding comments and tables byte-for-byte.
+pub fn remove_server(existing: Option<str>, force: bool) -> Edit {
+    let .Some(text) = existing else { return .Keep }
+    let doc = parse_doc(text)
+    if !doc.scan.unsafe_reason.is_empty() { return .Refused(doc.scan.unsafe_reason) }
+    if !doc.scan.found { return .Keep }
+    if !is_exact_managed(doc.scan) && !force {
+        return .Refused(refuse_msg("foreign [mcp_servers.blood-fallow] entry"))
+    }
+    let before = doc.body[0..doc.scan.section_lo].clone()
+    let after = doc.body[doc.scan.last_kv_hi..doc.body.len()].clone()
+    let blank = "${doc.nl}${doc.nl}"
+    if after.is_empty() {
+        if before.ends_with(blank) { before = before[0..before.len() - doc.nl.len()].clone() }
+    } else if before.is_empty() {
+        if after.starts_with(doc.nl) { after = after[doc.nl.len()..after.len()].clone() }
+    } else if before.ends_with(blank) && after.starts_with(doc.nl) {
+        after = after[doc.nl.len()..after.len()].clone()
+    }
+    let next = "$before$after"
+    if next.trim().is_empty() { .Delete } else { .Write("${doc.bom}$next") }
+}

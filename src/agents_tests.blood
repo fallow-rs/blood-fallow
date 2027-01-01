@@ -1,0 +1,204 @@
+namespace fallow.agents.tests
+
+test "host registry defines all six supported hosts with exact paths and entry shapes" {
+    let all = fallow.agents.hosts()
+    assert all.len() == 6
+    let names = [h.name.clone() for h in all]
+    assert names == ["claude", "codex", "opencode", "cursor", "gemini", "copilot"]
+    assert all[0].mcp == ".mcp.json" && all[0].mcp_user.is_empty() && all[0].entry is .Stdio && all[0].hook == "claude"
+    assert all[1].mcp == ".codex/config.toml" && all[1].entry is .Table && all[1].hook == "codex"
+    assert all[2].mcp == "opencode.json" && all[2].entry is .Local && all[2].home_var == "XDG_CONFIG_HOME"
+    assert all[3].mcp == ".cursor/mcp.json" && all[3].entry is .Plain
+    assert all[4].mcp == ".gemini/settings.json" && all[4].entry is .Plain
+    assert all[5].mcp == ".mcp.json" && all[5].entry is .Stdio && all[5].home_var == "COPILOT_HOME"
+}
+
+test "inside guard allows in-root paths and rejects symlinks escaping the project root in TempDir" {
+    provide { std.sys.Host } {
+        let outer = std.r#test.TempDir.with_prefix("fallow-inside")?
+        defer std.r#test.TempDir.close_quiet(move outer)
+        let proj = outer.join("proj")?
+        let outside = outer.join("outside")?
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(fallow.project.join(outside, "secret.json"), "{}")?
+        std.sys.write_text(fallow.project.join(proj, "real.md"), "ok\n")?
+
+        std.sys.Fs.symlink(outside, fallow.project.join(proj, ".cursor"))?
+        std.sys.Fs.symlink(fallow.project.join(outside, "secret.json"), fallow.project.join(proj, ".mcp.json"))?
+        std.sys.Fs.symlink(fallow.project.join(outside, "missing.json"), fallow.project.join(proj, "opencode.json"))?
+        std.sys.Fs.symlink("real.md", fallow.project.join(proj, "AGENTS.md"))?
+
+        assert fallow.agents.inside(proj, fallow.project.join(proj, ".codex/config.toml"))
+        assert fallow.agents.inside("$proj/", fallow.project.join("$proj/", ".codex/config.toml"))
+        assert fallow.agents.inside("./", "./.codex/config.toml")
+        assert fallow.agents.inside(proj, fallow.project.join(proj, "AGENTS.md"))
+        assert !fallow.agents.inside(proj, fallow.project.join(proj, ".cursor/mcp.json"))
+        assert !fallow.agents.inside(proj, fallow.project.join(proj, ".mcp.json"))
+        assert !fallow.agents.inside(proj, fallow.project.join(proj, "opencode.json"))
+        assert !fallow.agents.inside(proj, fallow.project.join(proj, "../outside/secret.json"))
+    }
+}
+
+test "escaping symlinks are skipped and never modified during install in TempDir" {
+    provide { std.sys.Host } {
+        let outer = std.r#test.TempDir.with_prefix("fallow-escape")?
+        defer std.r#test.TempDir.close_quiet(move outer)
+        let proj = outer.join("proj")?
+        let outside = outer.join("outside")?
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(fallow.project.join(outside, "secret.json"), "{\"keep\":true}\n")?
+        std.sys.write_text(fallow.project.join(outside, "agents.md"), "outside\n")?
+        std.sys.Fs.symlink(outside, fallow.project.join(proj, ".cursor"))?
+        std.sys.Fs.symlink(fallow.project.join(outside, "secret.json"), fallow.project.join(proj, ".mcp.json"))?
+        std.sys.Fs.symlink(fallow.project.join(outside, "agents.md"), fallow.project.join(proj, "AGENTS.md"))?
+        std.sys.Fs.symlink(outside, fallow.project.join(proj, ".claude"))?
+
+        provide { std.sys.Env.Test } {
+            let out = fallow.agents.run(fallow.agents.Request { root: proj.clone(), mode: .Install, targets: ["claude", "cursor"] })?
+            assert out.steps.all({ s => s.status == "skipped" && s.reason == "symlinked_path" })
+            assert std.sys.Fs.read_text(fallow.project.join(outside, "secret.json"))? == "{\"keep\":true}\n"
+            assert std.sys.Fs.read_text(fallow.project.join(outside, "agents.md"))? == "outside\n"
+            assert !std.sys.Fs.exists(fallow.project.join(outside, "mcp.json"))?
+            assert !std.sys.Fs.exists(fallow.project.join(outside, "settings.json"))?
+        }
+    }
+}
+
+test "shared .mcp.json deduplicates claude and copilot and selective uninstall preserves it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fallow-shared")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(dir.join(".claude")?)?
+        std.sys.Fs.make_dir_all(dir.join(".github/skills")?)?
+
+        provide { std.sys.Env.Test } {
+            let installed = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install })?
+            assert installed.exit_code == 0
+            assert installed.harnesses == ["claude", "copilot"]
+            let mcp_steps = [s.clone() for s in installed.steps if s.step == "mcp"]
+            assert mcp_steps.len() == 1
+            assert mcp_steps[0].harness == "claude,copilot"
+            assert mcp_steps[0].path == ".mcp.json"
+            assert mcp_steps[0].status == "written"
+
+            // Uninstalling only claude keeps .mcp.json because copilot is still detected in the project.
+            let partial = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Uninstall, targets: ["claude"] })?
+            assert partial.exit_code == 0
+            assert partial.steps.any({ s => s.step == "mcp" && s.status == "skipped" && s.reason == "shared_target" })
+            assert std.sys.Fs.exists(dir.join(".mcp.json")?)?
+
+            // Uninstalling all detected hosts removes .mcp.json and AGENTS.md cleanly.
+            let full = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Uninstall })?
+            assert full.exit_code == 0
+            assert !std.sys.Fs.exists(dir.join(".mcp.json")?)?
+            assert !std.sys.Fs.exists(dir.join("AGENTS.md")?)?
+        }
+    }
+}
+
+test "all six hosts install, verify status and uninstall cleanly in TempDir" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fallow-all-hosts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text(dir.join(".mcp.json")?, "{\n  \"other\": 1\n}\n")?
+        std.sys.Fs.make_dir_all(dir.join(".codex")?)?
+        std.sys.write_text(dir.join(".codex/config.toml")?, "# keep comment\nmodel = \"o3\"\n")?
+
+        provide { std.sys.Env.Test } {
+            // Dry run changes nothing on disk.
+            let dry = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, targets: ["all"], dry_run: true })?
+            assert dry.dry_run && dry.exit_code == 0
+            assert !std.sys.Fs.exists(dir.join("AGENTS.md")?)?
+            assert std.sys.Fs.read_text(dir.join(".mcp.json")?)? == "{\n  \"other\": 1\n}\n"
+
+            // Real install across all hosts.
+            let inst = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, targets: ["all"] })?
+            assert inst.exit_code == 0
+            assert inst.next_actions.any({ a => a.contains("PATH") })
+
+            // Check passes with exit code 0 and every step installed.
+            let chk = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Check, targets: ["all"] })?
+            assert chk.exit_code == 0
+            assert chk.steps.all({ s => s.status == "installed" })
+
+            // Second install is idempotent.
+            let again = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, targets: ["all"] })?
+            assert again.exit_code == 0
+            assert again.steps.all({ s => s.status == "unchanged" })
+
+            // Uninstall restores pre-existing JSON and TOML files byte-for-byte.
+            let rem = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Uninstall, targets: ["all"] })?
+            assert rem.exit_code == 0
+            assert std.sys.Fs.read_text(dir.join(".mcp.json")?)? == "{\n  \"other\": 1\n}\n"
+            assert std.sys.Fs.read_text(dir.join(".codex/config.toml")?)? == "# keep comment\nmodel = \"o3\"\n"
+            assert !std.sys.Fs.exists(dir.join("opencode.json")?)?
+            assert !std.sys.Fs.exists(dir.join(".cursor/mcp.json")?)?
+            assert !std.sys.Fs.exists(dir.join(".gemini/settings.json")?)?
+        }
+    }
+}
+
+test "invalid JSON, foreign entries, opencode.jsonc and unsafe TOML return refused with exit code 1" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fallow-refuse")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text(dir.join(".mcp.json")?, "{broken")?
+        std.sys.write_text(dir.join("opencode.jsonc")?, "// jsonc\n{}\n")?
+        std.sys.Fs.make_dir_all(dir.join(".cursor")?)?
+        std.sys.write_text(dir.join(".cursor/mcp.json")?, "{\"mcpServers\":{\"blood-fallow\":{\"command\":\"mine\",\"args\":[]}}}\n")?
+        std.sys.Fs.make_dir_all(dir.join(".codex")?)?
+        std.sys.write_text(dir.join(".codex/config.toml")?, "mcp_servers = { other = {} }\n")?
+
+        provide { std.sys.Env.Test } {
+            let out = fallow.agents.run(fallow.agents.Request { root: root.clone(), mode: .Install, targets: ["claude", "opencode", "cursor", "codex"] })?
+            assert out.exit_code == 1
+            let mcp = [s.clone() for s in out.steps if s.step == "mcp"]
+            assert mcp.len() == 4
+            assert mcp.all({ s => s.status == "refused" })
+            assert std.sys.Fs.read_text(dir.join(".mcp.json")?)? == "{broken"
+            assert !std.sys.Fs.exists(dir.join("opencode.json")?)?
+            assert std.sys.Fs.read_text(dir.join(".codex/config.toml")?)? == "mcp_servers = { other = {} }\n"
+            assert out.next_actions.any({ a => a.contains("codex mcp add") })
+            assert out.next_actions.any({ a => a.contains("opencode.jsonc") })
+        }
+    }
+}
+
+test "user scope reports manual claude command and writes home-scoped configs using env overrides" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fallow-user-scope")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.join("home")?
+        let codex_home = dir.join("codex-home")?
+        let xdg = dir.join("xdg")?
+        let copilot_home = dir.join("copilot-home")?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(codex_home)?
+        std.sys.Fs.make_dir_all(fallow.project.join(xdg, "opencode"))?
+        std.sys.Fs.make_dir_all(copilot_home)?
+        let proj = dir.join("proj")?
+        std.sys.Fs.make_dir_all(proj)?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", home)
+            std.sys.Env.Test.set("CODEX_HOME", codex_home)
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg)
+            std.sys.Env.Test.set("COPILOT_HOME", copilot_home)
+            let out = fallow.agents.run(fallow.agents.Request { root: proj.clone(), mode: .Install, targets: ["claude", "codex", "opencode", "copilot"], user: true })?
+            assert out.exit_code == 0
+            assert out.steps.any({ s => s.harness == "claude" && s.status == "skipped" && s.reason == "manual_user_mcp" })
+            assert out.next_actions.any({ a => a.contains("claude mcp add --scope user") })
+            assert std.sys.Fs.exists(fallow.project.join(codex_home, "config.toml"))?
+            assert std.sys.Fs.exists(fallow.project.join(xdg, "opencode/opencode.json"))?
+            assert std.sys.Fs.exists(fallow.project.join(copilot_home, "mcp-config.json"))?
+
+            let rem = fallow.agents.run(fallow.agents.Request { root: proj.clone(), mode: .Uninstall, targets: ["claude"], user: true })?
+            assert rem.next_actions.any({ a => a.contains("claude mcp remove --scope user") })
+        }
+    }
+}

@@ -1,0 +1,96 @@
+namespace fallow.tomlfile.tests
+
+test "TOML append and remove preserve comments, unrelated tables, multiline strings and CRLF byte-for-byte" {
+    let samples: Vec<str> = [
+        "# Codex config\nmodel = \"o3\"\n\n[mcp_servers.other]\ncommand = \"other\"\nargs = [\"serve\"]\n"
+        "# Multiline basic string containing fake header\nnote = \"\"\"\n[mcp_servers.blood-fallow]\ncommand = \"fake\"\n\"\"\"\n\n[other]\nmatrix = [\n  [1, 2],\n  [3, 4],\n]\n"
+        "# Multiline literal string containing fake header\nraw = '''\n[mcp_servers.blood-fallow]\n'''\n"
+        "\u{feff}# CRLF with BOM\r\nmodel = \"o3\"\r\n"
+    ]
+    for original in samples {
+        assert fallow.tomlfile.inspect(original) is .Absent
+        let added = match fallow.tomlfile.set_server(.Some(original.clone()), false) {
+            .Write(text) => text
+            _ => { assert false; "" }
+        }
+        assert fallow.tomlfile.inspect(added) is .Installed
+        assert fallow.tomlfile.set_server(.Some(added.clone()), false) is .Keep
+        let restored = match fallow.tomlfile.remove_server(.Some(added), false) {
+            .Write(text) => text
+            _ => { assert false; "" }
+        }
+        assert restored == original
+    }
+}
+
+test "TOML remove preserves trailing comments belonging to the next table" {
+    let middle = "# Top\nmodel = \"o3\"\n\n[mcp_servers.blood-fallow]\ncommand = \"blood-fallow\"\nargs = [\"mcp\"]\n\n# Next table comment\n[other]\nvalue = 1\n"
+    let expected = "# Top\nmodel = \"o3\"\n\n# Next table comment\n[other]\nvalue = 1\n"
+    assert fallow.tomlfile.inspect(middle) is .Installed
+    let after = match fallow.tomlfile.remove_server(.Some(middle), false) {
+        .Write(text) => text
+        _ => { assert false; "" }
+    }
+    assert after == expected
+}
+
+test "TOML deletes the file when blood-fallow was the only section" {
+    let created = match fallow.tomlfile.set_server(.None, false) {
+        .Write(text) => text
+        _ => { assert false; "" }
+    }
+    assert fallow.tomlfile.inspect(created) is .Installed
+    assert fallow.tomlfile.remove_server(.Some(created), false) is .Delete
+}
+
+test "TOML refuses every unsafe construct and includes the manual fallback command" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fallow-tomlfile")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let unsafe_cases: Vec<str> = [
+            "mcp_servers = { blood-fallow = { command = \"x\" } }\n"
+            "mcp_servers.blood-fallow.command = \"blood-fallow\"\n"
+            "mcp_servers.other.command = \"other\"\n"
+            "[mcp_servers]\nblood-fallow = { command = \"x\" }\n"
+            "[mcp_servers]\nblood-fallow.command = \"x\"\n"
+            "[mcp_servers.blood-fallow]\ncommand = \"blood-fallow\"\nargs = [\"mcp\"]\n\n[mcp_servers.blood-fallow.env]\nFOO = \"1\"\n"
+            "[[mcp_servers.blood-fallow]]\ncommand = \"blood-fallow\"\n"
+            "[mcp_servers.blood-fallow]\ncommand = \"blood-fallow\"\nargs = [\"mcp\"]\n\n[mcp_servers.blood-fallow]\ncommand = \"blood-fallow\"\n"
+            "note = \"\"\"\nunclosed basic multiline\n"
+            "note = '''\nunclosed literal multiline\n"
+            "\"mcp_\\U00000073ervers\" = { other = {} }\n"
+            "args = [\n"
+        ]
+        for i in 0..unsafe_cases.len() {
+            let content = unsafe_cases[i]
+            let path = dir.join("case-$i.toml")?
+            std.sys.write_text(path, content)?
+            assert fallow.tomlfile.inspect(content) is .Unsafe(msg) && msg.contains("codex mcp add")
+            assert fallow.tomlfile.set_server(.Some(content.clone()), false) is .Refused(msg) && msg.contains("codex mcp add")
+            assert fallow.tomlfile.remove_server(.Some(content.clone()), false) is .Refused(msg) && msg.contains("codex mcp add")
+            assert std.sys.Fs.read_text(path)? == content
+        }
+        // Truncated escape sequence inside a quoted value must not panic.
+        let truncated = "[mcp_servers.blood-fallow]\ncommand = \"abc\\\n"
+        assert fallow.tomlfile.inspect(truncated) is .Foreign
+        assert fallow.tomlfile.set_server(.Some(truncated), false) is .Refused(_)
+    }
+}
+
+test "TOML refuses foreign blood-fallow entries without force and replaces with force" {
+    let foreign_cases: Vec<str> = [
+        "[mcp_servers.blood-fallow]\ncommand = \"other\"\nargs = [\"mcp\"]\n"
+        "[mcp_servers.blood-fallow]\ncommand = \"blood-fallow\"\nargs = [\"mcp\", \"--extra\"]\n"
+        "[mcp_servers.blood-fallow]\ncommand = \"blood-fallow\"\nargs = [\"mcp\"]\ntimeout = 30\n"
+    ]
+    for content in foreign_cases {
+        assert fallow.tomlfile.inspect(content) is .Foreign
+        assert fallow.tomlfile.set_server(.Some(content.clone()), false) is .Refused(_)
+        assert fallow.tomlfile.remove_server(.Some(content.clone()), false) is .Refused(_)
+        let replaced = match fallow.tomlfile.set_server(.Some(content.clone()), true) {
+            .Write(text) => text
+            _ => { assert false; "" }
+        }
+        assert fallow.tomlfile.inspect(replaced) is .Installed
+    }
+}
