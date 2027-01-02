@@ -470,9 +470,12 @@ blood-fallow mutation inspect <mutant-id>     # inspect one mutant by full ID or
 | `--mutant-time-cap <TIME>` | stops a mutant after this time, for example `90s` or `10m` (default `3m`) |
 | `--workers <N>` | parallel worker benches from `1` to `64` (default `clamp(cores / 4, 1, 4)`) |
 | `--mutants <FILE>` | reads a JSON array of authored mutants (`id`, `source`, `find`, `replace`, optional `intent`, `author`, `source_hash`) |
+| `--min-score <PCT>` | fails `mutation-score` when mutation score percentage is below `PCT` (`0` to `100`), making `mutation-survivors` advisory |
+| `--min-coverage <PCT>` | fails `mutation-coverage` when mutation coverage percentage is below `PCT` (`0` to `100`) |
+| `--compare <FILE>` | compares results by `mutant_id` with a previous `mutation` JSON report and fails `mutation-regressions` on regressions |
 | `--no-cache` | skips saving `.blood-fallow/cache/mutation/last.json` |
 | `--report <FILE>` | saved mutation JSON report for `mutation tasks` and `mutation inspect` |
-| `--report-only` | keeps exit code 0 when mutants survive |
+| `--report-only` | keeps exit code 0 when any mutation gate fails |
 
 | Operator | Change |
 | --- | --- |
@@ -499,8 +502,12 @@ gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=`
 | `pending` | `--max-mutants` or `--mutant-time-cap` stopped the mutant |
 
 - The score is the detected part of the `killed`, `timeout`, and `survived` mutants.
-- Exit code 1 means that one or more mutants survived. The other statuses do not fail the run. Exit
-  code 2 means invalid input, an unknown ref, or tests that do not pass without a mutant.
+- Exit code 1 means that an enforced mutation gate failed:
+  - By default, `mutation-survivors` fails when one or more mutants survive.
+  - `--min-score PCT` (or `mutation.minScore` in `blood-fallow.json`) enforces `mutation-score` and keeps `mutation-survivors` in `gate_outcomes` with `enforced: false`.
+  - `--min-coverage PCT` (or `mutation.minCoverage`) enforces `mutation-coverage`.
+  - `--compare FILE` enforces `mutation-regressions` when any previously `killed` or `timeout` mutant becomes `survived` or `no_coverage`.
+- Exit code 2 means invalid input, an unknown ref, a missing or unrelated `--compare` report, or tests that do not pass without a mutant.
 - The mutants go into a copy in the temporary folder (`TMPDIR`, or `/tmp`), and the command removes
   the copy at the end, also when you stop the command with Ctrl-C. It never writes to your project. The
   copy has no `.git` folder and no link to a folder outside the project. Git in a test does not find a
@@ -538,6 +545,15 @@ gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=`
     "minOccurrences": 3,
     "skipLocal": true,
     "near": true
+  },
+  "mutation": {
+    "minScore": 80,
+    "minCoverage": 90,
+    "operators": ["default"],
+    "excludeOperators": [],
+    "workers": 2,
+    "mutantTimeCap": "3m",
+    "ignore": ["src/generated/**"]
   }
 }
 ```

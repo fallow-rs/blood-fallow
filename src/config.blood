@@ -20,6 +20,17 @@ pub struct Duplication {
 pub struct Layer { from: str, deny: Vec<str>, reason: str = "" }
 
 @derive(std.Json)
+pub struct Mutation {
+    minScore: Option<f64> = .None
+    minCoverage: Option<f64> = .None
+    operators: Vec<str> = []
+    excludeOperators: Vec<str> = []
+    workers: u64 = 0
+    mutantTimeCap: str = ""
+    ignore: Vec<str> = []
+}
+
+@derive(std.Json)
 pub struct Config {
     /// Globs of files that give no findings. Their code still counts as a user of other code.
     ignore: Vec<str> = []
@@ -29,6 +40,7 @@ pub struct Config {
     boundaries: Vec<Layer> = []
     health: Health = Health {}
     duplication: Duplication = Duplication {}
+    mutation: Mutation = Mutation {}
     baseline: str = ""
 }
 
@@ -52,6 +64,28 @@ pub fn check_mode(mode: str, source: str) fails { fallow.project.Problem } {
     fail fallow.project.Problem { message: "$source: `mode` must be `exact`, `structural` or `loose`" }
 }
 
+priv fn validate_mutation(m: Mutation, source: str) fails { fallow.project.Problem } {
+    if m.minScore is .Some(v) && !fallow.mutation.gate.is_percent(v) {
+        fail fallow.project.Problem { message: "$source: `mutation.minScore` must be a number from 0 to 100" }
+    }
+    if m.minCoverage is .Some(v) && !fallow.mutation.gate.is_percent(v) {
+        fail fallow.project.Problem { message: "$source: `mutation.minCoverage` must be a number from 0 to 100" }
+    }
+    let _ = fallow.mutation.expand_operators(m.operators, "$source: mutation.operators")?
+    let _ = fallow.mutation.expand_operators(m.excludeOperators, "$source: mutation.excludeOperators")?
+    if m.workers > 64 {
+        fail fallow.project.Problem { message: "$source: `mutation.workers` must be from 0 to 64" }
+    }
+    if !m.mutantTimeCap.is_empty() && fallow.mutation.gate.seconds(m.mutantTimeCap).is_none() {
+        fail fallow.project.Problem { message: "$source: `mutation.mutantTimeCap` needs a duration such as 90s, 10m or 1h (at most 24h), got `${m.mutantTimeCap}`" }
+    }
+    for pat in m.ignore {
+        if pat.trim().is_empty() || pat.starts_with("/") || pat.contains("\\") || pat.contains("\0") || pat.split("/").any({ seg => seg == ".." }) {
+            fail fallow.project.Problem { message: "$source: `mutation.ignore` entries must be non-empty relative glob patterns without `..`, got `$pat`" }
+        }
+    }
+}
+
 pub fn validate(c: Config, source: str) fails { fallow.project.Problem } {
     let known = fallow.finding.rules()
     for name in c.rules.keys_view() {
@@ -64,6 +98,7 @@ pub fn validate(c: Config, source: str) fails { fallow.project.Problem } {
     if c.duplication.minOccurrences < 2 { fail fallow.project.Problem { message: "$source: `minOccurrences` must be 2 or more" } }
     if !fallow.health.number.is_limit(c.health.maxCrap) { fail fallow.project.Problem { message: "$source: `maxCrap` must be a number from 0 to 1000000000" } }
     if c.duplication.minLines < 1 { fail fallow.project.Problem { message: "$source: `minLines` must be 1 or more" } }
+    validate_mutation(c.mutation, source)?
 }
 
 /// Fails on a member of `value` that `known` does not have. A setting with a spelling error would have no effect.
@@ -85,7 +120,7 @@ priv fn check_settings(text: str, source: str) fails { fallow.project.Problem, s
         let seen: Set<str> = Set.new()
         for i in 0..keys.len() { if !seen.insert(keys[i].clone()) { fail fallow.project.Problem { message: "$source: the rule `${keys[i]}` occurs twice" } } }
     }
-    for section in ["health", "duplication"] {
+    for section in ["health", "duplication", "mutation"] {
         if doc.get_view(section) is .Some(part) && known.get_view(section) is .Some(names) {
             check_names(part.to_owned(), names.to_owned(), "$source: $section")?
         }

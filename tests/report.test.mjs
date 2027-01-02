@@ -22,6 +22,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 
+import { assertValidSchema, extractOutputSchema } from "../scripts/lib/json-schema-lite.mjs";
+
 const binary = resolve(process.env.BLOOD_FALLOW || "./blood-fallow");
 const formats = [
   "human",
@@ -3898,4 +3900,220 @@ test("mutation --workers validates bounds, appears in schema, and preserves dete
     }).stdout,
   );
   assert.deepEqual(parallel, serial);
+});
+
+test("mutation score, coverage, regression gates and mutation config work end-to-end", (t) => {
+  const { cwd, run, spawned, write } = project(t);
+  write(
+    "main.blood",
+    [
+      "namespace app",
+      "pub fn main() {}",
+      "pub fn adult(age: u64) -> bool { age >= 18 }",
+      "pub fn limit() -> u64 { 18 }",
+      "pub fn bonus() -> u64 { 7 }",
+      "pub fn lonely(n: u64) -> bool { n == 18 }",
+      "",
+    ].join("\n"),
+  );
+  write("gen.blood", "namespace app.gen\npub fn ignored_fn(x: u64) -> bool { x > 0 }\n");
+  write(
+    "main_tests.blood",
+    [
+      "namespace app",
+      'test "t adult" { assert adult(30) && !adult(5) }',
+      'test "t limit" { assert limit() == 18 }',
+      'test "t bonus" { assert bonus() == 7 }',
+      "",
+    ].join("\n"),
+  );
+
+  // Schema includes new flags, threshold_gate, and mutation_compare.
+  const schema = JSON.parse(run(0, "schema"));
+  const outputSchema = extractOutputSchema(schema);
+  for (const flag of ["--min-score", "--min-coverage", "--compare"]) {
+    assert.ok(schema.global_flags.includes(flag), `missing flag ${flag}`);
+    const row = schema.flags.find((f) => f.name === flag);
+    assert.ok(row && row.commands.includes("mutation"));
+  }
+  assert.ok(schema.$defs.threshold_gate);
+  assert.ok(schema.$defs.mutation_compare);
+  assert.ok(schema.$defs.mutation_regression);
+
+  // Validation errors: invalid flag bounds, --plan conflicts, unknown config keys, -o input overwrite.
+  for (const args of [
+    ["mutation", "--plan", "--all", "--min-score", "80"],
+    ["mutation", "--plan", "--all", "--min-coverage", "90"],
+    ["mutation", "--plan", "--all", "--compare", "base.json"],
+    ["mutation", "--all", "--min-score=-1"],
+    ["mutation", "--all", "--min-score", "101"],
+    ["mutation", "--all", "--min-coverage", "nope"],
+    ["mutation", "tasks", "--min-score", "80"],
+    ["health", "--compare", "base.json"],
+  ]) {
+    run(2, ...args, "-fjson");
+  }
+  write("blood-fallow.json", JSON.stringify({ mutation: { min_score: 80 } }));
+  assert.match(JSON.parse(run(2, "-fjson")).message, /there is no setting `min_score`/);
+
+  // Config mutation section: operators, ignore, minScore, minCoverage, workers, mutantTimeCap.
+  write(
+    "blood-fallow.json",
+    JSON.stringify({
+      mutation: {
+        minScore: 50,
+        minCoverage: 40,
+        operators: ["relational-operator", "numeric-literal"],
+        excludeOperators: [],
+        workers: 2,
+        mutantTimeCap: "2m",
+        ignore: ["gen.blood"],
+      },
+    }),
+  );
+  // Plan respects mutation.ignore and mutation.operators while allowing config minScore/minCoverage.
+  const plan = JSON.parse(run(0, "mutation", "--plan", "--all", "-fjson", "-q"));
+  assert.ok(plan.mutants.every((m) => m.file === "main.blood"));
+  assert.ok(
+    plan.mutants.every(
+      (m) => m.operator === "relational-operator" || m.operator === "numeric-literal",
+    ),
+  );
+
+  // Live run using config minScore: 50 passes even with survivors (mutation-survivors becomes advisory).
+  const configPass = JSON.parse(
+    spawned(0, ["mutation", "--all", "-fjson", "-q"], { timeout: 60000 }).stdout,
+  );
+  assert.equal(configPass.exit_code, 0);
+  assert.ok(configPass.summary.counts.survived > 0);
+  assert.equal(configPass.gate_outcomes["mutation-survivors"].status, "fail");
+  assert.equal(configPass.gate_outcomes["mutation-survivors"].enforced, false);
+  assert.equal(configPass.gate_outcomes["mutation-score"].status, "pass");
+  assert.equal(configPass.gate_outcomes["mutation-score"].enforced, true);
+  assert.equal(configPass.gate_outcomes["mutation-score"].threshold, 50);
+  assert.equal(configPass.gate_outcomes["mutation-coverage"].status, "pass");
+  assert.equal(configPass.gate_outcomes["mutation-coverage"].threshold, 40);
+
+  // CLI --min-score overrides config minScore and fails when above observed score.
+  const cliFail = JSON.parse(
+    spawned(1, ["mutation", "--all", "--min-score", "95", "--no-cache", "-fjson", "-q"], {
+      timeout: 60000,
+    }).stdout,
+  );
+  assert.equal(cliFail.exit_code, 1);
+  assert.equal(cliFail.gate_outcomes["mutation-survivors"].enforced, false);
+  assert.equal(cliFail.gate_outcomes["mutation-score"].status, "fail");
+  assert.equal(cliFail.gate_outcomes["mutation-score"].threshold, 95);
+
+  // CLI --min-coverage fails when coverage is below threshold.
+  const covFail = JSON.parse(
+    spawned(1, ["mutation", "--all", "--min-coverage", "99", "--no-cache", "-fjson", "-q"], {
+      timeout: 60000,
+    }).stdout,
+  );
+  assert.equal(covFail.gate_outcomes["mutation-coverage"].status, "fail");
+
+  // --compare: protect input from -o overwrite, reject plan / unrelated baseline, detect regression and improvement.
+  write("baseline.json", JSON.stringify(configPass));
+  run(2, "mutation", "--all", "--compare", "baseline.json", "-o", "baseline.json");
+  write("plan.json", JSON.stringify(plan));
+  run(2, "mutation", "--all", "--compare", "plan.json", "-fjson", "-q");
+  const unrelated = structuredClone(configPass);
+  unrelated.mutants = unrelated.mutants.map((m, idx) => ({ ...m, mutant_id: `other-${idx}` }));
+  write("unrelated.json", JSON.stringify(unrelated));
+  run(2, "mutation", "--all", "--compare", "unrelated.json", "-fjson", "-q");
+
+  // Synthesize a regression: mark the currently surviving mutant as killed in baseline.
+  const regBase = structuredClone(configPass);
+  const surv = regBase.mutants.find((m) => m.status === "survived");
+  assert.ok(surv);
+  surv.status = "killed";
+  surv.killed_by = "app.t_old_guard";
+  write("reg-base.json", JSON.stringify(regBase));
+  const regReport = JSON.parse(
+    spawned(1, ["mutation", "--all", "--compare", "reg-base.json", "--no-cache", "-fjson", "-q"], {
+      timeout: 60000,
+    }).stdout,
+  );
+  assert.equal(regReport.compare.compared, configPass.mutants.length);
+  assert.equal(regReport.compare.not_compared, 0);
+  assert.equal(regReport.compare.regressions.length, 1);
+  assert.equal(regReport.compare.regressions[0].mutant_id, surv.mutant_id);
+  assert.equal(regReport.compare.regressions[0].killed_by, "app.t_old_guard");
+  assert.equal(regReport.compare.regressions[0].previous_status, "killed");
+  assert.equal(regReport.compare.regressions[0].status, "survived");
+  assert.equal(regReport.gate_outcomes["mutation-regressions"].status, "fail");
+  assert.equal(regReport.gate_outcomes["mutation-regressions"].observed, 1);
+
+  // Untested mutants (--max-mutants 1) count in not_compared rather than compared.
+  const partialCmp = JSON.parse(
+    spawned(
+      0,
+      [
+        "mutation",
+        "--all",
+        "--max-mutants",
+        "1",
+        "--compare",
+        "baseline.json",
+        "--report-only",
+        "--no-cache",
+        "-fjson",
+        "-q",
+      ],
+      { timeout: 60000 },
+    ).stdout,
+  );
+  assert.equal(partialCmp.compare.compared, 1);
+  assert.equal(partialCmp.compare.not_compared, configPass.mutants.length - 1);
+  assert.equal(partialCmp.compare.missing, 0);
+
+  // Comparing against .blood-fallow/cache/mutation/last.json preserves last.json on retry.
+  write(".blood-fallow/cache/mutation/last.json", JSON.stringify(regBase));
+  const retry1 = JSON.parse(
+    spawned(
+      1,
+      ["mutation", "--all", "--compare", ".blood-fallow/cache/mutation/last.json", "-fjson", "-q"],
+      { timeout: 60000 },
+    ).stdout,
+  );
+  const retry2 = JSON.parse(
+    spawned(
+      1,
+      ["mutation", "--all", "--compare", ".blood-fallow/cache/mutation/last.json", "-fjson", "-q"],
+      { timeout: 60000 },
+    ).stdout,
+  );
+  assert.equal(retry1.compare.regressions.length, 1);
+  assert.equal(retry2.compare.regressions.length, 1);
+
+  // Saved report with threshold_gate and compare still works with mutation tasks and mutation inspect.
+  write(".blood-fallow/cache/mutation/last.json", JSON.stringify(regReport));
+  const tasks = JSON.parse(run(0, "mutation", "tasks", "-fjson", "-q"));
+  assert.equal(tasks.kind, "mutation-tasks");
+  assert.ok(tasks.summary.tasks >= 1);
+  const inspected = JSON.parse(
+    run(0, "mutation", "inspect", surv.mutant_id.slice(0, 8), "-fjson", "-q"),
+  );
+  assert.equal(inspected.kind, "mutation-inspect");
+  assert.equal(inspected.mutant_id, surv.mutant_id);
+
+  // Clean up blood-fallow.json -> verify v0.2.0 default behavior (no threshold gates, survivors enforced).
+  rmSync(join(cwd, "blood-fallow.json"));
+  const v02 = JSON.parse(
+    spawned(
+      1,
+      ["mutation", "--all", "--operators", "relational-operator", "--no-cache", "-fjson", "-q"],
+      {
+        timeout: 60000,
+      },
+    ).stdout,
+  );
+  assert.deepEqual(Object.keys(v02.gate_outcomes), ["mutation-survivors"]);
+  assert.equal(v02.gate_outcomes["mutation-survivors"].enforced, true);
+  assert.equal(v02.compare, undefined);
+
+  for (const doc of [configPass, cliFail, covFail, regReport, partialCmp, v02]) {
+    assertValidSchema(outputSchema, doc);
+  }
 });

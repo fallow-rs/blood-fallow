@@ -145,6 +145,11 @@ priv fn reports(kinds: Vec<str>, analyses: Vec<str>, checks: Vec<str>, names: Ve
       "status":{"enum":["pass","fail"]},"enforced":{"type":"boolean"},
       "observed":{"$$ref":"#/$$defs/count"},"threshold":{"const":0}
     }},
+    "threshold_gate":{"type":"object","required":["status","enforced","observed","threshold"],"properties":{
+      "status":{"enum":["pass","fail"]},"enforced":{"type":"boolean"},
+      "observed":{"type":["number","null"],"minimum":0,"maximum":100},
+      "threshold":{"type":"number","minimum":0,"maximum":100}
+    }},
     "health":{"type":"object","required":["language","formula_version","score","grade","metrics","penalties"],"properties":{
       "language":{"const":"blood"},"formula_version":{"const":1},"score":{"type":"number"},"grade":{"enum":["A","B","C","D","F"]},
       "metrics":{"type":"object","required":["total_files","definitions","functions","critical_functions","large_functions","lines","duplicated_lines"],
@@ -351,7 +356,35 @@ priv fn plan_defs() -> str {
 }
 
 priv fn run_defs() -> str {
+    let all_ops = [o.name.clone() for o in fallow.mutation.catalog()]
+    all_ops.push("authored")
+    let operators = std.json.encode(all_ops)
     """
+    "mutation_regression":{"type":"object",
+      "required":["mutant_id","file","line","column","operator","function","previous_status","status","killed_by"],
+      "additionalProperties":false,
+      "properties":{
+        "mutant_id":{"type":"string"},
+        "file":{"type":"string"},
+        "line":{"$$ref":"#/$$defs/count"},
+        "column":{"$$ref":"#/$$defs/count"},
+        "operator":{"enum":$operators},
+        "function":{"type":"string"},
+        "previous_status":{"enum":["killed","timeout"]},
+        "status":{"enum":["survived","no_coverage"]},
+        "killed_by":{"type":"string"}
+      }},
+    "mutation_compare":{"type":"object",
+      "required":["compared","not_compared","regressions","improvements","new","missing"],
+      "additionalProperties":false,
+      "properties":{
+        "compared":{"$$ref":"#/$$defs/count"},
+        "not_compared":{"$$ref":"#/$$defs/count"},
+        "regressions":{"type":"array","items":{"$$ref":"#/$$defs/mutation_regression"}},
+        "improvements":{"$$ref":"#/$$defs/count"},
+        "new":{"$$ref":"#/$$defs/count"},
+        "missing":{"$$ref":"#/$$defs/count"}
+      }},
     "mutation":{"required":["kind","exit_code","scope","completion","files","summary","mutants","gate_outcomes"],"properties":{
       "kind":{"const":"mutation"},"exit_code":{"enum":[0,1]},"scope":{"$$ref":"#/$$defs/mutation_scope"},
       "completion":{"enum":["complete","partial"]},
@@ -362,7 +395,8 @@ priv fn run_defs() -> str {
         "score":{"$$ref":"#/$$defs/ratio"},"coverage":{"$$ref":"#/$$defs/ratio"}}},
       "mutants":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/mutant"},{"required":["status","tests"]}]}},
       "authored":{"type":"array","items":{"allOf":[{"$$ref":"#/$$defs/authored_mutant"},{"required":["status","tests"]}]}},
-      "gate_outcomes":{"type":"object","required":["mutation-survivors"],"additionalProperties":{"$$ref":"#/$$defs/gate"}}
+      "compare":{"$$ref":"#/$$defs/mutation_compare"},
+      "gate_outcomes":{"type":"object","required":["mutation-survivors"],"additionalProperties":{"anyOf":[{"$$ref":"#/$$defs/gate"},{"$$ref":"#/$$defs/threshold_gate"}]}}
     }}
     """
 }

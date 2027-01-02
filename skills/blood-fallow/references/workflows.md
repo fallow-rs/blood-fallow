@@ -133,3 +133,11 @@ blood-fallow mutation --plan --mutants mutants.json --format json --quiet
 ```
 
 With no path, no `--all`, and no `--changed-since`, `--mutants <file>` plans or runs only the authored mutants (`scope.mode: "authored"`). Combine it with paths, `--all`, or `--changed-since` to include both generated and authored mutants. Authored mutants appear in `authored[]` outside `summary`, and `mutation tasks` and `mutation inspect` read them from the saved report without `--mutants`.
+
+7. Enforce score, coverage, and regression gates on mutation runs (or configure defaults in `blood-fallow.json` under `"mutation"`):
+
+```bash
+blood-fallow mutation --base origin/main --min-score 80 --min-coverage 90 --compare baseline.json --format json --quiet
+```
+
+CLI flags override `blood-fallow.json` `mutation` keys (`minScore`, `minCoverage`, `operators`, `excludeOperators`, `workers`, `mutantTimeCap`), and `mutation.ignore` merges additively with top-level `ignore`. Setting `--min-score` or `mutation.minScore` keeps `mutation-survivors` in `gate_outcomes` with `enforced: false`.

@@ -101,6 +101,22 @@ pub fn parse_operator_list(flag: str, value: str) -> Vec<str> fails { fallow.pro
     out
 }
 
+/// Expands a list of operator names or groups (`default`, `opt-in`, `all`), for example from `blood-fallow.json`.
+pub fn expand_operators(entries: Vec<str>, source: str) -> Vec<str> fails { fallow.project.Problem } {
+    let out: Vec<str> = []
+    for raw in entries {
+        let token = raw.trim()
+        if token.is_empty() { fail fallow.project.Problem { message: "$source: operator name cannot be empty" } }
+        let names = try { expand_operator(token)? } catch {
+            fallow.project.Problem { message } => fail fallow.project.Problem { message: "$source: $message" }
+        }
+        for name in names {
+            if !out.contains(name) { out.push(name.clone()) }
+        }
+    }
+    out
+}
+
 /// Computes the enabled operator set from optional `--operators` and `--exclude-operators` lists.
 pub fn select(include: Vec<str>, include_set: bool, exclude: Vec<str>) -> Set<str> fails { fallow.project.Problem } {
     let out: Set<str> = if include_set {
@@ -112,7 +128,7 @@ pub fn select(include: Vec<str>, include_set: bool, exclude: Vec<str>) -> Set<st
     }
     for name in exclude { let _ = out.remove(name) }
     if out.is_empty() {
-        fail fallow.project.Problem { message: "operator selection leaves no mutation operators enabled; check `--operators` and `--exclude-operators`" }
+        fail fallow.project.Problem { message: "operator selection leaves no mutation operators enabled; check `--operators`, `--exclude-operators`, and `mutation` config" }
     }
     out
 }

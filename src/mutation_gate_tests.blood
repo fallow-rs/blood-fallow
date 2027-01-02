@@ -1,0 +1,264 @@
+/// Unit tests for mutation gates, `--compare` baseline evaluation, and `blood-fallow.json` `mutation` config.
+namespace fallow.mutation.gate.tests
+
+priv fn sample_report(mutants_json: str, authored_json: str = "") -> str {
+    let authored_part = if authored_json.is_empty() { "" } else { ",\"authored\":[$authored_json]" }
+    "{${fallow.report.HEADER},\"kind\":\"mutation\",\"exit_code\":0,\"scope\":{\"mode\":\"all\",\"base\":\"origin/main\",\"commit\":\"\",\"paths\":[],\"functions\":2},\"completion\":\"complete\",\"files\":{},\"summary\":{\"counts\":{\"total\":2,\"killed\":1,\"timeout\":0,\"survived\":1,\"no_coverage\":0,\"compile_error\":0,\"runtime_error\":0,\"pending\":0},\"score\":0.5,\"coverage\":1.0},\"mutants\":[$mutants_json]$authored_part,\"gate_outcomes\":{\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":1,\"threshold\":0}}}\n"
+}
+
+priv fn make_current(id: str, status: str, file: str = "src/a.blood", line: u64 = 10, col: u64 = 5, op: str = "relational-operator", func: str = "app.f") -> fallow.mutation.gate.CurrentEntry {
+    fallow.mutation.gate.CurrentEntry {
+        mutant_id: id.clone(), file: file.clone(), line, column: col, operator: op.clone(), function: func.clone(), status: status.clone()
+    }
+}
+
+priv fn config_err(text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/cfg/blood-fallow.json", text)?
+    try {
+        let _ = fallow.config.load("/cfg", "")?
+        ""
+    } catch {
+        fallow.project.Problem { message } => message
+    }
+}
+
+test "parse_percent and seconds validate bounds and reject invalid inputs" {
+    assert fallow.mutation.gate.seconds("90s") == .Some(90)
+    assert fallow.mutation.gate.seconds("3m") == .Some(180)
+    assert fallow.mutation.gate.seconds("24h") == .Some(86_400)
+    for bad in ["", "0s", "25h", "1d", "-5s", "1.5m", "10"] {
+        assert fallow.mutation.gate.seconds(bad).is_none()
+    }
+    assert fallow.mutation.gate.parse_percent("--min-score", "0")? == 0.0
+    assert fallow.mutation.gate.parse_percent("--min-score", "80")? == 80.0
+    assert fallow.mutation.gate.parse_percent("--min-score", "87.5")? == 87.5
+    assert fallow.mutation.gate.parse_percent("--min-score", "100")? == 100.0
+    for bad in ["", "-0", "-1", "100.1", "NaN", "inf", "80%", "abc"] {
+        let err = try {
+            let _ = fallow.mutation.gate.parse_percent("--min-score", bad)?
+            ""
+        } catch { fallow.project.Problem { message } => message }
+        assert !err.is_empty()
+    }
+}
+
+test "evaluate preserves v0.2.0 default behavior and makes survivors advisory when min-score is set" {
+    // Default (no threshold gates): survivors enforced, exact v0.2.0 JSON shape.
+    let def = fallow.mutation.gate.evaluate(
+        fallow.mutation.gate.Policy { enforced: true, min_score: .None, min_coverage: .None, has_authored: false, has_compare: false }
+        fallow.mutation.gate.Inputs { survived: 2, authored_survived: 0, score: .Some(0.6), coverage: .Some(1.0), regressions: 0 }
+    )
+    assert def.exit_code == 1
+    assert def.survivors.status == "fail" && def.survivors.enforced && def.survivors.observed == 2
+    assert def.score.is_none() && def.coverage.is_none() && def.regressions.is_none()
+    assert fallow.mutation.gate.outcomes_json(def) == "{\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":2,\"threshold\":0}}"
+    assert fallow.mutation.gate.human_summary(def, .None) == ""
+
+    // With min_score set, mutation-survivors stays present with enforced: false so a score minimum below 100 works.
+    let scored_pass = fallow.mutation.gate.evaluate(
+        fallow.mutation.gate.Policy { enforced: true, min_score: .Some(80.0), min_coverage: .None, has_authored: false, has_compare: false }
+        fallow.mutation.gate.Inputs { survived: 1, authored_survived: 0, score: .Some(0.85), coverage: .Some(1.0), regressions: 0 }
+    )
+    assert scored_pass.exit_code == 0
+    assert scored_pass.survivors.status == "fail" && !scored_pass.survivors.enforced
+    assert scored_pass.score is .Some(g) && g.status == "pass" && g.enforced && g.observed == .Some(85.0) && g.threshold == 80.0
+
+    // Two-decimal human formatting avoids displaying 66.67% vs 66.7% as equal when the gate fails.
+    let two_thirds = fallow.mutation.gate.evaluate(
+        fallow.mutation.gate.Policy { enforced: true, min_score: .Some(66.7), min_coverage: .None, has_authored: false, has_compare: false }
+        fallow.mutation.gate.Inputs { survived: 1, authored_survived: 0, score: .Some(0.6667), coverage: .Some(1.0), regressions: 0 }
+    )
+    assert two_thirds.exit_code == 1
+    assert fallow.mutation.gate.human_summary(two_thirds, .None).contains("mutation-score: fail (66.67%, threshold 66.7%)")
+
+    // IEEE 754 edge case: 0.57 * 100.0 must equal 57.0 and pass --min-score 57.
+    let exact_edge = fallow.mutation.gate.evaluate(
+        fallow.mutation.gate.Policy { enforced: true, min_score: .Some(57.0), min_coverage: .Some(29.0), has_authored: false, has_compare: false }
+        fallow.mutation.gate.Inputs { survived: 1, authored_survived: 0, score: .Some(0.57), coverage: .Some(0.29), regressions: 0 }
+    )
+    assert exact_edge.exit_code == 0
+    assert exact_edge.score is .Some(sg) && sg.status == "pass" && sg.observed == .Some(57.0)
+    assert exact_edge.coverage is .Some(cg) && cg.status == "pass" && cg.observed == .Some(29.0)
+
+    // Score below threshold fails with exit code 1.
+    let scored_fail = fallow.mutation.gate.evaluate(
+        fallow.mutation.gate.Policy { enforced: true, min_score: .Some(80.0), min_coverage: .None, has_authored: false, has_compare: false }
+        fallow.mutation.gate.Inputs { survived: 1, authored_survived: 0, score: .Some(0.75), coverage: .Some(1.0), regressions: 0 }
+    )
+    assert scored_fail.exit_code == 1
+    assert scored_fail.score is .Some(sg) && sg.status == "fail" && sg.observed == .Some(75.0)
+
+    // Report-only disables enforcement on every gate while preserving observed values and fail status.
+    let report_only = fallow.mutation.gate.evaluate(
+        fallow.mutation.gate.Policy { enforced: false, min_score: .Some(80.0), min_coverage: .Some(90.0), has_authored: true, has_compare: true }
+        fallow.mutation.gate.Inputs { survived: 2, authored_survived: 1, score: .Some(0.5), coverage: .Some(0.5), regressions: 1 }
+    )
+    assert report_only.exit_code == 0
+    assert !report_only.survivors.enforced
+    assert report_only.authored_survivors is .Some(ag) && !ag.enforced && ag.status == "fail"
+    assert report_only.score is .Some(sg) && !sg.enforced && sg.status == "fail"
+    assert report_only.coverage is .Some(cg) && !cg.enforced && cg.status == "fail"
+    assert report_only.regressions is .Some(rg) && !rg.enforced && rg.status == "fail"
+}
+
+test "null data passes threshold gates with observed null, and min-coverage alone keeps survivors enforced" {
+    let empty_data = fallow.mutation.gate.evaluate(
+        fallow.mutation.gate.Policy { enforced: true, min_score: .Some(80.0), min_coverage: .Some(90.0), has_authored: false, has_compare: false }
+        fallow.mutation.gate.Inputs { survived: 0, authored_survived: 0, score: .None, coverage: .None, regressions: 0 }
+    )
+    assert empty_data.exit_code == 0
+    let json = fallow.mutation.gate.outcomes_json(empty_data)
+    assert json.contains("\"mutation-score\":{\"status\":\"pass\",\"enforced\":true,\"observed\":null,\"threshold\":80")
+    assert json.contains("\"mutation-coverage\":{\"status\":\"pass\",\"enforced\":true,\"observed\":null,\"threshold\":90")
+
+    // min-coverage without min-score keeps mutation-survivors enforced.
+    let cov_only = fallow.mutation.gate.evaluate(
+        fallow.mutation.gate.Policy { enforced: true, min_score: .None, min_coverage: .Some(50.0), has_authored: false, has_compare: false }
+        fallow.mutation.gate.Inputs { survived: 1, authored_survived: 0, score: .Some(0.8), coverage: .Some(1.0), regressions: 0 }
+    )
+    assert cov_only.exit_code == 1
+    assert cov_only.survivors.enforced && cov_only.survivors.status == "fail"
+    assert cov_only.coverage is .Some(cg) && cg.status == "pass"
+
+    // Authored survivors remain enforced even when min_score passes.
+    let authored = fallow.mutation.gate.evaluate(
+        fallow.mutation.gate.Policy { enforced: true, min_score: .Some(50.0), min_coverage: .None, has_authored: true, has_compare: false }
+        fallow.mutation.gate.Inputs { survived: 1, authored_survived: 1, score: .Some(0.8), coverage: .Some(1.0), regressions: 0 }
+    )
+    assert authored.exit_code == 1
+    assert !authored.survivors.enforced
+    assert authored.authored_survivors is .Some(ag) && ag.enforced && ag.status == "fail"
+}
+
+test "load_baseline and compare detect regressions, improvements, new, missing, and validation errors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/sub")?
+        let mutants: Vec<str> = [
+            "{\"mutant_id\":\"id-kill-to-surv\",\"status\":\"killed\",\"killed_by\":\"app.t_one\"}"
+            "{\"mutant_id\":\"id-time-to-nocov\",\"status\":\"timeout\",\"killed_by\":\"app.t_loop\"}"
+            "{\"mutant_id\":\"id-surv-to-kill\",\"status\":\"survived\"}"
+            "{\"mutant_id\":\"id-still-surv\",\"status\":\"survived\"}"
+            "{\"mutant_id\":\"id-pending-pair\",\"status\":\"killed\",\"killed_by\":\"app.t_p\"}"
+            "{\"mutant_id\":\"id-missing\",\"status\":\"killed\",\"killed_by\":\"app.t_old\"}"
+        ]
+        let authored: Vec<str> = [
+            "{\"mutant_id\":\"id-auth-reg\",\"status\":\"killed\",\"killed_by\":\"app.t_auth\"}"
+            "{\"mutant_id\":\"id-auth-na\",\"status\":\"not_applied\"}"
+        ]
+        std.sys.write_text("/p/base.json", sample_report(std.text.join(mutants, ","), std.text.join(authored, ",")))?
+        let base = fallow.mutation.gate.load_baseline("/p", "base.json")?
+        assert base.entries.len() == 7
+
+        let current: Vec<fallow.mutation.gate.CurrentEntry> = [
+            make_current("id-kill-to-surv", "survived", "src/a.blood", 12, 9, "relational-operator", "app.adult")
+            make_current("id-time-to-nocov", "no_coverage", "src/a.blood", 20, 5, "removed-assignment", "app.spin")
+            make_current("id-surv-to-kill", "killed")
+            make_current("id-still-surv", "survived")
+            make_current("id-pending-pair", "pending")
+            make_current("id-auth-reg", "survived", "src/a.blood", 30, 5, "authored", "app.check")
+            make_current("id-brand-new", "survived")
+        ]
+        let cmp = fallow.mutation.gate.compare(base, current)?
+        assert cmp.compared == 5 && cmp.not_compared == 1 && cmp.improvements == 1 && cmp.new == 1 && cmp.missing == 1
+        assert cmp.regressions.len() == 3
+        assert cmp.regressions[0].mutant_id == "id-kill-to-surv" && cmp.regressions[0].previous_status == "killed" && cmp.regressions[0].status == "survived" && cmp.regressions[0].killed_by == "app.t_one"
+        assert cmp.regressions[1].mutant_id == "id-time-to-nocov" && cmp.regressions[1].previous_status == "timeout" && cmp.regressions[1].status == "no_coverage" && cmp.regressions[1].killed_by == "app.t_loop"
+        assert cmp.regressions[2].mutant_id == "id-auth-reg" && cmp.regressions[2].operator == "authored" && cmp.regressions[2].killed_by == "app.t_auth"
+
+        // Empty current run succeeds without zero-overlap error.
+        let empty_cmp = fallow.mutation.gate.compare(base, [])?
+        assert empty_cmp.compared == 0 && empty_cmp.not_compared == 0 && empty_cmp.regressions.is_empty() && empty_cmp.missing == 7
+
+        // Non-empty current run with zero shared mutant_ids fails with exit 2 Problem.
+        let overlap_err = try {
+            let _ = fallow.mutation.gate.compare(base, [make_current("unrelated-id", "killed")])?
+            ""
+        } catch { fallow.project.Problem { message } => message }
+        assert overlap_err.contains("shares no `mutant_id`")
+
+        // Human summary renders compare, regressions, and gates cleanly.
+        let outcomes = fallow.mutation.gate.evaluate(
+            fallow.mutation.gate.Policy { enforced: true, min_score: .Some(80.0), min_coverage: .None, has_authored: false, has_compare: true }
+            fallow.mutation.gate.Inputs { survived: 3, authored_survived: 0, score: .Some(0.5), coverage: .Some(0.8), regressions: cmp.regressions.len() }
+        )
+        let text = fallow.mutation.gate.human_summary(outcomes, .Some(cmp))
+        assert text.contains("compare: 5 compared, 1 not compared, 3 regressions, 1 improvement, 1 new, 1 missing")
+        assert text.contains("was killed by app.t_one, now survived")
+        assert text.contains("mutation-score: fail (50.00%, threshold 80%)") && text.contains("mutation-regressions: fail")
+
+        // Invalid baseline files fail cleanly.
+        for (name, content, expected) in [
+            ("bad.json", "{not json", "not valid JSON")
+            ("plan.json", "{${fallow.report.HEADER},\"kind\":\"mutation-plan\",\"mutants\":[]}", "mutation-plan")
+            ("other.json", "{${fallow.report.HEADER},\"kind\":\"combined\",\"mutants\":[]}", "kind: \"mutation\"")
+            ("ver.json", "{\"protocol_version\":2,\"schema_version\":1,\"language\":\"blood\",\"kind\":\"mutation\",\"mutants\":[]}", "protocol v1")
+            ("bad_status.json", sample_report("{\"mutant_id\":\"abc\",\"status\":\"bogus\"}"), "invalid status")
+        ] {
+            std.sys.write_text("/p/$name", content)?
+            let msg = try {
+                let _ = fallow.mutation.gate.load_baseline("/p", name)?
+                ""
+            } catch { fallow.project.Problem { message } => message }
+            assert msg.contains(expected)
+        }
+        let dir_msg = try {
+            let _ = fallow.mutation.gate.load_baseline("/p", "sub")?
+            ""
+        } catch { fallow.project.Problem { message } => message }
+        assert dir_msg.contains("not a regular file")
+    }
+}
+
+test "blood-fallow.json mutation config validates camelCase keys and bounds" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        // Full valid mutation section.
+        let valid = """
+            {"mutation":{
+              "minScore":80,
+              "minCoverage":90.5,
+              "operators":["default","relational-operator"],
+              "excludeOperators":["unary-operator"],
+              "workers":2,
+              "mutantTimeCap":"3m",
+              "ignore":["src/generated/**"]
+            }}
+            """
+        std.sys.write_text("/cfg/blood-fallow.json", valid)?
+        let loaded = fallow.config.load("/cfg", "")?
+        assert loaded.mutation.minScore == .Some(80.0)
+        assert loaded.mutation.minCoverage == .Some(90.5)
+        assert loaded.mutation.operators == ["default", "relational-operator"]
+        assert loaded.mutation.excludeOperators == ["unary-operator"]
+        assert loaded.mutation.workers == 2
+        assert loaded.mutation.mutantTimeCap == "3m"
+        assert loaded.mutation.ignore == ["src/generated/**"]
+
+        // Default config encodes and reloads cleanly.
+        let encoded = std.json.encode_pretty(fallow.config.Config {})
+        std.sys.write_text("/cfg/blood-fallow.json", "$encoded\n")?
+        let roundtrip = fallow.config.load("/cfg", "")?
+        assert roundtrip.mutation.minScore.is_none() && roundtrip.mutation.workers == 0 && roundtrip.mutation.mutantTimeCap.is_empty()
+
+        // Invalid keys and out-of-range values fail validation.
+        for (bad, expected) in [
+            ("{\"mutation\":{\"min_score\":80}}", "there is no setting `min_score`")
+            ("{\"mutation\":{\"unknownKey\":1}}", "there is no setting `unknownKey`")
+            ("{\"mutation\":{\"minScore\":-1}}", "mutation.minScore")
+            ("{\"mutation\":{\"minScore\":100.1}}", "mutation.minScore")
+            ("{\"mutation\":{\"minCoverage\":101}}", "mutation.minCoverage")
+            ("{\"mutation\":{\"operators\":[\"no-such-op\"]}}", "mutation.operators: there is no mutation operator `no-such-op`")
+            ("{\"mutation\":{\"operators\":[\"\"]}}", "cannot be empty")
+            ("{\"mutation\":{\"excludeOperators\":[\"bogus\"]}}", "mutation.excludeOperators: there is no mutation operator `bogus`")
+            ("{\"mutation\":{\"workers\":65}}", "mutation.workers")
+            ("{\"mutation\":{\"mutantTimeCap\":\"5\"}}", "mutation.mutantTimeCap")
+            ("{\"mutation\":{\"mutantTimeCap\":\"25h\"}}", "mutation.mutantTimeCap")
+            ("{\"mutation\":{\"ignore\":[\"\"]}}", "mutation.ignore")
+            ("{\"mutation\":{\"ignore\":[\"/abs/**\"]}}", "mutation.ignore")
+            ("{\"mutation\":{\"ignore\":[\"../up/**\"]}}", "mutation.ignore")
+        ] {
+            let err = config_err(bad)?
+            assert err.contains(expected)
+        }
+    }
+}

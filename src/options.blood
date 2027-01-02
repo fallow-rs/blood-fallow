@@ -129,7 +129,13 @@ priv fn saved_rows() -> Vec<OptionRow> {
     ]
 }
 
-priv fn gate_rows() -> Vec<OptionRow> { [] }
+priv fn gate_rows() -> Vec<OptionRow> {
+    [
+        row("--min-score", [], "PCT", "mutation", "Fail when mutation score percentage is below PCT (0 to 100).")
+        row("--min-coverage", [], "PCT", "mutation", "Fail when mutation coverage percentage is below PCT (0 to 100).")
+        row("--compare", [], "FILE", "mutation", "Fail on regressions compared with a previous mutation JSON report.")
+    ]
+}
 
 priv fn authored_rows() -> Vec<OptionRow> {
     [row("--mutants", [], "FILE", "mutation", "JSON file of authored mutants to plan or run.")]
