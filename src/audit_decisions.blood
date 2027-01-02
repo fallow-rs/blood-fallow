@@ -1,0 +1,775 @@
+/// Ranked structural review decisions for `blood-fallow audit --decisions` and `audit --brief`.
+namespace fallow.audit.decisions
+
+/// Default decision-surface cap.
+pub const DEFAULT_CAP: u64 = 4
+/// Minimum allowed value for `--max-decisions`.
+pub const MIN_CAP: u64 = 3
+/// Maximum allowed value for `--max-decisions`.
+pub const MAX_CAP: u64 = 5
+
+/// Reversibility weight for a major dependency bump, aligned with public-API changes.
+priv const MAJOR_BUMP_WEIGHT: u64 = 3
+/// SHA-256 hex digest of an empty (0-byte) source file.
+priv const EMPTY_SHA256: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// The three validated structural decision categories.
+@derive(Copy, Eq, Show)
+pub enum Category {
+    CouplingBoundary
+    PublicApiContract
+    Dependency
+}
+
+/// Stable kebab-case wire tag for a decision category.
+pub fn Category.tag(c: Category) -> str {
+    match c {
+        .CouplingBoundary => "coupling-boundary"
+        .PublicApiContract => "public-api-contract"
+        .Dependency => "dependency"
+    }
+}
+
+/// Per-category reversibility weight used for consequence ranking.
+priv fn Category.reversibility_weight(c: Category) -> u64 {
+    match c {
+        .Dependency => 5
+        .PublicApiContract => 3
+        .CouplingBoundary => 2
+    }
+}
+
+/// One consequential structural decision framed as a review question.
+@derive(Eq, Show)
+pub struct Decision {
+    pub signal_id: str
+    pub category: Category
+    pub question: str
+    pub anchor_file: str
+    pub anchor_line: u64
+    pub signal_key: str
+    pub blast: u64
+    pub consequence: u64
+    pub internal_consumer_count: u64
+    pub tradeoff: str
+}
+
+/// Note emitted when more structural decisions exist than the configured cap.
+@derive(Eq, Show)
+pub struct TruncationNote {
+    pub collapsed: u64
+    pub reason: str
+}
+
+/// Ranked, capped decision surface together with the total count of emitted signals.
+pub struct Surface {
+    pub decisions: Vec<Decision>
+    pub truncated: Option<TruncationNote>
+    pub signal_count: u64
+}
+
+/// Delta and cap parameters for `extract`.
+pub struct Inputs {
+    pub base_snapshot: Option<fallow.audit.snapshot.Snapshot>
+    pub deltas: fallow.audit.deltas.Deltas
+    pub affected_count: u64
+    pub cap: u64
+}
+
+/// Output rendering mode for `audit --decisions`.
+@derive(Copy, Eq)
+pub enum RenderMode {
+    Human
+    Json
+    HumanAndJson
+}
+
+struct DepEntry {
+    name: str
+    from_ver: str
+    to_ver: str
+    is_bump: bool
+}
+
+struct DepAnchor {
+    manifest: str
+    is_bump: bool
+    has_git: bool
+    entries: Vec<DepEntry>
+    importers: u64
+    out_of_diff_importers: u64
+    line: u64
+}
+
+struct CoordAnchor {
+    changed_file: str
+    consumed_symbols: Vec<str>
+    consumer_count: u64
+    line: u64
+}
+
+struct AnchorCtx {
+    file_lines: Map<str, u64>
+    in_diff: Set<str>
+    file_ids: Map<str, u64>
+    fallback_file: str
+}
+
+priv fn plural_s(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+priv fn modules_word(n: u64) -> str { if n == 1 { "module" } else { "modules" } }
+
+priv fn agrees(verb: str, n: u64) -> str { if n == 1 { "${verb}s" } else { verb.clone() } }
+
+/// Derives a deterministic, category-namespaced `signal_id` (`sig:<16-hex>`).
+priv fn derive_signal_id(category: Category, candidate_key: str) -> str {
+    "sig:${fallow.finding.fingerprint([category.tag(), candidate_key.clone()])}"
+}
+
+priv fn text_line_count(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let n: u64 = 0
+    for _ in text.lines() { n += 1 }
+    n
+}
+
+priv fn source_line_count(src: fallow.facts.Source, fact: fallow.facts.Facts) -> u64 {
+    if !src.text.is_empty() { return text_line_count(src.text) }
+    if src.digest == EMPTY_SHA256 { return 0 }
+    fact.lines
+}
+
+priv fn has_lines(ctx: AnchorCtx, path: str) -> bool {
+    (ctx.file_lines.get_cloned(path) ?? 0) > 0
+}
+
+priv fn record_source_lines(sources: [fallow.facts.Source], facts: [fallow.facts.Facts], mut file_lines: Map<str, u64>, mut file_ids: Map<str, u64>) -> str {
+    let fallback = ""
+    for i in 0..sources.len() {
+        let path = sources[i].path
+        let lines = source_line_count(sources[i], facts[i])
+        file_lines.insert(path.clone(), lines)
+        file_ids.insert(path.clone(), i)
+        if lines > 0 && (fallback.is_empty() || path < fallback) { fallback = path.clone() }
+    }
+    fallback
+}
+
+priv fn record_manifest_lines(packages: Vec<fallow.project.Package>, mut file_lines: Map<str, u64>, mut fallback: str) {
+    for p in packages {
+        let manifest = fallow.project.join(p.dir, "package.blood")
+        let lines = text_line_count(p.source)
+        file_lines.insert(manifest.clone(), lines)
+        if lines > 0 && (fallback.is_empty() || manifest == "package.blood") { fallback = manifest }
+    }
+}
+
+priv fn changed_path_set(changes: fallow.audit.changes.Changes) -> Set<str> {
+    let in_diff: Set<str> = Set.new()
+    for c in changes.files {
+        if c.status != "D" && !c.path.is_empty() { let _ = in_diff.insert(c.path.clone()) }
+    }
+    in_diff
+}
+
+priv fn build_anchor_ctx(input: fallow.analysis.Input, changes: fallow.audit.changes.Changes) -> AnchorCtx {
+    let file_lines: Map<str, u64> = Map.new()
+    let file_ids: Map<str, u64> = Map.new()
+    let fallback_file = record_source_lines(input.sources, input.facts, mut file_lines, mut file_ids)
+    record_manifest_lines(input.project.packages, mut file_lines, mut fallback_file)
+    AnchorCtx { file_lines, in_diff: changed_path_set(changes), file_ids, fallback_file }
+}
+
+priv fn clamp_line(ctx: AnchorCtx, path: str, line: u64) -> u64 {
+    let max_line = ctx.file_lines.get_cloned(path) ?? 1
+    if max_line == 0 { return 1 }
+    if line < 1 { return 1 }
+    if line > max_line { max_line } else { line }
+}
+
+priv fn out_of_diff_importers(index: fallow.graph.index.Index, ctx: AnchorCtx, path: str) -> u64 {
+    let .Some(id) = ctx.file_ids.get_cloned(path) else { return 0 }
+    let count: u64 = 0
+    for consumer in index.back[id] {
+        if !index.in_test[consumer] && !ctx.in_diff.contains(index.files[consumer]) { count += 1 }
+    }
+    count
+}
+
+priv fn make_decision(category: Category, signal_key: str, question: str, anchor_file: str, anchor_line: u64, blast: u64, internal_consumer_count: u64, tradeoff: str, weight_override: Option<u64>) -> Decision {
+    let weight = weight_override ?? category.reversibility_weight()
+    Decision {
+        signal_id: derive_signal_id(category, signal_key)
+        category
+        question: question.clone()
+        anchor_file: anchor_file.clone()
+        anchor_line
+        signal_key: signal_key.clone()
+        blast
+        consequence: blast * weight
+        internal_consumer_count
+        tradeoff: tradeoff.clone()
+    }
+}
+
+priv fn split_pair(text: str, sep: str) -> Option<(str, str)> {
+    let at = (try text.find(sep)).ok() ?? { return .None }
+    .Some((text[0..at].clone(), text[at + sep.len()..text.len()].clone()))
+}
+
+priv fn is_better_place(candidate_file: str, candidate_line: u64, best_file: str, best_line: u64) -> bool {
+    best_file.is_empty() || candidate_file < best_file || (candidate_file == best_file && candidate_line < best_line)
+}
+
+priv fn update_best_place(path: str, line: u64, mut best_file: str, mut best_line: u64) {
+    if is_better_place(path, line, best_file, best_line) {
+        best_file = path.clone()
+        best_line = line
+    }
+}
+
+priv fn finalize_place(ctx: AnchorCtx, file: str, line: u64) -> (str, u64) {
+    let chosen = if file.is_empty() { ctx.fallback_file.clone() } else { file.clone() }
+    (chosen.clone(), clamp_line(ctx, chosen, line))
+}
+
+priv fn is_boundary_hidden(path: str, ignore: Vec<str>, facts: fallow.facts.Facts, line: u64) -> bool {
+    let ignored = ignore.any({ pat => fallow.project.glob(pat, path) })
+    ignored || !fallow.facts.matching(facts, "boundary-violation", line).is_empty()
+}
+
+priv fn matches_boundary_def(input: fallow.analysis.Input, config: fallow.config.Config, id: u64, from_zone: str, to_zone: str) -> bool {
+    let d = input.graph.defs[id]
+    if d.in_test || d.kind is .Test || !fallow.boundaries.covers(from_zone, d.ns) { return false }
+    if is_boundary_hidden(input.sources[d.file].path, config.ignore, input.facts[d.file], d.line) { return false }
+    input.graph.resolved(id).any({ e => fallow.boundaries.covers(to_zone, input.graph.defs[e].ns) })
+}
+
+priv fn resolve_boundary_anchor(input: fallow.analysis.Input, config: fallow.config.Config, ctx: AnchorCtx, from_zone: str, to_zone: str) -> (str, u64) {
+    let (best_file, best_line) = ("", 0u64)
+    for id in 0..input.graph.defs.len() {
+        if !matches_boundary_def(input, config, id, from_zone, to_zone) { continue }
+        let d = input.graph.defs[id]
+        update_best_place(input.sources[d.file].path, d.line, mut best_file, mut best_line)
+    }
+    finalize_place(ctx, best_file, best_line)
+}
+
+priv fn append_boundary_decisions(input: fallow.analysis.Input, config: fallow.config.Config, index: fallow.graph.index.Index, extra: Inputs, ctx: AnchorCtx, mut out: Vec<Decision>) {
+    for key in extra.deltas.boundary_introduced {
+        let (from_zone, to_zone) = split_pair(key, "->") ?? (key.clone(), "")
+        let (file, line) = resolve_boundary_anchor(input, config, ctx, from_zone, to_zone)
+        let consumers = out_of_diff_importers(index, ctx, file)
+        let question = "`$from_zone` now imports `$to_zone` for the first time. Intended coupling, or should this edge not exist?"
+        let tradeoff = "Couples `$from_zone` to `$to_zone`; $consumers in-repo ${modules_word(consumers)} already ${agrees("depend", consumers)} on this anchor."
+        out.push(make_decision(.CouplingBoundary, key, question, file, line, extra.affected_count, consumers, tradeoff, .None))
+    }
+}
+
+priv fn is_prod_def(d: fallow.graph.Def, in_test_file: bool) -> bool {
+    !d.in_test && !(d.kind is .Test) && !in_test_file
+}
+
+priv fn has_cycle_edge(g: fallow.graph.Graph, id: u64, members: Vec<str>) -> bool {
+    let own = g.defs[id].ns
+    g.resolved(id).any({ e => g.defs[e].ns != own && members.contains(g.defs[e].ns) })
+}
+
+priv fn cycle_candidates(input: fallow.analysis.Input, ctx: AnchorCtx, members: Vec<str>, require_edge: bool) -> (str, u64, str, u64) {
+    let (diff_file, diff_line) = ("", 0u64)
+    let (any_file, any_line) = ("", 0u64)
+    for id in 0..input.graph.defs.len() {
+        let d = input.graph.defs[id]
+        let src = input.sources[d.file]
+        if !is_prod_def(d, src.in_test) || !members.contains(d.ns) { continue }
+        if require_edge && !has_cycle_edge(input.graph, id, members) { continue }
+        if ctx.in_diff.contains(src.path) { update_best_place(src.path, d.line, mut diff_file, mut diff_line) }
+        update_best_place(src.path, d.line, mut any_file, mut any_line)
+    }
+    (diff_file, diff_line, any_file, any_line)
+}
+
+priv fn resolve_cycle_anchor(input: fallow.analysis.Input, ctx: AnchorCtx, members: Vec<str>) -> (str, u64) {
+    let (edge_diff, edge_diff_line, edge_any, edge_any_line) = cycle_candidates(input, ctx, members, true)
+    if !edge_diff.is_empty() { return finalize_place(ctx, edge_diff, edge_diff_line) }
+    if !edge_any.is_empty() { return finalize_place(ctx, edge_any, edge_any_line) }
+    let (def_diff, def_diff_line, def_any, def_any_line) = cycle_candidates(input, ctx, members, false)
+    if !def_diff.is_empty() { return finalize_place(ctx, def_diff, def_diff_line) }
+    finalize_place(ctx, def_any, def_any_line)
+}
+
+priv fn append_cycle_decisions(input: fallow.analysis.Input, index: fallow.graph.index.Index, extra: Inputs, ctx: AnchorCtx, mut out: Vec<Decision>) {
+    for key in extra.deltas.cycle_introduced {
+        let members = [m.clone() for m in key.split(",") if !m.is_empty()]
+        let (file, line) = resolve_cycle_anchor(input, ctx, members)
+        let consumers = out_of_diff_importers(index, ctx, file)
+        let names = std.text.join(["`$m`" for m in members], ", ")
+        let question = "Namespaces $names now form a dependency cycle. Intended mutual coupling, or should shared definitions move to a separate namespace?"
+        let tradeoff = "Couples ${members.len()} namespaces in a cycle; $consumers in-repo ${modules_word(consumers)} already ${agrees("depend", consumers)} on this anchor."
+        out.push(make_decision(.CouplingBoundary, "cycle:$key", question, file, line, extra.affected_count, consumers, tradeoff, .None))
+    }
+}
+
+priv fn resolve_symbol_anchor(input: fallow.analysis.Input, ctx: AnchorCtx, symbol: str) -> (str, u64) {
+    let (best_file, best_line) = ("", 0u64)
+    for d in input.graph.defs {
+        let src = input.sources[d.file]
+        if d.path == symbol && is_prod_def(d, src.in_test) {
+            update_best_place(src.path, d.line, mut best_file, mut best_line)
+        }
+    }
+    finalize_place(ctx, best_file, best_line)
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn line_names_word(line: str, word: str) -> bool {
+    if word.is_empty() { return false }
+    let at: u64 = 0
+    loop {
+        let i = line.find_from(word, at) ?? { return false }
+        let left_ok = i == 0 || !is_ident_byte(line.byte(i - 1))
+        let right = i + word.len()
+        let right_ok = right >= line.len() || !is_ident_byte(line.byte(right))
+        if left_ok && right_ok { return true }
+        at = i + 1
+    }
+}
+
+priv fn hunk_mentions_symbol(h: fallow.audit.changes.Hunk, name: str) -> bool {
+    h.removed.any({ line => !line.trim().starts_with("//") && line_names_word(line, name) })
+}
+
+priv fn first_removed_hunk_line(changes: fallow.audit.changes.Changes, path: str, symbol: str) -> u64 {
+    let short_name = fallow.graph.last_name(symbol)
+    let fallback: u64 = 0
+    for d in changes.diffs {
+        if d.path != path { continue }
+        for h in d.hunks {
+            if h.removed.is_empty() { continue }
+            let line = std.num.max(h.new_start, 1)
+            if hunk_mentions_symbol(h, short_name) { return line }
+            if fallback == 0 { fallback = line }
+        }
+    }
+    if fallback > 0 { fallback } else { 1 }
+}
+
+priv fn find_base_symbol_file(base: Option<fallow.audit.snapshot.Snapshot>, symbol: str) -> str {
+    let .Some(b) = base else { return "" }
+    for s in b.public_api {
+        if s.symbol == symbol { return s.file.clone() }
+    }
+    ""
+}
+
+priv fn resolve_removed_anchor(changes: fallow.audit.changes.Changes, base_snapshot: Option<fallow.audit.snapshot.Snapshot>, ctx: AnchorCtx, first_symbol: str, consumers: Vec<str>) -> (str, u64) {
+    let base_file = find_base_symbol_file(base_snapshot, first_symbol)
+    if !base_file.is_empty() && has_lines(ctx, base_file) {
+        let line = first_removed_hunk_line(changes, base_file, first_symbol)
+        return (base_file.clone(), clamp_line(ctx, base_file, line))
+    }
+    for c in changes.files {
+        if c.status == "R" && c.old_path == base_file && has_lines(ctx, c.path) {
+            let line = first_removed_hunk_line(changes, c.path, first_symbol)
+            return (c.path.clone(), clamp_line(ctx, c.path, line))
+        }
+    }
+    for c in consumers {
+        if has_lines(ctx, c) { return (c.clone(), clamp_line(ctx, c, 1)) }
+    }
+    (ctx.fallback_file.clone(), clamp_line(ctx, ctx.fallback_file, 1))
+}
+
+priv fn append_public_api_added(input: fallow.analysis.Input, index: fallow.graph.index.Index, extra: Inputs, ctx: AnchorCtx, mut out: Vec<Decision>) {
+    let added = extra.deltas.public_api_added
+    if added.is_empty() { return }
+    let key = std.text.join(added, "|")
+    let (file, line) = resolve_symbol_anchor(input, ctx, added[0])
+    let consumers = out_of_diff_importers(index, ctx, file)
+    let count = added.len()
+    let question = "This change adds $count export${plural_s(count)} to the public API surface. Intended as maintained contracts, or should they stay internal?"
+    let tradeoff = "Adds $count maintained contract${plural_s(count)}; $consumers in-repo ${modules_word(consumers)} already ${agrees("consume", consumers)} this surface, and any external consumers become a contract you cannot remove without a breaking change."
+    out.push(make_decision(.PublicApiContract, key, question, file, line, extra.affected_count, consumers, tradeoff, .None))
+}
+
+priv fn append_public_api_removed(changes: fallow.audit.changes.Changes, extra: Inputs, ctx: AnchorCtx, mut out: Vec<Decision>) {
+    let removed = extra.deltas.public_api_removed
+    if removed.is_empty() { return }
+    let syms = [r.symbol.clone() for r in removed]
+    let key = "removed:${std.text.join(syms, "|")}"
+    let ext_consumers: Vec<str> = []
+    let all_consumers: Vec<str> = []
+    for r in removed {
+        for c in r.consumers {
+            all_consumers.push(c.clone())
+            if !ctx.in_diff.contains(c) { ext_consumers.push(c.clone()) }
+        }
+    }
+    ext_consumers.sort()
+    ext_consumers.dedup()
+    all_consumers.sort()
+    all_consumers.dedup()
+    let (file, line) = resolve_removed_anchor(changes, extra.base_snapshot, ctx, removed[0].symbol, all_consumers)
+    let count = removed.len()
+    let n = ext_consumers.len()
+    let question = "This change removes $count export${plural_s(count)} from the public API surface. Is this a planned breaking change with a major version, or should the export${plural_s(count)} stay with a deprecation?"
+    let pronoun = if count == 1 { "it" } else { "them" }
+    let tradeoff = "Removes $count maintained contract${plural_s(count)}; $n workspace file${plural_s(n)} imported $pronoun at the base, and external consumers break without a visible count."
+    out.push(make_decision(.PublicApiContract, key, question, file, line, n, n, tradeoff, .None))
+}
+
+priv fn min_nonzero(cur: u64, candidate: u64) -> u64 {
+    if cur == 0 || candidate < cur { candidate } else { cur }
+}
+
+priv fn is_public_in_file(d: fallow.graph.Def, file_id: u64) -> bool {
+    d.file == file_id && !d.in_test && !(d.kind is .Test) && !(d.visibility is .Priv)
+}
+
+priv fn resolve_export_line(input: fallow.analysis.Input, ctx: AnchorCtx, file: str, symbols: Vec<str>) -> u64 {
+    let .Some(file_id) = ctx.file_ids.get_cloned(file) else { return clamp_line(ctx, file, 1) }
+    let (matched_line, first_pub) = (0u64, 0u64)
+    for d in input.graph.defs {
+        if !is_public_in_file(d, file_id) { continue }
+        first_pub = min_nonzero(first_pub, d.line)
+        if symbols.contains(d.path) { matched_line = min_nonzero(matched_line, d.line) }
+    }
+    let chosen = if matched_line > 0 { matched_line } else if first_pub > 0 { first_pub } else { 1 }
+    clamp_line(ctx, file, chosen)
+}
+
+priv fn coordination_for_seed(input: fallow.analysis.Input, index: fallow.graph.index.Index, ctx: AnchorCtx, seed: u64) -> Option<CoordAnchor> {
+    let path = index.files[seed]
+    let symbols: Vec<str> = []
+    let consumer_count: u64 = 0
+    for consumer in index.back[seed] {
+        if index.in_test[consumer] || ctx.in_diff.contains(index.files[consumer]) { continue }
+        let .Some(edge) = index.edge(consumer, seed) else { continue }
+        if edge.exported.is_empty() { continue }
+        consumer_count += 1
+        for s in edge.exported { symbols.push(s.clone()) }
+    }
+    if consumer_count == 0 { return .None }
+    symbols.sort()
+    symbols.dedup()
+    let line = resolve_export_line(input, ctx, path, symbols)
+    .Some(CoordAnchor { changed_file: path.clone(), consumed_symbols: symbols, consumer_count, line })
+}
+
+priv fn collect_coordination_anchors(input: fallow.analysis.Input, index: fallow.graph.index.Index, ctx: AnchorCtx) -> Vec<CoordAnchor> {
+    let anchors: Vec<CoordAnchor> = []
+    for seed in 0..index.files.len() {
+        if index.in_test[seed] || !ctx.in_diff.contains(index.files[seed]) { continue }
+        if coordination_for_seed(input, index, ctx, seed) is .Some(anchor) { anchors.push(anchor) }
+    }
+    anchors.sort_by { a, b => a.changed_file.cmp(b.changed_file) }
+    anchors
+}
+
+priv fn append_coordination_decisions(input: fallow.analysis.Input, index: fallow.graph.index.Index, ctx: AnchorCtx, mut out: Vec<Decision>) {
+    for gap in collect_coordination_anchors(input, index, ctx) {
+        let n = gap.consumer_count
+        let exp_word = if gap.consumed_symbols.len() == 1 { "export" } else { "exports" }
+        let file_word = if n == 1 { "file" } else { "files" }
+        let syms = std.text.join(gap.consumed_symbols, ", ")
+        let question = "`${gap.changed_file}` changes $exp_word ($syms) imported by $n $file_word outside this change. Does this change break or alter what those callers expect?"
+        let tradeoff = "$n ${modules_word(n)} outside the diff ${agrees("consume", n)} this contract; changing its shape requires coordinating them."
+        out.push(make_decision(.PublicApiContract, "contract:${gap.changed_file}", question, gap.changed_file, gap.line, n, n, tradeoff, .None))
+    }
+}
+
+struct ManifestTargets {
+    owner_pkg: Option<u64>
+    target_pkgs: Set<u64>
+    first_line: u64
+    has_git: bool
+}
+
+priv fn find_manifest_targets(packages: Vec<fallow.project.Package>, manifest: str, entries: Vec<DepEntry>) -> ManifestTargets {
+    let target_pkgs: Set<u64> = Set.new()
+    for i in 0..packages.len() {
+        let p = packages[i]
+        if fallow.project.join(p.dir, "package.blood") != manifest { continue }
+        let (first_line, has_git) = (0u64, false)
+        for d in p.deps {
+            if !entries.any({ e => e.name == d.name }) { continue }
+            if d.name == entries[0].name && first_line == 0 { first_line = d.line }
+            if d.origin is .Git { has_git = true }
+            if d.package(packages) is .Some(tp) { let _ = target_pkgs.insert(tp) }
+        }
+        return ManifestTargets { owner_pkg: .Some(i), target_pkgs, first_line, has_git }
+    }
+    ManifestTargets { owner_pkg: .None, target_pkgs, first_line: 0, has_git: false }
+}
+
+priv fn matches_dep_prefix(word: [u8], prefix: str) -> bool {
+    let .Some(text) = (try std.text.from_utf8_slice(word)).ok() else { return false }
+    text == prefix || text.starts_with("$prefix.")
+}
+
+priv fn file_uses_unresolved_prefix(input: fallow.analysis.Input, f: u64, owner_pkg: u64, prefixes: Vec<str>, mut owners: fallow.graph.Owners) -> bool {
+    if f >= input.refs.len() { return false }
+    let refs: view fallow.graph.Names = input.refs[f]
+    let found = false
+    for n in 0..input.facts[f].items.len() {
+        let item = input.facts[f].items[n]
+        if item.kind is .Test { continue }
+        fallow.graph.names(input.graph, owner_pkg, refs, n, item, mut owners) { _, word, _, unresolved, _ =>
+            if unresolved && prefixes.any({ pre => matches_dep_prefix(word, pre) }) { found = true }
+        }
+        if found { return true }
+    }
+    false
+}
+
+priv fn record_local_importers(input: fallow.analysis.Input, owner_pkg: u64, target_pkgs: Set<u64>, mut importer_files: Set<str>) {
+    if target_pkgs.is_empty() { return }
+    let g: view fallow.graph.Graph = input.graph
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        let src = input.sources[d.file]
+        if d.package != owner_pkg || !is_prod_def(d, src.in_test) { continue }
+        if g.edges[id].any({ e => target_pkgs.contains(g.defs[e].package) }) {
+            let _ = importer_files.insert(src.path.clone())
+        }
+    }
+}
+
+priv fn record_prefix_importers(input: fallow.analysis.Input, owner_pkg: u64, prefixes: Vec<str>, mut importer_files: Set<str>) {
+    if prefixes.is_empty() || input.refs.is_empty() { return }
+    let owners = fallow.graph.Owners {}
+    for f in 0..input.sources.len() {
+        let src = input.sources[f]
+        if src.package != owner_pkg || src.in_test || importer_files.contains(src.path) { continue }
+        if file_uses_unresolved_prefix(input, f, owner_pkg, prefixes, mut owners) {
+            let _ = importer_files.insert(src.path.clone())
+        }
+    }
+}
+
+priv fn package_importers(input: fallow.analysis.Input, ctx: AnchorCtx, manifest: str, entries: Vec<DepEntry>) -> (u64, u64, u64, bool) {
+    let meta = find_manifest_targets(input.project.packages, manifest, entries)
+    let line = clamp_line(ctx, manifest, meta.first_line)
+    let .Some(owner_pkg) = meta.owner_pkg else { return (0, 0, line, meta.has_git) }
+    let importer_files: Set<str> = Set.new()
+    record_local_importers(input, owner_pkg, meta.target_pkgs, mut importer_files)
+    let prefixes = [e.name.replace("-", "_") for e in entries]
+    record_prefix_importers(input, owner_pkg, prefixes, mut importer_files)
+    let out_of_diff: u64 = 0
+    for p in importer_files.items_view() {
+        if !ctx.in_diff.contains(p) { out_of_diff += 1 }
+    }
+    (importer_files.len(), out_of_diff, line, meta.has_git)
+}
+
+priv fn group_dep_entries(keys: Vec<str>, is_bump: bool) -> Map<str, Vec<DepEntry>> {
+    let by_manifest: Map<str, Vec<DepEntry>> = Map.new()
+    for raw in keys {
+        let .Some((manifest, rest)) = split_pair(raw, "::") else { continue }
+        let entry = if is_bump {
+            let (name, vers) = split_pair(rest, "@") ?? (rest.clone(), "")
+            let (from_ver, to_ver) = split_pair(vers, "->") ?? ("", vers)
+            DepEntry { name, from_ver, to_ver, is_bump: true }
+        } else {
+            DepEntry { name: rest, from_ver: "", to_ver: "", is_bump: false }
+        }
+        let list = by_manifest.remove(manifest) ?? []
+        list.push(entry)
+        by_manifest.insert(manifest, list)
+    }
+    by_manifest
+}
+
+priv fn build_dep_anchors(input: fallow.analysis.Input, ctx: AnchorCtx, keys: Vec<str>, is_bump: bool) -> Vec<DepAnchor> {
+    let by_manifest = group_dep_entries(keys, is_bump)
+    let manifests = [m.clone() for m in by_manifest.keys_view()]
+    manifests.sort()
+    let out: Vec<DepAnchor> = []
+    for manifest in manifests {
+        let entries = by_manifest.get_cloned(manifest) ?? []
+        entries.sort_by { a, b => a.name.cmp(b.name) }
+        if entries.is_empty() { continue }
+        let (importers, out_of_diff, line, has_git) = package_importers(input, ctx, manifest, entries)
+        out.push(DepAnchor { manifest: manifest.clone(), is_bump, has_git, entries, importers, out_of_diff_importers: out_of_diff, line })
+    }
+    out
+}
+
+priv fn dep_candidate_key(a: DepAnchor) -> str {
+    let keys: Vec<str> = []
+    for e in a.entries {
+        if e.is_bump {
+            keys.push("${a.manifest}::${e.name}@${e.from_ver}->${e.to_ver}")
+        } else {
+            keys.push("${a.manifest}::${e.name}")
+        }
+    }
+    std.text.join(keys, "|")
+}
+
+priv fn dep_names_text(a: DepAnchor) -> str {
+    let parts: Vec<str> = []
+    for e in a.entries {
+        if e.is_bump {
+            parts.push("`${e.name}` ${e.from_ver} -> ${e.to_ver}")
+        } else {
+            parts.push("`${e.name}`")
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn dep_question(a: DepAnchor) -> str {
+    let count = a.entries.len()
+    let plural = if count == 1 { "y" } else { "ies" }
+    let names = dep_names_text(a)
+    let reach = if a.importers == 0 {
+        "not imported by any in-repo module"
+    } else {
+        "imported by ${a.importers} in-repo ${modules_word(a.importers)}"
+    }
+    if !a.is_bump {
+        return "`${a.manifest}` adds $count dependenc$plural ($names), $reach. What does each replace, and who owns the new surface?"
+    }
+    if a.importers == 0 {
+        "`${a.manifest}` moves $count dependenc$plural across a major version ($names), $reach. Which changelog-listed changes reach the build, config, or types?"
+    } else {
+        "`${a.manifest}` moves $count dependenc$plural across a major version ($names), $reach. Which changelog-listed behavior changes reach those importers?"
+    }
+}
+
+priv fn dep_tradeoff(a: DepAnchor) -> str {
+    let count = a.entries.len()
+    let n = a.out_of_diff_importers
+    let caveat = if a.has_git { " Git packages can use different namespaces, so importer count can be incomplete." } else { "" }
+    if !a.is_bump {
+        return "Takes on $count new maintenance and supply-chain surface${plural_s(count)}; $n in-repo ${modules_word(n)} outside this diff already ${agrees("import", n)} the added packages.$caveat"
+    }
+    let be = if n == 1 { "is" } else { "are" }
+    "A major bump is a behavior change nobody in this diff wrote; $n in-repo ${modules_word(n)} outside this diff ${agrees("import", n)} the bumped packages and $be not in the review.$caveat"
+}
+
+priv fn append_dependency_decisions(input: fallow.analysis.Input, extra: Inputs, ctx: AnchorCtx, mut out: Vec<Decision>) {
+    for a in build_dep_anchors(input, ctx, extra.deltas.dependency_added, false) {
+        let key = dep_candidate_key(a)
+        out.push(make_decision(.Dependency, key, dep_question(a), a.manifest, a.line, a.importers, a.out_of_diff_importers, dep_tradeoff(a), .None))
+    }
+    for a in build_dep_anchors(input, ctx, extra.deltas.dependency_major_bumped, true) {
+        let key = dep_candidate_key(a)
+        out.push(make_decision(.Dependency, key, dep_question(a), a.manifest, a.line, a.importers, a.out_of_diff_importers, dep_tradeoff(a), .Some(MAJOR_BUMP_WEIGHT)))
+    }
+}
+
+priv fn rank_and_cap(move candidates: Vec<Decision>, requested_cap: u64) -> Surface {
+    let cap = std.num.clamp(requested_cap, MIN_CAP, MAX_CAP)
+    let signal_count = candidates.len()
+    candidates.sort_by { a, b =>
+        if a.consequence != b.consequence {
+            b.consequence.cmp(a.consequence)
+        } else if a.category.reversibility_weight() != b.category.reversibility_weight() {
+            b.category.reversibility_weight().cmp(a.category.reversibility_weight())
+        } else if a.anchor_file != b.anchor_file {
+            a.anchor_file.cmp(b.anchor_file)
+        } else {
+            a.signal_id.cmp(b.signal_id)
+        }
+    }
+    let truncated: Option<TruncationNote> = if candidates.len() > cap {
+        let collapsed = candidates.len() - cap
+        candidates.truncate(cap)
+        .Some(TruncationNote {
+            collapsed
+            reason: "$collapsed more structural decision${plural_s(collapsed)} collapsed below the cap of $cap"
+        })
+    } else {
+        .None
+    }
+    Surface { decisions: candidates, truncated, signal_count }
+}
+
+/// Extracts, ranks, and caps structural review decisions from audit deltas and graph facts.
+pub fn extract(input: fallow.analysis.Input, config: fallow.config.Config, index: fallow.graph.index.Index, changes: fallow.audit.changes.Changes, extra: Inputs) -> Surface {
+    let ctx = build_anchor_ctx(input, changes)
+    let candidates: Vec<Decision> = []
+    append_boundary_decisions(input, config, index, extra, ctx, mut candidates)
+    append_cycle_decisions(input, index, extra, ctx, mut candidates)
+    append_public_api_added(input, index, extra, ctx, mut candidates)
+    append_public_api_removed(changes, extra, ctx, mut candidates)
+    append_coordination_decisions(input, index, ctx, mut candidates)
+    append_dependency_decisions(input, extra, ctx, mut candidates)
+    rank_and_cap(move candidates, extra.cap)
+}
+
+/// Encodes one decision to wire JSON (with `actions: []` per Decision 8a).
+pub fn Decision.json(d: Decision) -> str {
+    let parts: Vec<str> = [
+        "\"signal_id\":${std.json.encode(d.signal_id)}"
+        "\"category\":${std.json.encode(d.category.tag())}"
+        "\"question\":${std.json.encode(d.question)}"
+        "\"anchor_file\":${std.json.encode(d.anchor_file)}"
+        "\"anchor_line\":${d.anchor_line}"
+        "\"signal_key\":${std.json.encode(d.signal_key)}"
+        "\"blast\":${d.blast}"
+        "\"consequence\":${d.consequence}"
+        "\"internal_consumer_count\":${d.internal_consumer_count}"
+        "\"tradeoff\":${std.json.encode(d.tradeoff)}"
+        "\"actions\":[]"
+    ]
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Encodes a list of decisions as a JSON array.
+pub fn list_json(decisions: Vec<Decision>) -> str {
+    "[${std.text.join([d.json() for d in decisions], ",")}]"
+}
+
+priv fn render_json(surface: Surface, unread_sources: Vec<str>) -> str {
+    let parts: Vec<str> = [
+        fallow.report.HEADER.clone()
+        "\"kind\":\"decision-surface\""
+        "\"exit_code\":0"
+        "\"decisions\":${list_json(surface.decisions)}"
+    ]
+    if surface.truncated is .Some(t) {
+        parts.push("\"truncated\":{\"collapsed\":${t.collapsed},\"reason\":${std.json.encode(t.reason)}}")
+    }
+    parts.push("\"signal_count\":${surface.signal_count}")
+    if !unread_sources.is_empty() {
+        parts.push("\"unread_sources\":${std.json.encode(unread_sources)}")
+    }
+    "{${std.text.join(parts, ",")}}\n"
+}
+
+priv fn render_human(surface: Surface, unread_sources: Vec<str>) -> str {
+    let out = ""
+    if surface.decisions.is_empty() {
+        out.push("Decisions: none (no consequential structural decision in this change)\n")
+    } else {
+        out.push("Decisions to make (${surface.decisions.len()}):\n")
+        for i in 0..surface.decisions.len() {
+            let d = surface.decisions[i]
+            out.push("  ${i + 1}. [${d.category.tag()}] ${fallow.text.line(d.question)}\n")
+            out.push("     anchor: ${fallow.text.line(d.anchor_file)}:${d.anchor_line}\n")
+            out.push("     trade-off: ${fallow.text.line(d.tradeoff)}\n")
+        }
+    }
+    if surface.truncated is .Some(t) {
+        out.push("  ... ${fallow.text.line(t.reason)}\n")
+    }
+    if !unread_sources.is_empty() {
+        out.push("  unread sources (${unread_sources.len()}):\n")
+        for u in unread_sources { out.push("    ${fallow.text.line(u)}\n") }
+    }
+    out
+}
+
+/// Renders a decision surface in JSON or human format.
+/// When `mode` is `.Json` or `.HumanAndJson`, the second element holds the JSON representation.
+pub fn render(surface: Surface, unread_sources: Vec<str>, mode: RenderMode) -> (str, str) {
+    let json_text = if mode is .Json | .HumanAndJson { render_json(surface, unread_sources) } else { "" }
+    let primary = if mode is .Json { json_text.clone() } else { render_human(surface, unread_sources) }
+    (primary, json_text)
+}

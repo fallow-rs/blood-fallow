@@ -114,6 +114,21 @@ test "compute returns empty deltas without a base snapshot and parses single-num
     assert bumped.dependency_major_bumped == ["package.blood::kit@v2->v3"]
 }
 
+test "compute ignores shrunk cycles and skips public_api_added from broken base files" {
+    let base = empty_snap()
+    base.cycles = ["a,b,c"]
+    base.broken_files = ["src/broken.blood"]
+    let head = empty_snap()
+    head.cycles = ["a,b"]
+    head.public_api = [
+        fallow.audit.snapshot.PublicSymbol { symbol: "broken.recovered", file: "src/broken.blood", consumers: [] }
+        fallow.audit.snapshot.PublicSymbol { symbol: "clean.added", file: "src/clean.blood", consumers: [] }
+    ]
+    let d = compute(.Some(base), head)
+    assert d.cycle_introduced.is_empty()
+    assert d.public_api_added == ["clean.added"]
+}
+
 test "cleared_complexity skips duplicate names that remain over limit in head" {
     let base = empty_snap()
     base.functions = [

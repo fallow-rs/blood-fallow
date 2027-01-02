@@ -147,3 +147,26 @@ test "push_human_deltas escapes newlines and control characters in untrusted val
     assert !out.contains("\x1b")
     assert clean_list(d.boundaries_touched) == "ui\\nfake"
 }
+
+test "push_human_decisions formats category tag and escapes untrusted decision text" {
+    let items: Vec<fallow.audit.decisions.Decision> = [
+        fallow.audit.decisions.Decision {
+            signal_id: "sig:0123456789abcdef"
+            category: .CouplingBoundary
+            question: "Cross\nboundary?"
+            anchor_file: "src/ui\x1b[31m.blood"
+            anchor_line: 3
+            signal_key: "ui->db"
+            blast: 2
+            consequence: 4
+            internal_consumer_count: 1
+            tradeoff: "Couples ui to db."
+        }
+    ]
+    let out = ""
+    push_human_decisions(mut out, items)
+    assert out.contains("  decisions (1):\n")
+    assert out.contains("[coupling-boundary]")
+    assert !out.contains("\nboundary?")
+    assert !out.contains("\x1b")
+}

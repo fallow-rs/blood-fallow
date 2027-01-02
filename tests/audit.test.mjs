@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -583,7 +583,12 @@ test("audit --brief exits 0 on a failing diff, stays deterministic, and omits TS
   assert.match(doc.head_sha, /^[0-9a-f]{40}$/u);
   assert.equal(doc.diff_risk, undefined);
   assert.equal(doc.elapsed_ms, undefined);
-  assert.deepEqual(doc.decisions, []);
+  assert.equal(doc.decisions.length, 1);
+  assert.equal(doc.decisions[0].category, "public-api-contract");
+  assert.match(doc.decisions[0].signal_id, /^sig:[0-9a-f]{16}$/u);
+  assert.equal(doc.decisions[0].anchor_file, "main.blood");
+  assert.equal(doc.decisions[0].anchor_line, 4);
+  assert.deepEqual(doc.decisions[0].actions, []);
   assert.equal(doc.dead_code.introduced, 1);
   assert.equal(doc.dead_code.top[0].rule, "dead-public");
   assert.equal(doc.summary.dead_code_findings, 1);
@@ -672,6 +677,11 @@ test("audit --brief computes API, boundary, cycle, dependency, partition, impact
   assert.equal(coreUnit.label, "review_here");
   assert.ok(coreUnit.score.risk_zone >= 2);
   assert.ok(coreUnit.score.change_shape >= 2);
+  assert.ok(doc.decisions.length >= 1 && doc.decisions.length <= 4);
+  for (const dec of doc.decisions) {
+    assertValidAnchor(cwd, dec);
+    assert.deepEqual(dec.actions, []);
+  }
 });
 
 test("audit --brief tracks cleared_complexity when splitting an over-limit function", (t) => {
@@ -971,4 +981,501 @@ test("audit --brief flag conflicts and --mutation-report without --brief exit 2"
   spawned(2, ["audit", "--base", "main", "--brief", "--format", "sarif", "-q"]);
   spawned(2, ["dead-code", "--brief", "-fjson", "-q"]);
   spawned(2, ["dead-code", "--mutation-report", "mut.json", "-fjson", "-q"]);
+});
+
+function fileLineCount(cwd, relPath) {
+  const text = readFileSync(join(cwd, relPath), "utf8");
+  if (text.length === 0) return 0;
+  const lines = text.split("\n");
+  return text.endsWith("\n") ? lines.length - 1 : lines.length;
+}
+
+function assertValidAnchor(cwd, decision) {
+  assert.ok(
+    typeof decision.anchor_file === "string" && decision.anchor_file.length > 0,
+    "expected non-empty anchor_file",
+  );
+  const totalLines = fileLineCount(cwd, decision.anchor_file);
+  assert.ok(
+    Number.isInteger(decision.anchor_line) &&
+      decision.anchor_line >= 1 &&
+      decision.anchor_line <= totalLines,
+    `expected anchor_line 1..=${totalLines} for ${decision.anchor_file}, got ${decision.anchor_line}`,
+  );
+}
+
+test("audit --decisions validates schema, keeps signal_id deterministic, validates anchors, and omits suppress actions", (t) => {
+  const { cwd, write, spawned } = project(t);
+  write(
+    "package.blood",
+    [
+      'Package { name: "app", entry: "app.main", deps: [',
+      '  Dep { name: "http", source: .Git { url: "https://example.invalid/http", tag: "v1.0.0" } }',
+      "] }",
+      "",
+    ].join("\n"),
+  );
+  write("blood-fallow.json", JSON.stringify({ boundaries: [{ from: "ui", deny: ["db"] }] }));
+  write("src/core/mod.blood", "namespace core\npub fn keep() {}\npub fn old_api() {}\n");
+  write(
+    "src/consumer/use.blood",
+    "namespace consumer\npub fn run() { core.old_api(); core.keep() }\n",
+  );
+  write("src/ui/view.blood", "namespace ui\npub fn show() { core.keep() }\n");
+  write("src/db/store.blood", "namespace db\npub fn query() {}\n");
+  write(
+    "src/main.blood",
+    "namespace app\npub fn main() { consumer.run(); ui.show(); db.query() }\n",
+  );
+  git(cwd, "init", "-q", "-b", "main");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "base");
+
+  write(
+    "package.blood",
+    [
+      'Package { name: "app", entry: "app.main", deps: [',
+      '  Dep { name: "http", source: .Git { url: "https://example.invalid/http", tag: "v2.0.0" } },',
+      '  Dep { name: "json", source: .Git { url: "https://example.invalid/json", tag: "v1.0.0" } }',
+      "] }",
+      "",
+    ].join("\n"),
+  );
+  write("src/core/mod.blood", "namespace core\npub fn keep() {}\npub fn new_api() {}\n");
+  write(
+    "src/ui/view.blood",
+    "namespace ui\npub fn show() { core.keep(); core.new_api(); db.query() }\n",
+  );
+  write("src/db/store.blood", "namespace db\npub fn query() { ui.show() }\n");
+
+  const run1 = spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]);
+  const run2 = spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]);
+  assert.equal(run1.stdout, run2.stdout);
+
+  const doc = JSON.parse(run1.stdout);
+  const doc2 = JSON.parse(run2.stdout);
+  const schema = extractOutputSchema(JSON.parse(spawned(0, ["schema"]).stdout));
+  assertValidSchema(schema, doc, "decision-surface full diff");
+  assert.equal(doc.kind, "decision-surface");
+  assert.equal(doc.exit_code, 0);
+  assert.equal(doc.decisions.length, 4);
+  assert.equal(doc.signal_count, 9);
+  assert.equal(doc.truncated.collapsed, 5);
+  assert.match(doc.truncated.reason, /below the cap of 4/);
+  assert.deepEqual(
+    doc.decisions.map((d) => d.signal_id),
+    doc2.decisions.map((d) => d.signal_id),
+  );
+
+  // With cap 5 on a change with boundary, cycle, public-API, and dependency decisions,
+  // verify concrete anchors and content.
+  const cap5Check = JSON.parse(
+    spawned(0, ["audit", "--base", "main", "--decisions", "--max-decisions", "5", "-fjson", "-q"])
+      .stdout,
+  );
+  const boundaryDec = cap5Check.decisions.find((d) => d.signal_key === "ui->db");
+  assert.ok(boundaryDec, "expected boundary decision ui->db");
+  assert.equal(boundaryDec.category, "coupling-boundary");
+  assert.equal(boundaryDec.anchor_file, "src/ui/view.blood");
+  assert.equal(boundaryDec.anchor_line, 2);
+  const cycleDec = cap5Check.decisions.find((d) => d.signal_key === "cycle:db,ui");
+  assert.ok(cycleDec, "expected cycle decision cycle:db,ui");
+  assert.equal(cycleDec.category, "coupling-boundary");
+  assert.equal(cycleDec.anchor_line, 2);
+
+  for (const d of doc.decisions) {
+    assert.match(d.signal_id, /^sig:[0-9a-f]{16}$/u);
+    assert.ok(
+      ["coupling-boundary", "public-api-contract", "dependency"].includes(d.category),
+      `unexpected category ${d.category}`,
+    );
+    assert.deepEqual(d.actions, []);
+    assertValidAnchor(cwd, d);
+  }
+
+  // Explicit --max-decisions 3 and 5 enforce bounds and update truncation metadata.
+  const cap3 = JSON.parse(
+    spawned(0, ["audit", "--base", "main", "--decisions", "--max-decisions", "3", "-fjson", "-q"])
+      .stdout,
+  );
+  assertValidSchema(schema, cap3, "decision-surface cap 3");
+  assert.equal(cap3.decisions.length, 3);
+  assert.equal(cap3.signal_count, doc.signal_count);
+  assert.equal(cap3.truncated.collapsed, doc.signal_count - 3);
+  for (const d of cap3.decisions) assertValidAnchor(cwd, d);
+
+  const cap5 = JSON.parse(
+    spawned(0, ["audit", "--base", "main", "--decisions", "--max-decisions", "5", "-fjson", "-q"])
+      .stdout,
+  );
+  assertValidSchema(schema, cap5, "decision-surface cap 5");
+  assert.equal(cap5.decisions.length, 5);
+  assert.equal(cap5.signal_count, doc.signal_count);
+  assert.equal(cap5.truncated.collapsed, doc.signal_count - 5);
+  for (const d of cap5.decisions) assertValidAnchor(cwd, d);
+
+  // Human output prints numbered decisions and truncation note, and --json-file writes JSON.
+  const jsonOut = join(cwd, "decisions.json");
+  const human = spawned(0, ["audit", "--base", "main", "--decisions", "--json-file", jsonOut]);
+  assert.match(human.stdout, /Decisions to make \(4\):/);
+  assert.match(human.stdout, /anchor: /);
+  assert.match(human.stdout, /trade-off: /);
+  assert.match(human.stdout, /collapsed below the cap of 4/);
+  const saved = JSON.parse(readFileSync(jsonOut, "utf8"));
+  assert.deepEqual(saved, doc);
+});
+
+test("audit --decisions anchors removed public API safely when the declaring file is deleted", (t) => {
+  const { cwd, write, spawned } = project(t);
+  write("removed.blood", "namespace removed\npub fn gone() {}\n");
+  write("main.blood", "namespace app\npub fn main() { removed.gone() }\n");
+  git(cwd, "init", "-q", "-b", "main");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "base");
+
+  rmSync(join(cwd, "removed.blood"));
+  write("main.blood", "namespace app\npub fn main() {}\n");
+
+  const doc = JSON.parse(
+    spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]).stdout,
+  );
+  const schema = extractOutputSchema(JSON.parse(spawned(0, ["schema"]).stdout));
+  assertValidSchema(schema, doc, "decision-surface deleted file");
+  assert.equal(doc.decisions.length, 1);
+  assert.equal(doc.decisions[0].category, "public-api-contract");
+  assert.ok(doc.decisions[0].signal_key.startsWith("removed:"));
+  assertValidAnchor(cwd, doc.decisions[0]);
+});
+
+test("audit --decisions handles clean diff, parse errors, empty base, and broken base manifest", (t) => {
+  const r1 = auditRepo(t);
+  const schema = extractOutputSchema(JSON.parse(r1.spawned(0, ["schema"]).stdout));
+
+  // Clean diff yields 0 decisions and no truncation.
+  const emptyDoc = JSON.parse(
+    r1.spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]).stdout,
+  );
+  assertValidSchema(schema, emptyDoc, "decision-surface clean diff");
+  assert.deepEqual(emptyDoc.decisions, []);
+  assert.equal(emptyDoc.signal_count, 0);
+  assert.equal(emptyDoc.truncated, undefined);
+  assert.match(r1.spawned(0, ["audit", "--base", "main", "--decisions"]).stdout, /Decisions: none/);
+
+  // Parse error never crashes and reports unread_sources.
+  r1.write("main.blood", "namespace app\npub fn broken( {\n");
+  const parseDoc = JSON.parse(
+    r1.spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]).stdout,
+  );
+  assertValidSchema(schema, parseDoc, "decision-surface parse error");
+  assert.equal(parseDoc.exit_code, 0);
+  assert.ok(
+    Array.isArray(parseDoc.unread_sources) &&
+      parseDoc.unread_sources.some((s) => s.includes("main.blood")),
+    "expected main.blood parse error in unread_sources",
+  );
+
+  // Empty base commit exits 0 with empty decisions.
+  const r2 = project(t);
+  r2.write("main.blood", clean);
+  git(r2.cwd, "init", "-q", "-b", "main");
+  git(r2.cwd, "commit", "-q", "--allow-empty", "-m", "empty base");
+  git(r2.cwd, "add", ".");
+  git(r2.cwd, "commit", "-q", "-m", "add project");
+  const emptyBase = JSON.parse(
+    r2.spawned(0, ["audit", "--base", "main~1", "--decisions", "-fjson", "-q"]).stdout,
+  );
+  assertValidSchema(schema, emptyBase, "decision-surface empty base");
+  assert.equal(emptyBase.exit_code, 0);
+  assert.deepEqual(emptyBase.decisions, []);
+
+  // Broken base manifest exits 0 and reports unread_sources.
+  const r3 = project(t);
+  r3.write("package.blood", "Package { name: 123 }\n");
+  r3.write("main.blood", BASE_MAIN);
+  git(r3.cwd, "init", "-q", "-b", "main");
+  git(r3.cwd, "add", ".");
+  git(r3.cwd, "commit", "-q", "-m", "broken base");
+  r3.write("package.blood", 'Package { name: "app", entry: "app.main" }\n');
+  const brokenBase = JSON.parse(
+    r3.spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]).stdout,
+  );
+  assertValidSchema(schema, brokenBase, "decision-surface broken base");
+  assert.equal(brokenBase.exit_code, 0);
+  assert.ok(Array.isArray(brokenBase.unread_sources) && brokenBase.unread_sources.length > 0);
+});
+
+test("audit --decisions flag conflicts and --max-decisions validation exit 2", (t) => {
+  const { spawned } = auditRepo(t);
+
+  const noDecisions = spawned(2, [
+    "audit",
+    "--base",
+    "main",
+    "--max-decisions",
+    "4",
+    "-fjson",
+    "-q",
+  ]);
+  assert.match(JSON.parse(noDecisions.stdout).message, /--max-decisions.*--decisions/u);
+
+  spawned(2, ["audit", "--base", "main", "--decisions", "--max-decisions", "2", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--decisions", "--max-decisions", "6", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--decisions", "--max-decisions", "0", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--decisions", "--max-decisions", "abc", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--decisions", "--brief", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--decisions", "--fail-on-weakening", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--decisions", "--no-fail-on-weakening", "-fjson", "-q"]);
+  spawned(2, [
+    "audit",
+    "--base",
+    "main",
+    "--decisions",
+    "--mutation-report",
+    "mut.json",
+    "-fjson",
+    "-q",
+  ]);
+  spawned(2, [
+    "audit",
+    "--base",
+    "main",
+    "--decisions",
+    "--only-analyses",
+    "dead-code",
+    "-fjson",
+    "-q",
+  ]);
+  spawned(2, [
+    "audit",
+    "--base",
+    "main",
+    "--decisions",
+    "--skip-analyses",
+    "health",
+    "-fjson",
+    "-q",
+  ]);
+  spawned(2, ["audit", "--base", "main", "--decisions", "--fail-on-findings", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--decisions", "--ci", "-fjson", "-q"]);
+  spawned(2, [
+    "audit",
+    "--base",
+    "main",
+    "--decisions",
+    "--report-path-prefix",
+    "pkg",
+    "-fjson",
+    "-q",
+  ]);
+  spawned(2, ["audit", "--base", "main", "--decisions", "--format", "sarif", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--decisions", "--lean", "-fjson", "-q"]);
+  spawned(2, [
+    "audit",
+    "--base",
+    "main",
+    "--decisions",
+    "--sarif-file",
+    "out.sarif",
+    "-fjson",
+    "-q",
+  ]);
+  spawned(2, ["dead-code", "--decisions", "-fjson", "-q"]);
+  spawned(2, ["dead-code", "--max-decisions", "4", "-fjson", "-q"]);
+});
+
+test("audit --decisions review regressions: dependency importers, base parse errors, empty file, cycles, anchors, and external config", (t) => {
+  const schema = extractOutputSchema(JSON.parse(auditRepo(t).spawned(0, ["schema"]).stdout));
+
+  // B1: Git dependency major bump counts in-repo prefix importers and notes Git caveat.
+  const r1 = project(t);
+  r1.write(
+    "package.blood",
+    [
+      'Package { name: "app", entry: "app.main", deps: [',
+      '  Dep { name: "http", source: .Git { url: "https://example.invalid/http", tag: "v1.0.0" } }',
+      "] }",
+      "",
+    ].join("\n"),
+  );
+  r1.write("a.blood", 'namespace a\npub fn one() { http.get("x") }\n');
+  r1.write("b.blood", 'namespace b\npub fn two() { http.get("y") }\n');
+  r1.write("main.blood", "namespace app\npub fn main() { a.one(); b.two() }\n");
+  git(r1.cwd, "init", "-q", "-b", "main");
+  git(r1.cwd, "add", ".");
+  git(r1.cwd, "commit", "-q", "-m", "base");
+  r1.write(
+    "package.blood",
+    [
+      'Package { name: "app", entry: "app.main", deps: [',
+      '  Dep { name: "http", source: .Git { url: "https://example.invalid/http", tag: "v2.0.0" } }',
+      "] }",
+      "",
+    ].join("\n"),
+  );
+  const depDoc = JSON.parse(
+    r1.spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]).stdout,
+  );
+  assertValidSchema(schema, depDoc, "decision-surface git dep importers");
+  assert.equal(depDoc.decisions.length, 1);
+  assert.equal(depDoc.decisions[0].category, "dependency");
+  assert.equal(depDoc.decisions[0].blast, 2);
+  assert.equal(depDoc.decisions[0].internal_consumer_count, 2);
+  assert.equal(depDoc.decisions[0].consequence, 6);
+  assert.match(depDoc.decisions[0].question, /imported by 2 in-repo modules/);
+  assert.match(depDoc.decisions[0].tradeoff, /Git packages can use different namespaces/);
+  assertValidAnchor(r1.cwd, depDoc.decisions[0]);
+
+  // B2: Fixing a base parse error reports unread_sources and does not invent added public API.
+  const r2 = project(t);
+  r2.write(
+    "a.blood",
+    'namespace a\npub fn broken() -> str { "unterminated\n}\npub fn two() {}\npub fn three() {}\n',
+  );
+  r2.write("main.blood", "namespace app\npub fn main() {}\n");
+  git(r2.cwd, "init", "-q", "-b", "main");
+  git(r2.cwd, "add", ".");
+  git(r2.cwd, "commit", "-q", "-m", "broken base");
+  r2.write(
+    "a.blood",
+    'namespace a\npub fn broken() -> str { "ok" }\npub fn two() {}\npub fn three() {}\n',
+  );
+  const baseErrDoc = JSON.parse(
+    r2.spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]).stdout,
+  );
+  assertValidSchema(schema, baseErrDoc, "decision-surface base parse error");
+  assert.ok(
+    Array.isArray(baseErrDoc.unread_sources) &&
+      baseErrDoc.unread_sources.some((s) => s.includes("a.blood")),
+    "expected base parse error in unread_sources",
+  );
+  assert.equal(
+    baseErrDoc.decisions.filter((d) => d.category === "public-api-contract").length,
+    0,
+    "fixing a base parse error must not falsely claim recovered symbols as added public API",
+  );
+
+  // B3: Truncating a file with removed public API to 0 bytes falls back to a non-empty anchor file.
+  const r3 = project(t);
+  r3.write("r.blood", "namespace r\npub fn gone() {}\n");
+  r3.write("main.blood", "namespace app\npub fn main() { r.gone() }\n");
+  git(r3.cwd, "init", "-q", "-b", "main");
+  git(r3.cwd, "add", ".");
+  git(r3.cwd, "commit", "-q", "-m", "base");
+  r3.write("r.blood", "");
+  r3.write("main.blood", "namespace app\npub fn main() {}\n");
+  const emptyFileDoc = JSON.parse(
+    r3.spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]).stdout,
+  );
+  assertValidSchema(schema, emptyFileDoc, "decision-surface truncated file");
+  assert.equal(emptyFileDoc.decisions.length, 1);
+  assert.notEqual(emptyFileDoc.decisions[0].anchor_file, "r.blood");
+  assertValidAnchor(r3.cwd, emptyFileDoc.decisions[0]);
+
+  // A1 & A2: Shrinking a cycle is not reported as new; circular-dependency: "off" suppresses cycle decisions.
+  const r4 = project(t);
+  r4.write("a.blood", "namespace a\npub fn fa() { b.fb() }\n");
+  r4.write("b.blood", "namespace b\npub fn fb() { c.fc(); a.fa() }\n");
+  r4.write("c.blood", "namespace c\npub fn fc() { a.fa() }\n");
+  r4.write("main.blood", "namespace app\npub fn main() { a.fa() }\n");
+  git(r4.cwd, "init", "-q", "-b", "main");
+  git(r4.cwd, "add", ".");
+  git(r4.cwd, "commit", "-q", "-m", "3-cycle base");
+  r4.write("c.blood", "namespace c\npub fn fc() {}\n");
+  const shrunkDoc = JSON.parse(
+    r4.spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]).stdout,
+  );
+  assert.equal(
+    shrunkDoc.decisions.filter((d) => d.signal_key.startsWith("cycle:")).length,
+    0,
+    "shrinking cycle a,b,c -> a,b must not emit a new cycle decision",
+  );
+
+  // A2 + A4: External --config with circular-dependency: "off" and a broken unused root config.
+  const r5 = project(t);
+  r5.write("sub/package.blood", 'Package { name: "app", entry: "app.main" }\n');
+  r5.write("sub/blood-fallow.json", "{ broken json\n");
+  r5.write("sub/a.blood", "namespace a\npub fn aaa() {}\npub fn culprit() {}\n");
+  r5.write("sub/b.blood", "namespace b\npub fn fb() { a.aaa() }\n");
+  r5.write("sub/main.blood", "namespace app\npub fn main() { a.culprit(); b.fb() }\n");
+  r5.write("ext-on.json", "{}\n");
+  r5.write("ext-off.json", JSON.stringify({ rules: { "circular-dependency": "off" } }));
+  git(r5.cwd, "init", "-q", "-b", "main");
+  git(r5.cwd, "add", ".");
+  git(r5.cwd, "commit", "-q", "-m", "base");
+  r5.write("sub/a.blood", "namespace a\npub fn aaa() {}\npub fn culprit() { b.fb() }\n");
+
+  // With external config enabling cycles: cycle anchor hits line 3 (culprit) and root broken config is not reported.
+  const extOn = JSON.parse(
+    r5.spawned(0, [
+      "audit",
+      "--root",
+      "sub",
+      "--config",
+      "ext-on.json",
+      "--base",
+      "main",
+      "--decisions",
+      "-fjson",
+      "-q",
+    ]).stdout,
+  );
+  assertValidSchema(schema, extOn, "decision-surface external config cycles on");
+  assert.equal(extOn.unread_sources, undefined);
+  const extCycle = extOn.decisions.find((d) => d.signal_key === "cycle:a,b");
+  assert.ok(extCycle, "expected cycle:a,b decision");
+  assert.equal(extCycle.anchor_file, "a.blood");
+  assert.equal(extCycle.anchor_line, 3);
+
+  // With circular-dependency: "off": no cycle decision is emitted.
+  const extOff = JSON.parse(
+    r5.spawned(0, [
+      "audit",
+      "--root",
+      "sub",
+      "--config",
+      "ext-off.json",
+      "--base",
+      "main",
+      "--decisions",
+      "-fjson",
+      "-q",
+    ]).stdout,
+  );
+  assert.equal(
+    extOff.decisions.filter((d) => d.signal_key.startsWith("cycle:")).length,
+    0,
+    "circular-dependency: off must suppress cycle decisions",
+  );
+
+  // A3: Removal anchor skips earlier comment edit and pins removed declaration hunk (and works across renames).
+  const r6 = project(t);
+  r6.write(
+    "lib.blood",
+    [
+      "namespace lib",
+      "// old note about gone",
+      "pub fn keep() {}",
+      "pub fn stay() {}",
+      "pub fn gone() {}",
+      "",
+    ].join("\n"),
+  );
+  r6.write("main.blood", "namespace app\npub fn main() { lib.keep(); lib.stay() }\n");
+  git(r6.cwd, "init", "-q", "-b", "main");
+  git(r6.cwd, "add", ".");
+  git(r6.cwd, "commit", "-q", "-m", "base");
+  r6.write(
+    "lib.blood",
+    ["namespace lib", "// new note about gone", "pub fn keep() {}", "pub fn stay() {}", ""].join(
+      "\n",
+    ),
+  );
+  const remDoc = JSON.parse(
+    r6.spawned(0, ["audit", "--base", "main", "--decisions", "-fjson", "-q"]).stdout,
+  );
+  const remDec = remDoc.decisions.find((d) => d.signal_key === "removed:lib.gone");
+  assert.ok(remDec, "expected removed:lib.gone decision");
+  assert.equal(remDec.anchor_file, "lib.blood");
+  assert.equal(remDec.anchor_line, 4);
+  assertValidAnchor(r6.cwd, remDec);
 });

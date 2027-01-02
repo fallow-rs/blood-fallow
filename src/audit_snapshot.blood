@@ -99,6 +99,8 @@ pub struct Snapshot {
     pub cycles: Vec<str> = []
     pub dependencies: Vec<Dependency> = []
     pub functions: Vec<FunctionSnap> = []
+    /// Paths (or folder prefixes ending in `/`) with parse, UTF-8, or unread errors when delta capture ran.
+    pub broken_files: Vec<str> = []
 }
 
 /// Which paths to scan when capturing a snapshot.
@@ -109,6 +111,7 @@ pub struct Scope {
     pub config_rel: str = ""
     pub include_tests: bool = true
     pub include_ci: bool = true
+    pub include_config: bool = true
     pub include_deltas: bool = false
     /// Effective audit config used for boundary and complexity delta captures on both trees.
     pub delta_config: Option<fallow.config.Config> = .None
@@ -454,7 +457,8 @@ priv fn scc_visit(edges: Vec<Vec<u64>>, start: u64, mut seen: Vec<bool>, mut out
     }
 }
 
-priv fn capture_cycles(input: fallow.analysis.Input) -> Vec<str> {
+priv fn capture_cycles(input: fallow.analysis.Input, config: fallow.config.Config) -> Vec<str> {
+    if (config.rules.get_cloned("circular-dependency") ?? "") == "off" { return [] }
     let s = fallow.boundaries.spaces(input.graph, true)
     let n = s.names.len()
     let rev: Vec<Vec<u64>> = [[] for _ in 0..n]
@@ -602,10 +606,33 @@ priv fn capture_functions(input: fallow.analysis.Input, config: fallow.config.Co
     out
 }
 
+priv fn record_delta_incomplete(input: fallow.analysis.Input, mut incomplete: Vec<str>) -> Vec<str> {
+    let broken: Vec<str> = []
+    for u in input.project.unread {
+        let msg = u.failure()
+        if !incomplete.contains(msg) { incomplete.push(msg) }
+        broken.push(if u.folder { "${u.path}/" } else { u.path.clone() })
+    }
+    for i in 0..input.sources.len() {
+        let path = input.sources[i].path
+        if input.facts[i].failure is .Some(line) {
+            incomplete.push("$path:$line: parse error prevents complete delta comparison")
+            broken.push(path.clone())
+        } else if input.sources[i].malformed is .Some(line) {
+            incomplete.push("$path:$line: non-UTF-8 text prevents complete delta comparison")
+            broken.push(path.clone())
+        }
+    }
+    broken.sort()
+    broken.dedup()
+    broken
+}
+
 /// Captures a plain-data snapshot of `root` from an open analysis `input` and its `config`.
 pub fn take(root: str, input: fallow.analysis.Input, config: fallow.config.Config, scope: Scope) -> Snapshot needs { std.sys.Fs } {
     let incomplete: Vec<str> = []
     record_unread(input.project.unread, scope, mut incomplete)
+    let broken_files = if scope.include_deltas { record_delta_incomplete(input, mut incomplete) } else { [] }
     let suppressions: Vec<Suppression> = []
     for i in 0..input.sources.len() {
         let path = input.sources[i].path
@@ -621,7 +648,7 @@ pub fn take(root: str, input: fallow.analysis.Input, config: fallow.config.Confi
     let eff = scope.delta_config.clone() ?? config.clone()
     let public_api = if scope.include_deltas { capture_public_api(input) } else { [] }
     let boundary_edges = if scope.include_deltas { capture_boundary_edges(input, eff) } else { [] }
-    let cycles = if scope.include_deltas { capture_cycles(input) } else { [] }
+    let cycles = if scope.include_deltas { capture_cycles(input, eff) } else { [] }
     let dependencies = if scope.include_deltas { capture_dependencies(input.project) } else { [] }
     let functions = if scope.include_deltas { capture_functions(input, eff) } else { [] }
     Snapshot {
@@ -635,5 +662,6 @@ pub fn take(root: str, input: fallow.analysis.Input, config: fallow.config.Confi
         cycles
         dependencies
         functions
+        broken_files
     }
 }

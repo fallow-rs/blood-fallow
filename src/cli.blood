@@ -68,6 +68,9 @@ struct Options {
     candidates: bool = false
     weakening: WeakeningFlag = .Unset
     brief: bool = false
+    decisions: bool = false
+    max_decisions: u64 = fallow.audit.decisions.DEFAULT_CAP
+    max_decisions_set: bool = false
     mutation_report: str = ""
     mutation_report_set: bool = false
 }
@@ -86,6 +89,8 @@ priv const LOOKUP_HELP: str = """
 priv const AUDIT_HELP: str = """
     audit options:
           --brief                       render a review-ready audit brief (always exits 0 unless invalid input)
+          --decisions                   render ranked structural review decisions (always exits 0 unless invalid input)
+          --max-decisions N             maximum decisions for audit --decisions, from 3 to 5 (default: 4)
           --mutation-report FILE        saved mutation JSON report for audit --brief focus scoring and survivors
           --fail-on-weakening [=KINDS]  fail when the change weakens tests, thresholds, suppressions, or CI checks (bare means all)
           --no-fail-on-weakening        turn off audit.failOnWeakening from blood-fallow.json for this run
@@ -400,18 +405,17 @@ priv fn merge_weakening_kinds(current: WeakeningFlag, added: Vec<str>) -> Weaken
     .Kinds(out)
 }
 
-priv fn parse_audit_flag(a: str, inline: Option<str>, args: Vec<str>, mut i: u64, mut o: Options) -> bool fails { fallow.project.Problem } {
-    if a == "--brief" {
-        forbid_value(a, inline)?
-        o.brief = true
-        return true
+priv fn parse_max_decisions(inline: Option<str>, args: Vec<str>, mut i: u64, mut o: Options) fails { fallow.project.Problem } {
+    set_once("--max-decisions", o.max_decisions_set)?
+    let n = parse_u64("--max-decisions", take_value("--max-decisions", inline, args, mut i, false)?)?
+    if n < fallow.audit.decisions.MIN_CAP || n > fallow.audit.decisions.MAX_CAP {
+        fail problem("`--max-decisions` must be an integer from ${fallow.audit.decisions.MIN_CAP} to ${fallow.audit.decisions.MAX_CAP}, got `$n`")
     }
-    if a == "--mutation-report" {
-        set_once(a, o.mutation_report_set)?
-        o.mutation_report = take_value(a, inline, args, mut i, false)?
-        o.mutation_report_set = true
-        return true
-    }
+    o.max_decisions = n
+    o.max_decisions_set = true
+}
+
+priv fn parse_weakening_flag(a: str, inline: Option<str>, mut o: Options) -> bool fails { fallow.project.Problem } {
     if a == "--fail-on-weakening" {
         if o.weakening is .Off { fail problem("`--no-fail-on-weakening` cannot be combined with `--fail-on-weakening`") }
         let added = if inline is .Some(raw) { fallow.audit.weakening.parse_kinds(raw)? } else { [k.clone() for k in fallow.audit.weakening.KINDS] }
@@ -425,6 +429,32 @@ priv fn parse_audit_flag(a: str, inline: Option<str>, args: Vec<str>, mut i: u64
         return true
     }
     false
+}
+
+priv fn parse_audit_flag(a: str, inline: Option<str>, args: Vec<str>, mut i: u64, mut o: Options) -> bool fails { fallow.project.Problem } {
+    match a {
+        "--brief" => {
+            forbid_value(a, inline)?
+            o.brief = true
+            true
+        }
+        "--decisions" => {
+            forbid_value(a, inline)?
+            o.decisions = true
+            true
+        }
+        "--max-decisions" => {
+            parse_max_decisions(inline, args, mut i, mut o)?
+            true
+        }
+        "--mutation-report" => {
+            set_once(a, o.mutation_report_set)?
+            o.mutation_report = take_value(a, inline, args, mut i, false)?
+            o.mutation_report_set = true
+            true
+        }
+        _ => parse_weakening_flag(a, inline, mut o)?
+    }
 }
 
 priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
@@ -1022,7 +1052,7 @@ priv fn dispatch_lookup(o: Options) -> Option<(str, u8)> needs { std.sys.Fs, std
 
 priv fn open_analysis(o: Options, selected: Vec<str>, skip: Vec<str>) -> (fallow.config.Config, fallow.analysis.Input, fallow.analysis.Report) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     let c = settings(o)?
-    let input = fallow.analysis.open(o.root, c, selected, o.only_rules_set, o.only_rules, skip, o.type_aware)?
+    let input = fallow.analysis.open(o.root, c, selected, o.only_rules_set, o.only_rules, skip, o.type_aware || o.brief)?
     warn_unread(input.project.unread)
     warn_partial(fallow.partial.hints(input.sources, input.facts))
     if o.type_aware { resolve_types(o, mut input) }
@@ -1179,36 +1209,44 @@ priv fn audit_with_weakening(o: Options, c: fallow.config.Config, input: fallow.
     finish_audit_report(o, input, r, .Some(res))?
 }
 
-priv fn check_audit_brief_outputs(o: Options) fails { fallow.project.Problem } {
+priv fn check_audit_mode_outputs(o: Options, mode_name: str) fails { fallow.project.Problem } {
     if !(o.format is .Human | .Json) {
-        fail problem("`audit --brief` supports only the formats human and json")
+        fail problem("`audit $mode_name` supports only the formats human and json")
     }
-    if o.files.lean { fail problem("`--lean` cannot be combined with `audit --brief`") }
-    if !o.files.sarif.is_empty() { fail problem("`--sarif-file` cannot be combined with `audit --brief`") }
-    if o.files.prefix.is_some() { fail problem("`--report-path-prefix` cannot be combined with `audit --brief`") }
+    if o.files.lean { fail problem("`--lean` cannot be combined with `audit $mode_name`") }
+    if !o.files.sarif.is_empty() { fail problem("`--sarif-file` cannot be combined with `audit $mode_name`") }
+    if o.files.prefix.is_some() { fail problem("`--report-path-prefix` cannot be combined with `audit $mode_name`") }
 }
 
-priv fn check_audit_brief_gates(o: Options) fails { fallow.project.Problem } {
+priv fn check_audit_mode_gates(o: Options, mode_name: str) fails { fallow.project.Problem } {
     if !(o.weakening is .Unset) {
-        fail problem("`--brief` cannot be combined with `--fail-on-weakening` or `--no-fail-on-weakening`")
+        fail problem("`$mode_name` cannot be combined with `--fail-on-weakening` or `--no-fail-on-weakening`")
     }
-    if o.ci { fail problem("`--ci` cannot be combined with `audit --brief`") }
-    if o.fail_on_findings { fail problem("`--fail-on-findings` cannot be combined with `audit --brief`") }
+    if o.ci { fail problem("`--ci` cannot be combined with `audit $mode_name`") }
+    if o.fail_on_findings { fail problem("`--fail-on-findings` cannot be combined with `audit $mode_name`") }
+    if o.only_analyses_set || o.skip_analyses_set {
+        fail problem("`$mode_name` cannot be combined with `--only-analyses` or `--skip-analyses`")
+    }
 }
 
-priv fn check_audit_brief_options(o: Options) fails { fallow.project.Problem } {
+priv fn check_audit_mode_options(o: Options) fails { fallow.project.Problem } {
+    if o.brief && o.decisions { fail problem("`--decisions` cannot be combined with `--brief`") }
     if o.mutation_report_set && !o.brief {
         fail problem("`--mutation-report` has no effect on `blood-fallow audit` without --brief. Add --brief or remove --mutation-report")
     }
-    if !o.brief { return }
-    check_audit_brief_gates(o)?
-    if o.only_analyses_set || o.skip_analyses_set {
-        fail problem("`--brief` cannot be combined with `--only-analyses` or `--skip-analyses`")
+    if o.max_decisions_set && !o.decisions {
+        fail problem("`--max-decisions` has no effect on `blood-fallow audit` without --decisions. Add --decisions or remove --max-decisions")
     }
-    check_audit_brief_outputs(o)?
+    if o.brief {
+        check_audit_mode_gates(o, "--brief")?
+        check_audit_mode_outputs(o, "--brief")?
+    } else if o.decisions {
+        check_audit_mode_gates(o, "--decisions")?
+        check_audit_mode_outputs(o, "--decisions")?
+    }
 }
 
-priv fn write_brief_json_file(files: fallow.report.Output, json_text: str) needs { std.sys.Fs } fails { fallow.project.Problem } {
+priv fn write_audit_json_file(files: fallow.report.Output, json_text: str) needs { std.sys.Fs } fails { fallow.project.Problem } {
     if files.json.is_empty() { return }
     let content = if files.pretty {
         let formatted = std.json.format_pretty(json_text) ?? json_text.clone()
@@ -1228,19 +1266,6 @@ priv fn brief_weakening(o: Options, place: ConfigPlace, changes: fallow.audit.ch
     let eval = fallow.audit.weakening.evaluate(all_gate, bs, head_snap, changes)
     base_snap = .Some(bs)
     (eval.signals, eval.incomplete)
-}
-
-priv fn collect_brief_unread(input: fallow.analysis.Input, base_incomplete: Option<str>, extra: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    for u in input.project.unread { out.push(u.failure()) }
-    for f in 0..input.facts.len() {
-        if input.facts[f].failure is .Some(line) { out.push("${input.sources[f].path}:$line: parse error") }
-    }
-    if base_incomplete is .Some(msg) && !msg.is_empty() { out.push(msg.clone()) }
-    for m in extra { if !m.is_empty() { out.push(m.clone()) } }
-    out.sort()
-    out.dedup()
-    out
 }
 
 struct BriefGitAux {
@@ -1277,7 +1302,7 @@ priv fn audit_brief(o: Options, move c: fallow.config.Config, move input: fallow
     }
     let head_snap = take_head_snapshot(o.root, input, scope)
     let (weakening, weak_incomplete) = brief_weakening(o, place, changes, mut base_snap, mut head_snap)
-    let unread_sources = collect_brief_unread(input, base_incomplete, weak_incomplete)
+    let unread_sources = fallow.audit.collect_unread(input, base_incomplete, weak_incomplete)
     let req = fallow.audit.brief.Request {
         root: o.root.clone(), base_ref: o.changed_since.clone(), head_sha: aux.head_sha
         config: c, input, report: r, changes, base_snapshot: base_snap, head_snapshot: head_snap
@@ -1285,13 +1310,28 @@ priv fn audit_brief(o: Options, move c: fallow.config.Config, move input: fallow
     }
     let mode: fallow.audit.brief.RenderMode = if o.format is .Json { .Json } else if !o.files.json.is_empty() { .HumanAndJson } else { .Human }
     let (primary, json_text) = fallow.audit.brief.render(req, mode)?
-    write_brief_json_file(o.files, json_text)?
+    write_audit_json_file(o.files, json_text)?
+    (primary, 0)
+}
+
+priv fn audit_decisions(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let c = settings(o)?
+    let input = fallow.analysis.open(o.root, c, [], false, [], [], true)?
+    warn_unread(input.project.unread)
+    warn_partial(fallow.partial.messages(input.sources, input.facts))
+    let mode: fallow.audit.decisions.RenderMode = if o.format is .Json { .Json } else if !o.files.json.is_empty() { .HumanAndJson } else { .Human }
+    let (primary, json_text) = fallow.audit.run_decisions(fallow.audit.DecisionsRequest {
+        root: o.root.clone(), base: o.changed_since.clone(), config: c
+        input, max_decisions: o.max_decisions, mode
+    })?
+    write_audit_json_file(o.files, json_text)?
     (primary, 0)
 }
 
 priv fn dispatch_audit(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
-    check_audit_brief_options(o)?
+    check_audit_mode_options(o)?
+    if o.decisions { return audit_decisions(o)? }
     let selected = run_analyses(o)
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
     fallow.options.check_selection(selected, o.flags)?

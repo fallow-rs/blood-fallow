@@ -195,6 +195,7 @@ struct Brief {
     cleared_complexity: Option<fallow.audit.deltas.ClearedComplexity>
     mutation_focus: Option<MutationFocus>
     unread_sources: Vec<str>
+    decisions: Vec<fallow.audit.decisions.Decision>
 }
 
 struct FocusInputs {
@@ -305,21 +306,9 @@ priv fn rename_map(changes: fallow.audit.changes.Changes) -> Map<str, str> {
     map
 }
 
-priv fn changed_file_ids(sources: Vec<fallow.facts.Source>, changes: fallow.audit.changes.Changes) -> Vec<u64> {
-    let changed: Set<str> = Set.new()
-    for c in changes.files {
-        if c.status != "D" && !c.path.is_empty() { let _ = changed.insert(c.path.clone()) }
-    }
-    let ids: Vec<u64> = []
-    for i in 0..sources.len() {
-        if changed.contains(sources[i].path) { ids.push(i) }
-    }
-    ids
-}
-
 /// Returns project-relative paths of changed non-test Blood source files.
 pub fn changed_non_test_paths(sources: Vec<fallow.facts.Source>, changes: fallow.audit.changes.Changes) -> Vec<str> {
-    let ids = changed_file_ids(sources, changes)
+    let ids = fallow.audit.changed_file_ids(sources, changes)
     [sources[i].path.clone() for i in ids if !sources[i].in_test]
 }
 
@@ -749,7 +738,7 @@ priv fn to_set(list: Vec<str>) -> Set<str> {
 priv fn assemble(req: Request) -> Brief needs { std.sys.Fs } fails { fallow.project.Problem } {
     let triage = build_triage(req.root, req.changes)
     let index = fallow.graph.index.build(req.input.graph, req.input.sources)
-    let changed_ids = changed_file_ids(req.input.sources, req.changes)
+    let changed_ids = fallow.audit.changed_file_ids(req.input.sources, req.changes)
     let partition = build_partition(index, changed_ids)
     let impact_closure = build_impact(index, changed_ids)
     let deltas = fallow.audit.deltas.compute(req.base_snapshot, req.head_snapshot)
@@ -761,6 +750,12 @@ priv fn assemble(req: Request) -> Brief needs { std.sys.Fs } fails { fallow.proj
     let in_diff = to_set([c.path.clone() for c in req.changes.files if c.status != "D" && !c.path.is_empty()])
     let (mutation_focus, survivors) = load_mutation_focus(req.root, req.mutation_report, in_diff, ranges, whole_added)?
     let coord_files = to_set([g.changed_file.clone() for g in impact_closure.coordination_gap])
+    let surface = fallow.audit.decisions.extract(req.input, req.config, index, req.changes, fallow.audit.decisions.Inputs {
+        base_snapshot: req.base_snapshot.clone()
+        deltas: deltas.clone()
+        affected_count: impact_closure.affected_count
+        cap: fallow.audit.decisions.DEFAULT_CAP
+    })
     let focus = build_focus(FocusInputs {
         index, changed_ids, boundary_files: to_set(deltas.boundary_files)
         public_api_files: to_set(deltas.public_api_added_files), coord_files, churn: req.churn.clone(), worsened, weak_reach, survivors
@@ -778,6 +773,7 @@ priv fn assemble(req: Request) -> Brief needs { std.sys.Fs } fails { fallow.proj
         head_sha: req.head_sha.clone(), summary, triage, graph_facts, partition, impact_closure
         focus, deltas, weakening: req.weakening.clone(), dead_code, duplication, complexity
         cleared_complexity: cleared, mutation_focus, unread_sources: req.unread_sources.clone()
+        decisions: surface.decisions
     }
 }
 
@@ -805,7 +801,7 @@ priv fn render_json(b: Brief) -> str {
     if b.cleared_complexity is .Some(cc) { parts.push("\"cleared_complexity\":${std.json.encode(cc)}") }
     if b.mutation_focus is .Some(mf) { parts.push("\"mutation_focus\":${std.json.encode(mf)}") }
     if !b.unread_sources.is_empty() { parts.push("\"unread_sources\":${std.json.encode(b.unread_sources)}") }
-    parts.push("\"decisions\":[]")
+    parts.push("\"decisions\":${fallow.audit.decisions.list_json(b.decisions)}")
     "{${std.text.join(parts, ",")}}\n"
 }
 
@@ -848,7 +844,16 @@ priv fn push_human_unread(mut out: str, unread: Vec<str>) {
     for u in unread { out.push("    ${fallow.text.line(u)}\n") }
 }
 
+priv fn push_human_decisions(mut out: str, decisions: Vec<fallow.audit.decisions.Decision>) {
+    if decisions.is_empty() { return }
+    out.push("  decisions (${decisions.len()}):\n")
+    for d in decisions {
+        out.push("    [${d.category.tag()}] ${fallow.text.line(d.anchor_file)}:${d.anchor_line} ${fallow.text.line(d.question)}\n")
+    }
+}
+
 priv fn push_human_extras(mut out: str, b: Brief) {
+    push_human_decisions(mut out, b.decisions)
     if !b.weakening.is_empty() {
         out.push("  weakening signals (${b.weakening.len()}):\n")
         for s in b.weakening { out.push("    ${fallow.text.line(s.file)}: ${s.kind}: ${fallow.text.line(s.evidence)}\n") }
