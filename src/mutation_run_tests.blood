@@ -1,0 +1,102 @@
+/// Unit tests for cone-based lookup, timeout prioritization, entry-probe gating, and refusal attribution.
+namespace fallow.mutation.run
+
+priv fn stub_mutant(id: str, enter: u64) -> fallow.mutation.Mutant {
+    fallow.mutation.Mutant { id: id.clone(), operator: "relational-operator", path: "a.blood", function: "app.f", targets: [], line: 1, column: 1, lo: 0, hi: 1, original: ">", replacement: ">=", skip_reason: "", enter }
+}
+
+test "lookup_mutant handles kill, timeout priority, refused, full pass, entry probe, partial pass, and changed killer priority" {
+    let idx = fallow.mutation.cache.FactIndex.new()
+    idx.record(.Kill { edit: "e_kill", id: "m1", test_name: "t.a", cone: "1111111111111111", stop: "Failed" })
+    idx.record(.Kill { edit: "e_to", id: "m2", test_name: "t.spin", cone: "2222222222222222", stop: "Timeout" })
+    idx.record(.Refused { edit: "e_ref", id: "m3", cone: "3333333333333333", detail: "[check] rejected type_mismatch" })
+    idx.record(.Pass { edit: "e_pass", id: "m4", cones: ["4444444444444444", "5555555555555555"] })
+    idx.record(.Kill { edit: "e_chg", id: "m5", test_name: "t.old_kill", cone: "6666666666666666", stop: "Failed" })
+    idx.record(.Pass { edit: "e_chg", id: "m5", cones: ["7777777777777777"] })
+
+    let base_tests: Map<str, TestMeta> = Map.new()
+    base_tests.insert("t.a", TestMeta { elapsed_ms: 10, test_key: "1111111111111111" })
+    base_tests.insert("t.spin", TestMeta { elapsed_ms: 50, test_key: "2222222222222222" })
+    base_tests.insert("t.ref", TestMeta { elapsed_ms: 10, test_key: "3333333333333333" })
+    base_tests.insert("t.p1", TestMeta { elapsed_ms: 10, test_key: "4444444444444444" })
+    base_tests.insert("t.p2", TestMeta { elapsed_ms: 20, test_key: "5555555555555555" })
+    base_tests.insert("t.new", TestMeta { elapsed_ms: 5, test_key: "9999999999999999" })
+    base_tests.insert("t.old_kill", TestMeta { elapsed_ms: 500, test_key: "8888888888888888" })
+    base_tests.insert("t.other_pass", TestMeta { elapsed_ms: 10, test_key: "7777777777777777" })
+
+    let r_kill = fallow.mutation.blood.Reach { tests_list: [fallow.mutation.blood.ReachingTest { name: "t.a", depth: 1 }], fallback: [], tests: 1 }
+    assert lookup_mutant("e_kill", stub_mutant("m1", 0), r_kill, base_tests, idx) is .Hit(o1) && o1.status == "killed" && o1.detail == "t.a" && o1.cache == "hit"
+
+    // Timeout facts prioritize the test instead of returning a permanent hit.
+    let r_to = fallow.mutation.blood.Reach {
+        tests_list: [
+            fallow.mutation.blood.ReachingTest { name: "t.new", depth: 1 }
+            fallow.mutation.blood.ReachingTest { name: "t.spin", depth: 3 }
+        ]
+        fallback: [], tests: 2
+    }
+    assert lookup_mutant("e_to", stub_mutant("m2", 0), r_to, base_tests, idx) is .Run { remaining, priority, cache_kind } && cache_kind == "miss" && remaining.len() == 2 && priority.contains("t.spin")
+
+    let r_ref = fallow.mutation.blood.Reach { tests_list: [fallow.mutation.blood.ReachingTest { name: "t.ref", depth: 1 }], fallback: [], tests: 1 }
+    assert lookup_mutant("e_ref", stub_mutant("m3", 0), r_ref, base_tests, idx) is .Hit(o3) && o3.status == "compile_error" && o3.cache == "hit"
+
+    let r_all_pass = fallow.mutation.blood.Reach {
+        tests_list: [
+            fallow.mutation.blood.ReachingTest { name: "t.p1", depth: 1 }
+            fallow.mutation.blood.ReachingTest { name: "t.p2", depth: 2 }
+        ]
+        fallback: [], tests: 2
+    }
+    assert lookup_mutant("e_pass", stub_mutant("m4", 0), r_all_pass, base_tests, idx) is .Hit(o4) && o4.status == "survived" && o4.cache == "hit" && o4.covering_tests == ["t.p1", "t.p2"]
+    // A trait operation (`enter > 0`) must still confirm coverage via entry probe rather than returning survived directly.
+    assert lookup_mutant("e_pass", stub_mutant("m4", 42), r_all_pass, base_tests, idx) is .SurvivedNeedsProbe
+
+    let r_partial = fallow.mutation.blood.Reach {
+        tests_list: [
+            fallow.mutation.blood.ReachingTest { name: "t.p1", depth: 1 }
+            fallow.mutation.blood.ReachingTest { name: "t.p2", depth: 2 }
+            fallow.mutation.blood.ReachingTest { name: "t.new", depth: 2 }
+        ]
+        fallback: [], tests: 3
+    }
+    assert lookup_mutant("e_pass", stub_mutant("m4", 0), r_partial, base_tests, idx) is .Run { remaining, cache_kind, .. } && cache_kind == "partial" && remaining.len() == 1 && remaining[0].name == "t.new"
+
+    // Changed-cone prior killer runs first even when slower and deeper than another uncached test.
+    let r_chg = fallow.mutation.blood.Reach {
+        tests_list: [
+            fallow.mutation.blood.ReachingTest { name: "t.new", depth: 1 }
+            fallow.mutation.blood.ReachingTest { name: "t.other_pass", depth: 1 }
+            fallow.mutation.blood.ReachingTest { name: "t.old_kill", depth: 3 }
+        ]
+        fallback: [], tests: 3
+    }
+    let lookup_chg = lookup_mutant("e_chg", stub_mutant("m5", 0), r_chg, base_tests, idx)
+    assert lookup_chg is .Run { remaining, priority, cache_kind } && cache_kind == "partial" && remaining.len() == 2 && priority.contains("t.old_kill")
+    if lookup_chg is .Run { remaining, priority, .. } {
+        let timings: Map<str, u64> = Map.new()
+        timings.insert("t.new", 5)
+        timings.insert("t.old_kill", 500)
+        let ordered = order_tests_with_priority(remaining, timings, priority)
+        assert ordered[0].name == "t.old_kill" && ordered[1].name == "t.new"
+    }
+}
+
+test "refusal_cone attributes only named tests or single-test stages" {
+    let base_tests: Map<str, TestMeta> = Map.new()
+    base_tests.insert("t.one", TestMeta { elapsed_ms: 10, test_key: "1111111111111111" })
+    base_tests.insert("t.two", TestMeta { elapsed_ms: 10, test_key: "2222222222222222" })
+
+    let named_ans = fallow.mutation.blood.Answer {
+        evaluated: "h", choices: [], refusals: [fallow.mutation.blood.Refusal { name: "t.two", why: "[check] rejected type_mismatch" }]
+        passed: 0, failed: 0
+    }
+    assert refusal_cone(named_ans, ["t.one", "t.two"], base_tests) == "2222222222222222"
+
+    let anon_ans = fallow.mutation.blood.Answer {
+        evaluated: "h", choices: [], refusals: [fallow.mutation.blood.Refusal { name: "app.target", why: "[check] rejected type_mismatch" }]
+        passed: 0, failed: 0
+    }
+    // Single-test stage attributes unambiguously to that test; multi-test stage stores nothing.
+    assert refusal_cone(anon_ans, ["t.one"], base_tests) == "1111111111111111"
+    assert refusal_cone(anon_ans, ["t.one", "t.two"], base_tests) == ""
+}

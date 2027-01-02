@@ -210,7 +210,7 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--operators` | none | `LIST` | mutation | Run only these mutation operators or groups (default, opt-in, all). |
 | `--exclude-operators` | none | `LIST` | mutation | Exclude these mutation operators or groups. |
 | `--report` | none | `FILE` | mutation tasks, mutation inspect | Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json). |
-| `--no-cache` | none | none | mutation | Do not save .blood-fallow/cache/mutation/last.json. |
+| `--no-cache` | none | none | mutation | Do not read or write .blood-fallow/cache/mutation/ verdict cache or last.json. |
 | `--min-score` | none | `PCT` | mutation | Fail when mutation score percentage is below PCT (0 to 100). |
 | `--min-coverage` | none | `PCT` | mutation | Fail when mutation coverage percentage is below PCT (0 to 100). |
 | `--compare` | none | `FILE` | mutation | Fail on regressions compared with a previous mutation JSON report. |
@@ -273,7 +273,7 @@ Pass `--lean` on analysis reports to deduplicate repeated finding `actions` into
 
 ## Saved Mutation Reports and Mutation Gates
 
-`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant).
+`mutation` reports include `run_key`, `files`, `summary.cache`, per-mutant `cache`, and `covering_tests`. `run_key` is a 32-hex BLAKE3 digest of environment, tree, scope, operators, limits, and planned mutants. `files` maps mutated paths to 32-hex BLAKE3 digests. `summary.cache` reports `hit`, `partial`, and `miss` counts across tested automated mutants, and each tested automated or authored mutant includes `"cache": "hit" | "partial" | "miss"`. `covering_tests` lists up to 5 nearest reaching tests on each `survived` mutant and an empty list on each `no_coverage` mutant.
 
 Mutation runs always include `mutation-survivors` in `gate_outcomes`:
 
@@ -533,7 +533,7 @@ Every security finding is a local candidate that requires human verification.
 blood-fallow mutation --plan --base origin/main --format json --quiet
 ```
 
-2. Ask a person for approval before running mutants against the test suite. Every run saves `.blood-fallow/cache/mutation/last.json` (pass `--no-cache` to skip saving):
+2. Ask a person for approval before running mutants against the test suite. Every run saves `.blood-fallow/cache/mutation/last.json` and appends cone-keyed facts to `.blood-fallow/cache/mutation/facts-<env_key>.jsonl`. Unchanged trees skip lab setup, stopped runs resume where they ended, and new tests run only against open mutants. Pass `--no-cache` to skip all reads and writes under `.blood-fallow/`:
 
 ```bash
 blood-fallow mutation --base origin/main --format json --quiet
@@ -590,4 +590,4 @@ pub fn files() -> Vec<File> {
     ]
 }
 
-pub fn tree_hash() -> str { "f9a80823eef1b1384c0c4419d358c9cfe4d489a2ed60eb7c241b6779e36d621e" }
+pub fn tree_hash() -> str { "34230467133118335880548ad48183aa2ba6bfc3c0cea43b14511d2e92ba82c7" }

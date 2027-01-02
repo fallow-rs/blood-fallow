@@ -4125,6 +4125,107 @@ test("mutation score, coverage, regression gates and mutation config work end-to
   }
 });
 
+test("mutation verdict cache exposes schema fields, fast-paths unchanged trees, and reuses kills by cone", (t) => {
+  const { cwd, run, spawned, write } = project(t);
+  write(
+    "main.blood",
+    [
+      "namespace app",
+      "pub fn main() {}",
+      "pub fn adult(age: u64) -> bool { age >= 18 }",
+      "pub fn positive(x: u64) -> bool { x > 0 }",
+      "",
+    ].join("\n"),
+  );
+  const testsV1 = [
+    "namespace app",
+    'test "t adult" { assert adult(30) && !adult(5) }',
+    'test "t positive" { assert positive(1) && !positive(0) }',
+    "",
+  ].join("\n");
+  write("main_tests.blood", testsV1);
+
+  const schema = JSON.parse(run(0, "schema"));
+  const outputSchema = extractOutputSchema(schema);
+  assert.ok(schema.$defs.mutation.required.includes("run_key"));
+  assert.ok(schema.$defs.mutation.properties.summary.required.includes("cache"));
+  assert.deepEqual(schema.$defs.mutant.properties.cache.enum, ["hit", "partial", "miss"]);
+  assert.deepEqual(schema.$defs.authored_mutant.properties.cache.enum, ["hit", "partial", "miss"]);
+
+  // Cold run populates facts-<env_key>.jsonl, env.json, and last.json.
+  const cold = JSON.parse(
+    spawned(
+      1,
+      ["mutation", "--all", "--operators", "relational-operator", "--workers", "1", "-fjson", "-q"],
+      { timeout: 60_000 },
+    ).stdout,
+  );
+  assert.match(cold.run_key, /^[0-9a-f]{32}$/);
+  assert.deepEqual(cold.summary.cache, { hit: 0, partial: 0, miss: 2 });
+  assert.ok(cold.mutants.every((m) => m.cache === "miss"));
+
+  // Second run on unchanged tree hits last.json fast path with identical verdicts.
+  const fast = JSON.parse(
+    spawned(
+      1,
+      ["mutation", "--all", "--operators", "relational-operator", "--workers", "1", "-fjson", "-q"],
+      { timeout: 30_000 },
+    ).stdout,
+  );
+  assert.equal(fast.run_key, cold.run_key);
+  assert.deepEqual(fast.summary.cache, { hit: 2, partial: 0, miss: 0 });
+  assert.ok(fast.mutants.every((m) => m.cache === "hit"));
+  assert.deepEqual(
+    fast.mutants.map((m) => [m.mutant_id, m.status, m.killed_by ?? ""]),
+    cold.mutants.map((m) => [m.mutant_id, m.status, m.killed_by ?? ""]),
+  );
+
+  // Add one new test: already-killed mutant is a hit, open survivor is partial and now killed.
+  write("main_tests.blood", testsV1 + 'test "t z adult edge" { assert adult(18) }\n');
+  const afterNewTest = JSON.parse(
+    spawned(
+      0,
+      ["mutation", "--all", "--operators", "relational-operator", "--workers", "1", "-fjson", "-q"],
+      { timeout: 60_000 },
+    ).stdout,
+  );
+  assert.notEqual(afterNewTest.run_key, cold.run_key);
+  assert.deepEqual(afterNewTest.summary.cache, { hit: 1, partial: 1, miss: 0 });
+  const adultM = afterNewTest.mutants.find((m) => m.function === "app.adult");
+  const posM = afterNewTest.mutants.find((m) => m.function === "app.positive");
+  assert.equal(adultM.status, "killed");
+  assert.equal(adultM.cache, "partial");
+  assert.equal(adultM.killed_by, "app.t z adult edge");
+  assert.equal(posM.status, "killed");
+  assert.equal(posM.cache, "hit");
+
+  // --no-cache skips cache reads and writes.
+  rmSync(join(cwd, ".blood-fallow"), { recursive: true, force: true });
+  const noCache = JSON.parse(
+    spawned(
+      0,
+      [
+        "mutation",
+        "--all",
+        "--operators",
+        "relational-operator",
+        "--workers",
+        "1",
+        "--no-cache",
+        "-fjson",
+        "-q",
+      ],
+      { timeout: 60_000 },
+    ).stdout,
+  );
+  assert.deepEqual(noCache.summary.cache, { hit: 0, partial: 0, miss: 2 });
+  assert.equal(existsSync(join(cwd, ".blood-fallow")), false);
+
+  for (const doc of [cold, fast, afterNewTest, noCache]) {
+    assertValidSchema(outputSchema, doc);
+  }
+});
+
 test("mutation verify-tests classifies changed tests and matches the schema contract", (t) => {
   const { cwd, run, spawned, write } = project(t);
   write(

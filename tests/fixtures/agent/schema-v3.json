@@ -1149,7 +1149,7 @@
       "commands": [
         "mutation"
       ],
-      "description": "Do not save .blood-fallow/cache/mutation/last.json."
+      "description": "Do not read or write .blood-fallow/cache/mutation/ verdict cache or last.json."
     },
     {
       "name": "--min-score",
@@ -4094,6 +4094,13 @@
         "tests": {
           "$ref": "#/$defs/count"
         },
+        "cache": {
+          "enum": [
+            "hit",
+            "partial",
+            "miss"
+          ]
+        },
         "covering_tests": {
           "$ref": "#/$defs/strings"
         }
@@ -4187,6 +4194,13 @@
         },
         "tests": {
           "$ref": "#/$defs/count"
+        },
+        "cache": {
+          "enum": [
+            "hit",
+            "partial",
+            "miss"
+          ]
         },
         "killed_by": {
           "type": "string"
@@ -4453,6 +4467,7 @@
         "exit_code",
         "scope",
         "completion",
+        "run_key",
         "files",
         "summary",
         "mutants",
@@ -4477,6 +4492,9 @@
             "partial"
           ]
         },
+        "run_key": {
+          "type": "string"
+        },
         "files": {
           "type": "object",
           "additionalProperties": {
@@ -4487,6 +4505,7 @@
           "type": "object",
           "required": [
             "counts",
+            "cache",
             "score",
             "coverage"
           ],
@@ -4506,6 +4525,26 @@
                 "runtime_error",
                 "pending"
               ]
+            },
+            "cache": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "hit",
+                "partial",
+                "miss"
+              ],
+              "properties": {
+                "hit": {
+                  "$ref": "#/$defs/count"
+                },
+                "partial": {
+                  "$ref": "#/$defs/count"
+                },
+                "miss": {
+                  "$ref": "#/$defs/count"
+                }
+              }
             },
             "score": {
               "$ref": "#/$defs/ratio"
@@ -4527,6 +4566,20 @@
                   "status",
                   "tests"
                 ]
+              },
+              {
+                "if": {
+                  "properties": {
+                    "status": {
+                      "const": "pending"
+                    }
+                  }
+                },
+                "else": {
+                  "required": [
+                    "cache"
+                  ]
+                }
               }
             ]
           }
@@ -4543,6 +4596,23 @@
                   "status",
                   "tests"
                 ]
+              },
+              {
+                "if": {
+                  "properties": {
+                    "status": {
+                      "enum": [
+                        "pending",
+                        "not_applied"
+                      ]
+                    }
+                  }
+                },
+                "else": {
+                  "required": [
+                    "cache"
+                  ]
+                }
               }
             ]
           }

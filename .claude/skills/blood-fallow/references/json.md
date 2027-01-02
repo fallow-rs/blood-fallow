@@ -41,7 +41,7 @@ Pass `--lean` on analysis reports to deduplicate repeated finding `actions` into
 
 ## Saved Mutation Reports and Mutation Gates
 
-`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant).
+`mutation` reports include `run_key`, `files`, `summary.cache`, per-mutant `cache`, and `covering_tests`. `run_key` is a 32-hex BLAKE3 digest of environment, tree, scope, operators, limits, and planned mutants. `files` maps mutated paths to 32-hex BLAKE3 digests. `summary.cache` reports `hit`, `partial`, and `miss` counts across tested automated mutants, and each tested automated or authored mutant includes `"cache": "hit" | "partial" | "miss"`. `covering_tests` lists up to 5 nearest reaching tests on each `survived` mutant and an empty list on each `no_coverage` mutant.
 
 Mutation runs always include `mutation-survivors` in `gate_outcomes`:
 

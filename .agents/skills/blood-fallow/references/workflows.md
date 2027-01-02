@@ -106,7 +106,7 @@ Every security finding is a local candidate that requires human verification.
 blood-fallow mutation --plan --base origin/main --format json --quiet
 ```
 
-2. Ask a person for approval before running mutants against the test suite. Every run saves `.blood-fallow/cache/mutation/last.json` (pass `--no-cache` to skip saving):
+2. Ask a person for approval before running mutants against the test suite. Every run saves `.blood-fallow/cache/mutation/last.json` and appends cone-keyed facts to `.blood-fallow/cache/mutation/facts-<env_key>.jsonl`. Unchanged trees skip lab setup, stopped runs resume where they ended, and new tests run only against open mutants. Pass `--no-cache` to skip all reads and writes under `.blood-fallow/`:
 
 ```bash
 blood-fallow mutation --base origin/main --format json --quiet

@@ -32,6 +32,8 @@ pub struct Slow { pub name: str, pub elapsed_ms: u64 }
 @derive(std.Json)
 pub struct Answer {
     pub evaluated: str
+    pub target: str = ""
+    pub compiler_hash: str = ""
     pub choices: Vec<Choice>
     pub refusals: Vec<Refusal>
     pub passed: u64
@@ -49,6 +51,8 @@ pub struct Reach {
     pub tests_list: Vec<ReachingTest>
     pub fallback: Vec<str>
     pub tests: u64
+    pub target: str = ""
+    pub compiler_hash: str = ""
 }
 
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
@@ -209,11 +213,20 @@ pub fn first_line(text: str) -> str {
     ""
 }
 
+/// Returns `(first_line_of_blood_version, blood_version_json)` for environment cache keying.
+pub fn blood_version() -> (str, str) needs { std.sys.Process } {
+    let line = first_line(tool("blood", ["--version"]))
+    let json_raw = tool("blood", ["--version", "--json"]).trim().clone()
+    (line, json_raw)
+}
+
 /// Finds the tests that reach a function, with their depths, without running them.
 /// A test that calls an operation reaches its type and its trait, so only the tests that reach all known targets count.
 pub fn reach(bench: fallow.mutation.lab.Bench, targets: Vec<str>, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> Reach needs { std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
     let found: Option<Reach> = .None
     let common: Vec<ReachingTest> = []
+    let target_name = ""
+    let compiler_hash = ""
     for t in targets {
         let is_file = t.starts_with("./")
         // The file selects more tests than the names in it.
@@ -223,6 +236,8 @@ pub fn reach(bench: fallow.mutation.lab.Bench, targets: Vec<str>, stop_flag: std
             .TooSlow => fail problem("`blood test --list` took more than $SETUP_SECONDS seconds")
             .Broken(why) => fail problem("`blood test --list $name` failed: $why")
             .Done(a, _) => {
+                if target_name.is_empty() && !a.target.is_empty() { target_name = a.target.clone() }
+                if compiler_hash.is_empty() && !a.compiler_hash.is_empty() { compiler_hash = a.compiler_hash.clone() }
                 for r in a.refusals {
                     if r.why != "unknown test target" && r.why != "no matching tests" { fail problem("the project does not compile without a mutant: ${first_line(r.why)}") }
                 }
@@ -254,9 +269,9 @@ pub fn reach(bench: fallow.mutation.lab.Bench, targets: Vec<str>, stop_flag: std
                 // One name is shorter than the names of all its tests.
                 let fallback: Vec<str> = if common.is_empty() { [] } else if common.len() == ordered.len() { [name.clone()] } else { [c.name.clone() for c in common] }
                 if found is .Some(before) { if common.len() == before.tests { fallback = before.fallback.clone() } }
-                found = .Some(Reach { tests_list: common.clone(), fallback, tests: common.len() })
+                found = .Some(Reach { tests_list: common.clone(), fallback, tests: common.len(), target: target_name.clone(), compiler_hash: compiler_hash.clone() })
             }
         }
     }
-    found ?? Reach { tests_list: [], fallback: [], tests: 0 }
+    found ?? Reach { tests_list: [], fallback: [], tests: 0, target: target_name, compiler_hash }
 }

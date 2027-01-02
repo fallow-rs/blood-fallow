@@ -1,0 +1,232 @@
+/// Unit tests for mutation verdict cache keys, JSONL facts store, compaction, stale pruning,
+/// environment metadata, and unchanged-tree `last.json` matching.
+namespace fallow.mutation.cache
+
+priv fn sample_run_input() -> RunKeyInput {
+    RunKeyInput {
+        env_key: "env1"
+        tree_key: "tree1"
+        scope_mode: "paths"
+        scope_base: ""
+        scope_commit: ""
+        scope_paths: ["src/a.blood"]
+        operators: ["relational-operator", "boolean-literal"]
+        max_mutants: 50
+        time_cap: 180
+        authored_digest: ""
+        plan_digest: "plan1"
+    }
+}
+
+test "cache keys are deterministic and sensitive to every input component" {
+    let ek1 = env_key("blood 0.0.26 (#abc)", "hash1", "aarch64-apple-darwin")
+    let ek2 = env_key("blood 0.0.26 (#abc)", "hash1", "aarch64-apple-darwin")
+    assert ek1 == ek2 && ek1.len() == 32
+    assert ek1 != env_key("blood 0.0.27 (#def)", "hash1", "aarch64-apple-darwin")
+    assert ek1 != env_key("blood 0.0.26 (#abc)", "hash2", "aarch64-apple-darwin")
+    assert ek1 != env_key("blood 0.0.26 (#abc)", "hash1", "x86_64-unknown-linux-gnu")
+
+    let ed1 = edit_key(ek1, "src/a.blood", "filehash1", 10, 12, ">", "")
+    assert ed1 == edit_key(ek1, "src/a.blood", "filehash1", 10, 12, ">", "") && ed1.len() == 32
+    assert ed1 != edit_key("other_env", "src/a.blood", "filehash1", 10, 12, ">", "")
+    assert ed1 != edit_key(ek1, "src/b.blood", "filehash1", 10, 12, ">", "")
+    assert ed1 != edit_key(ek1, "src/a.blood", "filehash2", 10, 12, ">", "")
+    assert ed1 != edit_key(ek1, "src/a.blood", "filehash1", 11, 12, ">", "")
+    assert ed1 != edit_key(ek1, "src/a.blood", "filehash1", 10, 13, ">", "")
+    assert ed1 != edit_key(ek1, "src/a.blood", "filehash1", 10, 12, "<", "")
+    assert ed1 != edit_key(ek1, "src/a.blood", "filehash1", 10, 12, ">", "tree_scope_1")
+    assert edit_key(ek1, "src/a.blood", "filehash1", 10, 12, ">", "tree_scope_1") != edit_key(ek1, "src/a.blood", "filehash1", 10, 12, ">", "tree_scope_2")
+
+    // Pure tests use the 16-hex prefix of cone directly; non-Pure tiers mix data_key.
+    let full_cone = "6c1b0d03ac4a5fc485509bbf804e303c9ddb24c1cc9b7bdade41d7eebacfad68"
+    assert test_key("", "Pure", "data1") == ""
+    assert test_key("", "HostEffectful", "data1") == ""
+    assert test_key(full_cone, "Pure", "data1") == "6c1b0d03ac4a5fc4"
+    assert test_key(full_cone, "Pure", "data2") == "6c1b0d03ac4a5fc4"
+    let host1 = test_key(full_cone, "HostEffectful", "data1")
+    let host2 = test_key(full_cone, "HostEffectful", "data2")
+    let run_dep = test_key(full_cone, "RunDependent", "data1")
+    assert host1.len() == 16 && host2.len() == 16 && run_dep.len() == 16
+    assert host1 != "6c1b0d03ac4a5fc4" && host1 != host2 && host1 != run_dep
+
+    // run_key is order-independent on operators and sensitive to every field.
+    let base = sample_run_input()
+    let rk = run_key(base)
+    assert rk.len() == 32
+    let reordered = sample_run_input()
+    reordered.operators = ["boolean-literal", "relational-operator"]
+    assert run_key(reordered) == rk
+    let diff_tree = sample_run_input()
+    diff_tree.tree_key = "tree2"
+    assert run_key(diff_tree) != rk
+    let diff_limit = sample_run_input()
+    diff_limit.max_mutants = 25
+    assert run_key(diff_limit) != rk
+    let diff_cap = sample_run_input()
+    diff_cap.time_cap = 90
+    assert run_key(diff_cap) != rk
+    let diff_authored = sample_run_input()
+    diff_authored.authored_digest = "auth1"
+    assert run_key(diff_authored) != rk
+    let diff_scope = sample_run_input()
+    diff_scope.scope_mode = "all"
+    assert run_key(diff_scope) != rk
+}
+
+test "fact writer encodes exact JSONL lines and reloads cleanly alongside corrupt trailing lines" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-cache-facts")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let ek = "0123456789abcdef0123456789abcdef"
+        let writer = FactWriter.new(root, ek)
+        let kill_f = Fact.Kill { edit: "ed1", id: "mid1", test_name: "app.t1", cone: "aaaaaaaaaaaaaaaa", stop: "Failed" }
+        let pass_f = Fact.Pass { edit: "ed2", id: "mid2", cones: ["bbbbbbbbbbbbbbbb", "cccccccccccccccc"] }
+        let ref_f = Fact.Refused { edit: "ed3", id: "mid3", cone: "dddddddddddddddd", detail: "[check] rejected type_mismatch" }
+        assert encode_fact(kill_f) == "{\"e\":\"ed1\",\"id\":\"mid1\",\"k\":\"kill\",\"test\":\"app.t1\",\"cone\":\"aaaaaaaaaaaaaaaa\",\"stop\":\"Failed\"}"
+        assert encode_fact(pass_f) == "{\"e\":\"ed2\",\"id\":\"mid2\",\"k\":\"pass\",\"cones\":[\"bbbbbbbbbbbbbbbb\",\"cccccccccccccccc\"]}"
+        assert encode_fact(ref_f) == "{\"e\":\"ed3\",\"id\":\"mid3\",\"k\":\"refused\",\"cone\":\"dddddddddddddddd\",\"detail\":\"[check] rejected type_mismatch\"}"
+
+        writer.append(kill_f)
+        writer.append(pass_f)
+        writer.append(ref_f)
+        assert std.sys.Fs.read_text("$root/.blood-fallow/.gitignore")? == "*\n"
+
+        // Append corrupt, unknown, and truncated lines to simulate a hard crash mid-write.
+        let p = facts_path(root, ek)
+        let before_corrupt = std.sys.Fs.read_text(p)?
+        std.sys.write_text(p, "${before_corrupt}not json at all\n{\"e\":\"ed1\",\"id\":\"mid1\",\"k\":\"unknown\"}\n{\"e\":\"ed1\",\"id\":\"mid1\",\"k\":\"kill\",\"test\":\"")?
+
+        let loaded = load_facts(root, ek)
+        let .Some(f1) = loaded.get("ed1", "mid1") else { assert false; return }
+        assert f1.kills.len() == 1 && f1.kills[0].test_name == "app.t1" && f1.kills[0].cone == "aaaaaaaaaaaaaaaa" && f1.kills[0].stop == "Failed"
+        let .Some(f2) = loaded.get("ed2", "mid2") else { assert false; return }
+        assert f2.passes.contains("bbbbbbbbbbbbbbbb") && f2.passes.contains("cccccccccccccccc")
+        let .Some(f3) = loaded.get("ed3", "mid3") else { assert false; return }
+        assert f3.refused.len() == 1 && f3.refused[0].cone == "dddddddddddddddd" && f3.refused[0].detail.contains("type_mismatch")
+    }
+}
+
+test "stale facts pruning deletes only other env_key files and compaction deduplicates atomically" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-cache-prune")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        let keep_ek = "11111111111111111111111111111111"
+        let old_ek = "22222222222222222222222222222222"
+        let w_old = FactWriter.new(root, old_ek)
+        w_old.append(.Kill { edit: "e", id: "m", test_name: "t", cone: "1234567890abcdef", stop: "Failed" })
+        let w_keep = FactWriter.new(root, keep_ek)
+        for _ in 0..8 {
+            w_keep.append(.Pass { edit: "e1", id: "m1", cones: ["bbbbbbbbbbbbbbbb"] })
+            w_keep.append(.Pass { edit: "e1", id: "m1", cones: ["aaaaaaaaaaaaaaaa"] })
+            w_keep.append(.Kill { edit: "e2", id: "m2", test_name: "t1", cone: "cccccccccccccccc", stop: "Failed" })
+        }
+        save_last(root, "{\"kind\":\"mutation\"}")
+
+        prune_stale_facts(root, keep_ek)
+        assert !std.sys.Fs.exists(facts_path(root, old_ek))?
+        assert std.sys.Fs.exists(facts_path(root, keep_ek))?
+        assert std.sys.Fs.exists(last_path(root))?
+
+        let before_size = std.sys.Fs.stat(facts_path(root, keep_ek))?.len
+        let loaded = load_facts(root, keep_ek)
+        compact_above(root, keep_ek, loaded, 64)
+        let after_text = std.sys.Fs.read_text(facts_path(root, keep_ek))?
+        let after_size = after_text.len()
+        assert after_size < before_size
+        // Compaction merges duplicate passes into one sorted pass line and deduplicates kills.
+        let lines: Vec<str> = [l.clone() for l in after_text.lines() if !l.trim().is_empty()]
+        assert lines.len() == 2
+        let reloaded = load_facts(root, keep_ek)
+        let .Some(s1) = reloaded.get("e1", "m1") else { assert false; return }
+        assert s1.passes.contains("aaaaaaaaaaaaaaaa") && s1.passes.contains("bbbbbbbbbbbbbbbb")
+        let .Some(s2) = reloaded.get("e2", "m2") else { assert false; return }
+        assert s2.kills.len() == 1 && s2.kills[0].test_name == "t1"
+    }
+}
+
+test "env metadata and last.json fast-path matching enforce version, completion, and run_key" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-cache-env")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        save_env(root, EnvMeta {
+            format: "", fallow_version: ""
+            blood_version: "blood 0.0.26 (#abc)"
+            blood_version_json: "{\"version\":\"0.0.26\"}"
+            compiler_hash: "comp123"
+            target: "aarch64-apple-darwin"
+        })
+        assert load_env(root, "blood 0.0.26 (#abc)", "{\"version\":\"0.0.26\"}") is .Some(m) && m.compiler_hash == "comp123" && m.target == "aarch64-apple-darwin"
+        assert load_env(root, "blood 0.0.27 (#def)", "{\"version\":\"0.0.26\"}").is_none()
+        assert load_env(root, "blood 0.0.26 (#abc)", "{\"version\":\"0.0.27\"}").is_none()
+
+        let complete_json = "{\"kind\":\"mutation\",\"completion\":\"complete\",\"run_key\":\"rk123\",\"scope\":{\"mode\":\"all\",\"functions\":1},\"mutants\":[{\"mutant_id\":\"m1\",\"status\":\"killed\",\"tests\":1,\"killed_by\":\"app.t1\"}]}"
+        save_last(root, complete_json)
+        assert load_matching_last(root, "rk123") is .Some(last) && last.mutants.len() == 1 && last.mutants[0].killed_by == "app.t1"
+        assert load_matching_last(root, "rk999").is_none()
+        assert load_matching_last(root, "").is_none()
+
+        let partial_json = "{\"kind\":\"mutation\",\"completion\":\"partial\",\"run_key\":\"rk123\",\"scope\":{\"mode\":\"all\",\"functions\":1},\"mutants\":[]}"
+        save_last(root, partial_json)
+        assert load_matching_last(root, "rk123").is_none()
+
+        // Transient runtime_error or pending verdicts in automated or authored mutants disable fast-path replay.
+        let rt_err_auto = "{\"kind\":\"mutation\",\"completion\":\"complete\",\"run_key\":\"rk123\",\"scope\":{\"mode\":\"all\",\"functions\":1},\"mutants\":[{\"mutant_id\":\"m1\",\"status\":\"runtime_error\",\"tests\":1,\"reason\":\"disk full\"}]}"
+        save_last(root, rt_err_auto)
+        assert load_matching_last(root, "rk123").is_none()
+
+        let rt_err_authored = "{\"kind\":\"mutation\",\"completion\":\"complete\",\"run_key\":\"rk123\",\"scope\":{\"mode\":\"authored\",\"functions\":1},\"mutants\":[],\"authored\":[{\"id\":\"a1\",\"mutant_id\":\"am1\",\"status\":\"runtime_error\",\"tests\":1,\"reason\":\"disk full\"}]}"
+        save_last(root, rt_err_authored)
+        assert load_matching_last(root, "rk123").is_none()
+    }
+}
+
+test "cache operations refuse symlinks and non-regular files at facts, env, and temp paths" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-cache-guards")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = "${temp.path()}/proj"
+        let outside = "${temp.path()}/outside.txt"
+        std.sys.write_text(outside, "untouched")?
+        let cdir = cache_dir(root)
+        std.sys.Fs.make_dir_all(cdir)?
+        let ek = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        // Symlink at facts-<env_key>.jsonl: neither append nor read follows it.
+        let fp = facts_path(root, ek)
+        std.sys.Fs.symlink(outside, fp)?
+        let w = FactWriter.new(root, ek)
+        w.append(.Kill { edit: "e", id: "m", test_name: "t", cone: "1111111111111111", stop: "Failed" })
+        assert std.sys.Fs.read_text(outside)? == "untouched"
+        assert load_facts(root, ek).get("e", "m").is_none()
+        std.sys.Fs.remove(fp)?
+
+        // Directory (non-regular file) at facts-<env_key>.jsonl: append refuses without hanging or failing.
+        std.sys.Fs.make_dir_all(fp)?
+        let w_dir = FactWriter.new(root, ek)
+        w_dir.append(.Kill { edit: "e", id: "m", test_name: "t", cone: "1111111111111111", stop: "Failed" })
+        assert std.sys.Fs.lstat(fp)?.kind is .Dir
+        std.sys.Fs.remove_tree(fp)?
+
+        // Symlink at env.json: neither save_env nor load_env follows it.
+        let ep = env_path(root)
+        std.sys.Fs.symlink(outside, ep)?
+        save_env(root, EnvMeta {
+            format: "", fallow_version: ""
+            blood_version: "blood 0.0.26", blood_version_json: "{}"
+            compiler_hash: "c1", target: "t1"
+        })
+        assert std.sys.Fs.read_text(outside)? == "untouched"
+        assert load_env(root, "blood 0.0.26", "{}").is_none()
+        std.sys.Fs.remove(ep)?
+
+        // Symlink at atomic temp file: save_last refuses to overwrite the link target.
+        let tmp_last = "${last_path(root)}.${std.sys.Process.pid()}.tmp"
+        std.sys.Fs.symlink(outside, tmp_last)?
+        save_last(root, "{\"kind\":\"mutation\"}")
+        assert std.sys.Fs.read_text(outside)? == "untouched"
+        assert !std.sys.Fs.exists(last_path(root))?
+    }
+}
