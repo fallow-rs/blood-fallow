@@ -403,7 +403,7 @@ test "snapshot isolation skips root cache, seeds fresh extra workers, and falls 
         let lab_dir = "${temp.path()}/lab"
         let clean = "$lab_dir/clean/app"
         std.sys.Fs.make_dir_all(lab_dir)?
-        fallow.mutation.lab.copy_project(project, clean)?
+        let _ = fallow.mutation.lab.copy_project(project, clean)?
         assert !std.sys.Fs.exists("$clean/.blood-fallow")?
         assert std.sys.Fs.exists("$clean/a.blood")?
 
@@ -458,10 +458,16 @@ test "mutation validates --workers bounds and command scope" {
 }
 
 @derive(std.Json)
-struct VerdictRow { mutant_id: str, status: str, tests: u64, covering_tests: Vec<str> = [] }
+struct VerdictRow { mutant_id: str, status: str, tests: u64, cache: str = "", killed_by: str = "", covering_tests: Vec<str> = [] }
+
+@derive(Copy, std.Json)
+struct VerdictCacheCounts { hit: u64, partial: u64, miss: u64 }
+
+@derive(Copy, std.Json)
+struct VerdictSummary { cache: VerdictCacheCounts }
 
 @derive(std.Json)
-struct VerdictReport { completion: str, mutants: Vec<VerdictRow> }
+struct VerdictReport { completion: str, run_key: str = "", summary: VerdictSummary, mutants: Vec<VerdictRow>, authored: Vec<VerdictRow> = [] }
 
 @timeout(ms: 180000)
 test "parallel workers preserve deterministic mutant order and verdicts" {
@@ -551,5 +557,229 @@ test "mutation gates flags validate bounds, plan conflicts, and mutation config 
             assert command(["mutation", "tasks", "--root", "/p", flag.clone()]) == 2
             assert command(["mutation", "inspect", "abcdef", "--root", "/p", flag.clone()]) == 2
         }
+    }
+}
+
+@timeout(ms: 180000)
+test "unchanged-tree fast path replays verdicts from last.json, respects --report-only and --no-cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-fast-path")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", MUTATION_LIVE), ("a_tests.blood", MUTATION_LIVE_TESTS)])?
+
+        // First run: cold cache, every tested mutant is a miss.
+        let (json1, code1) = mutation_run(dir, ["--all", "--workers", "1", "-f", "json"])?
+        assert code1 == 1
+        let r1 = std.json.decode<VerdictReport>(json1)?
+        assert r1.completion == "complete" && r1.run_key.len() == 32
+        assert r1.summary.cache.hit == 0 && r1.summary.cache.partial == 0 && r1.summary.cache.miss == r1.mutants.len()
+        assert std.sys.Fs.exists("$dir/.blood-fallow/cache/mutation/last.json")?
+        assert std.sys.Fs.exists("$dir/.blood-fallow/cache/mutation/env.json")?
+
+        // Second run on unchanged tree: hits fast path, returns identical verdicts with cache="hit".
+        let (json2, code2) = mutation_run(dir, ["--all", "--workers", "1", "-f", "json"])?
+        assert code2 == 1
+        let r2 = std.json.decode<VerdictReport>(json2)?
+        assert r2.run_key == r1.run_key && r2.summary.cache.hit == r1.mutants.len() && r2.summary.cache.miss == 0
+        assert r2.mutants.len() == r1.mutants.len()
+        for i in 0..r1.mutants.len() {
+            assert r2.mutants[i].mutant_id == r1.mutants[i].mutant_id
+            assert r2.mutants[i].status == r1.mutants[i].status
+            assert r2.mutants[i].killed_by == r1.mutants[i].killed_by
+            assert r2.mutants[i].cache == "hit"
+        }
+
+        // Fast path still respects --report-only and human output format.
+        let (json_soft, code_soft) = mutation_run(dir, ["--all", "--report-only", "-f", "json"])?
+        assert code_soft == 0 && json_soft.contains("\"enforced\":false") && json_soft.contains("\"cache\":\"hit\"")
+        let (human_fast, code_human) = mutation_run(dir, ["--all"])?
+        assert code_human == 1 && human_fast.contains("survived: the tests pass with the change")
+
+        // --no-cache ignores existing cache and writes nothing under .blood-fallow/.
+        let before_last = std.sys.Fs.read_text("$dir/.blood-fallow/cache/mutation/last.json")?
+        let (json_nc, code_nc) = mutation_run(dir, ["--all", "--workers", "1", "--no-cache", "-f", "json"])?
+        assert code_nc == 1
+        let r_nc = std.json.decode<VerdictReport>(json_nc)?
+        assert r_nc.summary.cache.hit == 0 && r_nc.summary.cache.miss == r1.mutants.len()
+        assert std.sys.Fs.read_text("$dir/.blood-fallow/cache/mutation/last.json")? == before_last
+
+        // --no-cache on a clean project creates no .blood-fallow/ directory at all.
+        let clean_dir = "${temp.path()}/nocache"
+        health_write(clean_dir, [("package.blood", MUTATION_APP), ("a.blood", "namespace app\npub fn main() {}\npub fn f(x: u64) -> bool { x >= 5 }\n"), ("a_tests.blood", "namespace app\ntest \"t\" { assert f(5) && !f(4) }\n")])?
+        let (_, clean_code) = mutation_run(clean_dir, ["--all", "--operators", "relational-operator", "--no-cache", "-f", "json"])?
+        assert clean_code == 0 && !std.sys.Fs.exists("$clean_dir/.blood-fallow")?
+    }
+}
+
+@timeout(ms: 180000)
+test "cone cache reuses kills, runs only a new test on open mutants, and resumes partial runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-cone-cache")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        let code = "namespace app\npub fn main() {}\npub fn adult(age: u64) -> bool { age >= 18 }\npub fn check(x: u64) -> bool { x > 0 }\n"
+        let tests1 = "namespace app\ntest \"t adult loose\" { assert adult(30) && !adult(5) }\ntest \"t check\" { assert check(1) && !check(0) }\n"
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", code), ("a_tests.blood", tests1.clone())])?
+        let authored_json = "[{\"id\":\"adult-gt\",\"source\":\"a.blood\",\"find\":\"age >= 18\",\"replace\":\"age > 18\"}]"
+        std.sys.write_text("$dir/authored.json", authored_json)?
+
+        // Partial run (--max-mutants 2) tests authored mutant + first automated mutant and persists facts.
+        let (part_json, _) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--mutants", "authored.json", "--max-mutants", "2", "--workers", "1", "-f", "json"])?
+        let part = std.json.decode<VerdictReport>(part_json)?
+        assert part.completion == "partial" && part.authored.len() == 1 && part.authored[0].cache == "miss"
+        assert part.mutants[0].cache == "miss" && part.mutants[1].status == "pending" && part.mutants[1].cache == ""
+
+        // Resumed full run reuses both already-tested mutants (hit) and runs only the remaining one (miss).
+        let (resumed_json, code_resumed) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--mutants", "authored.json", "--workers", "1", "-f", "json"])?
+        assert code_resumed == 1
+        let resumed = std.json.decode<VerdictReport>(resumed_json)?
+        assert resumed.completion == "complete"
+        assert resumed.authored[0].status == "survived" && resumed.authored[0].cache == "hit"
+        assert resumed.mutants[0].status == "survived" && resumed.mutants[0].cache == "hit"
+        assert resumed.mutants[1].status == "killed" && resumed.mutants[1].cache == "miss"
+
+        // Add one new test that closes the boundary gap in `adult`:
+        // - Already-killed `check` mutant is an instant cache hit (unchanged cone).
+        // - Open `adult` automated mutant skips old passing test (cache="partial") and is killed by the new test.
+        // - Authored mutant keys on tree_key so it re-runs cleanly after tree edits and is killed by the new test.
+        let tests2 = "$tests1\ntest \"t adult boundary\" { assert adult(18) }\n"
+        std.sys.write_text("$dir/a_tests.blood", tests2)?
+        let (after_json, code_after) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--mutants", "authored.json", "--workers", "1", "-f", "json"])?
+        assert code_after == 0
+        let after = std.json.decode<VerdictReport>(after_json)?
+        assert after.authored[0].status == "killed" && after.authored[0].killed_by == "app.t adult boundary" && after.authored[0].cache == "miss"
+        assert after.mutants[0].status == "killed" && after.mutants[0].killed_by == "app.t adult boundary" && after.mutants[0].cache == "partial"
+        assert after.mutants[1].status == "killed" && after.mutants[1].cache == "hit"
+        assert after.summary.cache.hit == 1 && after.summary.cache.partial == 1 && after.summary.cache.miss == 0
+    }
+}
+
+@timeout(ms: 180000)
+test "non-Pure test verdict invalidates when non-.blood or .blood data files change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-data-key")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        let code = "namespace app\npub fn main() {}\npub fn ok(x: u64) -> bool { x >= 10 }\n"
+        let checks = """
+            namespace app
+            test "t host" {
+                provide { std.sys.Host } {
+                    let raw = std.sys.Fs.read_text("fixtures/case.blood")?
+                    if raw.contains("strict") {
+                        assert ok(10) && !ok(9)
+                    } else {
+                        assert ok(20) && !ok(5)
+                    }
+                }
+            }
+
+            """
+        health_write(dir, [("package.blood", "Package { name: \"app\", batches: [Batch { name: \"src\", include: [\"a.blood\"] }, Batch { name: \"tests\", marks: [.Test], include: [\"a_tests.blood\"] }] }\n"), ("a.blood", code), ("a_tests.blood", checks)])?
+        health_write("$dir/fixtures", [("case.blood", "// loose\n")])?
+        let (j1, c1) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--workers", "1", "-f", "json"])?
+        assert c1 == 1
+        let r1 = std.json.decode<VerdictReport>(j1)?
+        assert r1.mutants[0].status == "survived" && r1.mutants[0].cache == "miss"
+
+        // Updating a `.blood` fixture read at runtime changes tree_key and invalidates the HostEffectful test verdict.
+        std.sys.write_text("$dir/fixtures/case.blood", "// strict\n")?
+        let (j2, c2) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--workers", "1", "-f", "json"])?
+        assert c2 == 0
+        let r2 = std.json.decode<VerdictReport>(j2)?
+        assert r2.mutants[0].status == "killed" && r2.mutants[0].cache == "miss"
+    }
+}
+
+@timeout(ms: 180000)
+test "authored mutants invalidate when external helper code changes or appears" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-authored-inval")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        health_write(dir, [
+            ("package.blood", MUTATION_APP)
+            ("a.blood", "namespace app\npub fn main() {}\npub fn ok(x: u64) -> bool { x >= 5 }\n")
+            ("a_tests.blood", "namespace app\ntest \"t ok\" { assert ok(5) && !ok(4) }\n")
+            ("authored.json", "[{\"id\":\"call-gt\",\"source\":\"a.blood\",\"find\":\"x >= 5\",\"replace\":\"gt(x)\"}]")
+        ])?
+
+        // First run: `gt` does not exist -> compile_error.
+        let (j1, c1) = mutation_run(dir, ["--mutants", "authored.json", "--workers", "1", "-f", "json"])?
+        assert c1 == 0
+        let r1 = std.json.decode<VerdictReport>(j1)?
+        assert r1.authored[0].status == "compile_error"
+
+        // Add `h.blood` defining `gt` identically to `>= 5` -> must invalidate and become survived (exit 1).
+        std.sys.write_text("$dir/h.blood", "namespace app\npub fn gt(x: u64) -> bool { x >= 5 }\n")?
+        let (j2, c2) = mutation_run(dir, ["--mutants", "authored.json", "--workers", "1", "-f", "json"])?
+        assert c2 == 1
+        let r2 = std.json.decode<VerdictReport>(j2)?
+        assert r2.authored[0].status == "survived" && r2.authored[0].cache == "miss"
+
+        // Modify `gt` in `h.blood` to `x > 5` -> must invalidate and become killed (exit 0).
+        std.sys.write_text("$dir/h.blood", "namespace app\npub fn gt(x: u64) -> bool { x > 5 }\n")?
+        let (j3, c3) = mutation_run(dir, ["--mutants", "authored.json", "--workers", "1", "-f", "json"])?
+        assert c3 == 0
+        let r3 = std.json.decode<VerdictReport>(j3)?
+        assert r3.authored[0].status == "killed" && r3.authored[0].cache == "miss"
+    }
+}
+
+@timeout(ms: 180000)
+test "trait operation pass cache re-verifies entry probe when calling test is removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-probe-cache")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        let code = "namespace app\npub struct P { n: u64 }\npub trait Big { fn big(x: Self) -> bool }\npub trait Zero { fn zero(x: Self) -> bool }\nimpl Big for P { fn big(x: P) -> bool { x.n >= 10 } }\nimpl Zero for P { fn zero(x: P) -> bool { x.n == 0 } }\npub fn main() {}\n"
+        let tests_both = "namespace app\ntest \"t big\" { let p = P { n: 20 }\n assert p.big() }\ntest \"t zero\" { let p = P { n: 0 }\n assert p.zero() }\n"
+        let tests_zero_only = "namespace app\ntest \"t zero\" { let p = P { n: 0 }\n assert p.zero() }\n"
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", code), ("a_tests.blood", tests_both)])?
+
+        // With `t big` present, `big`'s relational mutant survives.
+        let (j1, c1) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--workers", "1", "-f", "json"])?
+        assert c1 == 1 && mutation_has(j1, 5, "relational-operator", "survived")
+
+        // After removing `t big`, `t zero` still reaches type `P` and has a cached pass fact,
+        // but the entry probe must detect that `big` is no longer called (`no_coverage`).
+        std.sys.write_text("$dir/a_tests.blood", tests_zero_only)?
+        let (j2, c2) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--workers", "1", "-f", "json"])?
+        assert c2 == 0 && mutation_has(j2, 5, "relational-operator", "no_coverage")
+    }
+}
+
+@timeout(ms: 180000)
+test "workspace member cache preserves run_key across runs and works with parallel workers and --compare" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-ws-cache")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        health_write(dir, [("workspace.blood", "Workspace { members: [\"app\", \"lib\"] }\n")])?
+        health_write("$dir/lib", [("package.blood", "Package { name: \"lib\" }\n"), ("l.blood", "namespace lib\npub fn limit() -> u64 { 18 }\n")])?
+        health_write("$dir/app", [
+            ("package.blood", "Package { name: \"app\", deps: [Dep { name: \"lib\" }] }\n")
+            ("a.blood", "namespace app\npub fn adult(age: u64) -> bool { age >= lib.limit() }\npub fn check(x: u64) -> bool { x > 0 }\n")
+            ("a_tests.blood", "namespace app\ntest \"t adult\" { assert adult(30) && !adult(5) }\ntest \"t check\" { assert check(1) && !check(0) }\n")
+        ])?
+
+        // First run in workspace member with 2 workers populates member cache.
+        let (j1, c1) = mutation_run("$dir/app", ["--all", "--operators", "relational-operator", "--workers", "2", "-f", "json"])?
+        assert c1 == 1
+        let r1 = std.json.decode<VerdictReport>(j1)?
+        assert r1.summary.cache.miss == 2 && r1.summary.cache.hit == 0
+
+        // Second run in workspace member hits unchanged-tree fast path with identical run_key.
+        let (j2, c2) = mutation_run("$dir/app", ["--all", "--operators", "relational-operator", "--workers", "2", "-f", "json"])?
+        assert c2 == 1
+        let r2 = std.json.decode<VerdictReport>(j2)?
+        assert r2.run_key == r1.run_key && r2.summary.cache.hit == 2 && r2.summary.cache.miss == 0
+
+        // --compare against an external baseline file still evaluates regressions on a fast-path hit.
+        let base_file = "${temp.path()}/base.json"
+        std.sys.write_text(base_file, j1.replace("\"status\":\"survived\"", "\"status\":\"killed\",\"killed_by\":\"app.old\""))?
+        let (j_cmp, c_cmp) = mutation_run("$dir/app", ["--all", "--operators", "relational-operator", "--compare", base_file, "-f", "json"])?
+        assert c_cmp == 1 && j_cmp.contains("\"mutation-regressions\":{\"status\":\"fail\"") && j_cmp.contains("\"cache\":\"hit\"")
     }
 }

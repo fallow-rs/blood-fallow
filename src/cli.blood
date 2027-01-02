@@ -68,7 +68,7 @@ priv const MUTATION_HELP: str = """
           --workers N             number of parallel worker benches, from 1 to 64 (default: auto)
           --operators LIST        run only these mutation operators or groups (default, opt-in, all)
           --exclude-operators LIST  exclude these mutation operators or groups
-          --no-cache              do not save .blood-fallow/cache/mutation/last.json
+          --no-cache              do not read or write .blood-fallow/cache/mutation/ cache or last.json
           --report FILE           saved mutation JSON report for mutation tasks and mutation inspect
           --min-score PCT         minimum mutation score percentage, from 0 to 100
           --min-coverage PCT      minimum mutation coverage percentage, from 0 to 100

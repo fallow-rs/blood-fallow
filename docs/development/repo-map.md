@@ -125,9 +125,9 @@ Find the first incorrect stage before editing:
   planning and operators, authored mutant validation and resolution
   (`--mutants FILE`), score/coverage/regression gates and `--compare` baseline
   evaluation, temporary lab isolation, `blood test` execution, persistent
-  `last.json` cache storage, read-only `mutation tasks` and `mutation inspect`
-  queries, CLI-only `mutation verify-tests` test-detection verification, and
-  mutation reporting.
+  `last.json` and cone-keyed `facts-<env_key>.jsonl` verdict cache storage,
+  read-only `mutation tasks` and `mutation inspect` queries, CLI-only
+  `mutation verify-tests` test-detection verification, and mutation reporting.
 
 ### Fix, reporting, and servers
 

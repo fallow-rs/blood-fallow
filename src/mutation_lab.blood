@@ -19,6 +19,12 @@ pub struct Layout {
     pub prefix: str
 }
 
+/// Canonical BLAKE3 digest computed over the workspace tree copied into a lab.
+pub struct CopyDigests {
+    /// Digest of every copied file, directory, and link in the workspace.
+    pub tree_key: str
+}
+
 struct Entry {
     kind: u8
     len: u64
@@ -95,44 +101,103 @@ priv fn parent_key(key: str) -> str {
     if last is .Some(at) { key[0..at].clone() } else { "" }
 }
 
-/// A link into the project points into `clean` so each worker bench can rewrite it to its own `tree`.
-/// A linked file from outside becomes a copy. A linked folder from outside stays out.
-priv fn copy_link(from: str, to: str, roots: (str, str)) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let (base, clean) = roots
-    let target = std.sys.Fs.resolve(from) ?? { return }
-    if is_below(target, base) {
-        std.sys.Fs.symlink(fallow.project.join(clean, std.path.relative(base, target)), to)?
-    } else if std.sys.Fs.stat(target)?.kind is .File {
-        let _ = std.sys.Fs.copy_file_with(target, to, std.sys.CopyOptions {})?
-    } else {
-        warn("the copy has no $from, because this link goes to a folder outside the project")
-    }
+priv fn hash_file_entry(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    let bytes = std.sys.Fs.read(path)?
+    let hex = fallow.mutation.cache.digest_bytes(bytes)
+    "F\0${st.mode}\0$hex"
 }
 
-/// Copies the project to `clean`, skipping VCS directories and the root `.blood-fallow/` cache.
-pub fn copy_project(base: str, clean: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn finish_records(domain: str, mut records: Vec<(str, str)>) -> str {
+    records.sort_by { a, b => a.0.cmp(b.0) }
+    let h = std.hash.Blake3.new()
+    h.update(domain)
+    for (rel, val) in records {
+        h.update("\0${rel.len()}:$rel\0${val.len()}:$val")
+    }
+    fallow.mutation.cache.digest_finish(h)
+}
+
+/// Copies a link into `clean` when `clean_opt` is set, and returns its canonical digest value
+/// (or `.None` when the link is skipped).
+priv fn process_link(from: str, rel: str, base: str, clean_opt: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(from) ?? { return .None }
+    if is_below(target, base) {
+        let rel_target = std.path.relative(base, target)
+        if clean_opt is .Some(clean) {
+            let to = fallow.project.join(clean, rel)
+            std.sys.Fs.symlink(fallow.project.join(clean, rel_target), to)?
+        }
+        return .Some("L\0$rel_target")
+    }
+    if std.sys.Fs.stat(target)?.kind is .File {
+        if clean_opt is .Some(clean) {
+            let to = fallow.project.join(clean, rel)
+            let _ = std.sys.Fs.copy_file_with(target, to, std.sys.CopyOptions {})?
+            return .Some(hash_file_entry(to)?)
+        }
+        return .Some(hash_file_entry(target)?)
+    }
+    if clean_opt.is_some() {
+        warn("the copy has no $from, because this link goes to a folder outside the project")
+    }
+    .None
+}
+
+priv fn walk_and_digest(base: str, clean_opt: Option<str>) -> CopyDigests needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let tree_records: Vec<(str, str)> = []
     let open: Vec<str> = [""]
     while (try open.pop()).ok() is .Some(dir) {
-        std.sys.Fs.make_dir_all(fallow.project.join(clean, dir))?
+        if clean_opt is .Some(clean) {
+            std.sys.Fs.make_dir_all(fallow.project.join(clean, dir))?
+        }
         let listing = std.sys.Fs.list_lossless(fallow.project.join(base, dir))?
-        for raw in listing.invalid {
-            warn("the copy has no ${fallow.project.join(fallow.project.join(base, dir), std.text.from_utf8_lossy(raw))}, because its name is not UTF-8 text")
+        if clean_opt.is_some() {
+            for raw in listing.invalid {
+                warn("the copy has no ${fallow.project.join(fallow.project.join(base, dir), std.text.from_utf8_lossy(raw))}, because its name is not UTF-8 text")
+            }
         }
         for e in listing.entries {
-            if is_repository(e.name) { continue }
-            if dir.is_empty() && e.name == ".blood-fallow" { continue }
+            if is_repository(e.name) || e.name == ".blood-fallow" { continue }
             let path = fallow.project.join(dir, e.name)
-            let (from, to) = (fallow.project.join(base, path), fallow.project.join(clean, path))
+            let from = fallow.project.join(base, path)
             match e.kind {
-                .Dir => open.push(path)
-                .File => {
-                    let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+                .Dir => {
+                    tree_records.push((path.clone(), "D"))
+                    open.push(path)
                 }
-                .Symlink => copy_link(from, to, (base.clone(), clean.clone()))?
+                .File => {
+                    let hash_path = if clean_opt is .Some(clean) {
+                        let to = fallow.project.join(clean, path)
+                        let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions {})?
+                        to
+                    } else {
+                        from
+                    }
+                    let val = hash_file_entry(hash_path)?
+                    tree_records.push((path, val))
+                }
+                .Symlink => {
+                    if process_link(from, path, base, clean_opt)? is .Some(val) {
+                        tree_records.push((path, val))
+                    }
+                }
                 .Other => {}
             }
         }
     }
+    CopyDigests { tree_key: finish_records("fallow-tree-v1", mut tree_records) }
+}
+
+/// Copies the project to `clean`, skipping VCS and `.blood-fallow` directories,
+/// and returns the canonical digest of the copied workspace tree.
+pub fn copy_project(base: str, clean: str) -> CopyDigests needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    walk_and_digest(base, .Some(clean.clone()))?
+}
+
+/// Computes the canonical workspace tree digest for `base` without copying files.
+pub fn tree_digests(base: str) -> CopyDigests needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    walk_and_digest(base, .None)?
 }
 
 /// Removes a folder of the run. A test can leave a folder without write permission. Returns whether it is gone.
@@ -465,7 +530,7 @@ pub fn open(root: str) -> Layout needs { std.sys.Fs, std.sys.Process, std.sys.En
     let clean = fallow.project.join("$dir/clean", base_name)
     let prefix = if project == base { "" } else { std.path.relative(base, project) }
     try {
-        copy_project(base, clean)?
+        let _ = copy_project(base, clean)?
         Layout { dir, clean, base_name, prefix }
     } catch {
         std.sys.IoError { kind, path } => {

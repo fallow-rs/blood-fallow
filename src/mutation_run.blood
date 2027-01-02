@@ -1,4 +1,5 @@
-/// Runs the tests of each mutant across bounded worker benches with nearest-first staged execution.
+/// Runs the tests of each mutant across bounded worker benches with nearest-first staged execution
+/// and cone-keyed verdict caching.
 namespace fallow.mutation.run
 
 priv const SECOND: u64 = 1_000_000_000
@@ -16,6 +17,27 @@ pub struct Outcome {
     pub tests: u64
     /// Up to 5 nearest reaching test names for a surviving mutant.
     pub covering_tests: Vec<str> = []
+    /// Cache disposition for tested mutants: `hit`, `partial`, `miss`, or `""` for untested `pending`.
+    pub cache: str = ""
+}
+
+/// Execution settings passed to `fallow.mutation.run.run`.
+pub struct RunOptions {
+    pub limit: u64
+    pub cap: u64
+    pub workers: u64
+    pub quiet: bool
+    pub no_cache: bool
+    pub blood_ver: str
+}
+
+/// Output of running mutation tests, including environment and tree digests for `run_key` caching.
+pub struct RunResult {
+    pub outcomes: Vec<Outcome>
+    pub tree_key: str
+    pub compiler_hash: str
+    pub target: str
+    pub env_key: str
 }
 
 /// One reaching test ordered for staged execution.
@@ -31,9 +53,26 @@ pub struct Stage {
     pub baseline_ms: u64
 }
 
+struct TestMeta {
+    elapsed_ms: u64
+    test_key: str
+}
+
 struct Baseline {
     evaluated: str
-    timings: Map<str, u64>
+    compiler_hash: str
+    target: str
+    tests: Map<str, TestMeta>
+}
+
+enum CacheLookup {
+    Hit(Outcome)
+    SurvivedNeedsProbe
+    Run {
+        remaining: Vec<fallow.mutation.blood.ReachingTest>
+        priority: Set<str>
+        cache_kind: str
+    }
 }
 
 @derive(Copy)
@@ -46,6 +85,23 @@ enum Probe {
 enum WorkerErr {
     Io(std.sys.IoError)
     Fail(fallow.project.Problem)
+}
+
+struct JobCtx {
+    sources: Map<str, str>
+    file_digests: Map<str, str>
+    known: Map<str, fallow.mutation.blood.Reach>
+    baseline_tests: Map<str, TestMeta>
+    timings: Map<str, u64>
+    facts: fallow.mutation.cache.FactIndex
+    env_key: str
+    tree_key: str
+    original: str
+    count: u64
+    cap: u64
+    parallel: bool
+    seed_store: str
+    seed_kb: u64
 }
 
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
@@ -69,13 +125,21 @@ priv fn args_bytes(names: [str]) -> u64 {
 
 /// Orders reaching tests by `(depth, elapsed_ms, name)`.
 pub fn order_tests(reaching: [fallow.mutation.blood.ReachingTest], timings: Map<str, u64>) -> Vec<OrderedTest> {
+    order_tests_with_priority(reaching, timings, Set.new())
+}
+
+priv fn order_tests_with_priority(reaching: [fallow.mutation.blood.ReachingTest], timings: Map<str, u64>, priority: Set<str>) -> Vec<OrderedTest> {
     let out: Vec<OrderedTest> = []
     for t in reaching {
         let elapsed_ms = timings.get_cloned(t.name) ?? 0
         out.push(OrderedTest { name: t.name.clone(), depth: t.depth, elapsed_ms })
     }
     out.sort_by { a, b =>
-        if a.depth != b.depth {
+        let pa = priority.contains(a.name)
+        let pb = priority.contains(b.name)
+        if pa != pb {
+            if pa { .Less } else { .Greater }
+        } else if a.depth != b.depth {
             if a.depth < b.depth { .Less } else { .Greater }
         } else if a.elapsed_ms != b.elapsed_ms {
             if a.elapsed_ms < b.elapsed_ms { .Less } else { .Greater }
@@ -161,8 +225,8 @@ priv fn sum_stage_ms(stages: [Stage]) -> u64 {
     total
 }
 
-/// Runs the union of reaching tests without a mutant and records per-test baseline timings.
-priv fn baseline(mut bench: fallow.mutation.lab.Bench, union_names: Vec<str>, fallback_targets: Vec<str>, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> Baseline needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+/// Runs the union of reaching tests without a mutant and records per-test baseline timings and test keys.
+priv fn baseline(mut bench: fallow.mutation.lab.Bench, union_names: Vec<str>, fallback_targets: Vec<str>, data_key: str, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> Baseline needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     fallow.mutation.lab.prepare_clean(mut bench)?
     let use_fallback = args_bytes(union_names) > ARGS_LIMIT && !fallback_targets.is_empty()
     let args: Vec<str> = ["--slowest", "${union_names.len()}"]
@@ -180,10 +244,24 @@ priv fn baseline(mut bench: fallow.mutation.lab.Bench, union_names: Vec<str>, fa
         .Done(a, _) => {
             if a.failed > 0 { fail problem("the tests must pass without a mutant; failed: ${failures(a)}") }
             if !a.refusals.is_empty() { fail problem("the tests do not compile without a mutant: ${fallow.mutation.blood.first_line(a.refusals[0].why)}") }
-            let timings: Map<str, u64> = Map.new()
-            for c in a.choices { timings.insert(c.name.clone(), 0) }
-            for s in a.slowest { timings.insert(s.name.clone(), s.elapsed_ms) }
-            Baseline { evaluated: a.evaluated.clone(), timings }
+            let tests: Map<str, TestMeta> = Map.new()
+            for c in a.choices {
+                let tk = fallow.mutation.cache.test_key(c.cone, c.tier, data_key)
+                if tests.get_cloned(c.name) is .Some(prev) {
+                    let chosen = if prev.test_key.is_empty() { tk } else { prev.test_key }
+                    tests.insert(c.name.clone(), TestMeta { elapsed_ms: prev.elapsed_ms, test_key: chosen })
+                } else {
+                    tests.insert(c.name.clone(), TestMeta { elapsed_ms: 0, test_key: tk })
+                }
+            }
+            for s in a.slowest {
+                if tests.get_cloned(s.name) is .Some(prev) {
+                    tests.insert(s.name.clone(), TestMeta { elapsed_ms: s.elapsed_ms, test_key: prev.test_key })
+                } else {
+                    tests.insert(s.name.clone(), TestMeta { elapsed_ms: s.elapsed_ms, test_key: "" })
+                }
+            }
+            Baseline { evaluated: a.evaluated.clone(), compiler_hash: a.compiler_hash.clone(), target: a.target.clone(), tests }
         }
     }
 }
@@ -216,6 +294,29 @@ priv fn remaining_seconds(deadline_ns: u64) -> u64 {
     (left + SECOND - 1) / SECOND
 }
 
+priv fn stop_reason_for(a: fallow.mutation.blood.Answer, test_name: str, fallback_stop: str) -> str {
+    for c in a.choices {
+        if c.name == test_name {
+            if c.observation is .Some(obs) && !obs.stop.is_empty() { return obs.stop.clone() }
+        }
+    }
+    fallback_stop.clone()
+}
+
+priv fn refusal_cone(a: fallow.mutation.blood.Answer, stage_names: [str], baseline_tests: Map<str, TestMeta>) -> str {
+    for r in a.refusals {
+        if baseline_tests.get_view(r.name) is .Some(meta) && !meta.test_key.is_empty() {
+            return meta.test_key.clone()
+        }
+    }
+    if stage_names.len() == 1 {
+        if baseline_tests.get_view(stage_names[0]) is .Some(meta) && !meta.test_key.is_empty() {
+            return meta.test_key.clone()
+        }
+    }
+    ""
+}
+
 priv fn run_stage_call(mut bench: fallow.mutation.lab.Bench, idx: u64, rel: str, text: str, s: Stage, fallback: [str], total_stage_ms: u64, deadline_ns: u64, seed_store: str, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> (fallow.mutation.blood.Reply, bool) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     if idx > 0 { fallow.mutation.lab.prepare_stage(mut bench, rel, text)? }
     let rem = remaining_seconds(deadline_ns)
@@ -227,33 +328,68 @@ priv fn run_stage_call(mut bench: fallow.mutation.lab.Bench, idx: u64, rel: str,
     (reply, used_fallback)
 }
 
-priv fn attempt_staged(mut bench: fallow.mutation.lab.Bench, rel: str, text: str, stages: [Stage], fallback: [str], tests: u64, covering: [str], original: str, cap: u64, seed_store: str, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> Outcome needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+struct AttemptTarget {
+    rel: str
+    text: str
+    edit_k: str
+    mutant_id: str
+    cache_kind: str
+}
+
+priv fn attempt_staged(mut bench: fallow.mutation.lab.Bench, target: AttemptTarget, stages: [Stage], fallback: [str], tests: u64, covering: [str], baseline_tests: Map<str, TestMeta>, original: str, cap: u64, seed_store: str, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> (Outcome, Vec<fallow.mutation.cache.Fact>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     let deadline_ns = std.perf.now_ns() + cap * SECOND
     let total_stage_ms = sum_stage_ms(stages)
-    fallow.mutation.lab.prepare_mutant(mut bench, rel, text)?
-    let out = Outcome { status: "survived", detail: "", tests, covering_tests: [c.clone() for c in covering] }
+    fallow.mutation.lab.prepare_mutant(mut bench, target.rel, target.text)?
+    let out = Outcome { status: "survived", detail: "", tests, covering_tests: [c.clone() for c in covering], cache: target.cache_kind.clone() }
+    let passed_cones: Set<str> = Set.new()
+    let facts: Vec<fallow.mutation.cache.Fact> = []
     for idx in 0..stages.len() {
-        let (reply, used_fallback) = run_stage_call(mut bench, idx, rel, text, stages[idx], fallback, total_stage_ms, deadline_ns, seed_store, stop_flag, abort_flag)?
+        let (reply, used_fallback) = run_stage_call(mut bench, idx, target.rel, target.text, stages[idx], fallback, total_stage_ms, deadline_ns, seed_store, stop_flag, abort_flag)?
         match reply {
             .Done(a, _) => {
+                for c in a.choices {
+                    if c.observation is .Some(obs) && obs.stop == "Complete" {
+                        if baseline_tests.get_view(c.name) is .Some(meta) && !meta.test_key.is_empty() {
+                            let _ = passed_cones.insert(meta.test_key.clone())
+                        }
+                    }
+                }
                 let o = judge(a, original, tests)
                 let cov: Vec<str> = if o.status == "survived" { [c.clone() for c in covering] } else { [] }
-                out = Outcome { status: o.status, detail: o.detail, tests: o.tests, covering_tests: cov }
+                out = Outcome { status: o.status, detail: o.detail, tests: o.tests, covering_tests: cov, cache: target.cache_kind.clone() }
+                if !target.edit_k.is_empty() {
+                    if out.status == "killed" || out.status == "timeout" {
+                        if baseline_tests.get_view(out.detail) is .Some(meta) && !meta.test_key.is_empty() {
+                            let stop_val = stop_reason_for(a, out.detail, if out.status == "timeout" { "Timeout" } else { "Failed" })
+                            facts.push(.Kill { edit: target.edit_k.clone(), id: target.mutant_id.clone(), test_name: out.detail.clone(), cone: meta.test_key.clone(), stop: stop_val })
+                        }
+                    } else if out.status == "compile_error" {
+                        let cone = refusal_cone(a, stages[idx].names, baseline_tests)
+                        if !cone.is_empty() {
+                            facts.push(.Refused { edit: target.edit_k.clone(), id: target.mutant_id.clone(), cone, detail: out.detail.clone() })
+                        }
+                    }
+                }
                 if out.status != "survived" || used_fallback { break }
             }
             .TooSlow => {
-                out = Outcome { status: "pending", detail: "mutant-time-cap", tests }
+                out = Outcome { status: "pending", detail: "mutant-time-cap", tests, cache: "" }
                 break
             }
             .Broken(why) => {
-                out = Outcome { status: "runtime_error", detail: why, tests }
+                out = Outcome { status: "runtime_error", detail: why, tests, cache: target.cache_kind.clone() }
                 break
             }
         }
     }
+    if !target.edit_k.is_empty() && !passed_cones.is_empty() && (out.status == "survived" || out.status == "killed" || out.status == "timeout" || out.status == "pending") {
+        let cones: Vec<str> = [c.clone() for c in passed_cones.items_view()]
+        cones.sort_by { a, b => a.cmp(b) }
+        facts.push(.Pass { edit: target.edit_k.clone(), id: target.mutant_id.clone(), cones })
+    }
     fallow.mutation.lab.restore_after_mutant(mut bench)?
     fallow.mutation.lab.check_store_budget(mut bench, seed_store, false)
-    out
+    (out, facts)
 }
 
 priv fn judge_probe(a: fallow.mutation.blood.Answer, original: str) -> Option<Probe> {
@@ -301,16 +437,25 @@ priv fn is_called_staged(mut bench: fallow.mutation.lab.Bench, rel: str, probe: 
 
 priv fn say(quiet: bool, text: str) needs { std.sys.Stdio } { if !quiet { fallow.text.say(fallow.text.line(text)) } }
 
-/// Waits for `task` while polling `signals` every 20 ms and printing progress lines.
-priv fn wait_task<T>(move task: std.tasks.Task<T, std.tasks.NoError>, signals: std.sys.SignalWatcher, stop_flag: std.sync.Atomic<bool>, progress: std.sync.Channel<str>, quiet: bool) -> T needs { std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+/// Waits for `task` while polling `signals` every 20 ms, printing progress lines, and appending
+/// newly completed verdict facts on the coordinator.
+priv fn wait_task<T>(move task: std.tasks.Task<T, std.tasks.NoError>, signals: std.sys.SignalWatcher, stop_flag: std.sync.Atomic<bool>, progress: std.sync.Channel<str>, facts_rx: std.sync.Channel<fallow.mutation.cache.Fact>, mut writer: fallow.mutation.cache.FactWriter, mut index: fallow.mutation.cache.FactIndex, quiet: bool) -> T needs { std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     while !task.is_finished() {
         while progress.try_recv() is .Ok(line) { say(quiet, line) }
+        while facts_rx.try_recv() is .Ok(fact) {
+            writer.append(fact)
+            index.record(fact)
+        }
         if (try std.sys.Signals.wait(signals, .Some(SECOND / 50))).ok() is .Some(.Some(_)) {
             let _ = stop_flag.swap(true, .SeqCst)
         }
     }
     let out = std.tasks.Task.join_ok(move task)
     while progress.try_recv() is .Ok(line) { say(quiet, line) }
+    while facts_rx.try_recv() is .Ok(fact) {
+        writer.append(fact)
+        index.record(fact)
+    }
     out
 }
 
@@ -319,39 +464,112 @@ priv fn record_error(first_err: std.sync.Mutex<Option<WorkerErr>>, abort_flag: s
     first_err.with { slot => if slot.is_none() { slot = .Some(move err) } }
 }
 
-/// Runs one mutant and returns `(outcome, needs_serial_recheck)`.
-priv fn run_one_mutant(mut bench: fallow.mutation.lab.Bench, m: fallow.mutation.Mutant, source: str, r: fallow.mutation.blood.Reach, timings: Map<str, u64>, original: str, cap: u64, seed_store: str, parallel: bool, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, called: std.sync.Mutex<Map<str, bool>>) -> (Outcome, bool) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
-    if r.tests_list.is_empty() { return (Outcome { status: "no_coverage", detail: "", tests: 0 }, false) }
-    let ordered = order_tests(r.tests_list, timings)
+/// Checks cached verdict facts for `(edit_k, m.id)` against the baseline test keys of `r.tests_list`.
+priv fn lookup_mutant(edit_k: str, m: fallow.mutation.Mutant, r: fallow.mutation.blood.Reach, baseline_tests: Map<str, TestMeta>, index: fallow.mutation.cache.FactIndex) -> CacheLookup {
+    if edit_k.is_empty() {
+        return .Run { remaining: r.tests_list.clone(), priority: Set.new(), cache_kind: "miss" }
+    }
+    let .Some(facts) = index.get(edit_k, m.id) else {
+        return .Run { remaining: r.tests_list.clone(), priority: Set.new(), cache_kind: "miss" }
+    }
+    let reaching_keys: Map<str, str> = Map.new()
+    let reaching_cones: Set<str> = Set.new()
+    for t in r.tests_list {
+        let tk = if baseline_tests.get_view(t.name) is .Some(meta) { meta.test_key.clone() } else { "" }
+        reaching_keys.insert(t.name.clone(), tk.clone())
+        if !tk.is_empty() { let _ = reaching_cones.insert(tk) }
+    }
+    for kf in facts.kills {
+        if kf.stop == "Timeout" { continue }
+        if reaching_keys.get_view(kf.test_name) is .Some(tk) && !tk.is_empty() && tk == kf.cone {
+            return .Hit(Outcome { status: "killed", detail: kf.test_name.clone(), tests: r.tests, covering_tests: [], cache: "hit" })
+        }
+    }
+    for rf in facts.refused {
+        if !rf.cone.is_empty() && reaching_cones.contains(rf.cone) {
+            return .Hit(Outcome { status: "compile_error", detail: rf.detail.clone(), tests: r.tests, covering_tests: [], cache: "hit" })
+        }
+    }
+    let remaining: Vec<fallow.mutation.blood.ReachingTest> = []
+    let skipped: u64 = 0
+    for t in r.tests_list {
+        let tk = reaching_keys.get_cloned(t.name) ?? ""
+        if !tk.is_empty() && facts.passes.contains(tk) {
+            skipped += 1
+        } else {
+            remaining.push(t.clone())
+        }
+    }
+    if remaining.is_empty() && skipped > 0 {
+        if m.enter > 0 { return .SurvivedNeedsProbe }
+        return .Hit(Outcome { status: "survived", detail: "", tests: r.tests, covering_tests: nearest_five(r.tests_list), cache: "hit" })
+    }
+    let remaining_names: Set<str> = Set.new()
+    for t in remaining { let _ = remaining_names.insert(t.name.clone()) }
+    let priority: Set<str> = Set.new()
+    for kf in facts.kills {
+        if remaining_names.contains(kf.test_name) { let _ = priority.insert(kf.test_name.clone()) }
+    }
+    let cache_kind = if skipped > 0 { "partial" } else { "miss" }
+    .Run { remaining, priority, cache_kind }
+}
+
+priv fn mutant_edit_key(ctx: JobCtx, m: fallow.mutation.Mutant) -> str {
+    if ctx.env_key.is_empty() { return "" }
+    let fd = ctx.file_digests.get_cloned(m.path) ?? ""
+    if fd.is_empty() { return "" }
+    let scope_key = if m.operator == "authored" { ctx.tree_key.clone() } else { "" }
+    fallow.mutation.cache.edit_key(ctx.env_key, m.path, fd, m.lo, m.hi, m.replacement, scope_key)
+}
+
+/// Confirms whether a trait operation (`m.enter > 0`) is called by any reaching test after all
+/// reaching tests passed via cache or execution.
+priv fn check_entry_probe(mut bench: fallow.mutation.lab.Bench, m: fallow.mutation.Mutant, r: fallow.mutation.blood.Reach, o: Outcome, cache_kind: str, facts: Vec<fallow.mutation.cache.Fact>, ctx: JobCtx, parallel: bool, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, called: std.sync.Mutex<Map<str, bool>>) -> (Outcome, bool, Vec<fallow.mutation.cache.Fact>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    let key = "${m.path}:${m.enter}"
+    let cached: Option<bool> = called.with { map => map.get_cloned(key) }
+    if cached is .Some(v) {
+        if !v { return (Outcome { status: "no_coverage", detail: "", tests: 0, cache: cache_kind.clone() }, false, facts.clone()) }
+        return (o.clone(), false, facts.clone())
+    }
+    let source = ctx.sources.get_cloned(m.path) ?? ""
+    let rel = fallow.project.join(bench.prefix, m.path)
+    let all_stages = partition_stages(order_tests(r.tests_list, ctx.timings))
+    let probe = "${source[0..m.enter]}\n    assert false\n${source[m.enter..source.len()]}"
+    match is_called_staged(mut bench, rel, probe, all_stages, r.fallback, ctx.original, ctx.cap, ctx.seed_store, stop_flag, abort_flag)? {
+        .Called => {
+            called.with { map => map.insert(key.clone(), true) }
+            (o.clone(), false, facts.clone())
+        }
+        .NotCalled => {
+            called.with { map => map.insert(key.clone(), false) }
+            (Outcome { status: "no_coverage", detail: "", tests: 0, cache: cache_kind.clone() }, false, facts.clone())
+        }
+        .Inconclusive => {
+            if parallel { return (o.clone(), true, []) }
+            called.with { map => map.insert(key.clone(), true) }
+            (o.clone(), false, facts.clone())
+        }
+    }
+}
+
+/// Runs one mutant and returns `(outcome, needs_serial_recheck, new_facts)`.
+priv fn run_one_mutant(mut bench: fallow.mutation.lab.Bench, m: fallow.mutation.Mutant, r: fallow.mutation.blood.Reach, edit_k: str, remaining: Vec<fallow.mutation.blood.ReachingTest>, priority: Set<str>, cache_kind: str, ctx: JobCtx, parallel: bool, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, called: std.sync.Mutex<Map<str, bool>>) -> (Outcome, bool, Vec<fallow.mutation.cache.Fact>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    if r.tests_list.is_empty() { return (Outcome { status: "no_coverage", detail: "", tests: 0, cache: "miss" }, false, []) }
+    let source = ctx.sources.get_cloned(m.path) ?? ""
+    let ordered = order_tests_with_priority(remaining, ctx.timings, priority)
     let covering = nearest_five(r.tests_list)
     let stages = partition_stages(ordered)
     let rel = fallow.project.join(bench.prefix, m.path)
-    let o = attempt_staged(mut bench, rel, m.apply(source), stages, r.fallback, r.tests, covering, original, cap, seed_store, stop_flag, abort_flag)?
-    if parallel && o.status == "timeout" { return (o, true) }
+    let target = AttemptTarget { rel: rel.clone(), text: m.apply(source), edit_k: edit_k.clone(), mutant_id: m.id.clone(), cache_kind: cache_kind.clone() }
+    let (o, facts) = attempt_staged(mut bench, target, stages, r.fallback, r.tests, covering, ctx.baseline_tests, ctx.original, ctx.cap, ctx.seed_store, stop_flag, abort_flag)?
+    if parallel && o.status == "timeout" { return (o, true, []) }
     if o.status == "survived" && m.enter > 0 {
-        let key = "${m.path}:${m.enter}"
-        let cached: Option<bool> = called.with { map => map.get_cloned(key) }
-        if cached is .Some(v) {
-            if !v { return (Outcome { status: "no_coverage", detail: "", tests: 0 }, false) }
-            return (o, false)
-        }
-        let probe = "${source[0..m.enter]}\n    assert false\n${source[m.enter..source.len()]}"
-        match is_called_staged(mut bench, rel, probe, stages, r.fallback, original, cap, seed_store, stop_flag, abort_flag)? {
-            .Called => called.with { map => map.insert(key.clone(), true) }
-            .NotCalled => {
-                called.with { map => map.insert(key.clone(), false) }
-                return (Outcome { status: "no_coverage", detail: "", tests: 0 }, false)
-            }
-            .Inconclusive => {
-                if parallel { return (o, true) }
-                called.with { map => map.insert(key.clone(), true) }
-            }
-        }
+        return check_entry_probe(mut bench, m, r, o, cache_kind, facts, ctx, parallel, stop_flag, abort_flag, called)?
     }
-    (o, false)
+    (o, false, facts)
 }
 
-priv fn setup_baseline(layout: fallow.mutation.lab.Layout, mutants: [fallow.mutation.Mutant], count: u64, signals: std.sys.SignalWatcher, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, progress: std.sync.Channel<str>, quiet: bool) -> (fallow.mutation.lab.Bench, Map<str, fallow.mutation.blood.Reach>, Baseline, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+priv fn setup_baseline(layout: fallow.mutation.lab.Layout, mutants: [fallow.mutation.Mutant], count: u64, data_key: str, signals: std.sys.SignalWatcher, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, progress: std.sync.Channel<str>, facts_rx: std.sync.Channel<fallow.mutation.cache.Fact>, quiet: bool) -> (fallow.mutation.lab.Bench, Map<str, fallow.mutation.blood.Reach>, Baseline, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     let setup_res = scope {
         let task = fork {
             let w0 = fallow.mutation.lab.bench(layout, 0, .Snapshot)
@@ -360,6 +578,8 @@ priv fn setup_baseline(layout: fallow.mutation.lab.Layout, mutants: [fallow.muta
             let union_seen: Set<str> = Set.new()
             let fallback_targets: Vec<str> = []
             let fallback_seen: Set<str> = Set.new()
+            let reach_compiler = ""
+            let reach_target = ""
             let res: Result<(fallow.mutation.lab.Bench, Map<str, fallow.mutation.blood.Reach>, Baseline, bool), WorkerErr> = try {
                 fallow.mutation.lab.prepare_clean(mut w0)?
                 for i in 0..count {
@@ -367,6 +587,8 @@ priv fn setup_baseline(layout: fallow.mutation.lab.Layout, mutants: [fallow.muta
                     let key = std.text.join(m.targets, "\n")
                     if known.contains(key) { continue }
                     let r = fallow.mutation.blood.reach(w0, m.targets, stop_flag, abort_flag)?
+                    if reach_compiler.is_empty() && !r.compiler_hash.is_empty() { reach_compiler = r.compiler_hash.clone() }
+                    if reach_target.is_empty() && !r.target.is_empty() { reach_target = r.target.clone() }
                     for t in r.tests_list {
                         if union_seen.insert(t.name.clone()) { union_names.push(t.name.clone()) }
                     }
@@ -377,9 +599,15 @@ priv fn setup_baseline(layout: fallow.mutation.lab.Layout, mutants: [fallow.muta
                 }
                 let has_tests = !union_names.is_empty()
                 let b = if !has_tests {
-                    Baseline { evaluated: "", timings: Map.new() }
+                    Baseline { evaluated: "", compiler_hash: reach_compiler, target: reach_target, tests: Map.new() }
                 } else {
-                    baseline(mut w0, union_names, fallback_targets, stop_flag, abort_flag)?
+                    let ran = baseline(mut w0, union_names, fallback_targets, data_key, stop_flag, abort_flag)?
+                    Baseline {
+                        evaluated: ran.evaluated
+                        compiler_hash: if ran.compiler_hash.is_empty() { reach_compiler } else { ran.compiler_hash }
+                        target: if ran.target.is_empty() { reach_target } else { ran.target }
+                        tests: ran.tests
+                    }
                 }
                 .Ok((w0, known, b, has_tests))
             } catch {
@@ -388,7 +616,9 @@ priv fn setup_baseline(layout: fallow.mutation.lab.Layout, mutants: [fallow.muta
             }
             res
         }
-        wait_task(move task, signals, stop_flag, progress, quiet)
+        let no_writer = fallow.mutation.cache.FactWriter.disabled()
+        let no_index = fallow.mutation.cache.FactIndex.new()
+        wait_task(move task, signals, stop_flag, progress, facts_rx, mut no_writer, mut no_index, quiet)
     }
     match move setup_res {
         .Ok(v) => v
@@ -397,15 +627,49 @@ priv fn setup_baseline(layout: fallow.mutation.lab.Layout, mutants: [fallow.muta
     }
 }
 
-priv fn worker_job(m: fallow.mutation.Mutant, sources: Map<str, str>, known: Map<str, fallow.mutation.blood.Reach>, timings: Map<str, u64>, original: str, count: u64, cap: u64, parallel: bool, seed_store: str, seed_kb: u64, benches: std.sync.Mutex<Vec<Option<fallow.mutation.lab.Bench>>>, free: std.sync.Channel<u64>, called: std.sync.Mutex<Map<str, bool>>, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, first_err: std.sync.Mutex<Option<WorkerErr>>, progress: std.sync.Channel<str>, done_count: std.sync.Atomic<u64>) -> (Outcome, bool) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn worker_job(m: fallow.mutation.Mutant, ctx: JobCtx, benches: std.sync.Mutex<Vec<Option<fallow.mutation.lab.Bench>>>, free: std.sync.Channel<u64>, called: std.sync.Mutex<Map<str, bool>>, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, first_err: std.sync.Mutex<Option<WorkerErr>>, progress: std.sync.Channel<str>, facts_tx: std.sync.Channel<fallow.mutation.cache.Fact>, done_count: std.sync.Atomic<u64>) -> (Outcome, bool) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     if stop_flag.load(.Acquire) || abort_flag.load(.Acquire) {
         return (Outcome { status: "pending", detail: "stopped", tests: 0 }, false)
     }
-    let r = known.get_cloned(std.text.join(m.targets, "\n")) ?? fallow.mutation.blood.Reach { tests_list: [], fallback: [], tests: 0 }
+    let r = ctx.known.get_cloned(std.text.join(m.targets, "\n")) ?? fallow.mutation.blood.Reach { tests_list: [], fallback: [], tests: 0 }
     if r.tests_list.is_empty() {
         let n = done_count.fetch_add(1, .Relaxed) + 1
-        let _ = progress.send("[$n/$count] no_coverage ${m.path}:${m.line} ${m.operator}")
-        return (Outcome { status: "no_coverage", detail: "", tests: 0 }, false)
+        let _ = progress.send("[$n/${ctx.count}] no_coverage ${m.path}:${m.line} ${m.operator}")
+        return (Outcome { status: "no_coverage", detail: "", tests: 0, cache: "miss" }, false)
+    }
+    let edit_k = mutant_edit_key(ctx, m)
+    let lookup = lookup_mutant(edit_k, m, r, ctx.baseline_tests, ctx.facts)
+    let probe_only = false
+    let remaining: Vec<fallow.mutation.blood.ReachingTest> = []
+    let priority: Set<str> = Set.new()
+    let cache_kind = "miss"
+    match lookup {
+        .Hit(o) => {
+            let n = done_count.fetch_add(1, .Relaxed) + 1
+            let _ = progress.send("[$n/${ctx.count}] ${o.status} (cached) ${m.path}:${m.line} ${m.operator}")
+            return (o, false)
+        }
+        .SurvivedNeedsProbe => {
+            let key = "${m.path}:${m.enter}"
+            let probed: Option<bool> = called.with { map => map.get_cloned(key) }
+            if probed is .Some(v) {
+                let o = if v {
+                    Outcome { status: "survived", detail: "", tests: r.tests, covering_tests: nearest_five(r.tests_list), cache: "hit" }
+                } else {
+                    Outcome { status: "no_coverage", detail: "", tests: 0, cache: "hit" }
+                }
+                let n = done_count.fetch_add(1, .Relaxed) + 1
+                let _ = progress.send("[$n/${ctx.count}] ${o.status} (cached) ${m.path}:${m.line} ${m.operator}")
+                return (o, false)
+            }
+            probe_only = true
+            cache_kind = "partial"
+        }
+        .Run { remaining: rem, priority: prio, cache_kind: ck } => {
+            remaining = rem
+            priority = prio
+            cache_kind = ck
+        }
     }
     let .Ok(bid) = (try free.recv()) else {
         return (Outcome { status: "pending", detail: "stopped", tests: 0 }, false)
@@ -415,13 +679,17 @@ priv fn worker_job(m: fallow.mutation.Mutant, sources: Map<str, str>, known: Map
         let _ = free.send(bid)
         return (Outcome { status: "pending", detail: "stopped", tests: 0 }, false)
     }
-    let res: Result<(Outcome, bool), WorkerErr> = if stop_flag.load(.Acquire) || abort_flag.load(.Acquire) {
-        .Ok((Outcome { status: "pending", detail: "stopped", tests: 0 }, false))
+    let res: Result<(Outcome, bool, Vec<fallow.mutation.cache.Fact>), WorkerErr> = if stop_flag.load(.Acquire) || abort_flag.load(.Acquire) {
+        .Ok((Outcome { status: "pending", detail: "stopped", tests: 0 }, false, []))
     } else {
-        fallow.mutation.lab.ensure_seeded(mut bench, seed_store, seed_kb)
-        let source = sources.get_cloned(m.path) ?? ""
+        fallow.mutation.lab.ensure_seeded(mut bench, ctx.seed_store, ctx.seed_kb)
         try {
-            .Ok(run_one_mutant(mut bench, m, source, r, timings, original, cap, seed_store, parallel, stop_flag, abort_flag, called)?)
+            if probe_only {
+                let base_o = Outcome { status: "survived", detail: "", tests: r.tests, covering_tests: nearest_five(r.tests_list), cache: "partial" }
+                .Ok(check_entry_probe(mut bench, m, r, base_o, "partial", [], ctx, ctx.parallel, stop_flag, abort_flag, called)?)
+            } else {
+                .Ok(run_one_mutant(mut bench, m, r, edit_k, remaining, priority, cache_kind, ctx, ctx.parallel, stop_flag, abort_flag, called)?)
+            }
         } catch {
             std.sys.IoError { kind, path } => .Err(WorkerErr.Io(std.sys.IoError { kind, path }))
             fallow.project.Problem { message } => .Err(WorkerErr.Fail(fallow.project.Problem { message }))
@@ -430,10 +698,11 @@ priv fn worker_job(m: fallow.mutation.Mutant, sources: Map<str, str>, known: Map
     benches.with { slots => slots[bid] = .Some(bench) }
     let _ = free.send(bid)
     match res {
-        .Ok((o, recheck)) => {
+        .Ok((o, recheck, new_facts)) => {
             if !(stop_flag.load(.Acquire) || abort_flag.load(.Acquire)) {
+                for f in move new_facts { let _ = facts_tx.send(f) }
                 let n = done_count.fetch_add(1, .Relaxed) + 1
-                let _ = progress.send("[$n/$count] ${o.status} ${m.path}:${m.line} ${m.operator}")
+                let _ = progress.send("[$n/${ctx.count}] ${o.status} ${m.path}:${m.line} ${m.operator}")
             }
             (o, recheck)
         }
@@ -444,18 +713,17 @@ priv fn worker_job(m: fallow.mutation.Mutant, sources: Map<str, str>, known: Map
     }
 }
 
-priv fn run_pool(mutants: [fallow.mutation.Mutant], sources: Map<str, str>, known: Map<str, fallow.mutation.blood.Reach>, timings: Map<str, u64>, original: str, count: u64, cap: u64, actual_workers: u64, seed_store: str, seed_kb: u64, benches: std.sync.Mutex<Vec<Option<fallow.mutation.lab.Bench>>>, free: std.sync.Channel<u64>, called: std.sync.Mutex<Map<str, bool>>, signals: std.sys.SignalWatcher, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, progress: std.sync.Channel<str>, quiet: bool) -> Vec<(Outcome, bool)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+priv fn run_pool(mutants: [fallow.mutation.Mutant], ctx: JobCtx, actual_workers: u64, benches: std.sync.Mutex<Vec<Option<fallow.mutation.lab.Bench>>>, free: std.sync.Channel<u64>, called: std.sync.Mutex<Map<str, bool>>, signals: std.sys.SignalWatcher, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, progress: std.sync.Channel<str>, facts_ch: std.sync.Channel<fallow.mutation.cache.Fact>, mut writer: fallow.mutation.cache.FactWriter, mut fact_index: fallow.mutation.cache.FactIndex, quiet: bool) -> Vec<(Outcome, bool)> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     let first_err = std.sync.Mutex.new<Option<WorkerErr>>(.None)
     let done_count = std.sync.Atomic.new(0u64)
-    let parallel = actual_workers > 1
 
     let pool_out = scope {
         let task = fork {
-            std.tasks.for_n_bounded(count, actual_workers) { i =>
-                worker_job(mutants[i], sources, known, timings, original, count, cap, parallel, seed_store, seed_kb, benches, free, called, stop_flag, abort_flag, first_err, progress, done_count)
+            std.tasks.for_n_bounded(ctx.count, actual_workers) { i =>
+                worker_job(mutants[i], ctx, benches, free, called, stop_flag, abort_flag, first_err, progress, facts_ch, done_count)
             }
         }
-        wait_task(move task, signals, stop_flag, progress, quiet)
+        wait_task(move task, signals, stop_flag, progress, facts_ch, mut writer, mut fact_index, quiet)
     }
 
     let fatal = first_err.into_inner()
@@ -470,7 +738,7 @@ priv fn run_pool(mutants: [fallow.mutation.Mutant], sources: Map<str, str>, know
 
 /// False-timeout guard: re-runs any `timeout` outcome or inconclusive entry probe produced under
 /// parallel load alone on bench 0.
-priv fn recheck_serial(pool_out: Vec<(Outcome, bool)>, mutants: [fallow.mutation.Mutant], sources: Map<str, str>, known: Map<str, fallow.mutation.blood.Reach>, timings: Map<str, u64>, original: str, cap: u64, seed_store: str, benches: std.sync.Mutex<Vec<Option<fallow.mutation.lab.Bench>>>, called: std.sync.Mutex<Map<str, bool>>, signals: std.sys.SignalWatcher, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, progress: std.sync.Channel<str>, quiet: bool) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+priv fn recheck_serial(pool_out: Vec<(Outcome, bool)>, mutants: [fallow.mutation.Mutant], ctx: JobCtx, benches: std.sync.Mutex<Vec<Option<fallow.mutation.lab.Bench>>>, called: std.sync.Mutex<Map<str, bool>>, signals: std.sys.SignalWatcher, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>, progress: std.sync.Channel<str>, facts_ch: std.sync.Channel<fallow.mutation.cache.Fact>, mut writer: fallow.mutation.cache.FactWriter, mut fact_index: fallow.mutation.cache.FactIndex, quiet: bool) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     let recheck_res = scope {
         let task = fork {
             let checked: Vec<Outcome> = [pair.0.clone() for pair in pool_out]
@@ -483,9 +751,22 @@ priv fn recheck_serial(pool_out: Vec<(Outcome, bool)>, mutants: [fallow.mutation
                         for i in 0..checked.len() {
                             if !flags[i] { continue }
                             let m = mutants[i]
-                            let r = known.get_cloned(std.text.join(m.targets, "\n")) ?? fallow.mutation.blood.Reach { tests_list: [], fallback: [], tests: 0 }
-                            let source = sources.get_cloned(m.path) ?? ""
-                            let (confirmed, _) = run_one_mutant(mut bench, m, source, r, timings, original, cap, seed_store, false, stop_flag, abort_flag, called)?
+                            let r = ctx.known.get_cloned(std.text.join(m.targets, "\n")) ?? fallow.mutation.blood.Reach { tests_list: [], fallback: [], tests: 0 }
+                            let edit_k = mutant_edit_key(ctx, m)
+                            let (confirmed, _, new_facts) = match lookup_mutant(edit_k, m, r, ctx.baseline_tests, ctx.facts) {
+                                .Hit(o) => {
+                                    checked[i] = o
+                                    continue
+                                }
+                                .SurvivedNeedsProbe => {
+                                    let base_o = Outcome { status: "survived", detail: "", tests: r.tests, covering_tests: nearest_five(r.tests_list), cache: "partial" }
+                                    check_entry_probe(mut bench, m, r, base_o, "partial", [], ctx, false, stop_flag, abort_flag, called)?
+                                }
+                                .Run { remaining, priority, cache_kind } => {
+                                    run_one_mutant(mut bench, m, r, edit_k, remaining, priority, cache_kind, ctx, false, stop_flag, abort_flag, called)?
+                                }
+                            }
+                            for f in move new_facts { let _ = facts_ch.send(f) }
                             checked[i] = confirmed
                         }
                         .Ok(checked)
@@ -499,7 +780,7 @@ priv fn recheck_serial(pool_out: Vec<(Outcome, bool)>, mutants: [fallow.mutation
             }
             res
         }
-        wait_task(move task, signals, stop_flag, progress, quiet)
+        wait_task(move task, signals, stop_flag, progress, facts_ch, mut writer, mut fact_index, quiet)
     }
     let out = match move recheck_res {
         .Ok(v) => v
@@ -510,15 +791,44 @@ priv fn recheck_serial(pool_out: Vec<(Outcome, bool)>, mutants: [fallow.mutation
     out
 }
 
-priv fn run_in(layout: fallow.mutation.lab.Layout, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, str>, limit: u64, cap: u64, workers: u64, quiet: bool, signals: std.sys.SignalWatcher) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+priv fn run_in(root: str, layout: fallow.mutation.lab.Layout, digests: fallow.mutation.lab.CopyDigests, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, str>, limit: u64, cap: u64, workers: u64, quiet: bool, no_cache: bool, blood_ver: str, signals: std.sys.SignalWatcher) -> RunResult needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
     let count = std.num.min(limit, mutants.len())
     let stop_flag = std.sync.Atomic.new(false)
     let abort_flag = std.sync.Atomic.new(false)
     let progress = std.sync.Channel.unbounded<str>()
     defer { let _ = progress.into_vec() }
+    let facts_ch = std.sync.Channel.unbounded<fallow.mutation.cache.Fact>()
+    defer { let _ = facts_ch.into_vec() }
 
-    let (w0, known, b, has_tests) = setup_baseline(layout, mutants, count, signals, stop_flag, abort_flag, progress, quiet)?
+    let (w0, known, b, has_tests) = setup_baseline(layout, mutants, count, digests.tree_key, signals, stop_flag, abort_flag, progress, facts_ch, quiet)?
     if stop_flag.load(.Acquire) { fail problem("a signal stopped the command") }
+
+    let env_k = fallow.mutation.cache.env_key(blood_ver, b.compiler_hash, b.target)
+    let fact_index = if no_cache {
+        fallow.mutation.cache.FactIndex.new()
+    } else {
+        fallow.mutation.cache.prune_stale_facts(root, env_k)
+        fallow.mutation.cache.load_facts(root, env_k)
+    }
+    let writer = if no_cache {
+        fallow.mutation.cache.FactWriter.disabled()
+    } else {
+        fallow.mutation.cache.FactWriter.new(root, env_k)
+    }
+
+    let file_digests: Map<str, str> = Map.new()
+    for i in 0..count {
+        let p = mutants[i].path
+        if file_digests.contains(p) { continue }
+        if sources.get_view(p) is .Some(src) {
+            file_digests.insert(p.clone(), fallow.mutation.cache.digest(src))
+        }
+    }
+
+    let timings: Map<str, u64> = Map.new()
+    for name in b.tests.keys() {
+        if b.tests.get_view(name) is .Some(meta) { timings.insert(name.clone(), meta.elapsed_ms) }
+    }
 
     let actual_workers = if count == 0 { 1 } else { std.num.min(workers, count) }
     let seed_store = ""
@@ -546,24 +856,34 @@ priv fn run_in(layout: fallow.mutation.lab.Layout, mutants: Vec<fallow.mutation.
 
     let called = std.sync.Mutex.new<Map<str, bool>>(Map.new())
     defer { let _ = called.into_inner() }
-    let original = b.evaluated.clone()
 
-    let pool_out = run_pool(mutants, sources, known, b.timings, original, count, cap, actual_workers, seed_store, seed_kb, benches, free, called, signals, stop_flag, abort_flag, progress, quiet)?
+    let ctx = JobCtx {
+        sources: sources.clone(), file_digests, known, baseline_tests: b.tests, timings
+        facts: fact_index.clone(), env_key: if no_cache { "" } else { env_k.clone() }
+        tree_key: digests.tree_key.clone()
+        original: b.evaluated.clone(), count, cap, parallel: actual_workers > 1, seed_store, seed_kb
+    }
+
+    let pool_out = run_pool(mutants, ctx, actual_workers, benches, free, called, signals, stop_flag, abort_flag, progress, facts_ch, mut writer, mut fact_index, quiet)?
     let out: Vec<Outcome> = if actual_workers > 1 && pool_out.any({ pair => pair.1 }) {
-        recheck_serial(pool_out, mutants, sources, known, b.timings, original, cap, seed_store, benches, called, signals, stop_flag, abort_flag, progress, quiet)?
+        recheck_serial(pool_out, mutants, ctx, benches, called, signals, stop_flag, abort_flag, progress, facts_ch, mut writer, mut fact_index, quiet)?
     } else {
         [pair.0.clone() for pair in pool_out]
+    }
+
+    if !no_cache {
+        fallow.mutation.cache.compact_if_needed(root, env_k, fact_index)
     }
 
     for _ in count..mutants.len() {
         out.push(Outcome { status: "pending", detail: "max-mutants", tests: 0 })
     }
-    out
+    RunResult { outcomes: out, tree_key: digests.tree_key.clone(), compiler_hash: b.compiler_hash, target: b.target, env_key: env_k }
 }
 
-/// Runs the first `limit` mutants across up to `workers` isolated benches, each at most `cap` seconds.
+/// Runs the first `opts.limit` mutants across up to `opts.workers` isolated benches, each at most `opts.cap` seconds.
 /// The result preserves the deterministic order of `mutants`.
-pub fn run(root: str, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, str>, limit: u64, cap: u64, workers: u64, quiet: bool, signals: std.sys.SignalWatcher) -> Vec<Outcome> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+pub fn run(root: str, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, str>, opts: RunOptions, signals: std.sys.SignalWatcher) -> RunResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
     let project = std.sys.Fs.resolve(root) ?? { fail problem("cannot resolve `$root`") }
     let base = fallow.project.workspace(project)
     let dir = fallow.mutation.lab.create(base)?
@@ -573,11 +893,11 @@ pub fn run(root: str, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, st
     let prefix = if project == base { "" } else { std.path.relative(base, project) }
     let layout = fallow.mutation.lab.Layout { dir: dir.clone(), clean: clean.clone(), base_name, prefix }
     try {
-        say(quiet, "copying $base to $dir")
-        fallow.mutation.lab.copy_project(base, clean)?
-        let out = run_in(layout, mutants, sources, limit, cap, workers, quiet, signals)?
+        say(opts.quiet, "copying $base to $dir")
+        let digests = fallow.mutation.lab.copy_project(base, clean)?
+        let res = run_in(root, layout, digests, mutants, sources, opts.limit, opts.cap, opts.workers, opts.quiet, opts.no_cache, opts.blood_ver, signals)?
         if !fallow.mutation.lab.discard(dir) { std.sys.Stdio.eprintln("blood-fallow: cannot remove the temporary folder $dir") }
-        out
+        res
     } catch {
         std.sys.IoError { kind, path } => {
             let left = if fallow.mutation.lab.discard(dir) { "" } else { "; remove $dir yourself" }
@@ -589,3 +909,4 @@ pub fn run(root: str, mutants: Vec<fallow.mutation.Mutant>, sources: Map<str, st
         }
     }
 }
+

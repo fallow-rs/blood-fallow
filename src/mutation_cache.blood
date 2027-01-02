@@ -1,18 +1,203 @@
-/// Persistent cache folder and last mutation report storage.
+/// Persistent cache folder, verdict facts store, environment metadata, and last mutation report storage.
 namespace fallow.mutation.cache
 
 /// Relative path of the last saved mutation report inside a project root.
 pub const LAST_REL: str = ".blood-fallow/cache/mutation/last.json"
 
+/// Cache format version included in every `env_key`.
+priv const CACHE_FORMAT: str = "1"
+/// Compact `facts-<env_key>.jsonl` via temp-file rename when its size exceeds 32 MiB.
+priv const COMPACT_BYTES: u64 = 33_554_432
+/// Upper bound when loading a verdict facts JSONL file (128 MiB).
+priv const MAX_FACTS_BYTES: u64 = 134_217_728
+/// Upper bound when loading `last.json` for fast-path replay (64 MiB).
+priv const MAX_LAST_BYTES: u64 = 67_108_864
+/// Upper bound when loading cached environment metadata (64 KiB).
+priv const MAX_ENV_BYTES: u64 = 65_536
+
+/// Inputs that uniquely identify one mutation run for the unchanged-tree fast path.
+pub struct RunKeyInput {
+    pub env_key: str
+    pub tree_key: str
+    pub scope_mode: str
+    pub scope_base: str
+    pub scope_commit: str
+    pub scope_paths: Vec<str>
+    pub operators: Vec<str>
+    pub max_mutants: u64
+    pub time_cap: u64
+    pub authored_digest: str
+    pub plan_digest: str
+}
+
+/// Cached Blood toolchain metadata stored in `env.json` so unchanged-tree runs skip lab setup.
+@derive(std.Json)
+pub struct EnvMeta {
+    pub format: str
+    pub fallow_version: str
+    pub blood_version: str
+    pub blood_version_json: str
+    pub compiler_hash: str
+    pub target: str
+}
+
+@derive(std.Json)
+pub struct CachedScope {
+    pub mode: str
+    pub functions: u64
+}
+
+@derive(std.Json)
+pub struct CachedMutant {
+    pub mutant_id: str
+    pub status: str
+    pub tests: u64
+    pub killed_by: str = ""
+    pub reason: str = ""
+    pub covering_tests: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CachedAuthored {
+    pub id: str
+    pub mutant_id: str
+    pub status: str
+    pub tests: u64 = 0
+    pub killed_by: str = ""
+    pub reason: str = ""
+    pub covering_tests: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CachedLast {
+    pub kind: str
+    pub completion: str
+    pub run_key: str = ""
+    pub scope: CachedScope
+    pub mutants: Vec<CachedMutant>
+    pub authored: Vec<CachedAuthored> = []
+}
+
+/// One cached killing test observation for a `(edit_key, mutant_id)` pair.
+pub struct KillFact {
+    pub test_name: str
+    pub cone: str
+    pub stop: str
+}
+
+/// One cached compile-refusal observation for a `(edit_key, mutant_id)` pair.
+pub struct RefusedFact {
+    pub cone: str
+    pub detail: str
+}
+
+/// Aggregated cached verdict facts for a single `(edit_key, mutant_id)` pair.
+pub struct MutantFacts {
+    pub kills: Vec<KillFact>
+    pub passes: Set<str>
+    pub refused: Vec<RefusedFact>
+}
+
+/// In-memory index over `facts-<env_key>.jsonl`, keyed by `(edit_key, mutant_id)`.
+pub struct FactIndex {
+    entries: Map<str, MutantFacts>
+}
+
+/// One appendable fact record for `facts-<env_key>.jsonl`.
+pub enum Fact {
+    Kill { edit: str, id: str, test_name: str, cone: str, stop: str }
+    Pass { edit: str, id: str, cones: Vec<str> }
+    Refused { edit: str, id: str, cone: str, detail: str }
+}
+
+/// Coordinator-owned writer that appends verdict facts one JSONL line at a time.
+pub struct FactWriter {
+    enabled: bool
+    root: str
+    path: str
+    dir_ready: bool
+    warned: bool
+}
+
 /// Full path to the last saved mutation report under `root`.
 pub fn last_path(root: str) -> str { fallow.project.join(root, LAST_REL) }
 
-/// First 16 bytes (32 lowercase hex characters) of the BLAKE3 digest of `text`.
-pub fn digest(text: str) -> str {
-    let raw = std.hash.blake3(text)
+priv fn cache_dir(root: str) -> str {
+    fallow.project.join(fallow.project.join(fallow.project.join(root, ".blood-fallow"), "cache"), "mutation")
+}
+
+priv fn env_path(root: str) -> str { fallow.project.join(cache_dir(root), "env.json") }
+
+/// Full path to the verdict facts JSONL file for `env_key` under `root`.
+pub fn facts_path(root: str, env_key: str) -> str {
+    fallow.project.join(cache_dir(root), "facts-$env_key.jsonl")
+}
+
+priv fn hex16(raw: [u8; 32]) -> str {
     let bytes: Vec<u8> = []
     for i in 0..16 { bytes.push(raw[i]) }
     std.text.to_hex(bytes)
+}
+
+/// First 16 bytes (32 lowercase hex characters) of a finalized BLAKE3 hasher.
+pub fn digest_finish(h: std.hash.Blake3) -> str { hex16(h.finish()) }
+
+/// First 16 bytes (32 lowercase hex characters) of the BLAKE3 digest of `text`.
+pub fn digest(text: str) -> str { hex16(std.hash.blake3(text)) }
+
+/// First 16 bytes (32 lowercase hex characters) of the BLAKE3 digest of `bytes`.
+pub fn digest_bytes(bytes: [u8]) -> str { hex16(std.hash.blake3(bytes)) }
+
+priv fn hash_parts(domain: str, parts: [str]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(domain)
+    for p in parts {
+        h.update("\0${p.len()}:$p")
+    }
+    digest_finish(h)
+}
+
+/// Environment key: cache format, blood-fallow version, `blood --version`, compiler hash, and target.
+pub fn env_key(blood_version: str, compiler_hash: str, target: str) -> str {
+    hash_parts("fallow-mutation-env-v1", [CACHE_FORMAT, fallow.report.VERSION, blood_version.clone(), compiler_hash.clone(), target.clone()])
+}
+
+/// Edit key: environment, relative file path, file digest, byte span, replacement text, and optional
+/// scope key (such as `tree_key` for authored mutants that may reference symbols outside the file).
+pub fn edit_key(env_k: str, path: str, file_digest: str, lo: u64, hi: u64, replacement: str, scope_key: str) -> str {
+    hash_parts("fallow-mutation-edit-v1", [env_k.clone(), path.clone(), file_digest.clone(), "$lo", "$hi", replacement.clone(), scope_key.clone()])
+}
+
+/// Test key (16 hex chars): baseline `cone` for `Pure` tests, or a digest mixing `data_key` for non-`Pure` tiers.
+/// Returns `""` when `cone` is empty so tests without a cone never match cached facts.
+pub fn test_key(cone: str, tier: str, data_key: str) -> str {
+    if cone.is_empty() { return "" }
+    if tier == "Pure" {
+        if cone.len() >= 16 && cone.is_char_boundary(16) { cone[0..16].clone() } else { cone.clone() }
+    } else {
+        let mixed = hash_parts("fallow-mutation-test-v1", [cone.clone(), tier.clone(), data_key.clone()])
+        mixed[0..16].clone()
+    }
+}
+
+/// Run key covering environment, project tree, scope, operators, limits, authored mutants, and planned edits.
+pub fn run_key(input: RunKeyInput) -> str {
+    let sorted_ops = [op.clone() for op in input.operators]
+    sorted_ops.sort_by { a, b => a.cmp(b) }
+    let parts: Vec<str> = [
+        input.env_key.clone()
+        input.tree_key.clone()
+        input.scope_mode.clone()
+        input.scope_base.clone()
+        input.scope_commit.clone()
+        std.text.join(input.scope_paths, "\0")
+        std.text.join(sorted_ops, ",")
+        "${input.max_mutants}"
+        "${input.time_cap}"
+        input.authored_digest.clone()
+        input.plan_digest.clone()
+    ]
+    hash_parts("fallow-mutation-run-v1", parts)
 }
 
 priv fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
@@ -25,28 +210,44 @@ priv fn write_gitignore(base: str) needs { std.sys.Fs } fails { std.sys.IoError 
     std.sys.write_text(path, "*\n")?
 }
 
-/// Saves `json` atomically to `<root>/.blood-fallow/cache/mutation/last.json`.
-/// Logs one warning on failure without failing the run.
-pub fn save_last(root: str, json: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn check_no_symlink_chain(root: str, target: str) -> Option<str> needs { std.sys.Fs } {
     let base = fallow.project.join(root, ".blood-fallow")
     let cache = fallow.project.join(base, "cache")
     let dir = fallow.project.join(cache, "mutation")
-    let target = fallow.project.join(dir, "last.json")
-    for p in [base.clone(), cache.clone(), dir.clone(), target.clone()] {
-        if is_symlink(p) {
-            fallow.text.say("blood-fallow: cannot write ${fallow.text.line(target)}: symbolic link at ${fallow.text.line(p)}")
-            return
-        }
+    for p in [base, cache, dir, target.clone()] {
+        if is_symlink(p) { return .Some(p.clone()) }
     }
-    let temp = fallow.project.join(dir, "last.json.${std.sys.Process.pid()}.tmp")
+    .None
+}
+
+priv fn ensure_cache_dir(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = fallow.project.join(root, ".blood-fallow")
+    let dir = cache_dir(root)
+    std.sys.Fs.make_dir_all(dir)?
+    write_gitignore(base)?
+}
+
+priv fn non_regular_existing(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)).ok() is .Some(stat) && !(stat.kind is .File)
+}
+
+priv fn write_atomic(root: str, target: str, text: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if check_no_symlink_chain(root, target) is .Some(link) {
+        fallow.text.say("blood-fallow: cannot write ${fallow.text.line(target)}: symbolic link at ${fallow.text.line(link)}")
+        return
+    }
+    if non_regular_existing(target) {
+        fallow.text.say("blood-fallow: cannot write ${fallow.text.line(target)}: not a regular file")
+        return
+    }
+    let temp = "$target.${std.sys.Process.pid()}.tmp"
     try {
-        std.sys.Fs.make_dir_all(dir)?
-        write_gitignore(base)?
-        if is_symlink(temp) {
-            fallow.text.say("blood-fallow: cannot write ${fallow.text.line(target)}: symbolic link at ${fallow.text.line(temp)}")
+        ensure_cache_dir(root)?
+        if non_regular_existing(temp) {
+            fallow.text.say("blood-fallow: cannot write ${fallow.text.line(target)}: not a regular file at ${fallow.text.line(temp)}")
             return
         }
-        std.sys.write_text(temp, json)?
+        std.sys.write_text(temp, text)?
         std.sys.Fs.rename(temp, target)?
     } catch {
         std.sys.IoError { kind, .. } => {
@@ -54,4 +255,300 @@ pub fn save_last(root: str, json: str) needs { std.sys.Fs, std.sys.Process, std.
             fallow.text.say("blood-fallow: cannot write ${fallow.text.line(target)}: ${kind.message()}")
         }
     }
+}
+
+priv fn read_bounded_bytes(root: str, target: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if check_no_symlink_chain(root, target).is_some() { return .None }
+    let st = (try std.sys.Fs.lstat(target)).ok() ?? { return .None }
+    if !(st.kind is .File) || st.len > limit { return .None }
+    let bytes = (try std.sys.Fs.read(target)).ok() ?? { return .None }
+    if bytes.len() > limit { return .None }
+    .Some(bytes)
+}
+
+/// Saves `json` atomically to `<root>/.blood-fallow/cache/mutation/last.json`.
+/// Logs one warning on failure without failing the run.
+pub fn save_last(root: str, json: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    write_atomic(root, last_path(root), json)
+}
+
+/// Loads `last.json` when it exists, is a complete `mutation` report without transient errors,
+/// and matches `expected_run_key`.
+pub fn load_matching_last(root: str, expected_run_key: str) -> Option<CachedLast> needs { std.sys.Fs } {
+    if expected_run_key.is_empty() { return .None }
+    let bytes = read_bounded_bytes(root, last_path(root), MAX_LAST_BYTES) ?? { return .None }
+    let text = std.text.from_utf8(bytes) ?? { return .None }
+    let doc = (try std.json.decode<CachedLast>(text)).ok() ?? { return .None }
+    if doc.kind != "mutation" || doc.completion != "complete" || doc.run_key != expected_run_key { return .None }
+    for m in doc.mutants {
+        if m.status == "runtime_error" || m.status == "pending" { return .None }
+    }
+    for a in doc.authored {
+        if a.status == "runtime_error" || a.status == "pending" { return .None }
+    }
+    .Some(doc)
+}
+
+/// Loads cached environment metadata when it matches the current format, `blood-fallow` version, and `blood --version`.
+pub fn load_env(root: str, blood_version: str, blood_version_json: str) -> Option<EnvMeta> needs { std.sys.Fs } {
+    if blood_version.is_empty() { return .None }
+    let bytes = read_bounded_bytes(root, env_path(root), MAX_ENV_BYTES) ?? { return .None }
+    let text = std.text.from_utf8(bytes) ?? { return .None }
+    let meta = (try std.json.decode<EnvMeta>(text)).ok() ?? { return .None }
+    if meta.format != CACHE_FORMAT || meta.fallow_version != fallow.report.VERSION { return .None }
+    if meta.blood_version != blood_version || meta.blood_version_json != blood_version_json { return .None }
+    if meta.compiler_hash.is_empty() || meta.target.is_empty() { return .None }
+    .Some(meta)
+}
+
+/// Saves toolchain environment metadata atomically to `env.json`.
+pub fn save_env(root: str, meta: EnvMeta) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if meta.blood_version.is_empty() || meta.compiler_hash.is_empty() || meta.target.is_empty() { return }
+    let normalized = EnvMeta {
+        format: CACHE_FORMAT, fallow_version: fallow.report.VERSION
+        blood_version: meta.blood_version.clone(), blood_version_json: meta.blood_version_json.clone()
+        compiler_hash: meta.compiler_hash.clone(), target: meta.target.clone()
+    }
+    write_atomic(root, env_path(root), std.json.encode(normalized))
+}
+
+priv fn entry_key(edit: str, id: str) -> str { "$edit\0$id" }
+
+priv fn split_entry_key(key: str) -> (str, str) {
+    let at = key.find("\0") ?? { return (key.clone(), "") }
+    (key[0..at].clone(), key[at + 1..key.len()].clone())
+}
+
+/// Encodes one verdict fact as a single JSON line without a trailing newline.
+priv fn encode_fact(f: Fact) -> str {
+    match f {
+        .Kill { edit, id, test_name, cone, stop } => "{\"e\":${std.json.encode(edit)},\"id\":${std.json.encode(id)},\"k\":\"kill\",\"test\":${std.json.encode(test_name)},\"cone\":${std.json.encode(cone)},\"stop\":${std.json.encode(stop)}}"
+        .Pass { edit, id, cones } => "{\"e\":${std.json.encode(edit)},\"id\":${std.json.encode(id)},\"k\":\"pass\",\"cones\":${std.json.encode(cones)}}"
+        .Refused { edit, id, cone, detail } => "{\"e\":${std.json.encode(edit)},\"id\":${std.json.encode(id)},\"k\":\"refused\",\"cone\":${std.json.encode(cone)},\"detail\":${std.json.encode(detail)}}"
+    }
+}
+
+pub fn FactIndex.new() -> FactIndex { FactIndex { entries: Map.new() } }
+
+/// Inserts one fact into the in-memory index, deduplicating identical records.
+pub fn FactIndex.record(mut idx: FactIndex, f: Fact) {
+    match f {
+        .Kill { edit, id, test_name, cone, stop } => {
+            if edit.is_empty() || id.is_empty() || test_name.is_empty() || cone.is_empty() { return }
+            let norm_stop = if stop.is_empty() { "Failed" } else { stop.clone() }
+            let k = entry_key(edit, id)
+            let slot = idx.entries.get_cloned(k) ?? MutantFacts { kills: [], passes: Set.new(), refused: [] }
+            let dup = slot.kills.any({ x => x.test_name == test_name && x.cone == cone && x.stop == norm_stop })
+            if !dup {
+                slot.kills.push(KillFact { test_name: test_name.clone(), cone: cone.clone(), stop: norm_stop })
+                idx.entries.insert(k, slot)
+            }
+        }
+        .Pass { edit, id, cones } => {
+            if edit.is_empty() || id.is_empty() || cones.is_empty() { return }
+            let k = entry_key(edit, id)
+            let slot = idx.entries.get_cloned(k) ?? MutantFacts { kills: [], passes: Set.new(), refused: [] }
+            let changed = false
+            for c in cones {
+                if !c.is_empty() && slot.passes.insert(c.clone()) { changed = true }
+            }
+            if changed { idx.entries.insert(k, slot) }
+        }
+        .Refused { edit, id, cone, detail } => {
+            if edit.is_empty() || id.is_empty() || cone.is_empty() { return }
+            let k = entry_key(edit, id)
+            let slot = idx.entries.get_cloned(k) ?? MutantFacts { kills: [], passes: Set.new(), refused: [] }
+            let dup = slot.refused.any({ x => x.cone == cone && x.detail == detail })
+            if !dup {
+                slot.refused.push(RefusedFact { cone: cone.clone(), detail: detail.clone() })
+                idx.entries.insert(k, slot)
+            }
+        }
+    }
+}
+
+/// Returns cached facts for `(edit, id)` when present.
+pub fn FactIndex.get(idx: FactIndex, edit: str, id: str) -> Option<MutantFacts> {
+    idx.entries.get_cloned(entry_key(edit, id))
+}
+
+priv fn field_str(fields: Map<str, std.json.Value>, name: str) -> str {
+    if fields.get_cloned(name) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn field_str_list(fields: Map<str, std.json.Value>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = fields.get_cloned(name) else { return out }
+    let .List { items } = v else { return out }
+    for idx in 0..items.len() {
+        if items[idx].as_str() is .Some(s) && !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+priv fn parse_fact_line(line: str) -> Option<Fact> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let doc = (try std.json.Value.parse(trimmed)).ok() ?? { return .None }
+    let .Object { keys, values } = doc else { return .None }
+    let fields: Map<str, std.json.Value> = Map.new()
+    for i in 0..keys.len() { fields.insert(keys[i].clone(), values[i].clone()) }
+    let e = field_str(fields, "e")
+    let id = field_str(fields, "id")
+    let k = field_str(fields, "k")
+    if e.is_empty() || id.is_empty() { return .None }
+    match k {
+        "kill" => {
+            let test_name = field_str(fields, "test")
+            let cone = field_str(fields, "cone")
+            let stop = field_str(fields, "stop")
+            if test_name.is_empty() || cone.is_empty() { return .None }
+            .Some(.Kill { edit: e, id, test_name, cone, stop: if stop.is_empty() { "Failed" } else { stop } })
+        }
+        "pass" => {
+            let valid = field_str_list(fields, "cones")
+            if valid.is_empty() { return .None }
+            .Some(.Pass { edit: e, id, cones: valid })
+        }
+        "refused" => {
+            let cone = field_str(fields, "cone")
+            let detail = field_str(fields, "detail")
+            if cone.is_empty() { return .None }
+            .Some(.Refused { edit: e, id, cone, detail })
+        }
+        _ => .None
+    }
+}
+
+/// Deletes any `facts-*.jsonl` file in the mutation cache folder that belongs to another `env_key`.
+pub fn prune_stale_facts(root: str, current_env_key: str) needs { std.sys.Fs } {
+    if current_env_key.is_empty() { return }
+    let dir = cache_dir(root)
+    if check_no_symlink_chain(root, dir).is_some() { return }
+    let keep = "facts-$current_env_key.jsonl"
+    let listing = (try std.sys.Fs.list(dir)).ok() ?? { return }
+    for e in listing {
+        if e.name.starts_with("facts-") && e.name.ends_with(".jsonl") && e.name != keep {
+            let _ = (try std.sys.Fs.remove(fallow.project.join(dir, e.name))).ok()
+        }
+    }
+}
+
+/// Loads `facts-<env_key>.jsonl`, gracefully ignoring corrupt or truncated lines.
+pub fn load_facts(root: str, env_k: str) -> FactIndex needs { std.sys.Fs } {
+    let idx = FactIndex.new()
+    if env_k.is_empty() { return idx }
+    let bytes = read_bounded_bytes(root, facts_path(root, env_k), MAX_FACTS_BYTES) ?? { return idx }
+    let text = std.text.from_utf8_lossy(bytes)
+    for line in text.lines() {
+        if parse_fact_line(line) is .Some(fact) { idx.record(fact) }
+    }
+    idx
+}
+
+/// Creates a coordinator-owned writer for `facts-<env_key>.jsonl`.
+pub fn FactWriter.new(root: str, env_k: str) -> FactWriter {
+    FactWriter { enabled: true, root: root.clone(), path: facts_path(root, env_k), dir_ready: false, warned: false }
+}
+
+/// Creates a no-op writer used when `--no-cache` is set or during read-only setup phases.
+pub fn FactWriter.disabled() -> FactWriter {
+    FactWriter { enabled: false, root: "", path: "", dir_ready: false, warned: false }
+}
+
+/// Appends one fact line immediately to `facts-<env_key>.jsonl`.
+pub fn FactWriter.append(mut w: FactWriter, f: Fact) needs { std.sys.Fs, std.sys.Stdio } {
+    if !w.enabled || w.path.is_empty() { return }
+    let line = "${encode_fact(f)}\n"
+    if !w.dir_ready {
+        if check_no_symlink_chain(w.root, w.path) is .Some(link) {
+            if !w.warned {
+                fallow.text.say("blood-fallow: cannot write ${fallow.text.line(w.path)}: symbolic link at ${fallow.text.line(link)}")
+                w.warned = true
+            }
+            return
+        }
+        try {
+            ensure_cache_dir(w.root)?
+            w.dir_ready = true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !w.warned {
+                    fallow.text.say("blood-fallow: cannot write ${fallow.text.line(w.path)}: ${kind.message()}")
+                    w.warned = true
+                }
+                return
+            }
+        }
+    } else if is_symlink(w.path) {
+        if !w.warned {
+            fallow.text.say("blood-fallow: cannot write ${fallow.text.line(w.path)}: symbolic link at ${fallow.text.line(w.path)}")
+            w.warned = true
+        }
+        return
+    }
+    if non_regular_existing(w.path) {
+        if !w.warned {
+            fallow.text.say("blood-fallow: cannot write ${fallow.text.line(w.path)}: not a regular file")
+            w.warned = true
+        }
+        return
+    }
+    try {
+        let fd = std.sys.Fs.open(w.path, .Append)?
+        let res = try { std.sys.Fs.write_all(fd, line)? } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = (try std.sys.Fs.close(move fd)).ok()
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        let _ = res
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !w.warned {
+                fallow.text.say("blood-fallow: cannot write ${fallow.text.line(w.path)}: ${kind.message()}")
+                w.warned = true
+            }
+        }
+    }
+}
+
+priv fn serialize_index(idx: FactIndex) -> str {
+    let keys: Vec<str> = [k.clone() for k in idx.entries.keys()]
+    keys.sort_by { a, b => a.cmp(b) }
+    let out = ""
+    for k in keys {
+        let .Some(slot) = idx.entries.get_view(k) else { continue }
+        let (edit, id) = split_entry_key(k)
+        for kf in slot.kills {
+            out.push(encode_fact(Fact.Kill { edit: edit.clone(), id: id.clone(), test_name: kf.test_name.clone(), cone: kf.cone.clone(), stop: kf.stop.clone() }))
+            out.push("\n")
+        }
+        if !slot.passes.is_empty() {
+            let cones: Vec<str> = [c.clone() for c in slot.passes.items_view()]
+            cones.sort_by { a, b => a.cmp(b) }
+            out.push(encode_fact(Fact.Pass { edit: edit.clone(), id: id.clone(), cones }))
+            out.push("\n")
+        }
+        for rf in slot.refused {
+            out.push(encode_fact(Fact.Refused { edit: edit.clone(), id: id.clone(), cone: rf.cone.clone(), detail: rf.detail.clone() }))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn compact_above(root: str, env_k: str, idx: FactIndex, threshold: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if env_k.is_empty() { return }
+    let path = facts_path(root, env_k)
+    if check_no_symlink_chain(root, path).is_some() { return }
+    let .Some(st) = (try std.sys.Fs.lstat(path)).ok() else { return }
+    if !(st.kind is .File) || st.len <= threshold { return }
+    write_atomic(root, path, serialize_index(idx))
+}
+
+/// Compacts `facts-<env_key>.jsonl` via temp-file + atomic rename when it exceeds 32 MiB.
+pub fn compact_if_needed(root: str, env_k: str, idx: FactIndex) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    compact_above(root, env_k, idx, COMPACT_BYTES)
 }

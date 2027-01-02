@@ -126,7 +126,7 @@ priv fn operator_rows() -> Vec<OptionRow> {
 priv fn saved_rows() -> Vec<OptionRow> {
     [
         row("--report", [], "FILE", "mutation tasks, mutation inspect", "Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json).")
-        row("--no-cache", [], "", "mutation", "Do not save .blood-fallow/cache/mutation/last.json.")
+        row("--no-cache", [], "", "mutation", "Do not read or write .blood-fallow/cache/mutation/ verdict cache or last.json.")
     ]
 }
 

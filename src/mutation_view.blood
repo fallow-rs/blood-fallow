@@ -50,6 +50,8 @@ struct Plan {
     skipped: Vec<fallow.mutation.Mutant>
     authored: Vec<fallow.mutation.authored.Entry>
     has_authored: bool
+    authored_digest: str
+    enabled_operators: Vec<str>
     sources: Map<str, str>
 }
 
@@ -65,10 +67,13 @@ struct Planned { total: u64, planned: u64, pending: u64, skipped: u64, skipped_b
 @derive(Copy, std.Json)
 struct Counts { total: u64, killed: u64, timeout: u64, survived: u64, no_coverage: u64, compile_error: u64, runtime_error: u64, pending: u64 }
 
+@derive(Copy, std.Json)
+struct CacheCounts { hit: u64, partial: u64, miss: u64 }
+
 /// `score` is the detected part of the tested mutants. `coverage` is the part that a test reaches of the
 /// mutants before the limit.
 @derive(std.Json)
-struct Summary { counts: Counts, score: Option<f64>, coverage: Option<f64> }
+struct Summary { counts: Counts, cache: CacheCounts, score: Option<f64>, coverage: Option<f64> }
 
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
 
@@ -222,10 +227,22 @@ priv fn effective_workers(o: Options, c: fallow.config.Config) -> u64 needs { st
     default_workers()
 }
 
+priv fn digest_authored_specs(specs: [fallow.mutation.authored.Spec]) -> str {
+    if specs.is_empty() { return "" }
+    let h = std.hash.Blake3.new()
+    h.update("fallow-authored-specs-v1")
+    for s in specs {
+        h.update("\0${s.id.len()}:${s.id}\0${s.source.len()}:${s.source}\0${s.find.len()}:${s.find}\0${s.replace.len()}:${s.replace}\0${s.intent.len()}:${s.intent}\0${s.author.len()}:${s.author}\0${s.source_hash.len()}:${s.source_hash}")
+    }
+    fallow.mutation.cache.digest_finish(h)
+}
+
 priv fn plan(o: Options, r: Request, c: fallow.config.Config) -> Plan needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
     let has_authored = !o.mutants.is_empty()
     let authored_only = has_authored && !r.all && !r.base_set && r.paths.is_empty()
     let enabled = if authored_only { fallow.mutation.default_operators() } else { effective_operators(o, c)? }
+    let enabled_operators: Vec<str> = [op.clone() for op in enabled.items_view()]
+    enabled_operators.sort_by { a, b => a.cmp(b) }
     let input = fallow.analysis.load(r.root, c)?
     // The copy for the tests needs each file of the project.
     for u in input.project.unread { fail problem("cannot list ${u.path}: ${u.reason}") }
@@ -236,12 +253,13 @@ priv fn plan(o: Options, r: Request, c: fallow.config.Config) -> Plan needs { st
     for g in c.mutation.ignore { ignored.push(g.clone()) }
     let known: Vec<str> = [s.path.clone() for s in input.sources if !s.in_test && !ignored.any({ g => fallow.project.glob(g, s.path) })]
     let authored_specs: Vec<fallow.mutation.authored.Spec> = if has_authored { fallow.mutation.authored.load(r.root, o.mutants, known)? } else { [] }
+    let authored_digest = if has_authored { digest_authored_specs(authored_specs) } else { "" }
     let authored_files: Set<str> = Set.new()
     for spec in authored_specs { let _ = authored_files.insert(spec.source.clone()) }
     let scope = if authored_only { fallow.mutation.scope.authored() } else { fallow.mutation.scope.read(r.root, r.base, r.all, r.paths, known)? }
     let wanted: Set<str> = Set.new()
     for path in known { let _ = wanted.insert(path.clone()) }
-    let out = Plan { scope, functions: 0, mutants: [], skipped: [], authored: [], has_authored, sources: Map.new() }
+    let out = Plan { scope, functions: 0, mutants: [], skipped: [], authored: [], has_authored, authored_digest, enabled_operators, sources: Map.new() }
     let failures = [f.failure for f in input.facts]
     let i: u64 = 0
     for s in move input.sources {
@@ -339,8 +357,9 @@ priv fn push_authored_run(mut out: str, sources: Map<str, str>, e: fallow.mutati
             if !e.author.is_empty() { out.push(",\"author\":${std.json.encode(e.author)}") }
             let key = match r.status { "killed" | "timeout" => "killed_by", _ => "reason" }
             let detail = if r.detail.is_empty() { "" } else { ",\"$key\":${std.json.encode(r.detail)}" }
+            let cache_field = if r.cache.is_empty() { "" } else { ",\"cache\":${std.json.encode(r.cache)}" }
             let covering = if r.status == "survived" || r.status == "no_coverage" { ",\"covering_tests\":${std.json.encode(r.covering_tests)}" } else { "" }
-            out.push(",\"status\":${std.json.encode(r.status)},\"tests\":${r.tests}$detail$covering}")
+            out.push(",\"status\":${std.json.encode(r.status)},\"tests\":${r.tests}$cache_field$detail$covering}")
         }
         .NotApplied(reason) => {
             out.push(",\"operator\":\"authored\",\"find\":${std.json.encode(e.find)},\"replace\":${std.json.encode(e.replace)}")
@@ -473,10 +492,17 @@ priv fn ratio(part: u64, total: u64) -> Option<f64> {
 
 priv fn summarize(results: Vec<fallow.mutation.run.Outcome>) -> Summary {
     let c = Counts { total: results.len(), killed: 0, timeout: 0, survived: 0, no_coverage: 0, compile_error: 0, runtime_error: 0, pending: 0 }
+    let cache = CacheCounts { hit: 0, partial: 0, miss: 0 }
     // The command does not ask for the tests of the mutants after the limit.
     let known: u64 = 0
     for r in results {
         if r.status != "pending" || r.tests > 0 { known += 1 }
+        match r.cache {
+            "hit" => cache.hit += 1
+            "partial" => cache.partial += 1
+            "miss" => cache.miss += 1
+            _ => {}
+        }
         match r.status {
             "killed" => c.killed += 1
             "timeout" => c.timeout += 1
@@ -488,7 +514,7 @@ priv fn summarize(results: Vec<fallow.mutation.run.Outcome>) -> Summary {
         }
     }
     let detected = c.killed + c.timeout
-    Summary { score: ratio(detected, detected + c.survived), coverage: ratio(known - c.no_coverage, known), counts: c }
+    Summary { score: ratio(detected, detected + c.survived), coverage: ratio(known - c.no_coverage, known), counts: c, cache }
 }
 
 priv fn file_digests(p: Plan) -> Map<str, str> {
@@ -508,17 +534,18 @@ priv fn file_digests(p: Plan) -> Map<str, str> {
     out
 }
 
-priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary, authored_pending: u64, files: Map<str, str>, cmp: Option<fallow.mutation.gate.Compare>, gates: fallow.mutation.gate.Outcomes) -> str {
+priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary, authored_pending: u64, files: Map<str, str>, run_k: str, cmp: Option<fallow.mutation.gate.Compare>, gates: fallow.mutation.gate.Outcomes) -> str {
     let completion = if s.counts.pending == 0 && authored_pending == 0 { "complete" } else { "partial" }
     let out = envelope(p, "mutation", gates.exit_code)
-    out.push("\"completion\":\"$completion\",\"files\":${std.json.encode(files)},\"summary\":${std.json.encode(s)},\"mutants\":[")
+    out.push("\"completion\":\"$completion\",\"run_key\":${std.json.encode(run_k)},\"files\":${std.json.encode(files)},\"summary\":${std.json.encode(s)},\"mutants\":[")
     for i in 0..results.len() {
         let r = results[i]
         if i > 0 { out.push(",") }
         let key = match r.status { "killed" | "timeout" => "killed_by", _ => "reason" }
         let detail = if r.detail.is_empty() { "" } else { ",\"$key\":${std.json.encode(r.detail)}" }
+        let cache_field = if r.cache.is_empty() { "" } else { ",\"cache\":${std.json.encode(r.cache)}" }
         let covering = if r.status == "survived" || r.status == "no_coverage" { ",\"covering_tests\":${std.json.encode(r.covering_tests)}" } else { "" }
-        push_mutant(mut out, p.sources, p.mutants[i], ",\"status\":\"${r.status}\",\"tests\":${r.tests}$detail$covering")
+        push_mutant(mut out, p.sources, p.mutants[i], ",\"status\":\"${r.status}\",\"tests\":${r.tests}$cache_field$detail$covering")
     }
     out.push("]")
     if p.has_authored {
@@ -655,6 +682,76 @@ priv fn current_entries(p: Plan, results: Vec<fallow.mutation.run.Outcome>, auth
     out
 }
 
+priv fn plan_digest(p: Plan) -> str {
+    let h = std.hash.Blake3.new()
+    h.update("fallow-mutation-plan-v1\0${p.functions}")
+    for m in p.mutants {
+        h.update("\0M\0${m.id}\0${m.path}\0${m.lo}\0${m.hi}\0${m.replacement.len()}:${m.replacement}")
+    }
+    for e in p.authored {
+        match e.resolution {
+            .Applied(m) => h.update("\0A\0${e.id}\0${e.mutant_id}\0${m.path}\0${m.lo}\0${m.hi}\0${m.replacement.len()}:${m.replacement}")
+            .NotApplied(reason) => h.update("\0N\0${e.id}\0${e.mutant_id}\0${e.source}\0$reason")
+        }
+    }
+    fallow.mutation.cache.digest_finish(h)
+}
+
+priv fn compute_run_key(env_k: str, tree_k: str, p: Plan, o: Options, time_cap: u64, p_digest: str) -> str {
+    fallow.mutation.cache.run_key(fallow.mutation.cache.RunKeyInput {
+        env_key: env_k.clone(), tree_key: tree_k.clone()
+        scope_mode: p.scope.mode.clone(), scope_base: p.scope.base.clone()
+        scope_commit: p.scope.commit.clone(), scope_paths: p.scope.paths.clone()
+        operators: p.enabled_operators.clone(), max_mutants: o.max_mutants, time_cap
+        authored_digest: p.authored_digest.clone(), plan_digest: p_digest.clone()
+    })
+}
+
+priv fn cached_outcome(status: str, tests: u64, killed_by: str, reason: str, covering_tests: Vec<str>) -> fallow.mutation.run.Outcome {
+    let detail = match status { "killed" | "timeout" => killed_by.clone(), _ => reason.clone() }
+    let cache = if status == "pending" { "" } else { "hit" }
+    fallow.mutation.run.Outcome { status: status.clone(), detail, tests, covering_tests: covering_tests.clone(), cache }
+}
+
+struct FastEnv {
+    base: str
+    plan_digest: str
+    blood_ver: str
+    blood_ver_json: str
+    time_cap: u64
+}
+
+/// Attempts the unchanged-tree fast path from `last.json` without creating a lab or running `blood test`.
+/// Returns `(automated_outcomes, authored_outcomes, run_key)` on a complete-run match.
+priv fn try_fast_path(o: Options, r: Request, p: Plan, env: FastEnv) -> Option<(Vec<fallow.mutation.run.Outcome>, Map<u64, fallow.mutation.run.Outcome>, str)> needs { std.sys.Fs, std.sys.Stdio } {
+    if o.no_cache || compares_last_cache(r.root, o.compare) { return .None }
+    let env_meta = fallow.mutation.cache.load_env(r.root, env.blood_ver, env.blood_ver_json) ?? { return .None }
+    let env_k = fallow.mutation.cache.env_key(env.blood_ver, env_meta.compiler_hash, env_meta.target)
+    let digests = (try fallow.mutation.lab.tree_digests(env.base)).ok() ?? { return .None }
+    let rk = compute_run_key(env_k, digests.tree_key, p, o, env.time_cap, env.plan_digest)
+    let cached = fallow.mutation.cache.load_matching_last(r.root, rk) ?? { return .None }
+    if cached.scope.mode != p.scope.mode || cached.scope.functions != p.functions { return .None }
+    if cached.mutants.len() != p.mutants.len() || cached.authored.len() != p.authored.len() { return .None }
+    for i in 0..p.mutants.len() {
+        if cached.mutants[i].mutant_id != p.mutants[i].id { return .None }
+    }
+    for i in 0..p.authored.len() {
+        if cached.authored[i].mutant_id != p.authored[i].mutant_id || cached.authored[i].id != p.authored[i].id { return .None }
+    }
+    let results: Vec<fallow.mutation.run.Outcome> = []
+    for m in cached.mutants {
+        results.push(cached_outcome(m.status, m.tests, m.killed_by, m.reason, m.covering_tests))
+    }
+    let authored_outcomes: Map<u64, fallow.mutation.run.Outcome> = Map.new()
+    for i in 0..p.authored.len() {
+        if p.authored[i].resolution is .Applied(_) {
+            let a = cached.authored[i]
+            authored_outcomes.insert(i, cached_outcome(a.status, a.tests, a.killed_by, a.reason, a.covering_tests))
+        }
+    }
+    .Some((results, authored_outcomes, rk))
+}
+
 /// Runs the tests of the mutants.
 priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
     let baseline: Option<fallow.mutation.gate.Baseline> = if o.compare.is_empty() { .None } else { .Some(fallow.mutation.gate.load_baseline(r.root, o.compare)?) }
@@ -662,6 +759,11 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? { fail problem("cannot watch for signals") }
     defer std.sys.Signals.close(move signals) ?? {}
     let p = plan(o, r, c)?
+    let p_digest = plan_digest(p)
+    let time_cap = effective_time_cap(o, c)
+    let project = std.sys.Fs.resolve(r.root) ?? { fail problem("cannot resolve `${r.root}`") }
+    let base = fallow.project.workspace(project)
+    let (blood_ver, blood_ver_json) = fallow.mutation.blood.blood_version()
     let run_list: Vec<fallow.mutation.Mutant> = []
     let applied_positions: Vec<u64> = []
     for i in 0..p.authored.len() {
@@ -676,29 +778,58 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
     }
     for m in p.mutants { run_list.push(m.clone()) }
     if baseline is .Some(b) { fallow.mutation.gate.check_overlap(b, [m.id.clone() for m in run_list])? }
-    let all_results: Vec<fallow.mutation.run.Outcome> = if run_list.is_empty() { [] } else { fallow.mutation.run.run(r.root, run_list, p.sources, o.max_mutants, effective_time_cap(o, c), effective_workers(o, c), r.quiet, signals)? }
-    let authored_outcomes: Map<u64, fallow.mutation.run.Outcome> = Map.new()
+
+    let fast_env = FastEnv { base: base.clone(), plan_digest: p_digest.clone(), blood_ver: blood_ver.clone(), blood_ver_json: blood_ver_json.clone(), time_cap }
+    let (results, authored_outcomes, rk, fast_hit) = if try_fast_path(o, r, p, fast_env) is .Some((fast_res, fast_auth, fast_rk)) {
+        (fast_res, fast_auth, fast_rk, true)
+    } else {
+        let (all_results, computed_rk) = if run_list.is_empty() {
+            let tree_k = if (try fallow.mutation.lab.tree_digests(base)).ok() is .Some(td) { td.tree_key } else { "" }
+            let env_k = fallow.mutation.cache.env_key(blood_ver, "", "")
+            let empty: Vec<fallow.mutation.run.Outcome> = []
+            (empty, compute_run_key(env_k, tree_k, p, o, time_cap, p_digest))
+        } else {
+            let run_opts = fallow.mutation.run.RunOptions {
+                limit: o.max_mutants, cap: time_cap, workers: effective_workers(o, c)
+                quiet: r.quiet, no_cache: o.no_cache, blood_ver: blood_ver.clone()
+            }
+            let ran = fallow.mutation.run.run(r.root, run_list, p.sources, run_opts, signals)?
+            if !o.no_cache {
+                fallow.mutation.cache.save_env(r.root, fallow.mutation.cache.EnvMeta {
+                    format: "", fallow_version: "", blood_version: blood_ver, blood_version_json: blood_ver_json
+                    compiler_hash: ran.compiler_hash, target: ran.target
+                })
+            }
+            (ran.outcomes, compute_run_key(ran.env_key, ran.tree_key, p, o, time_cap, p_digest))
+        }
+        let a_map: Map<u64, fallow.mutation.run.Outcome> = Map.new()
+        for k in 0..authored_count { a_map.insert(applied_positions[k], all_results[k].clone()) }
+        let auto_res: Vec<fallow.mutation.run.Outcome> = [all_results[i].clone() for i in authored_count..all_results.len()]
+        (auto_res, a_map, computed_rk, false)
+    }
+
     let authored_survived: u64 = 0
     let authored_pending: u64 = 0
     let has_authored_scored = false
     let has_authored_err = false
-    for k in 0..authored_count {
-        let res = all_results[k]
-        authored_outcomes.insert(applied_positions[k], res.clone())
-        if res.status == "survived" { authored_survived += 1 }
-        if res.status == "pending" { authored_pending += 1 }
-        if res.status == "killed" || res.status == "timeout" || res.status == "survived" { has_authored_scored = true }
-        if res.status == "runtime_error" { has_authored_err = true }
+    for idx in applied_positions {
+        if authored_outcomes.get_view(idx) is .Some(res) {
+            if res.status == "survived" { authored_survived += 1 }
+            if res.status == "pending" { authored_pending += 1 }
+            if res.status == "killed" || res.status == "timeout" || res.status == "survived" { has_authored_scored = true }
+            if res.status == "runtime_error" { has_authored_err = true }
+        }
     }
-    let results: Vec<fallow.mutation.run.Outcome> = [all_results[i].clone() for i in authored_count..all_results.len()]
     let s = summarize(results)
     // Without one test result in either group, the run says nothing about those tests.
     if s.counts.runtime_error > 0 && s.score.is_none() {
         for x in results { if x.status == "runtime_error" { fail problem("no mutant has a test result: ${x.detail}") } }
     }
     if has_authored_err && !has_authored_scored {
-        for k in 0..authored_count {
-            if all_results[k].status == "runtime_error" { fail problem("no authored mutant has a test result: ${all_results[k].detail}") }
+        for idx in applied_positions {
+            if authored_outcomes.get_view(idx) is .Some(res) && res.status == "runtime_error" {
+                fail problem("no authored mutant has a test result: ${res.detail}")
+            }
         }
     }
     let cmp: Option<fallow.mutation.gate.Compare> = if baseline is .Some(b) { .Some(fallow.mutation.gate.compare(b, current_entries(p, results, authored_outcomes))?) } else { .None }
@@ -712,11 +843,11 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
     let gates = fallow.mutation.gate.evaluate(policy, fallow.mutation.gate.Inputs {
         survived: s.counts.survived, authored_survived, score: s.score, coverage: s.coverage, regressions: reg_count
     })
-    let skip_save = o.no_cache || compares_last_cache(r.root, o.compare)
-    let json = if r.json || !skip_save { run_json(p, results, authored_outcomes, s, authored_pending, file_digests(p), cmp, gates) } else { "" }
+    let skip_save = o.no_cache || fast_hit || compares_last_cache(r.root, o.compare)
+    let json = if r.json || !skip_save { run_json(p, results, authored_outcomes, s, authored_pending, file_digests(p), rk, cmp, gates) } else { "" }
     if !skip_save {
         fallow.mutation.cache.save_last(r.root, json)
-    } else if !o.no_cache && !r.quiet {
+    } else if !o.no_cache && !fast_hit && !r.quiet {
         fallow.text.say("blood-fallow: skipped saving ${fallow.mutation.cache.LAST_REL} because `--compare` reads it; pass `--no-cache` to silence this notice")
     }
     (if r.json { json } else { run_human(p, results, authored_outcomes, s, cmp, gates) }, gates.exit_code)

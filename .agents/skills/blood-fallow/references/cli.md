@@ -109,7 +109,7 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--operators` | none | `LIST` | mutation | Run only these mutation operators or groups (default, opt-in, all). |
 | `--exclude-operators` | none | `LIST` | mutation | Exclude these mutation operators or groups. |
 | `--report` | none | `FILE` | mutation tasks, mutation inspect | Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json). |
-| `--no-cache` | none | none | mutation | Do not save .blood-fallow/cache/mutation/last.json. |
+| `--no-cache` | none | none | mutation | Do not read or write .blood-fallow/cache/mutation/ verdict cache or last.json. |
 | `--min-score` | none | `PCT` | mutation | Fail when mutation score percentage is below PCT (0 to 100). |
 | `--min-coverage` | none | `PCT` | mutation | Fail when mutation coverage percentage is below PCT (0 to 100). |
 | `--compare` | none | `FILE` | mutation | Fail on regressions compared with a previous mutation JSON report. |
