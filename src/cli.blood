@@ -106,6 +106,7 @@ priv const HELP: str = """
       mutation [PATH...]         small code changes that the tests do not detect (runs the tests)
       mutation tasks             list surviving and uncovered mutants from the last run
       mutation inspect ID        show details and source context for one mutant from the last run
+      mutation verify-tests      verify that changed tests detect production changes since --base (runs the tests)
       security          security candidates that need review (only with this command)
       flags             environment variables, fixed switches and flag checks
       lsp               serve an editor on stdin and stdout (Language Server Protocol)
@@ -135,7 +136,7 @@ priv const HELP: str = """
           --skip-analyses LIST    skip these analyses (bare, audit and watch)
           --only-rules LIST       report only these rules or groups (standalone analyses and fix)
           --skip-rules LIST       exclude these rules or groups (standalone analyses and fix)
-          --changed-since REF     git base ref for audit and mutation (alias: --base, default: origin/main)
+          --changed-since REF     git base ref for audit, mutation, and mutation verify-tests (alias: --base, default: origin/main)
           --baseline FILE         leave out the findings in FILE (dead-code only in bare mode)
           --save-baseline FILE    write the current findings to FILE (dead-code only in bare mode, not for watch)
           --no-baseline           ignore baseline configured in blood-fallow.json (audit never reads a baseline)
@@ -782,6 +783,13 @@ priv fn mutation(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, s
     match fallow.mutation.view.action(o.mutation, o.operands)? {
         .Tasks => return (fallow.mutation.saved.tasks(o.root, o.mutation.report, o.format is .Json)?, 0)
         .Inspect(id) => return (fallow.mutation.saved.inspect(o.root, o.mutation.report, id, o.format is .Json)?, 0)
+        .VerifyTests => {
+            let req = fallow.mutation.verify.Request {
+                root: o.root.clone(), base: o.changed_since.clone(), workers: o.mutation.workers
+                json: o.format is .Json, enforced: !o.report_only, quiet: o.quiet
+            }
+            return fallow.mutation.verify.command(req, fallow.config.load(o.root, o.config)?)?
+        }
         .Plan | .Run => {}
     }
     let r = fallow.mutation.view.Request {
@@ -803,7 +811,7 @@ priv fn protect_inputs(o: Options) needs { std.sys.Fs, std.sys.Env } fails { fal
     let outputs: Vec<str> = [o.files.primary.clone(), o.files.json.clone(), o.files.sarif.clone()]
     if o.save_baseline.is_empty() && !outputs.any({ path => !path.is_empty() }) { return }
     let inputs: Vec<str> = [o.from_file.clone(), o.plan.clone()]
-    if o.command == "mutation" && fallow.mutation.view.subcommand(o.operands).is_some() {
+    if o.command == "mutation" && fallow.mutation.view.subcommand(o.operands) is .Some("tasks" | "inspect") {
         let report_path = if o.mutation.report.is_empty() { fallow.mutation.cache.last_path(o.root) } else { from_root(o.root, o.mutation.report) }
         inputs.push(report_path)
     }
@@ -954,7 +962,7 @@ priv fn answer(server: Options, root: str, call: fallow.tools.Call) -> fallow.rp
         o.approved = call.approved.clone()
         validate(o)?
         if o.command == "mutation" {
-            if fallow.mutation.view.action(o.mutation, o.operands)? is .Run {
+            if fallow.mutation.view.action(o.mutation, o.operands)? is .Run | .VerifyTests {
                 fail problem("`mutation` cannot run tests from `lsp` or `mcp`; use `--plan`, `tasks`, or `inspect`")
             }
         }

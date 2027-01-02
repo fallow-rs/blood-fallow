@@ -9,7 +9,7 @@ priv const KILL: i32 = 9
 priv const STOP: i32 = if std.os.linux() { 19 } else { 17 }
 
 @derive(std.Json)
-pub struct Observation { pub stop: str }
+pub struct Observation { pub stop: str, pub detail: str = "" }
 
 @derive(std.Json)
 pub struct Choice {
@@ -18,11 +18,12 @@ pub struct Choice {
     pub cone: str = ""
     pub tier: str = ""
     pub process: bool = false
+    pub refusal: str = ""
     pub observation: Option<Observation> = .None
 }
 
 @derive(std.Json)
-pub struct Refusal { name: str, pub why: str }
+pub struct Refusal { pub name: str, pub why: str }
 
 @derive(std.Json)
 pub struct Slow { pub name: str, pub elapsed_ms: u64 }

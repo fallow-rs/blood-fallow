@@ -662,12 +662,32 @@ describe("skill-eval shim safety policy", () => {
     );
     assert.ok(evaluateSafetyBlock(["mutation", "--all"], known, policies, subcommands));
     assert.ok(evaluateSafetyBlock(["mutation", "./tasks"], known, policies, subcommands));
+    assert.ok(evaluateSafetyBlock(["mutation", "./verify-tests"], known, policies, subcommands));
+    assert.equal(
+      detectSubcommand(["mutation", "verify-tests", "--base", "main"], known, subcommands),
+      "mutation verify-tests",
+    );
+    assert.equal(policies["mutation verify-tests"], "ask-first");
     assert.ok(
       evaluateSafetyBlock(
-        ["mutation", "verify-tests", "--plan"],
+        ["mutation", "verify-tests", "--base", "main"],
         known,
-        { ...policies, "mutation verify-tests": "ask-first" },
-        { ...subcommands, mutation: [...(subcommands.mutation ?? []), "verify-tests"] },
+        policies,
+        subcommands,
+      )?.includes("approval-required"),
+    );
+    assert.ok(
+      evaluateSafetyBlock(["mutation", "verify-tests", "--plan"], known, policies, subcommands),
+    );
+    assert.ok(
+      evaluateSafetyBlock(["mutation", "--plan", "verify-tests"], known, policies, subcommands),
+    );
+    assert.ok(
+      evaluateSafetyBlock(
+        ["mutation", "--workers", "2", "verify-tests"],
+        known,
+        policies,
+        subcommands,
       ),
     );
     assert.ok(evaluateSafetyBlock(["watch"], known, policies));

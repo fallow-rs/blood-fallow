@@ -67,19 +67,20 @@ pub fn subcommands() -> Vec<Command> {
     [
         Command { name: "mutation tasks", usage: "blood-fallow mutation tasks [--report FILE]", summary: "List surviving and uncovered mutants from a saved mutation report with source context.", agent_use: "run" }
         Command { name: "mutation inspect", usage: "blood-fallow mutation inspect MUTANT_ID [--report FILE]", summary: "Show full details and source context for one mutant from a saved mutation report.", agent_use: "run" }
+        Command { name: "mutation verify-tests", usage: "blood-fallow mutation verify-tests [--base REF]", summary: "Verify that changed tests detect production changes since a Git base ref.", agent_use: "ask-first" }
     ]
 }
 
 /// Subcommand hierarchy as JSON for the schema manifest.
 pub fn subcommands_json() -> str {
-    "{\"mutation\":[\"tasks\",\"inspect\"],\"setup\":[\"agent\",\"hooks\"],\"setup agent\":[\"install\",\"status\",\"uninstall\"],\"setup hooks\":[\"install\",\"status\",\"uninstall\",\"run\"]}"
+    "{\"mutation\":[\"tasks\",\"inspect\",\"verify-tests\"],\"setup\":[\"agent\",\"hooks\"],\"setup agent\":[\"install\",\"status\",\"uninstall\"],\"setup hooks\":[\"install\",\"status\",\"uninstall\",\"run\"]}"
 }
 
 /// `combined` is a run without a command. A lookup with a target option has a name with that option.
 priv fn core_options(single: str, runs: str, answers: str) -> Vec<OptionRow> {
     [
         row("--root", ["-r"], "DIR", "$answers, lsp, mcp, setup hooks run", "Project folder (default: current folder).")
-        row("--config", ["-c"], "FILE", "$runs, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, doctor, lsp, mcp", "Path to a blood-fallow.json configuration file.")
+        row("--config", ["-c"], "FILE", "$runs, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation verify-tests, flags, doctor, lsp, mcp", "Path to a blood-fallow.json configuration file.")
         row("--quiet", ["-q"], "", "$answers, lsp, mcp", "Suppress progress output.")
         row("--format", ["-f"], "FORMAT", answers, "Output format.")
         row("--output-file", ["-o"], "PATH", answers, "Write the primary report to PATH instead of stdout.")
@@ -95,12 +96,12 @@ priv fn core_options(single: str, runs: str, answers: str) -> Vec<OptionRow> {
         row("--skip-analyses", [], "LIST", "combined, audit, watch", "Skip the listed analyses.")
         row("--only-rules", [], "LIST", "$single, fix", "Report or fix only the listed rules or rule groups.")
         row("--skip-rules", [], "LIST", "$single, fix", "Exclude the listed rules or rule groups.")
-        row("--changed-since", ["--base"], "REF", "audit, mutation", "Git base ref for audit and mutation (default: origin/main).")
+        row("--changed-since", ["--base"], "REF", "audit, mutation, mutation verify-tests", "Git base ref for audit, mutation, and mutation verify-tests (default: origin/main).")
         row("--save-baseline", [], "FILE", "combined, $single", "Write current findings to a baseline file.")
         // `audit` compares with the base version and reads no baseline.
         row("--baseline", [], "FILE", "combined, $single, watch, inspect, guard", "Omit findings present in the baseline file.")
         row("--no-baseline", [], "", "combined, $single, watch, inspect, guard", "Ignore a baseline configured in blood-fallow.json.")
-        row("--report-only", [], "", "$runs, mutation", "Print findings and gate verdicts with exit code 0.")
+        row("--report-only", [], "", "$runs, mutation, mutation verify-tests", "Print findings and gate verdicts with exit code 0.")
         row("--fail-on-findings", [], "", runs, "Promote warnings and fail the gate on any finding.")
         row("--ci", [], "", runs, "Equivalent to --format sarif --fail-on-findings --quiet.")
     ]
@@ -111,7 +112,7 @@ priv fn run_rows() -> Vec<OptionRow> {
         row("--skipped", [], "", "mutation", "Include equivalent skipped mutants in mutation --plan output.")
         row("--max-mutants", [], "N", "mutation", "Test at most N mutants.")
         row("--mutant-time-cap", [], "TIME", "mutation", "Maximum time for one mutant (default: 3m).")
-        row("--workers", [], "N", "mutation", "Number of parallel worker benches for mutation runs (1 to 64; default: auto).")
+        row("--workers", [], "N", "mutation, mutation verify-tests", "Number of parallel worker benches for mutation runs (1 to 64; default: auto).")
     ]
 }
 
@@ -211,7 +212,7 @@ pub fn table() -> Vec<OptionRow> {
     let single = "dead-code, architecture, duplication, health, security"
     let runs = "combined, $single, audit, watch"
     let lookups = "trace, trace --path, trace --dependency, duplication --trace, inspect, guard"
-    let answers = "$runs, report, $lookups, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema"
+    let answers = "$runs, report, $lookups, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema"
     let out = core_options(single, runs, answers)
     for r in command_options() { out.push(r.clone()) }
     out

@@ -280,12 +280,12 @@ test "mutation tasks and inspect handle non-ASCII ids, escaping, singular count,
     }
 }
 
-test "server answer path refuses Action.Run for lsp and mcp" {
+test "server answer path refuses Action.Run and Action.VerifyTests for lsp and mcp" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
         health_write("/p", [("package.blood", MUTATION_APP)])?
         health_write("/p/src", [("a.blood", SAVED_SRC)])?
         let server = parse(["mcp", "--root", "/p"])?
-        let blocked_calls: Vec<Vec<str>> = [["mutation"], ["mutation", "--all"], ["mutation", "src/a.blood"]]
+        let blocked_calls: Vec<Vec<str>> = [["mutation"], ["mutation", "--all"], ["mutation", "src/a.blood"], ["mutation", "verify-tests"], ["mutation", "verify-tests", "--base", "main"]]
         for args in blocked_calls {
             let reply = answer(server, "/p", fallow.tools.Call { args: args.clone(), approved: .None })
             assert !reply.ok && reply.text.contains("cannot run tests from `lsp` or `mcp`")

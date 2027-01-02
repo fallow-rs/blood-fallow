@@ -298,6 +298,7 @@
         "mutation",
         "mutation tasks",
         "mutation inspect",
+        "mutation verify-tests",
         "flags",
         "explain",
         "init",
@@ -333,6 +334,7 @@
         "guard",
         "fix",
         "mutation",
+        "mutation verify-tests",
         "flags",
         "doctor",
         "lsp",
@@ -366,6 +368,7 @@
         "mutation",
         "mutation tasks",
         "mutation inspect",
+        "mutation verify-tests",
         "flags",
         "explain",
         "init",
@@ -403,6 +406,7 @@
         "mutation",
         "mutation tasks",
         "mutation inspect",
+        "mutation verify-tests",
         "flags",
         "explain",
         "init",
@@ -438,6 +442,7 @@
         "mutation",
         "mutation tasks",
         "mutation inspect",
+        "mutation verify-tests",
         "flags",
         "explain",
         "init",
@@ -471,6 +476,7 @@
         "mutation",
         "mutation tasks",
         "mutation inspect",
+        "mutation verify-tests",
         "flags",
         "explain",
         "init",
@@ -642,9 +648,10 @@
       "value": "REF",
       "commands": [
         "audit",
-        "mutation"
+        "mutation",
+        "mutation verify-tests"
       ],
-      "description": "Git base ref for audit and mutation (default: origin/main)."
+      "description": "Git base ref for audit, mutation, and mutation verify-tests (default: origin/main)."
     },
     {
       "name": "--save-baseline",
@@ -707,7 +714,8 @@
         "security",
         "audit",
         "watch",
-        "mutation"
+        "mutation",
+        "mutation verify-tests"
       ],
       "description": "Print findings and gate verdicts with exit code 0."
     },
@@ -1101,7 +1109,8 @@
       "aliases": [],
       "value": "N",
       "commands": [
-        "mutation"
+        "mutation",
+        "mutation verify-tests"
       ],
       "description": "Number of parallel worker benches for mutation runs (1 to 64; default: auto)."
     },
@@ -1300,7 +1309,8 @@
   "subcommands": {
     "mutation": [
       "tasks",
-      "inspect"
+      "inspect",
+      "verify-tests"
     ],
     "setup": [
       "agent",
@@ -1330,6 +1340,12 @@
       "usage": "blood-fallow mutation inspect MUTANT_ID [--report FILE]",
       "summary": "Show full details and source context for one mutant from a saved mutation report.",
       "agent_use": "run"
+    },
+    {
+      "name": "mutation verify-tests",
+      "usage": "blood-fallow mutation verify-tests [--base REF]",
+      "summary": "Verify that changed tests detect production changes since a Git base ref.",
+      "agent_use": "ask-first"
     }
   ],
   "hook_targets": [
@@ -1772,10 +1788,10 @@
     "Run blood check and blood test after fix_apply, because autofix edits tokens without compiling.",
     "Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite.",
     "Read surviving and uncovered mutants with mutation_tasks and mutation_inspect (or mutation tasks and mutation inspect) after a mutation run.",
-    "Ask a person before running init, setup, or mutation without --plan.",
+    "Ask a person before running init, setup, mutation without --plan, or mutation verify-tests.",
     "Never run watch, lsp, or mcp inside a one-shot shell command."
   ],
-  "agent_guide": "# Blood project checks\n\nUse `blood-fallow` through its MCP server or CLI with `--format json --quiet`.\n\n## Safety rules\n\n- Pass --format json --quiet when running blood-fallow from a script or shell command.\n- Use --report-only when you want findings and gate verdicts with exit code 0.\n- Preview edits with fix_preview (or fix --dry-run --format json) before calling fix_apply (or fix --plan FILE).\n- Pass the exact plan_id from fix_preview to fix_apply with the same rule filters.\n- Run blood check and blood test after fix_apply, because autofix edits tokens without compiling.\n- Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite.\n- Read surviving and uncovered mutants with mutation_tasks and mutation_inspect (or mutation tasks and mutation inspect) after a mutation run.\n- Ask a person before running init, setup, or mutation without --plan.\n- Never run watch, lsp, or mcp inside a one-shot shell command.\n\n## Task matrix\n\n| Task | MCP tool | CLI |\n| --- | --- | --- |\n| Run all default analyses without failing the exit code | `analyze` | `blood-fallow --format json --quiet --report-only` |\n| Audit findings introduced on the current branch | `audit` | `blood-fallow audit --base origin/main --format json --quiet --report-only` |\n| Trace callers, callees, namespace paths, dependencies, or clones | `trace` | `blood-fallow trace SYMBOL --format json --quiet` |\n| Inspect definitions, references, complexity, and findings of a file or symbol | `inspect` | `blood-fallow inspect --file PATH --format json --quiet` |\n| Check architecture boundary rules before editing files | `guard` | `blood-fallow guard FILE... --format json --quiet` |\n| Explain rules and their recommended fixes | `explain` | `blood-fallow explain RULE... --format json --quiet` |\n| Scan for security candidates | `security` | `blood-fallow security --format json --quiet --report-only` |\n| List environment variables, fixed switches, and feature flags | `flags` | `blood-fallow flags --format json --quiet` |\n| Preview autofix edits without modifying source files | `fix_preview` | `blood-fallow fix --dry-run --format json --quiet` |\n| Apply a reviewed autofix plan | `fix_apply` | `blood-fallow fix --plan FILE --format json --quiet` |\n| Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` |\n| List surviving and uncovered mutants from a saved mutation report | `mutation_tasks` | `blood-fallow mutation tasks --format json --quiet` |\n| Inspect one mutant and its source context from a saved mutation report | `mutation_inspect` | `blood-fallow mutation inspect MUTANT_ID --format json --quiet` |\n| Check project layout, configuration, hooks, CI, and Blood toolchain | `doctor` | `blood-fallow doctor --format json --quiet` |\n\n## Exit codes\n\n- `0`: pass\n- `1`: gate failed\n- `2`: invalid input or execution error\n\n## Rule groups\n\n- `unused-deps`: `unused-dependency`\n- `misplaced-deps`: `test-only-dependency`\n- `suppressions`: `stale-suppression`\n",
+  "agent_guide": "# Blood project checks\n\nUse `blood-fallow` through its MCP server or CLI with `--format json --quiet`.\n\n## Safety rules\n\n- Pass --format json --quiet when running blood-fallow from a script or shell command.\n- Use --report-only when you want findings and gate verdicts with exit code 0.\n- Preview edits with fix_preview (or fix --dry-run --format json) before calling fix_apply (or fix --plan FILE).\n- Pass the exact plan_id from fix_preview to fix_apply with the same rule filters.\n- Run blood check and blood test after fix_apply, because autofix edits tokens without compiling.\n- Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite.\n- Read surviving and uncovered mutants with mutation_tasks and mutation_inspect (or mutation tasks and mutation inspect) after a mutation run.\n- Ask a person before running init, setup, mutation without --plan, or mutation verify-tests.\n- Never run watch, lsp, or mcp inside a one-shot shell command.\n\n## Task matrix\n\n| Task | MCP tool | CLI |\n| --- | --- | --- |\n| Run all default analyses without failing the exit code | `analyze` | `blood-fallow --format json --quiet --report-only` |\n| Audit findings introduced on the current branch | `audit` | `blood-fallow audit --base origin/main --format json --quiet --report-only` |\n| Trace callers, callees, namespace paths, dependencies, or clones | `trace` | `blood-fallow trace SYMBOL --format json --quiet` |\n| Inspect definitions, references, complexity, and findings of a file or symbol | `inspect` | `blood-fallow inspect --file PATH --format json --quiet` |\n| Check architecture boundary rules before editing files | `guard` | `blood-fallow guard FILE... --format json --quiet` |\n| Explain rules and their recommended fixes | `explain` | `blood-fallow explain RULE... --format json --quiet` |\n| Scan for security candidates | `security` | `blood-fallow security --format json --quiet --report-only` |\n| List environment variables, fixed switches, and feature flags | `flags` | `blood-fallow flags --format json --quiet` |\n| Preview autofix edits without modifying source files | `fix_preview` | `blood-fallow fix --dry-run --format json --quiet` |\n| Apply a reviewed autofix plan | `fix_apply` | `blood-fallow fix --plan FILE --format json --quiet` |\n| Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` |\n| List surviving and uncovered mutants from a saved mutation report | `mutation_tasks` | `blood-fallow mutation tasks --format json --quiet` |\n| Inspect one mutant and its source context from a saved mutation report | `mutation_inspect` | `blood-fallow mutation inspect MUTANT_ID --format json --quiet` |\n| Check project layout, configuration, hooks, CI, and Blood toolchain | `doctor` | `blood-fallow doctor --format json --quiet` |\n\n## Exit codes\n\n- `0`: pass\n- `1`: gate failed\n- `2`: invalid input or execution error\n\n## Rule groups\n\n- `unused-deps`: `unused-dependency`\n- `misplaced-deps`: `test-only-dependency`\n- `suppressions`: `stale-suppression`\n",
   "mcp_tools": [
     {
       "name": "analyze",
@@ -2592,6 +2608,9 @@
             },
             {
               "$ref": "#/$defs/mutation-inspect"
+            },
+            {
+              "$ref": "#/$defs/mutation-verify-tests"
             },
             {
               "$ref": "#/$defs/flags"
@@ -4906,6 +4925,167 @@
         "required": [
           "context"
         ]
+      }
+    },
+    "verify_test": {
+      "type": "object",
+      "required": [
+        "name",
+        "file",
+        "line",
+        "verdict",
+        "head",
+        "base"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "$ref": "#/$defs/count"
+        },
+        "verdict": {
+          "enum": [
+            "fail_to_pass",
+            "needs_new_code",
+            "passes_on_base",
+            "fails_on_head",
+            "timeout"
+          ]
+        },
+        "head": {
+          "enum": [
+            "pass",
+            "failed",
+            "compile_error",
+            "timeout"
+          ]
+        },
+        "base": {
+          "enum": [
+            "pass",
+            "failed",
+            "compile_error",
+            "timeout"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    "verify_warning": {
+      "type": "object",
+      "required": [
+        "file",
+        "line",
+        "end_line",
+        "message"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "$ref": "#/$defs/count"
+        },
+        "end_line": {
+          "$ref": "#/$defs/count"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "mutation-verify-tests": {
+      "required": [
+        "kind",
+        "exit_code",
+        "base",
+        "commit",
+        "production_hunks",
+        "summary",
+        "tests",
+        "warnings",
+        "gate_outcomes"
+      ],
+      "properties": {
+        "kind": {
+          "const": "mutation-verify-tests"
+        },
+        "exit_code": {
+          "enum": [
+            0,
+            1
+          ]
+        },
+        "base": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "production_hunks": {
+          "$ref": "#/$defs/count"
+        },
+        "summary": {
+          "type": "object",
+          "required": [
+            "total",
+            "fail_to_pass",
+            "needs_new_code",
+            "passes_on_base",
+            "fails_on_head",
+            "timeout"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "total": {
+              "$ref": "#/$defs/count"
+            },
+            "fail_to_pass": {
+              "$ref": "#/$defs/count"
+            },
+            "needs_new_code": {
+              "$ref": "#/$defs/count"
+            },
+            "passes_on_base": {
+              "$ref": "#/$defs/count"
+            },
+            "fails_on_head": {
+              "$ref": "#/$defs/count"
+            },
+            "timeout": {
+              "$ref": "#/$defs/count"
+            }
+          }
+        },
+        "tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/verify_test"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/verify_warning"
+          }
+        },
+        "gate_outcomes": {
+          "type": "object",
+          "required": [
+            "tests-detect-change"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/gate"
+          }
+        }
       }
     },
     "agent-evidence": {

@@ -141,3 +141,11 @@ blood-fallow mutation --base origin/main --min-score 80 --min-coverage 90 --comp
 ```
 
 CLI flags override `blood-fallow.json` `mutation` keys (`minScore`, `minCoverage`, `operators`, `excludeOperators`, `workers`, `mutantTimeCap`), and `mutation.ignore` merges additively with top-level `ignore`. Setting `--min-score` or `mutation.minScore` keeps `mutation-survivors` in `gate_outcomes` with `enforced: false`.
+
+8. To verify that changed tests detect the production changes against a base ref, ask a person for approval first (this command runs project tests and is CLI-only):
+
+```bash
+blood-fallow mutation verify-tests --base origin/main --format json --quiet
+```
+
+`mutation verify-tests` runs every changed test in isolated `head` and `base` benches (reverting only production hunks in `base`), classifies each test as `fail_to_pass`, `needs_new_code`, `passes_on_base`, `fails_on_head`, or `timeout`, and evaluates the `tests-detect-change` gate. Pass `--report-only` to inspect the verdicts with exit code `0`. To mutate a path literally named `verify-tests`, pass `./verify-tests`.
