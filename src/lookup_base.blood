@@ -84,3 +84,58 @@ pub fn definition(input: fallow.analysis.Input, id: u64) -> Definition {
 
 /// Formats a definition as `symbol (path:line)` for human output and error messages.
 pub fn describe(d: Definition) -> str { "${d.symbol} (${fallow.text.line(d.path)}:${d.line})" }
+
+/// Finds a shortest directed path from any node in `starts` to `goal` using breadth-first search.
+pub fn shortest(edges: Vec<Vec<u64>>, starts: Vec<u64>, goal: u64) -> Vec<u64> {
+    let previous = Vec.filled<u64>(edges.len(), std.u64.MAX)
+    let queue = starts.clone()
+    for i in starts { previous[i] = i }
+    let head: u64 = 0
+    while head < queue.len() {
+        let at = queue[head]
+        if at == goal {
+            let route: Vec<u64> = [at]
+            let i = at
+            while previous[i] != i {
+                i = previous[i]
+                route.push(i)
+            }
+            route.reverse()
+            return route
+        }
+        head += 1
+        for to in edges[at] {
+            if previous[to] != std.u64.MAX { continue }
+            previous[to] = at
+            queue.push(to)
+        }
+    }
+    []
+}
+
+priv fn visit_item_references(g: fallow.graph.Graph, pkg: u64, refs: fallow.graph.Names, item: fallow.syntax.Item, local: u64, global: u64, selected: Vec<bool>, mut owners: fallow.graph.Owners, visit: (u64, u64, u64) -> ()) {
+    fallow.graph.names(g, pkg, refs, local, item, mut owners) { index, _, targets, _, _ =>
+        let site = refs.sites[refs.first[local] + index]
+        let is_decl = site.at == item.name_at && fallow.graph.is_named(g.defs[global].kind)
+        if is_decl { return }
+        for e in targets {
+            if selected[global] || selected[e] { visit(global, e, site.line) }
+        }
+    }
+}
+
+/// Visits every exact reference site into or out of definitions marked in `selected`.
+pub fn visit_references(input: fallow.analysis.Input, selected: Vec<bool>, visit: (u64, u64, u64) -> ()) {
+    let g: view fallow.graph.Graph = input.graph
+    let base: u64 = 0
+    for f in 0..input.sources.len() {
+        let items: view Vec<fallow.syntax.Item> = input.facts[f].items
+        let first = base
+        base += items.len()
+        let owners = fallow.graph.Owners {}
+        for i in first..base {
+            if !selected[i] && !g.edges[i].any({ e => selected[e] }) { continue }
+            visit_item_references(g, input.sources[f].package, input.refs[f], items[i - first], i - first, i, selected, mut owners, visit)
+        }
+    }
+}

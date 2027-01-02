@@ -1,0 +1,540 @@
+/// Impact closure, symbol call chains, and symbol impact lookups.
+namespace fallow.impact
+
+priv const UNREAD_LIMIT: u64 = 20
+priv const GAP_NOTE: str = "syntactic attention pointer, not a correctness proof"
+
+/// Options for `trace SYMBOL` chain traversal.
+@derive(Copy)
+pub struct ChainOptions {
+    pub callers: bool = false
+    pub callees: bool = false
+    pub depth: u64 = 1
+    pub limit: Option<u64> = .None
+}
+
+@derive(std.Json)
+struct ChainHop {
+    symbol: str
+    kind: str
+    path: str
+    line: u64
+    end_line: u64
+    depth: u64
+}
+
+@derive(std.Json)
+struct UnresolvedCallee {
+    callee: str
+    reason: str
+}
+
+@derive(std.Json)
+struct Gap {
+    consumer_file: str
+    consumed_symbols: Vec<str>
+    note: str
+}
+
+struct ImpactPath {
+    path: str
+    relation: str
+    distance: u64
+    via: Vec<str>
+}
+
+struct ReverseWalk {
+    dist: Vec<u64>
+    parent: Vec<u64>
+    bounded: bool
+}
+
+struct UnreadSample {
+    shown: Vec<str>
+    total: u64
+    omitted: u64
+}
+
+/// Collects up to 20 sorted project-relative paths that were unreadable or had syntax errors.
+priv fn unread_sources(input: fallow.analysis.Input) -> UnreadSample {
+    let paths: Vec<str> = []
+    for u in input.project.unread {
+        paths.push(if u.folder { "${u.path}/" } else { u.path.clone() })
+    }
+    for f in 0..input.facts.len() {
+        if input.facts[f].failure.is_some() { paths.push(input.sources[f].path.clone()) }
+    }
+    paths.sort()
+    paths.dedup()
+    let total = paths.len()
+    let omitted = if total > UNREAD_LIMIT { total - UNREAD_LIMIT } else { 0 }
+    paths.truncate(UNREAD_LIMIT)
+    UnreadSample { shown: paths, total, omitted }
+}
+
+priv fn collect_packages(input: fallow.analysis.Input, index: fallow.graph.index.Index, seed: u64, affected: Vec<u64>) -> Vec<str> {
+    let names: Vec<str> = [input.project.packages[index.packages[seed]].name.clone()]
+    for i in affected { names.push(input.project.packages[index.packages[i]].name.clone()) }
+    names.sort()
+    names.dedup()
+    names
+}
+
+priv fn collect_gaps(index: fallow.graph.index.Index, seed: u64) -> Vec<Gap> {
+    let gaps: Vec<Gap> = []
+    for consumer in index.back[seed] {
+        if consumer == seed || index.in_test[consumer] { continue }
+        let .Some(edge) = index.edge(consumer, seed) else { continue }
+        if edge.exported.is_empty() { continue }
+        gaps.push(Gap {
+            consumer_file: index.files[consumer].clone()
+            consumed_symbols: edge.exported
+            note: GAP_NOTE.clone()
+        })
+    }
+    gaps.sort_by { a, b => a.consumer_file.cmp(b.consumer_file) }
+    gaps
+}
+
+priv fn collect_unresolved_consumers(index: fallow.graph.index.Index, seed: u64, affected: Vec<u64>) -> Vec<str> {
+    let covered = Vec.filled<bool>(index.files.len(), false)
+    covered[seed] = true
+    for i in affected { covered[i] = true }
+    let out: Vec<str> = []
+    for consumer in index.guessed_back[seed] {
+        if !covered[consumer] { out.push(index.files[consumer].clone()) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn render_closure_human(seed: str, affected: Vec<str>, packages: Vec<str>, gaps: Vec<Gap>, guessed: Vec<str>, unread: UnreadSample) -> str {
+    let out = "Impact closure for ${fallow.text.line(seed)}\n"
+    out.push("Affected files (${affected.len()})\n")
+    for p in affected { out.push("  ${fallow.text.line(p)}\n") }
+    out.push("Affected packages (${packages.len()})\n")
+    for p in packages { out.push("  ${fallow.text.line(p)}\n") }
+    out.push("Coordination gaps (${gaps.len()})\n")
+    for g in gaps {
+        out.push("  ${fallow.text.line(g.consumer_file)}: ${std.text.join(g.consumed_symbols, ", ")}\n")
+    }
+    if !guessed.is_empty() {
+        out.push("Possible method-call consumers (${guessed.len()})\n")
+        for p in guessed { out.push("  ${fallow.text.line(p)}\n") }
+    }
+    if unread.total > 0 {
+        out.push("Unread sources (${unread.total})\n")
+        for u in unread.shown { out.push("  ${fallow.text.line(u)}\n") }
+        if unread.omitted > 0 { out.push("  ... and ${unread.omitted} more.\n") }
+    }
+    out
+}
+
+priv fn closure_tail(guessed: Vec<str>, unread: UnreadSample) -> str {
+    let tail = ""
+    if !guessed.is_empty() { tail.push(",\"unresolved_consumers\":${std.json.encode(guessed)}") }
+    if !unread.shown.is_empty() { tail.push(",\"unread_sources\":${std.json.encode(unread.shown)}") }
+    if unread.omitted > 0 { tail.push(",\"unread_sources_omitted\":${unread.omitted}") }
+    tail
+}
+
+/// Computes and renders `inspect --impact-closure PATH`.
+pub fn closure_report(input: fallow.analysis.Input, file: u64, json: bool) -> str {
+    let index = fallow.graph.index.build(input.graph, input.sources)
+    let seed_path = index.files[file].clone()
+    let affected_ids = fallow.graph.index.closure(index, [file])
+    let affected = [index.files[i].clone() for i in affected_ids]
+    affected.sort()
+    let packages = collect_packages(input, index, file, affected_ids)
+    let gaps = collect_gaps(index, file)
+    let guessed = collect_unresolved_consumers(index, file, affected_ids)
+    let unread = unread_sources(input)
+    if !json { return render_closure_human(seed_path, affected, packages, gaps, guessed, unread) }
+    let seed: Vec<str> = [seed_path]
+    let tail = closure_tail(guessed, unread)
+    let body = "\"seed\":${std.json.encode(seed)},\"affected_count\":${affected.len()},\"affected_not_shown\":${std.json.encode(affected)},\"affected_packages\":${std.json.encode(packages)},\"coordination_gap\":${std.json.encode(gaps)}$tail"
+    fallow.lookup.base.envelope("impact-closure", body)
+}
+
+priv fn make_hop(input: fallow.analysis.Input, id: u64, depth: u64) -> ChainHop {
+    let d = fallow.lookup.base.definition(input, id)
+    ChainHop { symbol: d.symbol, kind: d.kind, path: d.path, line: d.line, end_line: d.end_line, depth }
+}
+
+priv fn sort_hops(mut hops: Vec<ChainHop>) {
+    hops.sort_by { a, b =>
+        if a.path != b.path { a.path.cmp(b.path) } else if a.line != b.line { a.line.cmp(b.line) } else { a.symbol.cmp(b.symbol) }
+    }
+}
+
+priv fn reverse_def_edges(g: fallow.graph.Graph, include_impl: bool) -> Vec<Vec<u64>> {
+    let rev: Vec<Vec<u64>> = [[] for _ in 0..g.defs.len()]
+    for u in 0..g.defs.len() {
+        for v in g.edges[u] {
+            if !include_impl && g.defs[v].kind is .Impl { continue }
+            rev[v].push(u)
+        }
+    }
+    rev
+}
+
+priv fn step_chain_layer(g: fallow.graph.Graph, adj: Vec<Vec<u64>>, frontier: Vec<u64>, skip_impl: bool, mut seen: Vec<bool>) -> Vec<u64> {
+    let next: Vec<u64> = []
+    for u in frontier {
+        for v in adj[u] {
+            if seen[v] || (skip_impl && g.defs[v].kind is .Impl) { continue }
+            seen[v] = true
+            next.push(v)
+        }
+    }
+    next
+}
+
+priv fn expand_chain(input: fallow.analysis.Input, adj: Vec<Vec<u64>>, root: u64, first_layer: Vec<u64>, max_depth: u64, skip_impl: bool, mut out: Vec<ChainHop>) {
+    if max_depth <= 1 || first_layer.is_empty() { return }
+    let seen = Vec.filled<bool>(input.graph.defs.len(), false)
+    seen[root] = true
+    for i in first_layer { seen[i] = true }
+    let frontier = first_layer.clone()
+    let d: u64 = 2
+    while d <= max_depth && !frontier.is_empty() {
+        let next = step_chain_layer(input.graph, adj, frontier, skip_impl, mut seen)
+        let layer = [make_hop(input, i, d) for i in next]
+        sort_hops(mut layer)
+        for h in layer { out.push(h.clone()) }
+        frontier = next
+        d += 1
+    }
+}
+
+priv fn is_trailing_closure(tokens: [fallow.lex.Token], open: u64, limit: u64) -> bool {
+    let end = std.num.min(fallow.syntax.skip_brackets(tokens, open), limit)
+    if end <= open + 1 { return false }
+    let cases: u64 = 0
+    let at = open + 1
+    while at + 1 < end {
+        if tokens[at].sign == .Case {
+            cases += 1
+            if cases > 1 { return false }
+        }
+        at = fallow.syntax.skip_brackets(tokens, at)
+    }
+    cases == 1
+}
+
+priv fn is_call_after_types(tokens: [fallow.lex.Token], end: u64, limit: u64) -> bool {
+    let depth: u64 = 0
+    let i = end
+    let stop = std.num.min(std.num.min(limit, tokens.len()), end + 64)
+    while i < stop {
+        let w = tokens[i].sign
+        if w == .Less { depth += 1 } else if w == .More {
+            depth -= 1
+            if depth == 0 {
+                let next = fallow.sign.at(tokens, i + 1)
+                return next == .Paren || (next == .Brace && is_trailing_closure(tokens, i + 1, limit))
+            }
+        } else if fallow.sign.is_close(w) || w is .Semicolon | .Brace | .BraceEnd { return false }
+        i += 1
+    }
+    false
+}
+
+priv fn is_call_token(tokens: [fallow.lex.Token], end: u64, limit: u64) -> bool {
+    let bound = std.num.min(limit, tokens.len())
+    if end >= bound { return false }
+    let sign = fallow.sign.at(tokens, end)
+    if sign == .Paren { return true }
+    if sign == .Brace { return is_trailing_closure(tokens, end, bound) }
+    if sign == .Less { return is_call_after_types(tokens, end, bound) }
+    false
+}
+
+priv fn file_offset(input: fallow.analysis.Input, file: u64) -> u64 {
+    let base: u64 = 0
+    for f in 0..file { base += input.facts[f].items.len() }
+    base
+}
+
+priv fn is_skip_token(tokens: [fallow.lex.Token], item: fallow.syntax.Item, at: u64) -> bool {
+    if at >= tokens.len() || at == item.name_at { return true }
+    if at > 0 && fallow.sign.at(tokens, at - 1) == .At { return true }
+    fallow.sign.is_keyword(tokens[at].sign)
+}
+
+priv fn classify_unresolved(text: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, at: u64, word: [u8]) -> Option<UnresolvedCallee> {
+    if is_skip_token(tokens, item, at) { return .None }
+    let limit = std.num.min(item.end, tokens.len())
+    let end = std.num.min(fallow.syntax.chain_end(text, tokens, at), limit)
+    if !is_call_token(tokens, end, limit) { return .None }
+    let callee = std.text.from_utf8_lossy(word)
+    if callee.is_empty() || fallow.syntax.is_upper(fallow.graph.last_name(callee)) { return .None }
+    let member = at > item.start && fallow.sign.at(tokens, at - 1) == .Dot
+    let reason = if member || callee.contains(".") { "member-or-dynamic" } else { "local-or-global" }
+    .Some(UnresolvedCallee { callee, reason })
+}
+
+priv fn collect_unresolved_callees(input: fallow.analysis.Input, id: u64) -> Option<Vec<UnresolvedCallee>> needs { std.sys.Fs } {
+    let file = input.graph.defs[id].file
+    let local_idx = id - file_offset(input, file)
+    let path = fallow.project.join(input.project.root, input.sources[file].path)
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    let text = std.text.from_utf8_lossy(bytes)
+    let tokens = fallow.lex.lex(text).tokens
+    let item = input.facts[file].items[local_idx]
+    let refs: view fallow.graph.Names = input.refs[file]
+    let owners = fallow.graph.Owners {}
+    let seen: Set<str> = Set.new()
+    let out: Vec<UnresolvedCallee> = []
+    fallow.graph.names(input.graph, input.sources[file].package, refs, local_idx, item, mut owners) { index, word, targets, _, _ =>
+        if !targets.is_empty() { return }
+        let at = refs.sites[refs.first[local_idx] + index].at
+        if classify_unresolved(text, tokens, item, at, word) is .Some(u) && seen.insert(u.callee.clone()) {
+            out.push(u)
+        }
+    }
+    out.sort_by { a, b => a.callee.cmp(b.callee) }
+    .Some(out)
+}
+
+priv fn root_label(status: str, root: fallow.graph.Def, api: Vec<bool>, packages: Vec<fallow.project.Package>) -> str {
+    if status == "test-only" { return "Test" }
+    if root.external { return "External caller" }
+    if api[root.package] && !root.bencher && !fallow.dead.is_entry(packages, root) { return "Public API" }
+    "Entry point"
+}
+
+priv fn reachability(input: fallow.analysis.Input, c: fallow.config.Config, id: u64) -> (str, str) {
+    let g: view fallow.graph.Graph = input.graph
+    let api = fallow.partial.api(g, input.project, input.sources, input.facts, c.internalPackages)
+    let (roots, tests) = fallow.dead.roots(g, api, input.project.packages)
+    let path = fallow.lookup.base.shortest(g.edges, roots, id)
+    let status = "live"
+    if path.is_empty() {
+        status = "test-only"
+        path = fallow.lookup.base.shortest(g.edges, tests, id)
+    }
+    if path.is_empty() {
+        let missing = if fallow.unread.reachable(g, input.project.unread, input.sources, input.facts)[id] { " Code that blood-fallow could not read can use it." } else { "" }
+        return ("dead", "No entry point, public API, external caller, or test reaches this definition.$missing")
+    }
+    let label = root_label(status, g.defs[path[0]], api, input.project.packages)
+    let chain = [g.defs[i].path.clone() for i in path]
+    (status, "$label ${std.text.join(chain, " -> ")}")
+}
+
+priv fn format_hop(h: ChainHop, show_depth: bool) -> str {
+    let base = "${h.symbol} (${fallow.text.line(h.path)}:${h.line})"
+    if show_depth { "[${h.depth}] $base" } else { base }
+}
+
+priv fn append_hop_section(mut out: str, heading: str, hops: Vec<ChainHop>, show_depth: bool) {
+    out.push("$heading (${hops.len()})\n")
+    for h in hops { out.push("  ${format_hop(h, show_depth)}\n") }
+}
+
+priv fn render_trace_human(target: fallow.lookup.base.Definition, status: str, reason: str, depth: u64, walk_callers: bool, walk_callees: bool, callers: Vec<ChainHop>, callees: Vec<ChainHop>, omitted: Option<u64>, unresolved: Option<Vec<UnresolvedCallee>>) -> str {
+    let show_depth = depth > 1
+    let out = "${fallow.lookup.base.describe(target)}  $status\n$reason\n"
+    if walk_callers { append_hop_section(mut out, "Callers", callers, show_depth) }
+    if walk_callees {
+        append_hop_section(mut out, "Callees", callees, show_depth)
+        if omitted is .Some(n) { out.push("  Omitted $n more resolved callee(s).\n") }
+        if unresolved is .Some(items) && !items.is_empty() {
+            out.push("Unresolved callees (${items.len()})\n")
+            for u in items { out.push("  ${fallow.text.line(u.callee)} (${u.reason})\n") }
+        }
+    }
+    out
+}
+
+priv fn render_trace_json(target: fallow.lookup.base.Definition, status: str, reason: str, depth: u64, callers: Vec<ChainHop>, callees: Vec<ChainHop>, omitted: Option<u64>, unresolved: Option<Vec<UnresolvedCallee>>) -> str {
+    let info = "\"definition\":${std.json.encode(target)},\"status\":\"$status\",\"reason\":${std.json.encode(reason)},\"symbol_found\":true,\"depth\":$depth,\"best_effort\":true"
+    let extra = if omitted is .Some(n) { ",\"callees_omitted\":$n" } else { "" }
+    if unresolved is .Some(items) { extra.push(",\"unresolved_callees\":${std.json.encode(items)}") }
+    fallow.lookup.base.envelope("trace", "$info,\"callers\":${std.json.encode(callers)},\"callees\":${std.json.encode(callees)}$extra")
+}
+
+priv fn direct_refs(input: fallow.analysis.Input, id: u64, walk_callers: bool, walk_callees: bool) -> (Vec<u64>, Vec<u64>) {
+    let incoming: Set<u64> = Set.new()
+    let outgoing: Set<u64> = Set.new()
+    let selected = Vec.filled<bool>(input.graph.defs.len(), false)
+    selected[id] = true
+    fallow.lookup.base.visit_references(input, selected) { a, b, _ =>
+        if walk_callers && b == id { let _ = incoming.insert(a) }
+        if walk_callees && a == id { let _ = outgoing.insert(b) }
+    }
+    ([i for i in incoming.items_view()], [i for i in outgoing.items_view()])
+}
+
+priv fn truncate_callees(mut callees: Vec<ChainHop>, limit: Option<u64>) -> Option<u64> {
+    let .Some(lim) = limit else { return .None }
+    if callees.len() <= lim { return .None }
+    let omitted = callees.len() - lim
+    callees.truncate(lim)
+    .Some(omitted)
+}
+
+priv fn build_chain_hops(input: fallow.analysis.Input, id: u64, depth: u64, walk_callers: bool, walk_callees: bool) -> (Vec<ChainHop>, Vec<ChainHop>) {
+    let (first_callers, first_callees) = direct_refs(input, id, walk_callers, walk_callees)
+    let callers = [make_hop(input, i, 1) for i in first_callers]
+    let callees = [make_hop(input, i, 1) for i in first_callees]
+    if walk_callers && depth > 1 {
+        expand_chain(input, reverse_def_edges(input.graph, false), id, first_callers, depth, false, mut callers)
+    }
+    if walk_callees && depth > 1 {
+        expand_chain(input, input.graph.edges, id, first_callees, depth, true, mut callees)
+    }
+    (callers, callees)
+}
+
+/// Computes and renders `trace SYMBOL [--callers] [--callees] [--depth N] [--limit N]`.
+pub fn trace_chain(input: fallow.analysis.Input, c: fallow.config.Config, name: str, opts: ChainOptions, json: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let id = fallow.lookup.base.symbol_id(input, name)?
+    let target = fallow.lookup.base.definition(input, id)
+    let (status, reason) = reachability(input, c, id)
+    if name.starts_with("${target.symbol}.") || name.contains(":${target.symbol}.") {
+        reason = "The enclosing ${target.kind} determines reachability for `$name`. $reason"
+    }
+    let walk_callers = opts.callers || !opts.callees
+    let walk_callees = opts.callees || !opts.callers
+    let depth = std.num.max(opts.depth, 1)
+    let (callers, callees) = build_chain_hops(input, id, depth, walk_callers, walk_callees)
+    let omitted: Option<u64> = if walk_callees { truncate_callees(mut callees, opts.limit) } else { .None }
+    let unresolved: Option<Vec<UnresolvedCallee>> = if walk_callees { collect_unresolved_callees(input, id) } else { .None }
+    if !json { return render_trace_human(target, status, reason, depth, walk_callers, walk_callees, callers, callees, omitted, unresolved) }
+    render_trace_json(target, status, reason, depth, callers, callees, omitted, unresolved)
+}
+
+priv fn build_path_counts(g: fallow.graph.Graph) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    for d in g.defs {
+        if !fallow.graph.is_named(d.kind) { continue }
+        let n = counts.get_cloned(d.path) ?? 0
+        counts.insert(d.path.clone(), n + 1)
+    }
+    counts
+}
+
+/// Every edge outside `Graph.resolved` (method guesses and synthetic type->impl edges) bounds confidence.
+priv fn is_uncertain_edge(g: fallow.graph.Graph, caller: u64, callee: u64) -> bool {
+    g.defs[callee].kind is .Impl || !g.resolved(caller).contains(callee)
+}
+
+priv fn trace_via(g: fallow.graph.Graph, sources: [fallow.facts.Source], parent: Vec<u64>, start: u64, target_id: u64) -> Vec<str> {
+    let chain: Vec<str> = []
+    let cur = start
+    while cur != target_id && cur != std.u64.MAX {
+        let p = sources[g.defs[cur].file].path
+        if chain.is_empty() || chain[chain.len() - 1] != p { chain.push(p.clone()) }
+        cur = parent[cur]
+    }
+    chain.reverse()
+    chain
+}
+
+/// Keeps the shortest definition-hop winner for each file so `via` is materialized once per file.
+priv fn record_best_def(mut best: Map<str, (u64, u64)>, path: str, def_id: u64, distance: u64) {
+    if best.get_cloned(path) is .Some((existing_dist, existing_id)) {
+        if existing_dist < distance || (existing_dist == distance && existing_id <= def_id) { return }
+    }
+    best.insert(path.clone(), (distance, def_id))
+}
+
+priv fn materialize_paths(input: fallow.analysis.Input, walk: ReverseWalk, id: u64, best: Map<str, (u64, u64)>, relation: str, include_via: bool) -> Vec<ImpactPath> {
+    let out: Vec<ImpactPath> = []
+    for (path, (distance, def_id)) in best.entries() {
+        let via: Vec<str> = if include_via && distance >= 2 { trace_via(input.graph, input.sources, walk.parent, def_id, id) } else { [] }
+        out.push(ImpactPath { path: path.clone(), relation: relation.clone(), distance, via })
+    }
+    out.sort_by { a, b => if a.distance != b.distance { a.distance.cmp(b.distance) } else { a.path.cmp(b.path) } }
+    out
+}
+
+priv fn encode_impact_paths(paths: Vec<ImpactPath>) -> str {
+    let parts: Vec<str> = []
+    for p in paths {
+        let via = if p.via.is_empty() { "" } else { ",\"via\":${std.json.encode(p.via)}" }
+        parts.push("{\"path\":${std.json.encode(p.path)},\"relation\":${std.json.encode(p.relation)},\"distance\":${p.distance}$via}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn reverse_bfs(input: fallow.analysis.Input, id: u64) -> ReverseWalk {
+    let g: view fallow.graph.Graph = input.graph
+    let rev = reverse_def_edges(g, true)
+    let dist = Vec.filled<u64>(g.defs.len(), std.u64.MAX)
+    let parent = Vec.filled<u64>(g.defs.len(), std.u64.MAX)
+    dist[id] = 0
+    let queue: Vec<u64> = [id]
+    let head: u64 = 0
+    let counts = build_path_counts(g)
+    let bounded = unread_sources(input).total > 0 || (counts.get_cloned(g.defs[id].path) ?? 0) > 1
+    while head < queue.len() {
+        let v = queue[head]
+        head += 1
+        for u in rev[v] {
+            if is_uncertain_edge(g, u, v) { bounded = true }
+            if dist[u] != std.u64.MAX { continue }
+            dist[u] = dist[v] + 1
+            parent[u] = v
+            if (counts.get_cloned(g.defs[u].path) ?? 0) > 1 { bounded = true }
+            queue.push(u)
+        }
+    }
+    ReverseWalk { dist, parent, bounded }
+}
+
+priv fn classify_impact_def(input: fallow.analysis.Input, walk: ReverseWalk, id: u64, u: u64, mut direct: Map<str, (u64, u64)>, mut affected: Map<str, (u64, u64)>, mut tests: Map<str, (u64, u64)>) {
+    let d = input.graph.defs[u]
+    let target_file = input.graph.defs[id].file
+    let file_path = input.sources[d.file].path
+    let distance = walk.dist[u]
+    if d.in_test || d.kind is .Test {
+        record_best_def(mut tests, file_path, u, distance)
+        return
+    }
+    if d.file == target_file { return }
+    if distance == 1 {
+        record_best_def(mut direct, file_path, u, 1)
+    } else {
+        record_best_def(mut affected, file_path, u, distance)
+    }
+}
+
+priv fn render_symbol_impact_human(target: fallow.lookup.base.Definition, status: str, confidence: str, direct: Vec<ImpactPath>, affected: Vec<ImpactPath>, tests: Vec<ImpactPath>) -> str {
+    let out = "Symbol impact for ${fallow.lookup.base.describe(target)}\n"
+    out.push("Status: $status (confidence: $confidence)\n")
+    out.push("Direct consumers (${direct.len()})\n")
+    for p in direct { out.push("  ${fallow.text.line(p.path)} (${p.relation}, distance ${p.distance})\n") }
+    out.push("Affected files (${affected.len()})\n")
+    for p in affected { out.push("  ${fallow.text.line(p.path)} (${p.relation}, distance ${p.distance})\n") }
+    out.push("Targeted tests (${tests.len()})\n")
+    for p in tests { out.push("  ${fallow.text.line(p.path)} (${p.relation}, distance ${p.distance})\n") }
+    out
+}
+
+/// Computes and renders `trace --symbol-impact SYMBOL`.
+/// Distances count shortest definition-graph hops from the target symbol.
+pub fn symbol_impact(input: fallow.analysis.Input, name: str, json: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let id = fallow.lookup.base.symbol_id(input, name)?
+    let target = fallow.lookup.base.definition(input, id)
+    let walk = reverse_bfs(input, id)
+    let direct_map: Map<str, (u64, u64)> = Map.new()
+    let affected_map: Map<str, (u64, u64)> = Map.new()
+    let tests_map: Map<str, (u64, u64)> = Map.new()
+    for u in 0..input.graph.defs.len() {
+        if u == id || walk.dist[u] == std.u64.MAX { continue }
+        classify_impact_def(input, walk, id, u, mut direct_map, mut affected_map, mut tests_map)
+    }
+    let direct = materialize_paths(input, walk, id, direct_map, "reference", false)
+    for d in direct { let _ = affected_map.remove(d.path) }
+    let affected = materialize_paths(input, walk, id, affected_map, "transitive-consumer", true)
+    let tests = materialize_paths(input, walk, id, tests_map, "targeted-test", true)
+    let confidence = if walk.bounded { "bounded" } else { "high" }
+    let status = if walk.bounded { "partial" } else { "complete" }
+    if !json { return render_symbol_impact_human(target, status, confidence, direct, affected, tests) }
+    let body = "\"target\":${std.json.encode(target)},\"status\":\"$status\",\"direct_consumers\":${encode_impact_paths(direct)},\"total_direct_consumer_count\":${direct.len()},\"affected_files\":${encode_impact_paths(affected)},\"total_affected_file_count\":${affected.len()},\"targeted_tests\":${encode_impact_paths(tests)},\"total_targeted_test_count\":${tests.len()},\"confidence\":\"$confidence\""
+    fallow.lookup.base.envelope("symbol-impact", body)
+}

@@ -1,0 +1,106 @@
+namespace fallow.graph.index.tests
+
+/// Independent naive fixpoint implementation of reverse transitive closure for equivalence checks.
+priv fn naive_closure(index: fallow.graph.index.Index, seeds: Vec<u64>) -> Vec<u64> {
+    let n = index.files.len()
+    let in_seed = Vec.filled<bool>(n, false)
+    let reached = Vec.filled<bool>(n, false)
+    for s in seeds {
+        if s < n {
+            in_seed[s] = true
+            reached[s] = true
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for from in 0..n {
+            if reached[from] { continue }
+            for edge in index.out[from] {
+                if reached[edge.to] {
+                    reached[from] = true
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..n {
+        if reached[i] && !in_seed[i] { out.push(i) }
+    }
+    out
+}
+
+priv fn load_index(files: Vec<(str, str)>) -> fallow.graph.index.Index needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.write_text("/p/package.blood", "Package { name: \"app\" }")?
+    for (name, body) in files {
+        std.sys.write_text("/p/$name", body)?
+    }
+    let c = fallow.config.Config {}
+    let input = fallow.analysis.prepare("/p", c, [], .Report)?
+    fallow.graph.index.build(input.graph, input.sources)
+}
+
+priv fn file_idx(index: fallow.graph.index.Index, path: str) -> u64 {
+    for i in 0..index.files.len() {
+        if index.files[i] == path { return i }
+    }
+    std.u64.MAX
+}
+
+test "build records forward edges, reverse edges, and sorted symbols" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let idx = load_index([
+            ("core.blood", "namespace app.core\npub fn beta() {}\npub fn alpha() {}\npriv fn secret() {}\n")
+            ("mid.blood", "namespace app.mid\npub fn run() { app.core.beta(); app.core.alpha() }\n")
+            ("app.blood", "namespace app\npub fn main() { app.mid.run() }\n")
+            ("core_tests.blood", "namespace app.core.tests\ntest \"t\" { app.core.alpha() }\n")
+        ])?
+        let core = file_idx(idx, "core.blood")
+        let mid = file_idx(idx, "mid.blood")
+        let app = file_idx(idx, "app.blood")
+        let tests = file_idx(idx, "core_tests.blood")
+        assert idx.in_test[tests]
+        assert !idx.in_test[mid]
+        let .Some(edge) = idx.edge(mid, core) else { assert false; return }
+        assert edge.symbols == ["app.core.alpha", "app.core.beta"]
+        assert edge.exported == ["app.core.alpha", "app.core.beta"]
+        let .Some(test_edge) = idx.edge(tests, core) else { assert false; return }
+        assert test_edge.symbols == ["app.core.alpha"]
+        assert test_edge.exported.is_empty()
+        assert idx.edge(core, mid).is_none()
+        let got = fallow.graph.index.closure(idx, [core])
+        assert got == naive_closure(idx, [core])
+        let names = [idx.files[i].clone() for i in got]
+        names.sort()
+        assert names == ["app.blood", "core_tests.blood", "mid.blood"]
+        assert fallow.graph.index.closure(idx, [app]).is_empty()
+    }
+}
+
+test "closure matches naive fixpoint on diamonds, cycles, and multi-seed inputs" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let idx = load_index([
+            ("a.blood", "namespace app.a\npub fn fa() { app.c.fc() }\n")
+            ("b.blood", "namespace app.b\npub fn fb() { app.a.fa() }\n")
+            ("c.blood", "namespace app.c\npub fn fc() { app.b.fb() }\n")
+            ("d.blood", "namespace app.d\npub fn fd() { app.a.fa(); app.b.fb() }\n")
+            ("e.blood", "namespace app.e\npub fn fe() {}\n")
+        ])?
+        let a = file_idx(idx, "a.blood")
+        let b = file_idx(idx, "b.blood")
+        let c = file_idx(idx, "c.blood")
+        let d = file_idx(idx, "d.blood")
+        let e = file_idx(idx, "e.blood")
+        let cases: Vec<Vec<u64>> = [[a], [b], [c], [d], [e], [a, b], [a, a, 999], []]
+        for seeds in cases {
+            assert fallow.graph.index.closure(idx, seeds) == naive_closure(idx, seeds)
+        }
+        let from_a = fallow.graph.index.closure(idx, [a])
+        assert from_a.len() == 3 && !from_a.contains(a) && !from_a.contains(e)
+        let from_ab = fallow.graph.index.closure(idx, [a, b])
+        assert from_ab.len() == 2 && !from_ab.contains(a) && !from_ab.contains(b)
+    }
+}

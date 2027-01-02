@@ -94,14 +94,14 @@
     },
     {
       "name": "trace",
-      "usage": "blood-fallow trace SYMBOL | --path FROM TO | --dependency NAME",
-      "summary": "Trace callers, callees, namespace paths, or dependency uses.",
+      "usage": "blood-fallow trace SYMBOL [--callers] [--callees] [--depth N] [--limit N] | --symbol-impact SYMBOL | --path FROM TO | --dependency NAME",
+      "summary": "Trace callers, callees, symbol impact, namespace paths, or dependency uses.",
       "agent_use": "run"
     },
     {
       "name": "inspect",
-      "usage": "blood-fallow inspect --file PATH | --symbol SYMBOL",
-      "summary": "Show definitions, references, complexity, and findings for one file or symbol.",
+      "usage": "blood-fallow inspect --file PATH | --symbol SYMBOL | --impact-closure PATH",
+      "summary": "Show definitions, references, complexity, findings, or transitive impact closure.",
       "agent_use": "run"
     },
     {
@@ -244,6 +244,12 @@
     "--candidates",
     "--file",
     "--symbol",
+    "--impact-closure",
+    "--symbol-impact",
+    "--callers",
+    "--callees",
+    "--depth",
+    "--limit",
     "--path",
     "--dependency",
     "--trace",
@@ -304,8 +310,10 @@
         "trace",
         "trace --path",
         "trace --dependency",
+        "trace --symbol-impact",
         "duplication --trace",
         "inspect",
+        "inspect --impact-closure",
         "guard",
         "project",
         "project info",
@@ -346,8 +354,10 @@
         "trace",
         "trace --path",
         "trace --dependency",
+        "trace --symbol-impact",
         "duplication --trace",
         "inspect",
+        "inspect --impact-closure",
         "guard",
         "project",
         "project info",
@@ -382,8 +392,10 @@
         "trace",
         "trace --path",
         "trace --dependency",
+        "trace --symbol-impact",
         "duplication --trace",
         "inspect",
+        "inspect --impact-closure",
         "guard",
         "project",
         "project info",
@@ -424,8 +436,10 @@
         "trace",
         "trace --path",
         "trace --dependency",
+        "trace --symbol-impact",
         "duplication --trace",
         "inspect",
+        "inspect --impact-closure",
         "guard",
         "project",
         "project info",
@@ -464,8 +478,10 @@
         "trace",
         "trace --path",
         "trace --dependency",
+        "trace --symbol-impact",
         "duplication --trace",
         "inspect",
+        "inspect --impact-closure",
         "guard",
         "project",
         "project info",
@@ -502,8 +518,10 @@
         "trace",
         "trace --path",
         "trace --dependency",
+        "trace --symbol-impact",
         "duplication --trace",
         "inspect",
+        "inspect --impact-closure",
         "guard",
         "project",
         "project info",
@@ -1065,6 +1083,62 @@
         "inspect"
       ],
       "description": "Inspect one symbol."
+    },
+    {
+      "name": "--impact-closure",
+      "aliases": [],
+      "value": "PATH",
+      "commands": [
+        "inspect",
+        "inspect --impact-closure"
+      ],
+      "description": "Show files transitively affected by changes to PATH."
+    },
+    {
+      "name": "--symbol-impact",
+      "aliases": [],
+      "value": "SYMBOL",
+      "commands": [
+        "trace",
+        "trace --symbol-impact"
+      ],
+      "description": "Show direct consumers, affected files, and targeted tests for SYMBOL."
+    },
+    {
+      "name": "--callers",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "trace"
+      ],
+      "description": "Walk callers up from the traced symbol."
+    },
+    {
+      "name": "--callees",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "trace"
+      ],
+      "description": "Walk callees down from the traced symbol."
+    },
+    {
+      "name": "--depth",
+      "aliases": [],
+      "value": "N",
+      "commands": [
+        "trace"
+      ],
+      "description": "Maximum caller and callee chain depth (default: 1)."
+    },
+    {
+      "name": "--limit",
+      "aliases": [],
+      "value": "N",
+      "commands": [
+        "trace"
+      ],
+      "description": "Maximum resolved callee hops to show."
     },
     {
       "name": "--path",
@@ -2745,6 +2819,12 @@
               "$ref": "#/$defs/inspect-target"
             },
             {
+              "$ref": "#/$defs/impact-closure"
+            },
+            {
+              "$ref": "#/$defs/symbol-impact"
+            },
+            {
               "$ref": "#/$defs/guard"
             },
             {
@@ -3659,6 +3739,83 @@
         "$ref": "#/$defs/definition"
       }
     },
+    "chain_hop": {
+      "type": "object",
+      "required": [
+        "symbol",
+        "kind",
+        "path",
+        "line",
+        "end_line",
+        "depth"
+      ],
+      "properties": {
+        "symbol": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "line": {
+          "$ref": "#/$defs/count"
+        },
+        "end_line": {
+          "$ref": "#/$defs/count"
+        },
+        "depth": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "chain_hops": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/chain_hop"
+      }
+    },
+    "unresolved_callee": {
+      "type": "object",
+      "required": [
+        "callee",
+        "reason"
+      ],
+      "properties": {
+        "callee": {
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "local-or-global",
+            "member-or-dynamic"
+          ]
+        }
+      }
+    },
+    "impact_path": {
+      "type": "object",
+      "required": [
+        "path",
+        "relation",
+        "distance"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "relation": {
+          "type": "string"
+        },
+        "distance": {
+          "$ref": "#/$defs/count"
+        },
+        "via": {
+          "$ref": "#/$defs/strings"
+        }
+      }
+    },
     "trace": {
       "required": [
         "kind",
@@ -3675,10 +3832,10 @@
           "$ref": "#/$defs/definition"
         },
         "callers": {
-          "$ref": "#/$defs/definitions"
+          "$ref": "#/$defs/chain_hops"
         },
         "callees": {
-          "$ref": "#/$defs/definitions"
+          "$ref": "#/$defs/chain_hops"
         },
         "status": {
           "enum": [
@@ -3689,6 +3846,24 @@
         },
         "reason": {
           "type": "string"
+        },
+        "symbol_found": {
+          "type": "boolean"
+        },
+        "depth": {
+          "$ref": "#/$defs/count"
+        },
+        "best_effort": {
+          "type": "boolean"
+        },
+        "callees_omitted": {
+          "$ref": "#/$defs/count"
+        },
+        "unresolved_callees": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/unresolved_callee"
+          }
         },
         "from": {
           "type": "string"
@@ -3876,6 +4051,135 @@
               }
             }
           }
+        }
+      }
+    },
+    "impact-closure": {
+      "required": [
+        "kind",
+        "exit_code",
+        "seed",
+        "affected_count",
+        "affected_not_shown",
+        "affected_packages",
+        "coordination_gap"
+      ],
+      "properties": {
+        "kind": {
+          "const": "impact-closure"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "seed": {
+          "$ref": "#/$defs/strings"
+        },
+        "affected_count": {
+          "$ref": "#/$defs/count"
+        },
+        "affected_not_shown": {
+          "$ref": "#/$defs/strings"
+        },
+        "affected_packages": {
+          "$ref": "#/$defs/strings"
+        },
+        "coordination_gap": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "consumer_file",
+              "consumed_symbols",
+              "note"
+            ],
+            "properties": {
+              "consumer_file": {
+                "type": "string"
+              },
+              "consumed_symbols": {
+                "$ref": "#/$defs/strings"
+              },
+              "note": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "unresolved_consumers": {
+          "$ref": "#/$defs/strings"
+        },
+        "unread_sources": {
+          "$ref": "#/$defs/strings"
+        },
+        "unread_sources_omitted": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "symbol-impact": {
+      "required": [
+        "kind",
+        "exit_code",
+        "target",
+        "status",
+        "direct_consumers",
+        "total_direct_consumer_count",
+        "affected_files",
+        "total_affected_file_count",
+        "targeted_tests",
+        "total_targeted_test_count",
+        "confidence"
+      ],
+      "properties": {
+        "kind": {
+          "const": "symbol-impact"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "target": {
+          "$ref": "#/$defs/definition"
+        },
+        "status": {
+          "enum": [
+            "complete",
+            "partial",
+            "unavailable"
+          ]
+        },
+        "direct_consumers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/impact_path"
+          }
+        },
+        "total_direct_consumer_count": {
+          "$ref": "#/$defs/count"
+        },
+        "affected_files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/impact_path"
+          }
+        },
+        "total_affected_file_count": {
+          "$ref": "#/$defs/count"
+        },
+        "targeted_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/impact_path"
+          }
+        },
+        "total_targeted_test_count": {
+          "$ref": "#/$defs/count"
+        },
+        "confidence": {
+          "enum": [
+            "high",
+            "bounded",
+            "unavailable"
+          ]
         }
       }
     },

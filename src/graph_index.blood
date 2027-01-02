@@ -1,0 +1,138 @@
+/// File-level dependency index with forward edges, reverse edges, and referenced symbols.
+namespace fallow.graph.index
+
+/// A directed reference from one source file to another.
+pub struct Edge {
+    pub to: u64
+    /// Distinct named symbols of `to` referenced by definitions in the source file, sorted.
+    pub symbols: Vec<str>
+    /// Distinct non-private named symbols of `to` referenced by production definitions in a non-test file, sorted.
+    pub exported: Vec<str>
+}
+
+/// File-level adjacency lists derived from the resolved definition graph.
+pub struct Index {
+    /// Root-relative paths in `sources` order.
+    pub files: Vec<str>
+    /// Package index of each file.
+    pub packages: Vec<u64>
+    /// Whether each file is a test file.
+    pub in_test: Vec<bool>
+    /// Forward edges out of each file, sorted by target file index.
+    pub out: Vec<Vec<Edge>>
+    /// Reverse edges into each file (files that reference it by resolved name), sorted by source file index.
+    pub back: Vec<Vec<u64>>
+    /// Reverse edges into each file from unresolved method-name guesses, sorted by source file index.
+    pub guessed_back: Vec<Vec<u64>>
+}
+
+priv fn edge_slot(mut edges: Vec<Edge>, to: u64) -> u64 {
+    for i in 0..edges.len() {
+        if edges[i].to == to { return i }
+    }
+    edges.push(Edge { to, symbols: [], exported: [] })
+    edges.len() - 1
+}
+
+priv fn record_resolved(g: fallow.graph.Graph, id: u64, prod_caller: bool, mut out: Vec<Vec<Edge>>) -> Vec<u64> {
+    let from = g.defs[id].file
+    let resolved = g.resolved(id)
+    for e in resolved {
+        let t = g.defs[e]
+        let to = t.file
+        if from == to { continue }
+        let slot = edge_slot(mut out[from], to)
+        if fallow.graph.is_named(t.kind) {
+            out[from][slot].symbols.push(t.path.clone())
+            if prod_caller && !(t.visibility is .Priv) {
+                out[from][slot].exported.push(t.path.clone())
+            }
+        }
+    }
+    resolved
+}
+
+priv fn record_guesses(g: fallow.graph.Graph, id: u64, sure_len: u64, mut guessed_back: Vec<Vec<u64>>) {
+    let from = g.defs[id].file
+    let edges: view Vec<u64> = g.edges[id]
+    for k in sure_len..edges.len() {
+        let t = g.defs[edges[k]]
+        if t.kind is .Impl || t.file == from { continue }
+        guessed_back[t.file].push(from)
+    }
+}
+
+/// Builds a file-level index from cross-file definition references in one pass.
+pub fn build(g: fallow.graph.Graph, sources: [fallow.facts.Source]) -> Index {
+    let n = sources.len()
+    let files = [s.path.clone() for s in sources]
+    let packages = [s.package for s in sources]
+    let in_test = [s.in_test for s in sources]
+    let out: Vec<Vec<Edge>> = [Vec.new<Edge>() for _ in 0..n]
+    let back: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..n]
+    let guessed_back: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..n]
+
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        let prod_caller = !in_test[d.file] && !d.in_test && !(d.kind is .Test)
+        let resolved = record_resolved(g, id, prod_caller, mut out)
+        record_guesses(g, id, resolved.len(), mut guessed_back)
+    }
+
+    for from in 0..n {
+        out[from].sort_by { a, b => a.to.cmp(b.to) }
+        for k in 0..out[from].len() {
+            out[from][k].symbols.sort()
+            out[from][k].symbols.dedup()
+            out[from][k].exported.sort()
+            out[from][k].exported.dedup()
+            back[out[from][k].to].push(from)
+        }
+    }
+    for to in 0..n {
+        back[to].sort()
+        back[to].dedup()
+        guessed_back[to].sort()
+        guessed_back[to].dedup()
+    }
+    Index { files, packages, in_test, out, back, guessed_back }
+}
+
+/// Returns the forward edge from `from` to `to`, when present.
+pub fn Index.edge(index: Index, from: u64, to: u64) -> Option<Edge> {
+    if from >= index.out.len() { return .None }
+    let edges: view Vec<Edge> = index.out[from]
+    let (lo, hi) = (0u64, edges.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if edges[mid].to < to { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < edges.len() && edges[lo].to == to { .Some(edges[lo].clone()) } else { .None }
+}
+
+/// Computes the reverse transitive closure of `seeds`, excluding the seeds themselves.
+/// Returns file indices sorted in ascending order.
+pub fn closure(index: Index, seeds: Vec<u64>) -> Vec<u64> {
+    let n = index.files.len()
+    let in_seed = Vec.filled<bool>(n, false)
+    let seen = Vec.filled<bool>(n, false)
+    let open: Vec<u64> = []
+    for s in seeds {
+        if s >= n || in_seed[s] { continue }
+        in_seed[s] = true
+        seen[s] = true
+        open.push(s)
+    }
+    while (try open.pop()).ok() is .Some(at) {
+        for importer in index.back[at] {
+            if seen[importer] { continue }
+            seen[importer] = true
+            open.push(importer)
+        }
+    }
+    let affected: Vec<u64> = []
+    for i in 0..n {
+        if seen[i] && !in_seed[i] { affected.push(i) }
+    }
+    affected
+}

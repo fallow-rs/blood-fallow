@@ -48,8 +48,8 @@ priv fn analysis_commands() -> Vec<Command> {
 
 priv fn lookup_commands() -> Vec<Command> {
     [
-        Command { name: "trace", usage: "blood-fallow trace SYMBOL | --path FROM TO | --dependency NAME", summary: "Trace callers, callees, namespace paths, or dependency uses.", agent_use: "run" }
-        Command { name: "inspect", usage: "blood-fallow inspect --file PATH | --symbol SYMBOL", summary: "Show definitions, references, complexity, and findings for one file or symbol.", agent_use: "run" }
+        Command { name: "trace", usage: "blood-fallow trace SYMBOL [--callers] [--callees] [--depth N] [--limit N] | --symbol-impact SYMBOL | --path FROM TO | --dependency NAME", summary: "Trace callers, callees, symbol impact, namespace paths, or dependency uses.", agent_use: "run" }
+        Command { name: "inspect", usage: "blood-fallow inspect --file PATH | --symbol SYMBOL | --impact-closure PATH", summary: "Show definitions, references, complexity, findings, or transitive impact closure.", agent_use: "run" }
         Command { name: "guard", usage: "blood-fallow guard FILE...", summary: "Show boundary rules and active violations for source files.", agent_use: "run" }
     ]
 }
@@ -140,7 +140,7 @@ pub fn subcommands_json() -> str {
 priv fn core_options(single: str, runs: str, answers: str) -> Vec<OptionRow> {
     [
         row("--root", ["-r"], "DIR", "$answers, lsp, mcp, setup hooks run", "Project folder (default: current folder).")
-        row("--config", ["-c"], "FILE", "$runs, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation verify-tests, flags, doctor, lsp, mcp", "Path to a blood-fallow.json configuration file.")
+        row("--config", ["-c"], "FILE", "$runs, trace, trace --path, trace --dependency, trace --symbol-impact, duplication --trace, inspect, inspect --impact-closure, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation verify-tests, flags, doctor, lsp, mcp", "Path to a blood-fallow.json configuration file.")
         row("--quiet", ["-q"], "", "$answers, lsp, mcp", "Suppress progress output.")
         row("--format", ["-f"], "FORMAT", answers, "Output format.")
         row("--output-file", ["-o"], "PATH", answers, "Write the primary report to PATH instead of stdout.")
@@ -217,6 +217,12 @@ priv fn lookup_rows() -> Vec<OptionRow> {
     [
         row("--file", [], "PATH", "inspect, project suppressions", "Inspect one source file, or filter project suppressions to PATH (repeatable).")
         row("--symbol", [], "SYMBOL", "inspect", "Inspect one symbol.")
+        row("--impact-closure", [], "PATH", "inspect, inspect --impact-closure", "Show files transitively affected by changes to PATH.")
+        row("--symbol-impact", [], "SYMBOL", "trace, trace --symbol-impact", "Show direct consumers, affected files, and targeted tests for SYMBOL.")
+        row("--callers", [], "", "trace", "Walk callers up from the traced symbol.")
+        row("--callees", [], "", "trace", "Walk callees down from the traced symbol.")
+        row("--depth", [], "N", "trace", "Maximum caller and callee chain depth (default: 1).")
+        row("--limit", [], "N", "trace", "Maximum resolved callee hops to show.")
         row("--path", [], "FROM TO", "trace, trace --path", "Find the shortest directed path between two namespaces.")
         row("--dependency", [], "NAME", "trace, trace --dependency", "List declarations and uses of a package.")
         row("--trace", [], "ID", "duplication, duplication --trace", "Show all locations of a clone group.")
@@ -295,7 +301,7 @@ priv fn command_options() -> Vec<OptionRow> {
 pub fn table() -> Vec<OptionRow> {
     let single = "dead-code, architecture, duplication, health, security"
     let runs = "combined, $single, audit, watch"
-    let lookups = "trace, trace --path, trace --dependency, duplication --trace, inspect, guard"
+    let lookups = "trace, trace --path, trace --dependency, trace --symbol-impact, duplication --trace, inspect, inspect --impact-closure, guard"
     let projects = "project, project info, project boundaries, project suppressions"
     let answers = "$runs, report, $lookups, $projects, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema"
     let out = core_options(single, runs, answers)

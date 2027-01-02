@@ -3,20 +3,39 @@ namespace fallow.schema.lookup
 
 /// Top-level document kinds owned by lookup commands.
 pub fn kinds() -> Vec<str> {
-    ["trace", "inspect-target", "guard"]
+    ["trace", "inspect-target", "impact-closure", "symbol-impact", "guard"]
 }
 
-/// Returns the `$defs` fragment for lookup envelopes.
-pub fn defs() -> str {
+priv fn shared_defs() -> str {
     """
     "definition":{"type":"object","required":["symbol","kind","path","line","end_line"],"properties":{
       "symbol":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},
       "line":{"$$ref":"#/$$defs/count"},"end_line":{"$$ref":"#/$$defs/count"}
     }},
     "definitions":{"type":"array","items":{"$$ref":"#/$$defs/definition"}},
+    "chain_hop":{"type":"object","required":["symbol","kind","path","line","end_line","depth"],"properties":{
+      "symbol":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},
+      "line":{"$$ref":"#/$$defs/count"},"end_line":{"$$ref":"#/$$defs/count"},"depth":{"$$ref":"#/$$defs/count"}
+    }},
+    "chain_hops":{"type":"array","items":{"$$ref":"#/$$defs/chain_hop"}},
+    "unresolved_callee":{"type":"object","required":["callee","reason"],"properties":{
+      "callee":{"type":"string"},"reason":{"enum":["local-or-global","member-or-dynamic"]}
+    }},
+    "impact_path":{"type":"object","required":["path","relation","distance"],"properties":{
+      "path":{"type":"string"},"relation":{"type":"string"},"distance":{"$$ref":"#/$$defs/count"},
+      "via":{"$$ref":"#/$$defs/strings"}
+    }}
+    """
+}
+
+priv fn trace_defs() -> str {
+    """
     "trace":{"required":["kind","exit_code"],"properties":{"kind":{"const":"trace"},"exit_code":{"const":0},
-      "definition":{"$$ref":"#/$$defs/definition"},"callers":{"$$ref":"#/$$defs/definitions"},"callees":{"$$ref":"#/$$defs/definitions"},
+      "definition":{"$$ref":"#/$$defs/definition"},"callers":{"$$ref":"#/$$defs/chain_hops"},"callees":{"$$ref":"#/$$defs/chain_hops"},
       "status":{"enum":["live","dead","test-only"]},"reason":{"type":"string"},
+      "symbol_found":{"type":"boolean"},"depth":{"$$ref":"#/$$defs/count"},"best_effort":{"type":"boolean"},
+      "callees_omitted":{"$$ref":"#/$$defs/count"},
+      "unresolved_callees":{"type":"array","items":{"$$ref":"#/$$defs/unresolved_callee"}},
       "from":{"type":"string"},"to":{"type":"string"},"reachable":{"type":"boolean"},"hops":{"$$ref":"#/$$defs/count"},
       "path":{"type":"array","items":{"type":"object","required":["from","to"],"additionalProperties":{"type":"string"}}},
       "dependency":{"type":"string"},"declarations":{"$$ref":"#/$$defs/strings"},"warning":{"type":"string"},
@@ -26,7 +45,42 @@ pub fn defs() -> str {
       {"required":["definition","status","reason","callers","callees"]},
       {"required":["from","to","reachable","hops","path","reason"]},
       {"required":["dependency","declarations","sites"]},{"required":["fingerprint","locations"]}
-    ]},
+    ]}
+    """
+}
+
+priv fn impact_defs() -> str {
+    """
+    "impact-closure":{"required":["kind","exit_code","seed","affected_count","affected_not_shown","affected_packages","coordination_gap"],"properties":{
+      "kind":{"const":"impact-closure"},"exit_code":{"const":0},
+      "seed":{"$$ref":"#/$$defs/strings"},
+      "affected_count":{"$$ref":"#/$$defs/count"},
+      "affected_not_shown":{"$$ref":"#/$$defs/strings"},
+      "affected_packages":{"$$ref":"#/$$defs/strings"},
+      "coordination_gap":{"type":"array","items":{"type":"object","required":["consumer_file","consumed_symbols","note"],"properties":{
+        "consumer_file":{"type":"string"},"consumed_symbols":{"$$ref":"#/$$defs/strings"},"note":{"type":"string"}
+      }}},
+      "unresolved_consumers":{"$$ref":"#/$$defs/strings"},
+      "unread_sources":{"$$ref":"#/$$defs/strings"},
+      "unread_sources_omitted":{"$$ref":"#/$$defs/count"}
+    }},
+    "symbol-impact":{"required":["kind","exit_code","target","status","direct_consumers","total_direct_consumer_count","affected_files","total_affected_file_count","targeted_tests","total_targeted_test_count","confidence"],"properties":{
+      "kind":{"const":"symbol-impact"},"exit_code":{"const":0},
+      "target":{"$$ref":"#/$$defs/definition"},
+      "status":{"enum":["complete","partial","unavailable"]},
+      "direct_consumers":{"type":"array","items":{"$$ref":"#/$$defs/impact_path"}},
+      "total_direct_consumer_count":{"$$ref":"#/$$defs/count"},
+      "affected_files":{"type":"array","items":{"$$ref":"#/$$defs/impact_path"}},
+      "total_affected_file_count":{"$$ref":"#/$$defs/count"},
+      "targeted_tests":{"type":"array","items":{"$$ref":"#/$$defs/impact_path"}},
+      "total_targeted_test_count":{"$$ref":"#/$$defs/count"},
+      "confidence":{"enum":["high","bounded","unavailable"]}
+    }}
+    """
+}
+
+priv fn target_defs() -> str {
+    """
     "inspect-target":{"required":["kind","exit_code","file","definitions","references","complexity","findings"],"properties":{
       "kind":{"const":"inspect-target"},"exit_code":{"const":0},"file":{"type":"string"},"definitions":{"$$ref":"#/$$defs/definitions"},
       "references":{"type":"array","items":{"type":"object","required":["from","to","path","line"]}},
@@ -39,4 +93,9 @@ pub fn defs() -> str {
           "violations":{"$$ref":"#/$$defs/findings"}}}}
     }}
     """
+}
+
+/// Returns the `$defs` fragment for lookup envelopes.
+pub fn defs() -> str {
+    std.text.join([shared_defs(), trace_defs(), target_defs(), impact_defs()], ",\n")
 }
