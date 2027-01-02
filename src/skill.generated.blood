@@ -126,8 +126,8 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `security` | `blood-fallow security [OPTIONS]` | Find security candidates that require human review. | run |
 | `watch` | `blood-fallow watch [OPTIONS]` | Repeat analyses when project files change. | never |
 | `report` | `blood-fallow report --from FILE [OPTIONS]` | Render a saved JSON report in another format without reading the project. | run |
-| `trace` | `blood-fallow trace SYMBOL \| --path FROM TO \| --dependency NAME` | Trace callers, callees, namespace paths, or dependency uses. | run |
-| `inspect` | `blood-fallow inspect --file PATH \| --symbol SYMBOL` | Show definitions, references, complexity, and findings for one file or symbol. | run |
+| `trace` | `blood-fallow trace SYMBOL [--callers] [--callees] [--depth N] [--limit N] \| --symbol-impact SYMBOL \| --path FROM TO \| --dependency NAME` | Trace callers, callees, symbol impact, namespace paths, or dependency uses. | run |
+| `inspect` | `blood-fallow inspect --file PATH \| --symbol SYMBOL \| --impact-closure PATH` | Show definitions, references, complexity, findings, or transitive impact closure. | run |
 | `guard` | `blood-fallow guard FILE...` | Show boundary rules and active violations for source files. | run |
 | `project` | `blood-fallow project info \| boundaries \| suppressions [OPTIONS]` | Inspect project packages, files, entry points, boundaries, and suppressions. | run |
 | `fix` | `blood-fallow fix [--dry-run \| --plan FILE]` | Remove auto-fixable dead definitions, dependencies, and stale suppressions. | preview-first |
@@ -155,12 +155,12 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 <!-- generated:flags:start -->
 | Flag | Aliases | Value | Commands | Description |
 | --- | --- | --- | --- | --- |
-| `--root` | `-r` | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema, lsp, mcp, setup hooks run | Project folder (default: current folder). |
-| `--config` | `-c` | `FILE` | combined, dead-code, architecture, duplication, health, security, audit, watch, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation verify-tests, flags, doctor, lsp, mcp | Path to a blood-fallow.json configuration file. |
-| `--quiet` | `-q` | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema, lsp, mcp | Suppress progress output. |
-| `--format` | `-f` | `FORMAT` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Output format. |
-| `--output-file` | `-o` | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Write the primary report to PATH instead of stdout. |
-| `--pretty` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Indent JSON output. |
+| `--root` | `-r` | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, trace --symbol-impact, duplication --trace, inspect, inspect --impact-closure, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema, lsp, mcp, setup hooks run | Project folder (default: current folder). |
+| `--config` | `-c` | `FILE` | combined, dead-code, architecture, duplication, health, security, audit, watch, trace, trace --path, trace --dependency, trace --symbol-impact, duplication --trace, inspect, inspect --impact-closure, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation verify-tests, flags, doctor, lsp, mcp | Path to a blood-fallow.json configuration file. |
+| `--quiet` | `-q` | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, trace --symbol-impact, duplication --trace, inspect, inspect --impact-closure, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema, lsp, mcp | Suppress progress output. |
+| `--format` | `-f` | `FORMAT` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, trace --symbol-impact, duplication --trace, inspect, inspect --impact-closure, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Output format. |
+| `--output-file` | `-o` | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, trace --symbol-impact, duplication --trace, inspect, inspect --impact-closure, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Write the primary report to PATH instead of stdout. |
+| `--pretty` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, trace --symbol-impact, duplication --trace, inspect, inspect --impact-closure, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Indent JSON output. |
 | `--json-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write the full JSON report to PATH. |
 | `--sarif-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write SARIF output to PATH. |
 | `--report-path-prefix` | none | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Project folder relative to the repository root for CI reports. |
@@ -203,6 +203,12 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--candidates` | none | none | security | Include lower-confidence security candidate rules. |
 | `--file` | none | `PATH` | inspect, project suppressions | Inspect one source file, or filter project suppressions to PATH (repeatable). |
 | `--symbol` | none | `SYMBOL` | inspect | Inspect one symbol. |
+| `--impact-closure` | none | `PATH` | inspect, inspect --impact-closure | Show files transitively affected by changes to PATH. |
+| `--symbol-impact` | none | `SYMBOL` | trace, trace --symbol-impact | Show direct consumers, affected files, and targeted tests for SYMBOL. |
+| `--callers` | none | none | trace | Walk callers up from the traced symbol. |
+| `--callees` | none | none | trace | Walk callees down from the traced symbol. |
+| `--depth` | none | `N` | trace | Maximum caller and callee chain depth (default: 1). |
+| `--limit` | none | `N` | trace | Maximum resolved callee hops to show. |
 | `--path` | none | `FROM TO` | trace, trace --path | Find the shortest directed path between two namespaces. |
 | `--dependency` | none | `NAME` | trace, trace --dependency | List declarations and uses of a package. |
 | `--trace` | none | `ID` | duplication, duplication --trace | Show all locations of a clone group. |
@@ -615,4 +621,4 @@ pub fn files() -> Vec<File> {
     ]
 }
 
-pub fn tree_hash() -> str { "62f9fb3b705ef35ad4fbe185e296b8a939cd5fbf0ab460359a28b77e6d9c7667" }
+pub fn tree_hash() -> str { "db60155cbad58b739424239b04ad38301653559c444fcc839494154843affeec" }

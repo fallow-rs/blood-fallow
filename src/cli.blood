@@ -17,6 +17,9 @@ struct Options {
     setup_user: bool = false
     setup_force: bool = false
     query: Option<fallow.lookup.Query> = .None
+    chain: fallow.impact.ChainOptions = fallow.impact.ChainOptions {}
+    chain_depth_set: bool = false
+    chain_limit_set: bool = false
     root: str
     root_set: bool
     config: str
@@ -66,7 +69,15 @@ struct Options {
     weakening: WeakeningFlag = .Unset
 }
 
-priv const LOOKUP_HELP: str = ""
+priv const LOOKUP_HELP: str = """
+    lookup options:
+          --impact-closure PATH   files transitively affected by changes to PATH (inspect)
+          --symbol-impact SYMBOL  direct consumers, affected files, and targeted tests (trace)
+          --callers               walk callers up from the traced symbol (trace SYMBOL)
+          --callees               walk callees down from the traced symbol (trace SYMBOL)
+          --depth N               maximum caller and callee chain depth, >= 1 (default: 1, trace SYMBOL)
+          --limit N               maximum resolved callee hops to show, >= 1 (trace SYMBOL)
+    """
 
 priv const AUDIT_HELP: str = """
     audit options:
@@ -113,11 +124,13 @@ priv const HELP: str = """
       health            complexity, file scores, Git hotspots, refactoring targets, and coverage gaps
       audit             findings introduced since --changed-since / --base
       trace SYMBOL      callers, callees, and reachability
+      trace --symbol-impact SYMBOL  direct consumers, affected files, and targeted tests
       trace --path FROM TO       shortest path between namespaces
       trace --dependency NAME    uses of a package
       duplication --trace dup:ID locations of a clone group
       inspect --file PATH        definitions, references, complexity, and findings
       inspect --symbol SYMBOL    the same details for one definition
+      inspect --impact-closure PATH  files transitively affected by changes to PATH
       guard FILE...     boundary rules and violations for each file
       project info               project packages, file count, entry points, and optional listings
       project boundaries         configured namespace boundary rules and project namespaces
@@ -311,21 +324,61 @@ priv fn set_once(flag: str, already: bool) fails { fallow.project.Problem } {
     if already { fail problem("`$flag` cannot be given more than once") }
 }
 
+priv fn parse_target_query(flag: str, move value: str, args: Vec<str>, mut i: u64) -> fallow.lookup.Query fails { fallow.project.Problem } {
+    match flag {
+        "--symbol" => .Symbol(value)
+        "--impact-closure" => .Impact(value)
+        "--symbol-impact" => .SymbolImpact(value)
+        "--path" => .Path(value, take_value(flag, .None, args, mut i, false)?)
+        "--dependency" => .Dependency(value)
+        _ => .Clone(value)
+    }
+}
+
+priv fn parse_positive_u64(flag: str, inline: Option<str>, args: Vec<str>, mut i: u64, already: bool) -> u64 fails { fallow.project.Problem } {
+    set_once(flag, already)?
+    let n = parse_u64(flag, take_value(flag, inline, args, mut i, false)?)?
+    if n < 1 { fail problem("`$flag` must be at least 1") }
+    n
+}
+
+priv fn parse_chain_flag(a: str, inline: Option<str>, args: Vec<str>, mut i: u64, mut o: Options) -> bool fails { fallow.project.Problem } {
+    match a {
+        "--callers" => {
+            forbid_value(a, inline)?
+            o.chain.callers = true
+            true
+        }
+        "--callees" => {
+            forbid_value(a, inline)?
+            o.chain.callees = true
+            true
+        }
+        "--depth" => {
+            o.chain.depth = parse_positive_u64(a, inline, args, mut i, o.chain_depth_set)?
+            o.chain_depth_set = true
+            true
+        }
+        "--limit" => {
+            o.chain.limit = .Some(parse_positive_u64(a, inline, args, mut i, o.chain_limit_set)?)
+            o.chain_limit_set = true
+            true
+        }
+        _ => false
+    }
+}
+
 priv fn parse_lookup_flag(a: str, inline: Option<str>, args: Vec<str>, mut i: u64, mut o: Options) -> bool fails { fallow.project.Problem } {
     if a == "--file" {
         o.project.files.push(take_value(a, inline, args, mut i, false)?)
         return true
     }
+    if parse_chain_flag(a, inline, args, mut i, mut o)? { return true }
     match a {
-        "--symbol" | "--path" | "--dependency" | "--trace" => {
+        "--symbol" | "--impact-closure" | "--symbol-impact" | "--path" | "--dependency" | "--trace" => {
             if o.query.is_some() { fail problem("select only one lookup target") }
             let value = take_value(a, inline, args, mut i, false)?
-            o.query = .Some(match a {
-                "--symbol" => .Symbol(value)
-                "--path" => .Path(value, take_value(a, .None, args, mut i, false)?)
-                "--dependency" => .Dependency(value)
-                _ => .Clone(value)
-            })
+            o.query = .Some(parse_target_query(a, move value, args, mut i)?)
             true
         }
         _ => false
@@ -760,7 +813,7 @@ priv fn warn_partial(messages: Vec<str>) needs { std.sys.Stdio } { for m in mess
 priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     let c = settings(o)?
     let checks = q.checks()
-    let detail: fallow.analysis.Detail = if q is .Trace(_) | .Dependency(_) | .File(_) | .Symbol(_) { .Sites } else { .Report }
+    let detail: fallow.analysis.Detail = if q is .Trace(_, _) | .Dependency(_) | .File(_) | .Symbol(_) { .Sites } else { .Report }
     let input = fallow.analysis.prepare(o.root, c, checks, detail)?
     warn_unread(input.project.unread)
     warn_partial(fallow.partial.messages(input.sources, input.facts))
@@ -927,7 +980,7 @@ priv fn flags(o: Options) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
 }
 
 priv fn dispatch_lookup(o: Options) -> Option<(str, u8)> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
-    let .Some(q) = fallow.lookup.request(o.command, o.operands, o.query)? else { return .None }
+    let .Some(q) = fallow.lookup.request(o.command, o.operands, o.query, o.chain)? else { return .None }
     .Some((lookup(o, q)?, 0))
 }
 

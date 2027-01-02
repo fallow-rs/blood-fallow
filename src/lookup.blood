@@ -2,23 +2,25 @@
 namespace fallow.lookup
 
 pub enum Query {
-    Trace(str)
+    Trace(str, fallow.impact.ChainOptions)
+    SymbolImpact(str)
     Path(str, str)
     Dependency(str)
     Clone(str)
     File(str)
     Symbol(str)
+    Impact(str)
     Guard(Vec<str>)
 }
 
 priv fn problem(move message: str) -> fallow.project.Problem { fallow.project.Problem { message } }
 
-pub fn request(command: str, args: Vec<str>, option: Option<Query>) -> Option<Query> fails { fallow.project.Problem } {
+pub fn request(command: str, args: Vec<str>, option: Option<Query>, chain: fallow.impact.ChainOptions) -> Option<Query> fails { fallow.project.Problem } {
     if option is .Some(q) {
         let expected = match q {
-            .Trace(_) | .Path(_, _) | .Dependency(_) => "trace"
+            .Trace(_, _) | .SymbolImpact(_) | .Path(_, _) | .Dependency(_) => "trace"
             .Clone(_) => "duplication"
-            .File(_) | .Symbol(_) => "inspect"
+            .File(_) | .Symbol(_) | .Impact(_) => "inspect"
             .Guard(_) => "guard"
         }
         if command != expected { fail problem("use this option with `$expected`") }
@@ -27,10 +29,11 @@ pub fn request(command: str, args: Vec<str>, option: Option<Query>) -> Option<Qu
     }
     match command {
         "trace" => {
-            if args.len() != 1 { fail problem("`trace` needs one symbol, `--path FROM TO`, or `--dependency NAME`") }
-            .Some(.Trace(args[0].clone()))
+            if args.len() != 1 { fail problem("`trace` needs one symbol, `--symbol-impact SYMBOL`, `--path FROM TO`, or `--dependency NAME`") }
+            if chain.limit.is_some() && chain.callers && !chain.callees { fail problem("`--limit` only limits callees and has no effect with `--callers` alone") }
+            .Some(.Trace(args[0].clone(), chain))
         }
-        "inspect" => fail problem("`inspect` needs `--file PATH` or `--symbol SYMBOL`")
+        "inspect" => fail problem("`inspect` needs `--file PATH`, `--symbol SYMBOL`, or `--impact-closure PATH`")
         "guard" => {
             if args.is_empty() { fail problem("`guard` needs at least one source file") }
             .Some(.Guard(args.clone()))
@@ -42,99 +45,24 @@ pub fn request(command: str, args: Vec<str>, option: Option<Query>) -> Option<Qu
 /// The command as the user writes it.
 pub fn Query.command(q: Query) -> str {
     match q {
-        .Trace(_) => "trace"
+        .Trace(_, _) => "trace"
+        .SymbolImpact(_) => "trace --symbol-impact"
         .Path(_, _) => "trace --path"
         .Dependency(_) => "trace --dependency"
         .Clone(_) => "duplication --trace"
         .File(_) | .Symbol(_) => "inspect"
+        .Impact(_) => "inspect --impact-closure"
         .Guard(_) => "guard"
     }
 }
 
 pub fn Query.checks(q: Query) -> Vec<str> {
     match q {
-        .Trace(_) | .Path(_, _) | .Dependency(_) => []
+        .Trace(_, _) | .SymbolImpact(_) | .Path(_, _) | .Dependency(_) | .Impact(_) => []
         .File(_) | .Symbol(_) => [a.clone() for a in fallow.analysis.ANALYSES]
         .Guard(_) => ["architecture"]
         .Clone(_) => ["duplication"]
     }
-}
-
-/// A breadth-first search gives a shortest route, also when the graph has cycles.
-priv fn shortest(edges: Vec<Vec<u64>>, starts: Vec<u64>, goal: u64) -> Vec<u64> {
-    let previous = Vec.filled<u64>(edges.len(), std.u64.MAX)
-    let queue = starts.clone()
-    for i in starts { previous[i] = i }
-    let head: u64 = 0
-    while head < queue.len() {
-        let at = queue[head]
-        if at == goal {
-            let route: Vec<u64> = [at]
-            let i = at
-            while previous[i] != i {
-                i = previous[i]
-                route.push(i)
-            }
-            route.reverse()
-            return route
-        }
-        head += 1
-        for to in edges[at] {
-            if previous[to] != std.u64.MAX { continue }
-            previous[to] = at
-            queue.push(to)
-        }
-    }
-    []
-}
-
-priv fn reachability(input: fallow.analysis.Input, c: fallow.config.Config, id: u64) -> (str, str) {
-    let g: view fallow.graph.Graph = input.graph
-    let api = fallow.partial.api(g, input.project, input.sources, input.facts, c.internalPackages)
-    let (roots, tests) = fallow.dead.roots(g, api, input.project.packages)
-    let path = shortest(g.edges, roots, id)
-    let status = "live"
-    if path.is_empty() {
-        status = "test-only"
-        path = shortest(g.edges, tests, id)
-    }
-    if path.is_empty() {
-        let missing = if fallow.unread.reachable(g, input.project.unread, input.sources, input.facts)[id] { " Code that blood-fallow could not read can use it." } else { "" }
-        return ("dead", "No entry point, public API, external caller, or test reaches this definition.$missing")
-    }
-    let root = g.defs[path[0]]
-    let reason = if status == "test-only" { "Test" } else if root.external { "External caller" } else if api[root.package] && !root.bencher && !fallow.dead.is_entry(input.project.packages, root) { "Public API" } else { "Entry point" }
-    let chain = [g.defs[i].path.clone() for i in path]
-    (status, "$reason ${std.text.join(chain, " -> ")}")
-}
-
-priv fn trace(input: fallow.analysis.Input, c: fallow.config.Config, name: str, json: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
-    let g: view fallow.graph.Graph = input.graph
-    let id = fallow.lookup.base.symbol_id(input, name)?
-    let target = fallow.lookup.base.definition(input, id)
-    let (status, reason) = reachability(input, c, id)
-    if name.starts_with("${target.symbol}.") || name.contains(":${target.symbol}.") {
-        reason = "The enclosing ${target.kind} determines reachability for `$name`. $reason"
-    }
-    let incoming: Set<u64> = Set.new()
-    let outgoing: Set<u64> = Set.new()
-    let selected = Vec.filled<bool>(g.defs.len(), false)
-    selected[id] = true
-    visit_references(input, selected) { a, b, _ =>
-        if b == id { let _ = incoming.insert(a) }
-        if a == id { let _ = outgoing.insert(b) }
-    }
-    let callers = [fallow.lookup.base.definition(input, i) for i in incoming.items_view()]
-    let callees = [fallow.lookup.base.definition(input, i) for i in outgoing.items_view()]
-    if json {
-        let info = "\"definition\":${std.json.encode(target)},\"status\":\"$status\",\"reason\":${std.json.encode(reason)}"
-        return fallow.lookup.base.envelope("trace", "$info,\"callers\":${std.json.encode(callers)},\"callees\":${std.json.encode(callees)}")
-    }
-    let out = "${fallow.lookup.base.describe(target)}  $status\n$reason\nCallers (${callers.len()})\n"
-    for d in callers { out.push("  ${fallow.lookup.base.describe(d)}\n") }
-    out.push("Callees (${callees.len()})\n")
-    for d in callees { out.push("  ${fallow.lookup.base.describe(d)}\n") }
-    out
 }
 
 priv fn namespace_id(names: Vec<str>, name: str) -> u64 fails { fallow.project.Problem } {
@@ -155,7 +83,7 @@ priv fn path(input: fallow.analysis.Input, from: str, to: str, json: bool) -> st
     }
     let start = namespace_id(spaces.names, from)?
     let end = namespace_id(spaces.names, to)?
-    let route = shortest(spaces.out, [start], end)
+    let route = fallow.lookup.base.shortest(spaces.out, [start], end)
     let names = [spaces.names[i].clone() for i in route]
     let reachable = !route.is_empty()
     let reason = if reachable { std.text.join(names, " -> ") } else { "No path from $from to $to." }
@@ -250,35 +178,6 @@ priv fn dependency(input: fallow.analysis.Input, name: str, json: bool) -> str f
 @derive(std.Json)
 struct Reference { from: str, to: str, path: str, line: u64 }
 
-/// Read the exact lines only for items with a reference to or from the target.
-priv fn visit_references(input: fallow.analysis.Input, selected: Vec<bool>, visit: (u64, u64, u64) -> ()) {
-    let g: view fallow.graph.Graph = input.graph
-    let base: u64 = 0
-    for f in 0..input.sources.len() {
-        let s: view fallow.facts.Source = input.sources[f]
-        let items: view Vec<fallow.syntax.Item> = input.facts[f].items
-        let first = base
-        base += items.len()
-        let relevant: Vec<u64> = []
-        for i in first..base {
-            if selected[i] || g.edges[i].any({ e => selected[e] }) { relevant.push(i) }
-        }
-        if relevant.is_empty() { continue }
-        let refs: view fallow.graph.Names = input.refs[f]
-        let owners = fallow.graph.Owners {}
-        for i in relevant {
-            fallow.graph.names(g, s.package, refs, i - first, items[i - first], mut owners) { index, _, targets, _, _ =>
-                let site = refs.sites[refs.first[i - first] + index]
-                for e in targets {
-                    if site.at == items[i - first].name_at && fallow.graph.is_named(g.defs[i].kind) { continue }
-                    if !selected[i] && !selected[e] { continue }
-                    visit(i, e, site.line)
-                }
-            }
-        }
-    }
-}
-
 priv fn applies_to(f: fallow.finding.Finding, path: str, symbol: Option<u64>, g: fallow.graph.Graph) -> bool {
     if f.rule == "unused-file" { return f.place.path == path }
     if symbol is .Some(id) {
@@ -307,7 +206,7 @@ priv fn inspect(input: fallow.analysis.Input, findings: Vec<fallow.finding.Findi
     let selected = [if symbol is .Some(id) { i == id } else { g.defs[i].file == file } for i in 0..g.defs.len()]
     let defs = [fallow.lookup.base.definition(input, i) for i in 0..g.defs.len() if selected[i]]
     let refs: Vec<Reference> = []
-    visit_references(input, selected) { a, b, line =>
+    fallow.lookup.base.visit_references(input, selected) { a, b, line =>
         refs.push(Reference {
             from: g.defs[a].path.clone(), to: g.defs[b].path.clone()
             path: input.sources[g.defs[a].file].path.clone(), line
@@ -365,19 +264,28 @@ priv fn guard(input: fallow.analysis.Input, c: fallow.config.Config, findings: V
     if json { fallow.lookup.base.envelope("guard", "\"files\":[${std.text.join(files, ",")}]") } else { out }
 }
 
-pub fn render(q: Query, input: fallow.analysis.Input, c: fallow.config.Config, findings: Vec<fallow.finding.Finding>, format: fallow.report.Format) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
-    let json = format is .Json
-    if !json && !(format is .Human) { fail problem("use `--format human` or `--format json` for a lookup") }
+priv fn render_inspect_query(q: Query, input: fallow.analysis.Input, findings: Vec<fallow.finding.Finding>, json: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
     match q {
-        .Trace(name) => trace(input, c, name, json)?
-        .Path(from, to) => path(input, from, to, json)?
-        .Dependency(name) => dependency(input, name, json)?
-        .Clone(key) => clone_group(findings, key, json)?
         .File(file) => inspect(input, findings, fallow.lookup.base.file_id(input, file)?, .None, json)
         .Symbol(name) => {
             let id = fallow.lookup.base.symbol_id(input, name)?
             inspect(input, findings, input.graph.defs[id].file, .Some(id), json)
         }
+        .Impact(file) => fallow.impact.closure_report(input, fallow.lookup.base.file_id(input, file)?, json)
+        _ => ""
+    }
+}
+
+pub fn render(q: Query, input: fallow.analysis.Input, c: fallow.config.Config, findings: Vec<fallow.finding.Finding>, format: fallow.report.Format) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let json = format is .Json
+    if !json && !(format is .Human) { fail problem("use `--format human` or `--format json` for a lookup") }
+    match q {
+        .Trace(name, chain) => fallow.impact.trace_chain(input, c, name, chain, json)?
+        .SymbolImpact(name) => fallow.impact.symbol_impact(input, name, json)?
+        .Path(from, to) => path(input, from, to, json)?
+        .Dependency(name) => dependency(input, name, json)?
+        .Clone(key) => clone_group(findings, key, json)?
         .Guard(paths) => guard(input, c, findings, paths, json)?
+        _ => render_inspect_query(q, input, findings, json)?
     }
 }

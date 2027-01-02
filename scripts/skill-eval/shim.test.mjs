@@ -53,14 +53,21 @@ describe("extractValueFlags", () => {
     }
   });
 
-  it("matches every single-value flag in the v3 schema fixture", () => {
+  it("derives every single-value flag in the v3 schema fixture including all fallback flags", () => {
     const manifest = JSON.parse(readFileSync(SCHEMA_V3_FIXTURE, "utf8"));
     const flags = extractValueFlags(manifest);
     const fallback = extractValueFlags(null);
-    assert.deepEqual([...flags].toSorted(), [...fallback].toSorted());
+    for (const legacy of fallback) {
+      assert.ok(flags.has(legacy), `expected fallback flag ${legacy} in manifest value flags`);
+    }
+    for (const added of ["--impact-closure", "--symbol-impact", "--depth", "--limit"]) {
+      assert.ok(flags.has(added), `expected ${added} in manifest value flags`);
+    }
     assert.equal(flags.has("--plan"), false);
     assert.equal(flags.has("--path"), false);
     assert.equal(flags.has("--quiet"), false);
+    assert.equal(flags.has("--callers"), false);
+    assert.equal(flags.has("--callees"), false);
   });
 });
 

@@ -131,8 +131,13 @@ Find the first incorrect stage before editing:
 
 ### Lookup
 
+- `src/graph_index.blood`: file-level dependency index with forward edges,
+  reverse edges, referenced symbols, and transitive closure.
+- `src/impact.blood`: impact closure, multi-hop symbol call chains, and symbol
+  impact lookups with JSON and human renderers.
 - `src/lookup_base.blood`: shared lookup helpers for file resolution, symbol
-  resolution, definition metadata, and protocol v1 envelopes.
+  resolution, definition metadata, shortest paths, reference visits, and
+  protocol v1 envelopes.
 - `src/lookup.blood`: read-only `trace`, `inspect`, and `guard` queries over
   the same graph as analyses.
 
