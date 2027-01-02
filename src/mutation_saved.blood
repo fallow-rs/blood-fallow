@@ -28,6 +28,7 @@ struct SavedMutant {
     killed_by: str = ""
     reason: str = ""
     covering_tests: Vec<str> = []
+    killing_tests: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -50,6 +51,7 @@ struct SavedAuthored {
     killed_by: str = ""
     reason: str = ""
     covering_tests: Vec<str> = []
+    killing_tests: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -84,6 +86,7 @@ struct SavedEntry {
     killed_by: str
     reason: str
     covering_tests: Vec<str>
+    killing_tests: Vec<str>
 }
 
 @derive(std.Json)
@@ -285,6 +288,7 @@ priv fn mutant_as_entry(m: SavedMutant) -> SavedEntry {
         original: m.original.clone(), replacement: m.replacement.clone(), diff: m.diff.clone()
         intent: "", author: "", status: m.status.clone(), tests: m.tests
         killed_by: m.killed_by.clone(), reason: m.reason.clone(), covering_tests: m.covering_tests.clone()
+        killing_tests: m.killing_tests.clone()
     }
 }
 
@@ -296,6 +300,7 @@ priv fn authored_as_entry(a: SavedAuthored) -> SavedEntry {
         original: a.find.clone(), replacement: a.replace.clone(), diff: a.diff.clone()
         intent: a.intent.clone(), author: a.author.clone(), status: a.status.clone(), tests: a.tests
         killed_by: a.killed_by.clone(), reason: a.reason.clone(), covering_tests: a.covering_tests.clone()
+        killing_tests: a.killing_tests.clone()
     }
 }
 
@@ -352,10 +357,10 @@ priv fn FileCache.load(mut c: FileCache, file: str) -> FileContent needs { std.s
 
 priv fn FileCache.mutant_by_id(mut c: FileCache, file: str, text: str, id: str) -> Option<fallow.mutation.Mutant> {
     if !c.planned.contains(file) {
-        let (all, _) = fallow.mutation.plan(file, text, { _, _ => true })
+        let (all, _) = fallow.mutation.plan(file, text, { _, _ => true }, fallow.mutation.all_operators())
         let by_id: Map<str, fallow.mutation.Mutant> = Map.new()
         for m in all {
-            if m.skip_reason.is_empty() && !by_id.contains(m.id) { by_id.insert(m.id.clone(), m.clone()) }
+            if !by_id.contains(m.id) { by_id.insert(m.id.clone(), m.clone()) }
         }
         c.planned.insert(file.clone(), by_id)
     }
@@ -595,6 +600,7 @@ pub fn inspect(root: str, report_arg: str, query: str, json: bool) -> str needs 
         if !m.intent.is_empty() { out.push(",\"intent\":${std.json.encode(m.intent)}") }
         if !m.author.is_empty() { out.push(",\"author\":${std.json.encode(m.author)}") }
         out.push(",\"tests\":${m.tests},\"covering_tests\":${std.json.encode(m.covering_tests)}")
+        if !m.killing_tests.is_empty() { out.push(",\"killing_tests\":${std.json.encode(m.killing_tests)}") }
         if ctx is .Some(c) { out.push(",\"context\":${std.json.encode(c)}") }
         out.push("}\n")
         return out
@@ -617,6 +623,10 @@ pub fn inspect(root: str, report_arg: str, query: str, json: bool) -> str needs 
     if !m.intent.is_empty() { out.push("intent: ${fallow.text.line(m.intent)}\n") }
     if !m.author.is_empty() { out.push("author: ${fallow.text.line(m.author)}\n") }
     if !m.killed_by.is_empty() { out.push("killed by: ${fallow.text.line(m.killed_by)}\n") }
+    if !m.killing_tests.is_empty() {
+        let names = [fallow.text.line(n) for n in m.killing_tests]
+        out.push("killing tests (${m.killing_tests.len()}): ${std.text.join(names, ", ")}\n")
+    }
     if !m.reason.is_empty() { out.push("reason: ${fallow.text.line(m.reason)}\n") }
     if !m.covering_tests.is_empty() {
         let names = [fallow.text.line(n) for n in m.covering_tests]

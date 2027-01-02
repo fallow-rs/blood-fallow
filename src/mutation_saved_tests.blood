@@ -329,3 +329,73 @@ test "live mutation run persists last.json with files and covering_tests, and re
         assert icode == 0 && std.json.Value.parse(insp_json)?.get("mutant_id")?.as_str() == .Some(mid)
     }
 }
+
+test "mutation tasks orders opt-in literal operators last, relocates opt-in mutants, and loads kill-matrix reports" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        let src = "namespace app\npub fn label(opt: Option<str>, s: str) -> str {\n    let v = opt ?? \"fallback\"\n    if s.starts_with(\"a\") { v } else { \"other\" }\n}\n"
+        health_write("/p", [("package.blood", MUTATION_APP)])?
+        health_write("/p/src", [("a.blood", src.clone())])?
+        let enabled = fallow.mutation.parse_operator_list("--operators", "opt-in")?
+        let sel = fallow.mutation.select(enabled, true, [])?
+        let (planned, _) = fallow.mutation.plan("src/a.blood", src, { _, _ => true }, sel)
+        let live = [m.clone() for m in planned if m.skip_reason.is_empty()]
+        assert live.len() >= 3
+        let digest = fallow.mutation.cache.digest(src)
+        let items: Vec<str> = []
+        let killed_id = ""
+        for i in 0..live.len() {
+            let m = live[i]
+            let (status, extra) = if i == live.len() - 1 {
+                killed_id = m.id.clone()
+                ("killed", ",\"killed_by\":\"app.t1\",\"killing_tests\":[\"app.t1\",\"app.t2\"]")
+            } else {
+                ("survived", ",\"covering_tests\":[\"app.t1\"],\"killing_tests\":[]")
+            }
+            items.push("{\"mutant_id\":${std.json.encode(m.id)},\"file\":\"src/a.blood\",\"line\":${m.line},\"column\":${m.column},\"span\":[${m.lo},${m.hi}],\"operator\":${std.json.encode(m.operator)},\"function\":${std.json.encode(m.function)},\"original\":${std.json.encode(m.original)},\"replacement\":${std.json.encode(m.replacement)},\"diff\":${std.json.encode(m.diff(src))},\"status\":\"$status\",\"tests\":2$extra}")
+        }
+        let report = "{${fallow.report.HEADER},\"kind\":\"mutation\",\"exit_code\":1,\"scope\":{\"mode\":\"all\",\"base\":\"origin/main\",\"commit\":\"\",\"paths\":[],\"functions\":1},\"completion\":\"complete\",\"files\":{\"src/a.blood\":\"$digest\"},\"summary\":{\"counts\":{\"total\":${items.len()},\"killed\":1,\"timeout\":0,\"survived\":${items.len() - 1},\"no_coverage\":0,\"compile_error\":0,\"runtime_error\":0,\"pending\":0},\"score\":0.25,\"coverage\":1.0},\"mutants\":[${std.text.join(items, ",")}],\"kill_matrix\":{\"tests\":[{\"name\":\"app.t1\",\"kills\":1,\"unique_kills\":0},{\"name\":\"app.t2\",\"kills\":1,\"unique_kills\":0}]},\"gate_outcomes\":{\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":${items.len() - 1},\"threshold\":0}}}\n"
+        std.sys.Fs.make_dir_all("/p/.blood-fallow/cache/mutation")?
+        std.sys.write_text("/p/.blood-fallow/cache/mutation/last.json", report)?
+
+        let (tasks_json, tcode) = mutation_run("/p", ["tasks", "-f", "json"])?
+        assert tcode == 0
+        let tdoc = std.json.Value.parse(tasks_json)?
+        let tasks = tdoc.get("tasks")?
+        // Non-literal opt-in operators sort before string-literal.
+        let last_op = tasks.at(tasks.len() - 1)?.get("operator")?.as_str() ?? ""
+        assert last_op == "string-literal"
+        assert tasks.at(0)?.get("operator")?.as_str() != .Some("string-literal")
+
+        // Inspect shows killing_tests when present in the saved report.
+        let (insp_json, icode) = mutation_run("/p", ["inspect", killed_id.clone(), "-f", "json"])?
+        assert icode == 0
+        let idoc = std.json.Value.parse(insp_json)?
+        assert idoc.get("killing_tests")?.at(0)?.as_str() == .Some("app.t1")
+        assert idoc.get("killing_tests")?.at(1)?.as_str() == .Some("app.t2")
+        let (insp_human, _) = mutation_run("/p", ["inspect", killed_id])?
+        assert insp_human.contains("killing tests (2): app.t1, app.t2")
+
+        // Shifting lines in the file relocates opt-in mutants cleanly instead of marking them stale.
+        std.sys.write_text("/p/src/a.blood", "// line 1\n// line 2\n$src")?
+        let (reloc_json, _) = mutation_run("/p", ["tasks", "-f", "json"])?
+        let rdoc = std.json.Value.parse(reloc_json)?
+        assert rdoc.get("summary")?.get("stale")?.as_u64() == .Some(0)
+        assert rdoc.get("tasks")?.at(0)?.get("state")?.as_str() == .Some("relocated")
+
+        // A single-statement reserve body planned with `--operators block-statement` relocates even though
+        // all-operator planning assigns it `capacity-hint` via `removed-call`.
+        let grow_src = "namespace app\npub fn grow(mut xs: Vec<u64>) { xs.reserve(8) }\n"
+        std.sys.write_text("/p/src/grow.blood", grow_src)?
+        let bs_sel = fallow.mutation.select(["block-statement"], true, [])?
+        let (bs_plan, _) = fallow.mutation.plan("src/grow.blood", grow_src, { _, _ => true }, bs_sel)
+        assert bs_plan.len() == 1 && bs_plan[0].skip_reason.is_empty()
+        let bm = bs_plan[0]
+        let bm_report = "{${fallow.report.HEADER},\"kind\":\"mutation\",\"exit_code\":1,\"scope\":{\"mode\":\"all\",\"base\":\"origin/main\",\"commit\":\"\",\"paths\":[],\"functions\":1},\"completion\":\"complete\",\"files\":{\"src/grow.blood\":\"${fallow.mutation.cache.digest(grow_src)}\"},\"summary\":{\"counts\":{\"total\":1,\"killed\":0,\"timeout\":0,\"survived\":1,\"no_coverage\":0,\"compile_error\":0,\"runtime_error\":0,\"pending\":0},\"score\":0.0,\"coverage\":1.0},\"mutants\":[{\"mutant_id\":${std.json.encode(bm.id)},\"file\":\"src/grow.blood\",\"line\":${bm.line},\"column\":${bm.column},\"span\":[${bm.lo},${bm.hi}],\"operator\":\"block-statement\",\"function\":${std.json.encode(bm.function)},\"original\":${std.json.encode(bm.original)},\"replacement\":${std.json.encode(bm.replacement)},\"diff\":${std.json.encode(bm.diff(grow_src))},\"status\":\"survived\",\"tests\":1,\"covering_tests\":[\"app.t\"]}],\"gate_outcomes\":{\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":1,\"threshold\":0}}}\n"
+        std.sys.write_text("/p/grow_report.json", bm_report)?
+        std.sys.write_text("/p/src/grow.blood", "// shift\n$grow_src")?
+        let (gr_json, _) = mutation_run("/p", ["tasks", "--report", "grow_report.json", "-f", "json"])?
+        let gr_doc = std.json.Value.parse(gr_json)?
+        assert gr_doc.get("summary")?.get("stale")?.as_u64() == .Some(0)
+        assert gr_doc.get("tasks")?.at(0)?.get("state")?.as_str() == .Some("relocated")
+    }
+}

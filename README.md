@@ -470,6 +470,9 @@ blood-fallow mutation verify-tests --base main # verify that changed tests detec
 | `--max-mutants <N>` | tests only the first N mutants |
 | `--mutant-time-cap <TIME>` | stops a mutant after this time, for example `90s` or `10m` (default `3m`) |
 | `--workers <N>` | parallel worker benches from `1` to `64` (default `clamp(cores / 4, 1, 4)`) |
+| `--kill-matrix` | runs all reaching tests without stopping at the first killer and reports per-test `kills` and `unique_kills` (raise `--mutant-time-cap` if slow or hanging tests hit the per-mutant cap) |
+| `--operators <LIST>` | selects mutation operators or groups (`default`, `opt-in`, `all`) |
+| `--exclude-operators <LIST>` | excludes mutation operators or groups |
 | `--mutants <FILE>` | reads a JSON array of authored mutants (`id`, `source`, `find`, `replace`, optional `intent`, `author`, `source_hash`) |
 | `--min-score <PCT>` | fails `mutation-score` when mutation score percentage is below `PCT` (`0` to `100`), making `mutation-survivors` advisory |
 | `--min-coverage <PCT>` | fails `mutation-coverage` when mutation coverage percentage is below `PCT` (`0` to `100`) |
@@ -478,19 +481,32 @@ blood-fallow mutation verify-tests --base main # verify that changed tests detec
 | `--report <FILE>` | saved mutation JSON report for `mutation tasks` and `mutation inspect` |
 | `--report-only` | keeps exit code 0 when any mutation gate fails |
 
-| Operator | Change |
-| --- | --- |
-| `relational-operator` | `<` and `<=`, `>` and `>=`, `==` and `!=` change places |
-| `negate-condition` | the condition of an `if`, a `while`, or a guard becomes its opposite |
-| `boolean-literal` | `true` and `false` change places |
-| `numeric-literal` | `1` becomes `0`, and another whole number becomes the next number; a fraction becomes `0.0`, and `0.0` becomes `1.0` |
-| `removed-call` | a call whose result is not used goes away |
-| `removed-assignment` | an assignment to an existing variable or field goes away |
+| Operator | Tier | Change |
+| --- | --- | --- |
+| `relational-operator` | default | `<` and `<=`, `>` and `>=`, `==` and `!=` change places |
+| `negate-condition` | default | the condition of an `if`, a `while`, or a guard becomes its opposite |
+| `boolean-literal` | default | `true` and `false` change places |
+| `numeric-literal` | default | `1` becomes `0`, and another whole number becomes the next number; a fraction becomes `0.0`, and `0.0` becomes `1.0` |
+| `removed-call` | default | a call whose result is not used goes away |
+| `removed-assignment` | default | an assignment to an existing variable or field goes away |
+| `arithmetic-operator` | default | binary `+`/`-`, `*`/`/`, `%` to `*`, and compound assignments swap |
+| `logical-operator` | default | `&&` and `\|\|` change places |
+| `unary-operator` | default | unary `!` or `-` goes away |
+| `range-boundary` | default | exclusive `..` and inclusive `..=` swap |
+| `return-value` | default | a returned expression becomes the default value of the declared type |
+| `string-literal` | opt-in | a non-empty string becomes `""` and an empty string becomes `"fallow"` |
+| `predicate-pair` | opt-in | paired `std` predicates (`is_some`/`is_none`, `is_ok`/`is_err`, `starts_with`/`ends_with`, `any`/`all`), `std.num.min`/`std.num.max`, and `.Some(_)`/`.None`/`.Ok(_)`/`.Err(_)` pattern checks swap |
+| `coalesce-fallback` | opt-in | `LHS ?? RHS` becomes `RHS` |
+| `match-arm` | opt-in | one non-wildcard arm goes away when the `match` has an unconditional `_ =>` arm |
+| `block-statement` | opt-in | the body of a function without a return type becomes `{}`, or a `return`, `break`, or `continue` statement goes away |
 
 A plan leaves out the mutants that no test can detect. The reasons are `duplicate` (another mutant
-gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=` on integers), `capacity-hint`
-(`Vec.with_capacity(n)`, or `xs.reserve(n)` when the function shows that `xs` is a collection of
-`std`), and `debug-output` (a `dbg` call). The last two need arguments without calls.
+gives the same program), `equal-branches` (`if a < b { a } else { b }` with `<=` on integers, or a
+`match` arm with the same body as `_ =>`), `capacity-hint` (`Vec.with_capacity(n)`, or
+`xs.reserve(n)` when the function shows that `xs` is a collection of `std`), `identity-operand`
+(right-hand arithmetic identities such as `x + 0` or `x * 1`), and `debug-output` (a `dbg` call, or
+a string argument of `dbg`, `eprintln`, `write_err*`, `fail_msg`, or the label of
+`std.test.assert_eq`).
 
 | Status | Meaning |
 | --- | --- |

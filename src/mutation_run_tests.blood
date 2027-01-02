@@ -100,3 +100,53 @@ test "refusal_cone attributes only named tests or single-test stages" {
     assert refusal_cone(anon_ans, ["t.one"], base_tests) == "1111111111111111"
     assert refusal_cone(anon_ans, ["t.one", "t.two"], base_tests) == ""
 }
+
+test "kill-matrix mode omits -x, collects sorted killers, and bypasses single-killer cache hits" {
+    let stage = Stage { names: ["app.t_b", "app.t_a"], baseline_ms: 500 }
+    let (args_normal, _) = stage_args(stage, ["app.f"], 60, 500)
+    let (args_km, _) = stage_args(stage, ["app.f"], 60, 500, false)
+    assert args_normal.contains("-x") && !args_km.contains("-x")
+
+    let multi = fallow.mutation.blood.Answer {
+        evaluated: "mut"
+        choices: [
+            fallow.mutation.blood.Choice { name: "app.t_z", observation: .Some(fallow.mutation.blood.Observation { stop: "Failed" }) }
+            fallow.mutation.blood.Choice { name: "app.t_a", observation: .Some(fallow.mutation.blood.Observation { stop: "Failed" }) }
+            fallow.mutation.blood.Choice { name: "app.t_m", observation: .Some(fallow.mutation.blood.Observation { stop: "Complete" }) }
+        ]
+        refusals: [], passed: 1, failed: 2
+    }
+    let (o_multi, to_multi) = judge_kill_matrix(multi, "orig", 3)
+    assert !to_multi && o_multi.status == "killed" && o_multi.detail == "app.t_a" && o_multi.killers == ["app.t_a", "app.t_z"]
+
+    let mixed = fallow.mutation.blood.Answer {
+        evaluated: "mut"
+        choices: [
+            fallow.mutation.blood.Choice { name: "app.a_hangs", observation: .Some(fallow.mutation.blood.Observation { stop: "Timeout" }) }
+            fallow.mutation.blood.Choice { name: "app.z_fails", observation: .Some(fallow.mutation.blood.Observation { stop: "Failed" }) }
+        ]
+        refusals: [], passed: 0, failed: 2
+    }
+    let (o_mixed, to_mixed) = judge_kill_matrix(mixed, "orig", 2)
+    assert to_mixed && o_mixed.status == "killed" && o_mixed.detail == "app.z_fails" && o_mixed.killers == ["app.a_hangs", "app.z_fails"]
+
+    // Single-killer cache facts do not short-circuit kill-matrix lookups, while Pass facts still skip known passes.
+    let idx = fallow.mutation.cache.FactIndex.new()
+    idx.record(.Kill { edit: "e_km", id: "m1", test_name: "t.k1", cone: "1111111111111111", stop: "Failed" })
+    idx.record(.Pass { edit: "e_km", id: "m1", cones: ["2222222222222222"] })
+    let base_tests: Map<str, TestMeta> = Map.new()
+    base_tests.insert("t.k1", TestMeta { elapsed_ms: 10, test_key: "1111111111111111" })
+    base_tests.insert("t.pass", TestMeta { elapsed_ms: 10, test_key: "2222222222222222" })
+    base_tests.insert("t.k2", TestMeta { elapsed_ms: 10, test_key: "3333333333333333" })
+    let reach = fallow.mutation.blood.Reach {
+        tests_list: [
+            fallow.mutation.blood.ReachingTest { name: "t.k1", depth: 1 }
+            fallow.mutation.blood.ReachingTest { name: "t.pass", depth: 1 }
+            fallow.mutation.blood.ReachingTest { name: "t.k2", depth: 1 }
+        ]
+        fallback: [], tests: 3
+    }
+    assert lookup_mutant("e_km", stub_mutant("m1", 0), reach, base_tests, idx, false) is .Hit(o_reg) && o_reg.status == "killed"
+    let km_lookup = lookup_mutant("e_km", stub_mutant("m1", 0), reach, base_tests, idx, true)
+    assert km_lookup is .Run { remaining, cache_kind, .. } && cache_kind == "partial" && remaining.len() == 2 && remaining.any({ t => t.name == "t.k1" }) && remaining.any({ t => t.name == "t.k2" })
+}

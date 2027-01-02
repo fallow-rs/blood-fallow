@@ -3288,15 +3288,20 @@ test("schema manifest v3 derives commands, flags, tools, resources, and agent ca
     Array.isArray(schema.flags) &&
       schema.flags.some((f) => f.name === "--root" && f.aliases.includes("-r")) &&
       schema.flags.some((f) => f.name === "--operators" && f.commands.includes("mutation")) &&
-      schema.flags.some((f) => f.name === "--exclude-operators" && f.commands.includes("mutation")),
+      schema.flags.some(
+        (f) => f.name === "--exclude-operators" && f.commands.includes("mutation"),
+      ) &&
+      schema.flags.some((f) => f.name === "--kill-matrix" && f.commands.includes("mutation")),
   );
   assert.ok(
     Array.isArray(schema.mutation_operators) &&
-      schema.mutation_operators.length === 11 &&
+      schema.mutation_operators.length === 16 &&
+      schema.mutation_operators.filter((op) => op.tier === "default").length === 11 &&
+      schema.mutation_operators.filter((op) => op.tier === "opt-in").length === 5 &&
       schema.mutation_operators.every(
         (op) =>
           typeof op.name === "string" &&
-          op.tier === "default" &&
+          (op.tier === "default" || op.tier === "opt-in") &&
           typeof op.summary === "string" &&
           op.summary.length > 0,
       ),
@@ -3305,6 +3310,12 @@ test("schema manifest v3 derives commands, flags, tools, resources, and agent ca
     schema.$defs.mutant.properties.operator.enum,
     schema.mutation_operators.map((op) => op.name),
   );
+  assert.deepEqual(schema.$defs.mutant.properties.killing_tests, { $ref: "#/$defs/strings" });
+  assert.deepEqual(schema.$defs.authored_mutant.properties.killing_tests, {
+    $ref: "#/$defs/strings",
+  });
+  assert.deepEqual(schema.$defs.mutation.properties.kill_matrix, { $ref: "#/$defs/kill_matrix" });
+  assert.deepEqual(schema.$defs.kill_matrix_test.required, ["name", "kills", "unique_kills"]);
   assert.ok(Array.isArray(schema.task_matrix) && schema.task_matrix.length > 0);
   assert.ok(Array.isArray(schema.agent_rules) && schema.agent_rules.length > 0);
   assert.ok(typeof schema.agent_guide === "string" && schema.agent_guide.includes("fix_preview"));
@@ -4292,4 +4303,105 @@ test("mutation verify-tests classifies changed tests and matches the schema cont
 
   // --plan is rejected on mutation verify-tests.
   run(2, "mutation", "verify-tests", "--plan", "--base", "main");
+});
+
+test("mutation opt-in operators and --kill-matrix match the schema contract end-to-end", (t) => {
+  const { run, spawned, write } = project(t);
+  write(
+    "main.blood",
+    [
+      "namespace app",
+      "pub fn main() {}",
+      "pub fn greet(name: Option<str>) -> str {",
+      '  let who = name ?? "world"',
+      '  if who.starts_with("A") {',
+      "    match who {",
+      '      "Alice" => "hi Alice"',
+      '      _ => "hi A"',
+      "    }",
+      "  } else {",
+      "    who.clone()",
+      "  }",
+      "}",
+      "pub fn check(x: u64) -> bool { x >= 10 }",
+      "",
+    ].join("\n"),
+  );
+  write(
+    "main_tests.blood",
+    [
+      "namespace app",
+      'test "t greet" {',
+      '  assert greet(.Some("Alice")) == "hi Alice"',
+      '  assert greet(.Some("Amy")) == "hi A"',
+      '  assert greet(.Some("Bob")) == "Bob"',
+      '  assert greet(.None) == "world"',
+      "}",
+      'test "t check a" { assert check(10) && !check(9) }',
+      'test "t check b" { assert check(10) && !check(9) }',
+      'test "t check passive" { let _ = check(20) }',
+      "",
+    ].join("\n"),
+  );
+
+  const schema = JSON.parse(run(0, "schema"));
+  const outputSchema = extractOutputSchema(schema);
+
+  // Plan with opt-in operators validates against schema.
+  const planDoc = JSON.parse(
+    spawned(0, ["mutation", "--plan", "--all", "--operators", "opt-in", "-fjson", "-q"], {
+      timeout: 30_000,
+    }).stdout,
+  );
+  assertValidSchema(outputSchema, planDoc, "mutation-plan opt-in");
+  assert.ok(planDoc.mutants.some((m) => m.operator === "string-literal"));
+  assert.ok(planDoc.mutants.some((m) => m.operator === "predicate-pair"));
+  assert.ok(planDoc.mutants.some((m) => m.operator === "coalesce-fallback"));
+  assert.ok(planDoc.mutants.some((m) => m.operator === "match-arm"));
+
+  // Live kill-matrix run validates against schema and records multiple killers + zero unique kills.
+  const kmDoc = JSON.parse(
+    spawned(
+      0,
+      [
+        "mutation",
+        "--all",
+        "--operators",
+        "relational-operator",
+        "--kill-matrix",
+        "--workers",
+        "1",
+        "-fjson",
+        "-q",
+      ],
+      { timeout: 60_000 },
+    ).stdout,
+  );
+  assertValidSchema(outputSchema, kmDoc, "mutation kill-matrix");
+  assert.equal(kmDoc.mutants.length, 1);
+  assert.deepEqual(kmDoc.mutants[0].killing_tests, ["app.t check a", "app.t check b"]);
+  assert.equal(kmDoc.mutants[0].killed_by, "app.t check a");
+  assert.deepEqual(kmDoc.kill_matrix.tests, [
+    { name: "app.t check a", kills: 1, unique_kills: 0 },
+    { name: "app.t check b", kills: 1, unique_kills: 0 },
+    { name: "app.t check passive", kills: 0, unique_kills: 0 },
+  ]);
+
+  // Saved mutation inspect and mutation tasks read the kill-matrix report cleanly.
+  const inspDoc = JSON.parse(
+    spawned(0, ["mutation", "inspect", kmDoc.mutants[0].mutant_id, "-fjson", "-q"], {
+      timeout: 30_000,
+    }).stdout,
+  );
+  assertValidSchema(outputSchema, inspDoc, "mutation-inspect kill-matrix");
+  assert.deepEqual(inspDoc.killing_tests, ["app.t check a", "app.t check b"]);
+
+  const tasksDoc = JSON.parse(
+    spawned(0, ["mutation", "tasks", "-fjson", "-q"], { timeout: 30_000 }).stdout,
+  );
+  assertValidSchema(outputSchema, tasksDoc, "mutation-tasks kill-matrix");
+  assert.equal(tasksDoc.summary.tasks, 0);
+
+  // --kill-matrix with --plan is rejected.
+  run(2, "mutation", "--plan", "--all", "--kill-matrix");
 });

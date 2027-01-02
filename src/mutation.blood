@@ -35,7 +35,9 @@ pub const OPERATORS: [str; 11] = [
     "relational-operator", "negate-condition", "boolean-literal", "numeric-literal", "removed-call", "removed-assignment"
     "arithmetic-operator", "logical-operator", "unary-operator", "range-boundary", "return-value"
 ]
-pub const OPT_IN: [str; 0] = []
+pub const OPT_IN: [str; 5] = [
+    "string-literal", "predicate-pair", "coalesce-fallback", "match-arm", "block-statement"
+]
 pub const REASONS: [str; 5] = ["duplicate", "equal-branches", "capacity-hint", "debug-output", "identity-operand"]
 
 priv fn operator_summary(name: str) -> str {
@@ -50,7 +52,12 @@ priv fn operator_summary(name: str) -> str {
         "logical-operator" => "Swap && and || logical operators."
         "unary-operator" => "Remove a unary ! or - operator."
         "range-boundary" => "Swap exclusive .. and inclusive ..= range boundaries."
-        _ => "Replace a returned expression with the default value of the declared type."
+        "return-value" => "Replace a returned expression with the default value of the declared type."
+        "string-literal" => "Replace a non-empty string literal with \"\" or an empty string literal with \"fallow\"."
+        "predicate-pair" => "Swap paired std predicates, pattern checks, and min or max calls."
+        "coalesce-fallback" => "Replace a ?? coalesce expression with its right-hand fallback."
+        "match-arm" => "Remove a non-wildcard match arm when a wildcard _ arm exists."
+        _ => "Empty a void function body or remove a return, break, or continue statement."
     }
 }
 
@@ -66,6 +73,13 @@ pub fn catalog() -> Vec<OperatorInfo> {
 pub fn default_operators() -> Set<str> {
     let out: Set<str> = Set.new()
     for name in OPERATORS { let _ = out.insert(name.clone()) }
+    out
+}
+
+/// All registered mutation operators across default and opt-in tiers.
+pub fn all_operators() -> Set<str> {
+    let out = default_operators()
+    for name in OPT_IN { let _ = out.insert(name.clone()) }
     out
 }
 
@@ -587,7 +601,7 @@ pub fn is_assignment(w: str) -> bool {
 }
 
 /// Whether the last expression of the block `blocks[k]` is a value that the code uses.
-priv fn has_result_block(s: Site, blocks: Vec<u64>, k: u64) -> bool {
+pub fn has_result_block(s: Site, blocks: Vec<u64>, k: u64) -> bool {
     if k == 0 { return s.body.returns }
     let (block, parent) = (blocks[k], blocks[k - 1])
     if word(s, parent) != "{" { return true }
@@ -635,6 +649,7 @@ priv fn remove(mut s: Site, at: u64, blocks: Vec<u64>) {
     let first = at == block + 1 || word(s, at - 1) == ";" || (s.tokens[at].nl && is_closed(s, at))
     if !first { return }
     let c = chain(s, at)
+    if c.end > s.body.close || c.end >= s.tokens.len() { return }
     let next = word(s, c.end)
     let (lo, line) = (s.tokens[at].lo, s.tokens[at].line)
     if is_assignment(next) {
@@ -654,10 +669,10 @@ priv fn remove(mut s: Site, at: u64, blocks: Vec<u64>) {
 }
 
 /// Adds the mutants of one function.
-priv fn visit(mut s: Site) {
+priv fn visit(mut s: Site, std_preds: Map<u64, str>) {
     let blocks: Vec<u64> = [s.body.open]
     let ret_kind = fallow.mutation.ops.return_kind(s)
-    let ops_state = fallow.mutation.ops.init_state()
+    let ops_state = fallow.mutation.ops.init_state(std_preds)
     let attr_until: u64 = 0
     for i in s.body.open + 1..s.body.close {
         let t = s.tokens[i]
@@ -696,12 +711,20 @@ pub fn plan(path: str, source: str, wanted: (u64, u64) -> bool, enabled: Set<str
     let none = Body { name: "", targets: [], line: 0, end_line: 0, head: 0, open: 0, close: 0, returns: false, exact: true }
     let s = Site { path: path.clone(), source: source.clone(), tokens: lexed.tokens.clone(), body: none, out: [], seen: Map.new(), enabled: enabled.clone() }
     let functions: u64 = 0
+    let left = std.sync.Atomic.new(fallow.scope.FILE_STEPS)
+    let want_pred = enabled.contains("predicate-pair")
     for item in items {
-        for b in bodies(source, lexed.tokens, item, path) {
-            if !wanted(b.line, b.end_line) { continue }
+        let selected: Vec<Body> = [b.clone() for b in bodies(source, lexed.tokens, item, path) if wanted(b.line, b.end_line)]
+        if selected.is_empty() { continue }
+        let std_preds: Map<u64, str> = if want_pred {
+            fallow.mutation.ops.std_predicates(source, lexed.tokens, item, left)
+        } else {
+            Map.new()
+        }
+        for b in selected {
             functions += 1
             s.body = b.clone()
-            visit(mut s)
+            visit(mut s, std_preds)
         }
     }
     let Site { out, .. } = move s
