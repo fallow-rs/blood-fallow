@@ -643,13 +643,13 @@ test "cone cache reuses kills, runs only a new test on open mutants, and resumes
         // - Already-killed `check` mutant is an instant cache hit (unchanged cone).
         // - Open `adult` automated mutant skips old passing test (cache="partial") and is killed by the new test.
         // - Authored mutant keys on tree_key so it re-runs cleanly after tree edits and is killed by the new test.
-        let tests2 = "$tests1\ntest \"t adult boundary\" { assert adult(18) }\n"
+        let tests2 = "$tests1\ntest \"t z adult boundary\" { assert adult(18) }\n"
         std.sys.write_text("$dir/a_tests.blood", tests2)?
         let (after_json, code_after) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--mutants", "authored.json", "--workers", "1", "-f", "json"])?
         assert code_after == 0
         let after = std.json.decode<VerdictReport>(after_json)?
-        assert after.authored[0].status == "killed" && after.authored[0].killed_by == "app.t adult boundary" && after.authored[0].cache == "miss"
-        assert after.mutants[0].status == "killed" && after.mutants[0].killed_by == "app.t adult boundary" && after.mutants[0].cache == "partial"
+        assert after.authored[0].status == "killed" && after.authored[0].killed_by == "app.t z adult boundary" && after.authored[0].cache == "miss"
+        assert after.mutants[0].status == "killed" && after.mutants[0].killed_by == "app.t z adult boundary" && after.mutants[0].cache == "partial"
         assert after.mutants[1].status == "killed" && after.mutants[1].cache == "hit"
         assert after.summary.cache.hit == 1 && after.summary.cache.partial == 1 && after.summary.cache.miss == 0
     }

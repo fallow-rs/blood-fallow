@@ -4181,7 +4181,7 @@ test("mutation verdict cache exposes schema fields, fast-paths unchanged trees, 
   );
 
   // Add one new test: already-killed mutant is a hit, open survivor is partial and now killed.
-  write("main_tests.blood", testsV1 + 'test "t adult edge" { assert adult(18) }\n');
+  write("main_tests.blood", testsV1 + 'test "t z adult edge" { assert adult(18) }\n');
   const afterNewTest = JSON.parse(
     spawned(
       0,
@@ -4195,7 +4195,7 @@ test("mutation verdict cache exposes schema fields, fast-paths unchanged trees, 
   const posM = afterNewTest.mutants.find((m) => m.function === "app.positive");
   assert.equal(adultM.status, "killed");
   assert.equal(adultM.cache, "partial");
-  assert.equal(adultM.killed_by, "app.t adult edge");
+  assert.equal(adultM.killed_by, "app.t z adult edge");
   assert.equal(posM.status, "killed");
   assert.equal(posM.cache, "hit");
 
