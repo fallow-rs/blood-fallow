@@ -28,11 +28,12 @@ pub fn error_json(message: str) -> str {
 }
 
 /// Replacement hints for TS v3 tool names that have a Blood equivalent.
-priv const V3_REPLACEMENTS: [(str, str); 20] = [
+priv const V3_REPLACEMENTS: [(str, str); 23] = [
     ("check_architecture", "analyze with kind = architecture")
     ("find_dupes", "analyze with kind = duplication")
     ("check_health", "analyze with kind = health")
     ("feature_flags", "analyze with kind = flags")
+    ("audit_brief", "audit with kind = brief")
     ("decision_surface", "audit with kind = decision-surface")
     ("inspect_target", "inspect with kind = target")
     ("trace_file", "inspect with kind = file")
@@ -47,6 +48,8 @@ priv const V3_REPLACEMENTS: [(str, str); 20] = [
     ("security_candidates", "security with candidates = true")
     ("mutation_plan", "mutation with kind = plan")
     ("project_info", "project with kind = info")
+    ("project_boundaries", "project with kind = boundaries")
+    ("project_suppressions", "project with kind = suppressions")
     ("list_boundaries", "project with kind = boundaries")
     ("list_suppressions", "project with kind = suppressions")
 ]
@@ -276,15 +279,21 @@ priv fn check_only_skip_legacy(t: fallow.tools.Tool, r: fallow.tools.Route, entr
     }
 }
 
+priv const RENAME_RULES: [(str, str, str, str); 5] = [
+    ("", "", "workspace", "package")
+    ("explain", "", "rule", "rules")
+    ("inspect", "", "compact", "format")
+    ("inspect", "impact-closure", "path", "file")
+    ("project", "suppressions", "file", "files")
+]
+
 priv fn check_renames(t: fallow.tools.Tool, r: fallow.tools.Route, entries: Map<str, std.json.Value>) fails { Invalid } {
-    if entries.contains("workspace") {
-        fail invalid("Unknown parameter 'workspace'. Use 'package'.", "workspace")
-    }
-    if t.name == "explain" && entries.contains("rule") {
-        fail invalid("Unknown parameter 'rule'. Use 'rules'.", "rule")
-    }
-    if t.name == "inspect" && entries.contains("compact") {
-        fail invalid("Unknown parameter 'compact'. Use 'format'.", "compact")
+    for (tool, kind, old, replacement) in RENAME_RULES {
+        let tool_ok = tool.is_empty() || t.name == tool
+        let kind_ok = kind.is_empty() || r.kind == kind
+        if tool_ok && kind_ok && entries.contains(old) {
+            fail invalid("Unknown parameter '$old'. Use '$replacement'.", old)
+        }
     }
     check_only_skip_legacy(t, r, entries)?
 }
@@ -436,7 +445,7 @@ priv fn replace_symbol_pair(mut keys: Vec<str>, mut entries: Map<str, std.json.V
     keys.push("symbol")
 }
 
-priv fn normalize_symbol_pair(tool_name: str, mut keys: Vec<str>, mut entries: Map<str, std.json.Value>) fails { Invalid } {
+priv fn normalize_symbol_pair(tool_name: str, kind: str, mut keys: Vec<str>, mut entries: Map<str, std.json.Value>) fails { Invalid } {
     let has_file = entries.contains("file")
     let has_export = entries.contains("export_name")
     if entries.contains("symbol") && (has_file || has_export) {
@@ -446,7 +455,7 @@ priv fn normalize_symbol_pair(tool_name: str, mut keys: Vec<str>, mut entries: M
         fail invalid("Unknown parameter 'export_name'. Use 'symbol'.", "export_name")
     }
     if has_file && !has_export {
-        fail invalid("Missing required parameter 'export_name' for $tool_name (kind = symbol).", "export_name")
+        fail invalid("Missing required parameter 'export_name' for $tool_name (kind = $kind).", "export_name")
     }
     if has_file { replace_symbol_pair(mut keys, mut entries)? }
 }
@@ -540,13 +549,17 @@ priv fn parse_target_object(v: std.json.Value) -> Vec<str> fails { Invalid } {
     fail invalid("Unknown target.type '$ty'. Choose one of file, symbol.", "target.type")
 }
 
-priv fn parse_texts(key: str, v: std.json.Value, forbid_comma: bool) -> Vec<str> fails { Invalid } {
+priv fn require_non_empty_array(key: str, v: std.json.Value) fails { Invalid } {
     if !v.is_array() {
         fail invalid("Parameter '$key' must be an array, got ${json_type_label(v)}.", key)
     }
     if v.len() == 0 {
         fail invalid("Parameter '$key' must contain at least 1 item, got 0.", key)
     }
+}
+
+priv fn parse_texts(key: str, v: std.json.Value, forbid_comma: bool) -> Vec<str> fails { Invalid } {
+    require_non_empty_array(key, v)?
     let out: Vec<str> = []
     for i in 0..v.len() {
         let item = v.at(i) ?? .Null
@@ -578,34 +591,91 @@ priv fn parse_choice(key: str, v: std.json.Value, choices: Vec<str>) -> str fail
     clean
 }
 
-priv fn parse_option(a: fallow.tools.Arg, v: std.json.Value) -> Option<str> fails { Invalid } {
-    match a.kind {
-        .Flag => {
-            let .Some(on) = v.as_bool() else {
-                fail invalid("Parameter '${a.key}' must be a boolean, got ${json_type_label(v)}.", a.key)
-            }
-            if on { .Some(a.option.clone()) } else { .None }
+priv fn parse_count_range(key: str, v: std.json.Value, min: u64, max: Option<u64>) -> u64 fails { Invalid } {
+    if v.as_u64() is .Some(n) {
+        if n < min {
+            fail invalid("Parameter '$key' must be an integer >= $min, got $n.", key)
         }
-        .Count => {
-            if v.as_u64() is .Some(n) { return .Some("${a.option}=$n") }
-            if v.as_i64() is .Some(n) {
-                fail invalid("Parameter '${a.key}' must be an integer >= 0, got $n.", a.key)
-            }
-            fail invalid("Parameter '${a.key}' must be an integer, got ${json_type_label(v)}.", a.key)
+        if max is .Some(hi) && n > hi {
+            fail invalid("Parameter '$key' must be an integer from $min to $hi, got $n.", key)
         }
-        .Text => {
-            let .Some(text) = v.as_str() else {
-                fail invalid("Parameter '${a.key}' must be a string, got ${json_type_label(v)}.", a.key)
-            }
-            .Some("${a.option}=${operand(a.key, text)?}")
-        }
-        .Choice(choices) => .Some("${a.option}=${parse_choice(a.key, v, choices)?}")
-        .Texts => {
-            let items = parse_texts(a.key, v, true)?
-            .Some("${a.option}=${std.text.join(items, ",")}")
-        }
-        .Json => fail invalid("Parameter '${a.key}' is not a valid option.", a.key)
+        return n
     }
+    if v.as_i64() is .Some(n) {
+        fail invalid("Parameter '$key' must be an integer >= $min, got $n.", key)
+    }
+    fail invalid("Parameter '$key' must be an integer, got ${json_type_label(v)}.", key)
+}
+
+priv fn parse_choices(key: str, v: std.json.Value, choices: Vec<str>) -> Vec<str> fails { Invalid } {
+    require_non_empty_array(key, v)?
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let clean = parse_choice(key, v.at(i) ?? .Null, choices)?
+        if !out.contains(clean) { out.push(clean) }
+    }
+    out
+}
+
+priv fn parse_flag_or_choices(a: fallow.tools.Arg, v: std.json.Value, choices: Vec<str>) -> Vec<str> fails { Invalid } {
+    if v.as_bool() is .Some(on) {
+        if on { return [a.option.clone()] }
+        if a.option == "--fail-on-weakening" { return ["--no-fail-on-weakening"] }
+        return []
+    }
+    if v.is_array() {
+        let items = parse_choices(a.key, v, choices)?
+        return ["${a.option}=${std.text.join(items, ",")}"]
+    }
+    fail invalid("Parameter '${a.key}' must be a boolean or an array, got ${json_type_label(v)}.", a.key)
+}
+
+priv fn parse_list_option(a: fallow.tools.Arg, v: std.json.Value) -> Vec<str> fails { Invalid } {
+    match a.kind {
+        .Choices(choices) => ["${a.option}=${std.text.join(parse_choices(a.key, v, choices)?, ",")}"]
+        .Texts => ["${a.option}=${std.text.join(parse_texts(a.key, v, true)?, ",")}"]
+        .RepeatTexts => ["${a.option}=$item" for item in parse_texts(a.key, v, false)?]
+        .FlagOrChoices(choices) => parse_flag_or_choices(a, v, choices)?
+        _ => fail invalid("Parameter '${a.key}' is not a valid option.", a.key)
+    }
+}
+
+priv fn parse_flag_option(a: fallow.tools.Arg, v: std.json.Value) -> Vec<str> fails { Invalid } {
+    let .Some(on) = v.as_bool() else {
+        fail invalid("Parameter '${a.key}' must be a boolean, got ${json_type_label(v)}.", a.key)
+    }
+    if on { [a.option.clone()] } else { [] }
+}
+
+priv fn parse_text_option(a: fallow.tools.Arg, v: std.json.Value) -> Vec<str> fails { Invalid } {
+    let .Some(text) = v.as_str() else {
+        fail invalid("Parameter '${a.key}' must be a string, got ${json_type_label(v)}.", a.key)
+    }
+    ["${a.option}=${operand(a.key, text)?}"]
+}
+
+priv fn parse_option(a: fallow.tools.Arg, v: std.json.Value) -> Vec<str> fails { Invalid } {
+    match a.kind {
+        .Flag => parse_flag_option(a, v)?
+        .Count => ["${a.option}=${parse_count_range(a.key, v, 0, .None)?}"]
+        .CountRange(min, max) => ["${a.option}=${parse_count_range(a.key, v, min, max)?}"]
+        .Text => parse_text_option(a, v)?
+        .Choice(choices) => ["${a.option}=${parse_choice(a.key, v, choices)?}"]
+        _ => parse_list_option(a, v)?
+    }
+}
+
+priv fn project_section_flags(items: Vec<str>) -> Vec<str> {
+    let flags: Vec<str> = []
+    for s in items {
+        match s {
+            "files" => flags.push("--files")
+            "entry_points" => flags.push("--entry-points")
+            "boundaries" => flags.push("--boundaries")
+            _ => {}
+        }
+    }
+    flags
 }
 
 priv fn parse_placed(a: fallow.tools.Arg, v: std.json.Value) -> Vec<str> fails { Invalid } {
@@ -617,7 +687,14 @@ priv fn parse_placed(a: fallow.tools.Arg, v: std.json.Value) -> Vec<str> fails {
             [operand(a.key, text)?]
         }
         .Choice(choices) => [parse_choice(a.key, v, choices)?]
-        .Texts => parse_texts(a.key, v, false)?
+        .Choices(choices) => parse_choices(a.key, v, choices)?
+        .Texts | .RepeatTexts => parse_texts(a.key, v, false)?
+        .JsonArray => {
+            if !v.is_array() {
+                fail invalid("Parameter '${a.key}' must be an array, got ${json_type_label(v)}.", a.key)
+            }
+            [std.json.encode(v)]
+        }
         _ => fail invalid("Parameter '${a.key}' is not a valid placed argument.", a.key)
     }
 }
@@ -629,6 +706,8 @@ priv fn apply_fills(r: fallow.tools.Route, mut entries: Map<str, std.json.Value>
             .Bool(true)
         } else if f.value == "false" {
             .Bool(false)
+        } else if (try std.text.parse_u64(f.value)).ok() is .Some(_) {
+            (try std.json.Value.parse(f.value)).ok() ?? .Str(f.value.clone())
         } else {
             .Str(f.value.clone())
         }
@@ -636,7 +715,7 @@ priv fn apply_fills(r: fallow.tools.Route, mut entries: Map<str, std.json.Value>
     }
 }
 
-priv fn expand_argv(route: fallow.tools.Route, t: fallow.tools.Tool, placed_vals: Map<str, Vec<str>>, opt_vals: Map<str, str>) -> Vec<str> {
+priv fn expand_route_argv(route: fallow.tools.Route, placed_vals: Map<str, Vec<str>>) -> Vec<str> {
     let args: Vec<str> = []
     for word in route.argv {
         if word.len() > 2 && word.starts_with("{") && word.ends_with("}") {
@@ -646,31 +725,69 @@ priv fn expand_argv(route: fallow.tools.Route, t: fallow.tools.Tool, placed_vals
             args.push(word.clone())
         }
     }
-    for a in t.args {
-        if !a.option.is_empty() && opt_vals.get_cloned(a.key) is .Some(word) { args.push(word) }
-    }
     args
 }
 
-priv fn build_call(t: fallow.tools.Tool, route: fallow.tools.Route, entries: Map<str, std.json.Value>) -> fallow.tools.Call fails { Invalid } {
-    if t.name == "inspect" && route.kind == "target" {
-        let target_argv = parse_target_object(entries.get_cloned("target") ?? .Null)?
-        return fallow.tools.Call { args: target_argv, approved: .None, text: false }
-    }
-    let placed_vals: Map<str, Vec<str>> = Map.new()
-    let opt_vals: Map<str, str> = Map.new()
-    let approved: Option<str> = .None
+priv fn append_option_args(t: fallow.tools.Tool, opt_vals: Map<str, Vec<str>>, mut args: Vec<str>) {
     for a in t.args {
-        if !route_accepts(route, a.key) { continue }
-        let .Some(v) = entries.get_cloned(a.key) else { continue }
-        if a.option.is_empty() {
-            let vals = parse_placed(a, v)?
-            if a.key == "plan_id" { approved = .Some(vals[0].clone()) } else { placed_vals.insert(a.key.clone(), vals) }
-        } else if parse_option(a, v)? is .Some(word) {
-            opt_vals.insert(a.key.clone(), word)
-        }
+        if a.option.is_empty() { continue }
+        for word in opt_vals.get_cloned(a.key) ?? [] { args.push(word.clone()) }
     }
-    fallow.tools.Call { args: expand_argv(route, t, placed_vals, opt_vals), approved, text: false }
+}
+
+priv fn expand_argv(route: fallow.tools.Route, t: fallow.tools.Tool, placed_vals: Map<str, Vec<str>>, opt_vals: Map<str, Vec<str>>, base_argv: Option<Vec<str>>) -> Vec<str> {
+    let args = if base_argv is .Some(prefix) { prefix.clone() } else { expand_route_argv(route, placed_vals) }
+    if t.name == "project" && route.kind == "info" {
+        for flag in project_section_flags(placed_vals.get_cloned("sections") ?? []) { args.push(flag.clone()) }
+    }
+    append_option_args(t, opt_vals, mut args)
+    args
+}
+
+struct CallState {
+    placed: Map<str, Vec<str>>
+    opts: Map<str, Vec<str>>
+    approved: Option<str> = .None
+    max_output_bytes: Option<u64> = .None
+    text: bool = false
+}
+
+priv fn collect_arg(tool_name: str, a: fallow.tools.Arg, v: std.json.Value, mut s: CallState) fails { Invalid } {
+    if a.key == "max_output_bytes" {
+        s.max_output_bytes = .Some(parse_count_range("max_output_bytes", v, 1, .None)?)
+        return
+    }
+    if a.option.is_empty() {
+        let vals = parse_placed(a, v)?
+        if a.key == "plan_id" { s.approved = .Some(vals[0].clone()) } else { s.placed.insert(a.key.clone(), vals) }
+        return
+    }
+    let words = parse_option(a, v)?
+    if tool_name == "inspect" && a.key == "format" && words.contains("--format=compact") { s.text = true }
+    if !words.is_empty() { s.opts.insert(a.key.clone(), words) }
+}
+
+priv fn build_call(t: fallow.tools.Tool, route: fallow.tools.Route, entries: Map<str, std.json.Value>) -> fallow.tools.Call fails { Invalid } {
+    let base_argv: Option<Vec<str>> = if t.name == "inspect" && route.kind == "target" {
+        .Some(parse_target_object(entries.get_cloned("target") ?? .Null)?)
+    } else {
+        .None
+    }
+    let s = CallState { placed: Map.new(), opts: Map.new() }
+    for a in t.args {
+        if !route_accepts(route, a.key) || (a.key == "target" && base_argv.is_some()) { continue }
+        let .Some(v) = entries.get_cloned(a.key) else { continue }
+        collect_arg(t.name, a, v, mut s)?
+    }
+    fallow.tools.Call {
+        args: expand_argv(route, t, s.placed, s.opts, base_argv)
+        approved: s.approved, text: s.text, tool: t.name.clone(), kind: route.kind.clone(), max_output_bytes: s.max_output_bytes
+    }
+}
+
+priv fn accepts_symbol_pair(tool_name: str, kind: str) -> bool {
+    (tool_name == "inspect" && kind == "symbol")
+        || (tool_name == "trace" && (kind == "symbol" || kind == "symbol-chain" || kind == "symbol-impact"))
 }
 
 /// Validates JSON arguments for a tool or legacy alias and translates them into a CLI `Call`.
@@ -686,8 +803,8 @@ pub fn arguments(tool_name: str, input: std.json.Value) -> fallow.tools.Call fai
     normalize_legacy_keys(t, route, mut keys, mut entries)?
     check_renames(t, route, entries)?
     check_unknown_parameters(t, route, keys)?
-    if (t.name == "inspect" || t.name == "trace") && route.kind == "symbol" {
-        normalize_symbol_pair(t.name, mut keys, mut entries)?
+    if accepts_symbol_pair(t.name, route.kind) {
+        normalize_symbol_pair(t.name, route.kind, mut keys, mut entries)?
     }
     check_missing_required(t, route, entries)?
     apply_fills(route, mut entries)

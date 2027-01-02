@@ -575,9 +575,10 @@ export const checkMcpSafetyInvariants = ({ manifest }) => {
 
 /**
  * Check 3b: Verify MCP kind routes, flat input schemas, `cli_commands` coverage,
+ * manifest catalogs (`query_ops`, `weakening_kinds`), `blood-fallow://tools/{name}` guides,
  * and legacy `mcp_tool_aliases` resolution (including live `tools/call` probe).
  */
-export const checkMcpRoutes = ({ manifest, aliasProbes = null }) => {
+export const checkMcpRoutes = ({ manifest, aliasProbes = null, guideProbes = null }) => {
   const errors = [];
   const tools = Array.isArray(manifest.mcp_tools) ? manifest.mcp_tools : [];
   const aliases = Array.isArray(manifest.mcp_tool_aliases) ? manifest.mcp_tool_aliases : null;
@@ -687,6 +688,50 @@ export const checkMcpRoutes = ({ manifest, aliasProbes = null }) => {
           `live tools/call for alias "${alias.name}" returned -32602 (${probe.error.message ?? "invalid params"})`,
         );
       }
+    }
+  }
+
+  if (manifest.manifest_version === "4") {
+    if (!Array.isArray(manifest.query_ops) || manifest.query_ops.length === 0) {
+      errors.push("schema manifest v4 is missing non-empty query_ops array");
+    }
+    if (!Array.isArray(manifest.weakening_kinds) || manifest.weakening_kinds.length === 0) {
+      errors.push("schema manifest v4 is missing non-empty weakening_kinds array");
+    }
+  }
+
+  if (Array.isArray(guideProbes)) {
+    const guideByUri = new Map(guideProbes.map((p) => [p.uri, p]));
+    for (const tool of tools) {
+      const uri = `blood-fallow://tools/${tool.name}`;
+      const probe = guideByUri.get(uri);
+      if (!probe) {
+        errors.push(`missing live resources/read probe for tool guide "${uri}"`);
+      } else if (probe.error) {
+        errors.push(
+          `live resources/read for "${uri}" failed (${probe.error.code}): ${probe.error.message ?? "error"}`,
+        );
+      } else {
+        const text = probe.contents?.[0]?.text ?? "";
+        let parsed = null;
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = null;
+        }
+        if (
+          !parsed ||
+          parsed.tool !== tool.name ||
+          !Array.isArray(parsed.sections) ||
+          parsed.sections.length === 0
+        ) {
+          errors.push(`tool guide "${uri}" did not return valid JSON with tool and sections`);
+        }
+      }
+    }
+    const invalidProbe = guideByUri.get("blood-fallow://tools/no-such-tool");
+    if (!invalidProbe || invalidProbe.error?.code !== -32002) {
+      errors.push('unknown tool guide "blood-fallow://tools/no-such-tool" must return -32002');
     }
   }
 
@@ -1053,6 +1098,7 @@ const listMarkdownFiles = (rootDir, relDir) => {
 
 const probeLiveMcp = (binPath, workspaceDir, manifest) => {
   const aliases = Array.isArray(manifest.mcp_tool_aliases) ? manifest.mcp_tool_aliases : [];
+  const manifestTools = Array.isArray(manifest.mcp_tools) ? manifest.mcp_tools : [];
   const requests = [
     {
       jsonrpc: "2.0",
@@ -1069,6 +1115,7 @@ const probeLiveMcp = (binPath, workspaceDir, manifest) => {
     { jsonrpc: "2.0", id: 4, method: "resources/templates/list", params: {} },
   ];
   const aliasRequestIds = new Map();
+  const guideRequestIds = new Map();
   let nextId = 5;
   for (const alias of aliases) {
     if (typeof alias?.name !== "string") continue;
@@ -1082,10 +1129,28 @@ const probeLiveMcp = (binPath, workspaceDir, manifest) => {
       params: { name: alias.name, arguments: {} },
     });
   }
+  const guideUris = [
+    ...manifestTools
+      .filter((t) => typeof t?.name === "string")
+      .map((t) => `blood-fallow://tools/${t.name}`),
+    "blood-fallow://tools/no-such-tool",
+  ];
+  for (const uri of guideUris) {
+    const id = nextId;
+    nextId += 1;
+    guideRequestIds.set(id, uri);
+    requests.push({
+      jsonrpc: "2.0",
+      id,
+      method: "resources/read",
+      params: { uri },
+    });
+  }
   const input = `${requests.map((r) => JSON.stringify(r)).join("\n")}\n`;
   const stdout = runBinary(binPath, ["mcp", "--root", workspaceDir], { input });
   const responses = new Map();
   const aliasProbes = [];
+  const guideProbes = [];
   for (const line of stdout.split(/\r?\n/u)) {
     if (line.trim() === "") continue;
     const message = JSON.parse(line);
@@ -1094,6 +1159,14 @@ const probeLiveMcp = (binPath, workspaceDir, manifest) => {
         name: aliasRequestIds.get(message.id),
         error: message.error ?? null,
         result: message.result ?? null,
+      });
+      continue;
+    }
+    if (guideRequestIds.has(message.id)) {
+      guideProbes.push({
+        uri: guideRequestIds.get(message.id),
+        error: message.error ?? null,
+        contents: message.result?.contents ?? null,
       });
       continue;
     }
@@ -1108,7 +1181,13 @@ const probeLiveMcp = (binPath, workspaceDir, manifest) => {
   if (!Array.isArray(tools) || !Array.isArray(resources) || !Array.isArray(templates)) {
     throw new Error("MCP server did not return tools, resources, and resourceTemplates arrays");
   }
-  return { liveTools: tools, liveResources: resources, liveTemplates: templates, aliasProbes };
+  return {
+    liveTools: tools,
+    liveResources: resources,
+    liveTemplates: templates,
+    aliasProbes,
+    guideProbes,
+  };
 };
 
 const probeInitGuide = (binPath, workspaceDir) => {
@@ -1171,7 +1250,11 @@ export const runContractChecks = ({ binPath, rootDir = DEFAULT_ROOT }) => {
     checkHelpVsSchema({ helpOutput, manifest }),
     checkMcpParity({ manifest, ...liveMcp }),
     checkMcpSafetyInvariants({ manifest }),
-    checkMcpRoutes({ manifest, aliasProbes: liveMcp.aliasProbes }),
+    checkMcpRoutes({
+      manifest,
+      aliasProbes: liveMcp.aliasProbes,
+      guideProbes: liveMcp.guideProbes,
+    }),
     checkDocReferences({ manifest, docs }),
     checkGateWiring({ ciYml, hkPkl, verifyRepo }),
     checkServerJsonVersion({ packageBlood, serverJson }),

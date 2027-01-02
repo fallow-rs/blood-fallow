@@ -22,21 +22,22 @@ files, or use `--root`.
 
 `workspace/executeCommand` runs a read-only tool. The first argument is an object, as in the table below.
 The command name is `blood-fallow.` and the tool name, for example `blood-fallow.trace`.
-LSP exposes only read-only tools (`fix_apply` stays MCP-only).
+LSP exposes only read-only tools (`fix_apply` stays MCP-only) and ignores `max_output_bytes`, which applies to MCP only.
 
 | Tool | Effect | Arguments |
 | --- | --- | --- |
-| `analyze` (aliases `check`, `flags`) | read-only | optional `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `flags`; or `analysis` on `check`), `report_only` (default `true`), rule/analysis filters, duplication, complexity, health section, `type_aware`, `near`, `lean` |
-| `audit` | read-only | optional `kind` (`report`), `report_only` (default `true`), `base`, analysis filters, duplication, complexity, `near`, `lean` |
-| `inspect` | read-only | optional `kind` (`target`, `file`, `symbol`; alias `export`), `target`, `file`, `symbol`, or `file` + `export_name` |
-| `trace` | read-only | optional `kind` (`symbol`, `import-path`, `dependency`, `clone`), `symbol` (or `file` + `export_name`), `from` and `to`, `package_name` (legacy `dependency`), or `fingerprint` (legacy `clone`) |
-| `guard` | read-only | `files` |
-| `explain` | read-only | `rules` |
-| `security` | read-only | optional `report_only` (default `true`), `candidates`, `only_rules`, `skip_rules` |
-| `mutation` (aliases `mutation_tasks`, `mutation_inspect`) | read-only | optional `kind` (`plan`, `tasks`, `inspect`), plan options (`paths`, `base`, `all`, `skipped`, `operators`, `exclude_operators`, `mutants`), saved-report options (`report`, `mutant_id`); never executes tests |
-| `fix_preview` | read-only | optional `only_rules`, `skip_rules` (returns edit preview and `plan_id`) |
+| `analyze` (aliases `check`, `flags`) | read-only | optional `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `flags`; or `analysis` on `check`), `report_only` (default `true`), rule/analysis filters, duplication, complexity, health section, `type_aware`, `near`, `lean`, `max_output_bytes` |
+| `audit` | read-only | optional `kind` (`report`, `brief`, `decision-surface`), `report_only` (default `true`), `base`, `fail_on_weakening`, `mutation_report`, `max_decisions`, analysis filters, duplication, complexity, `near`, `lean`, `max_output_bytes` |
+| `inspect` | read-only | optional `kind` (`target`, `file`, `symbol`, `impact-closure`, `query`; alias `export`), `target`, `file`, `symbol`, `file` + `export_name`, `format` (`json` or `compact`; compact returns a JSON string in LSP), `queries`, `max_output_bytes` |
+| `trace` | read-only | optional `kind` (`symbol`, `import-path`, `dependency`, `symbol-chain`, `clone`, `symbol-impact`), `symbol` (or `file` + `export_name`), `callers`, `callees`, `depth` (default `2` on `symbol-chain`), `limit`, `from` and `to`, `package_name` (legacy `dependency`), `fingerprint` (legacy `clone`), `max_output_bytes` |
+| `guard` | read-only | `files`, optional `max_output_bytes` |
+| `explain` | read-only | `rules`, optional `max_output_bytes` |
+| `security` | read-only | optional `report_only` (default `true`), `candidates`, `only_rules`, `skip_rules`, `max_output_bytes` |
+| `mutation` (aliases `mutation_tasks`, `mutation_inspect`) | read-only | optional `kind` (`plan`, `tasks`, `inspect`), plan options (`paths`, `base`, `all`, `skipped`, `operators`, `exclude_operators`, `mutants`), saved-report options (`report`, `mutant_id`), `max_output_bytes`; never executes tests |
+| `project` | read-only | optional `kind` (`info`, `boundaries`, `suppressions`), `sections` (`entry_points`, `files`, `boundaries`), `files`, `changed_since`, `max_output_bytes` |
+| `fix_preview` | read-only | optional `only_rules`, `skip_rules`, `max_output_bytes` (returns edit preview and `plan_id`) |
 | `fix_apply` (MCP only) | writes | required `plan_id`, optional `only_rules`, `skip_rules` |
-| `doctor` | read-only | none |
+| `doctor` | read-only | optional `max_output_bytes` |
 
 ### Neovim
 
@@ -156,7 +157,7 @@ zed::register_extension!(Fallow);
 
 ## MCP server
 
-The server exposes the 11 canonical tools below. Ten tools are read-only
+The server exposes the 12 canonical tools below. Eleven tools are read-only
 (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`)
 and never change project files. `mutation` routes `plan` (`--plan`), `tasks`, and `inspect`
 without executing project tests.
@@ -176,10 +177,14 @@ bindings keep working.
 
 An unknown tool returns JSON-RPC `-32602` with nearest-name or replacement hints. Validation and
 runtime failures return `isError: true` with a protocol error JSON document
-(`{"error":true,"message":...,"exit_code":2}`) and actionable parameter hints. `analyze`, `audit`,
-and `security` default `report_only` to `true`; pass `report_only: false` to get the enforced exit
-code in the returned report document. The server accepts a JSON-RPC batch only in protocol version
-`2025-03-26`, because the other versions do not have batches.
+(`{"error":true,"message":...,"exit_code":2}`) and actionable parameter hints. Responses from successful read-only tool calls over the output cap (default `1000000` bytes,
+lowered by `max_output_bytes`) return `isError: true` with `code: "BLOOD_FALLOW_MCP_OUTPUT_LIMIT"`,
+`truncated: true`, `result_bytes`, `limit_bytes`, `help`, and `narrow[]`. `fix_apply` does not accept
+`max_output_bytes`, and exit-code-2 error responses are not truncated. `analyze`, `audit` (`kind = report`), and `security` default `report_only` to
+`true`; pass `report_only: false` to get the enforced exit code in the returned report document.
+`inspect` with `format: "compact"` returns plain text in `content` and omits `structuredContent`.
+Read `blood-fallow://tools/{name}` for per-tool guides. The server accepts a JSON-RPC batch only in
+protocol version `2025-03-26`, because the other versions do not have batches.
 
 ### MCP tools
 
@@ -187,13 +192,14 @@ code in the returned report document. The server accepts a JSON-RPC batch only i
 | Tool | Kinds | Read Only | Modifies Source | CLI Equivalent | Description |
 | --- | --- | --- | --- | --- | --- |
 | `analyze` | `combined`, `dead-code`, `architecture`, `duplication`, `health`, `flags` | yes | no | `blood-fallow --report-only \| blood-fallow dead-code --report-only \| blood-fallow architecture --report-only \| blood-fallow duplication --report-only \| blood-fallow health --report-only \| blood-fallow flags` | Finds dead code, broken boundaries, repeated code, complex functions, and feature flags. |
-| `audit` | `report` | yes | no | `blood-fallow audit --report-only` | Reports findings introduced since a Git base ref. |
-| `inspect` | `target`, `file`, `symbol` | yes | no | `blood-fallow inspect --file {file} \| blood-fallow inspect --symbol {symbol}` | Shows definitions, references, complexity, and findings of a file or symbol. |
-| `trace` | `symbol`, `import-path`, `dependency`, `clone` | yes | no | `blood-fallow trace {symbol} \| blood-fallow trace --path {from} {to} \| blood-fallow trace --dependency {package_name} \| blood-fallow duplication --trace {fingerprint}` | Traces symbol callers/callees, namespace paths, dependency uses, or clone groups. |
+| `audit` | `report`, `brief`, `decision-surface` | yes | no | `blood-fallow audit --report-only \| blood-fallow audit --brief \| blood-fallow audit --decisions` | Reports diff findings, review briefs, or structural review decisions since a Git base ref. |
+| `inspect` | `target`, `file`, `symbol`, `impact-closure`, `query` | yes | no | `blood-fallow inspect --file {file} \| blood-fallow inspect --symbol {symbol} \| blood-fallow inspect --impact-closure {file} \| blood-fallow inspect --query {queries}` | Inspects a file or symbol, computes impact closure, or runs batch graph queries. |
+| `trace` | `symbol`, `import-path`, `dependency`, `symbol-chain`, `clone`, `symbol-impact` | yes | no | `blood-fallow trace {symbol} \| blood-fallow trace --path {from} {to} \| blood-fallow trace --dependency {package_name} \| blood-fallow trace {symbol} --depth {depth} \| blood-fallow duplication --trace {fingerprint} \| blood-fallow trace --symbol-impact {symbol}` | Traces symbol callers/callees, symbol impact, namespace paths, dependencies, or clones. |
 | `guard` | none | yes | no | `blood-fallow guard {files}` | Shows boundary rules and violations of source files. Use before editing. |
 | `explain` | none | yes | no | `blood-fallow explain {rules}` | Explains rules and their fixes. |
 | `security` | none | yes | no | `blood-fallow security --report-only` | Finds security candidates. A person must verify each one. |
 | `mutation` | `plan`, `tasks`, `inspect` | yes | no | `blood-fallow mutation --plan \| blood-fallow mutation --plan {paths} \| blood-fallow mutation tasks \| blood-fallow mutation inspect {mutant_id}` | Plans mutation tests or reads saved mutation reports without running tests. |
+| `project` | `info`, `boundaries`, `suppressions` | yes | no | `blood-fallow project info \| blood-fallow project boundaries \| blood-fallow project suppressions` | Lists packages, files, entry points, boundary rules, or fallow-ignore suppressions. |
 | `fix_preview` | none | yes | no | `blood-fallow fix --dry-run` | Previews auto-fixable edits and returns a plan_id without modifying files. |
 | `fix_apply` | none | no | yes | `blood-fallow fix --plan FILE` | Applies the exact autofix plan identified by plan_id from fix_preview. |
 | `doctor` | none | yes | no | `blood-fallow doctor` | Checks the project, configuration, hooks, CI, and Blood toolchain. |
@@ -212,6 +218,7 @@ error `-32002`.
 | `blood-fallow://rules` | rules | `application/json` | no | All analysis rules with default severity, meaning, fix guidance, and fixability. |
 | `blood-fallow://tools` | tools | `application/json` | no | MCP tool catalog with safety metadata, CLI mapping, and input schemas. |
 | `blood-fallow://tasks` | tasks | `application/json` | no | Coding agent task matrix, safety rules, exit codes, and rule groups. |
+| `blood-fallow://tools/{name}` | tool-guide | `application/json` | yes | Detailed parameter, kind, and output guide for one canonical MCP tool. |
 | `blood-fallow://explain/{rule}` | explain | `application/json` | yes | Explanation and fix guidance for a rule or rule group. |
 | `skill://blood-fallow/{path}` | skill | `text/markdown` | yes | Embedded blood-fallow coding-agent skill Markdown and reference files. |
 <!-- generated:mcp-resources:end -->

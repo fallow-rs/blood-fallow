@@ -35,11 +35,16 @@ test "camelCase parameters suggest their snake_case names across all tools" {
         ("analyze", "{\"reportOnly\":false}", "report_only")
         ("audit", "{\"reportOnly\":false}", "report_only")
         ("audit", "{\"onlyAnalyses\":[\"dead-code\"]}", "only_analyses")
+        ("audit", "{\"failOnWeakening\":true}", "fail_on_weakening")
+        ("audit", "{\"kind\":\"brief\",\"mutationReport\":\"m.json\"}", "mutation_report")
+        ("audit", "{\"kind\":\"decision-surface\",\"maxDecisions\":4}", "max_decisions")
         ("security", "{\"reportOnly\":false}", "report_only")
         ("security", "{\"onlyRules\":[\"shell-exec\"]}", "only_rules")
         ("inspect", "{\"kind\":\"symbol\",\"file\":\"a.blood\",\"exportName\":\"run\"}", "export_name")
+        ("inspect", "{\"kind\":\"impact-closure\",\"file\":\"a.blood\",\"maxOutputBytes\":100}", "max_output_bytes")
         ("trace", "{\"kind\":\"symbol\",\"file\":\"a.blood\",\"exportName\":\"run\"}", "export_name")
         ("trace", "{\"kind\":\"dependency\",\"packageName\":\"kit\"}", "package_name")
+        ("project", "{\"kind\":\"suppressions\",\"changedSince\":\"main\"}", "changed_since")
         ("mutation", "{\"excludeOperators\":[\"unary-operator\"]}", "exclude_operators")
         ("mutation", "{\"kind\":\"inspect\",\"mutantId\":\"abcdef12\"}", "mutant_id")
         ("fix_apply", "{\"planId\":\"sha256:abc\"}", "plan_id")
@@ -60,6 +65,7 @@ test "one-edit typos in every canonical tool name and kind produce exact hints" 
         ("explxin", "explain")
         ("securxty", "security")
         ("mutaton", "mutation")
+        ("projxct", "project")
         ("fix_prevxew", "fix_preview")
         ("fix_apxly", "fix_apply")
         ("doctr", "doctor")
@@ -77,16 +83,25 @@ test "one-edit typos in every canonical tool name and kind produce exact hints" 
         ("analyze", "hexlth", "health")
         ("analyze", "flxgs", "flags")
         ("audit", "reprt", "report")
+        ("audit", "brxef", "brief")
+        ("audit", "decision_surface", "decision-surface")
         ("inspect", "tarxet", "target")
         ("inspect", "xile", "file")
         ("inspect", "symxol", "symbol")
+        ("inspect", "impact_closure", "impact-closure")
+        ("inspect", "quxry", "query")
         ("trace", "symxol", "symbol")
         ("trace", "import_path", "import-path")
         ("trace", "depexdency", "dependency")
+        ("trace", "symbol_chain", "symbol-chain")
         ("trace", "cloxe", "clone")
+        ("trace", "symbol_impact", "symbol-impact")
         ("mutation", "plax", "plan")
         ("mutation", "txsks", "tasks")
         ("mutation", "inspec", "inspect")
+        ("project", "inxo", "info")
+        ("project", "boundarxes", "boundaries")
+        ("project", "suppressxons", "suppressions")
     ]
     for (tool, bad, want) in kind_typos {
         let err = expect_err(tool, "{\"kind\":\"$bad\"}")?
@@ -101,6 +116,9 @@ test "rename, selector, wrong-kind, and v3 tool replacement hints match contract
     assert expect_err("analyze", "{\"workspace\":\"app\"}")?.message == "Unknown parameter 'workspace'. Use 'package'."
     assert expect_err("explain", "{\"rule\":[\"dead-public\"]}")?.message == "Unknown parameter 'rule'. Use 'rules'."
     assert expect_err("inspect", "{\"file\":\"a.blood\",\"compact\":true}")?.message == "Unknown parameter 'compact'. Use 'format'."
+    assert expect_err("inspect", "{\"kind\":\"impact-closure\",\"path\":\"a.blood\"}")?.message == "Unknown parameter 'path'. Use 'file'."
+    assert expect_err("project", "{\"kind\":\"suppressions\",\"file\":[\"a.blood\"]}")?.message == "Unknown parameter 'file'. Use 'files'."
+    assert expect_err("project", "{\"kind\":\"suppressions\",\"workspace\":\"app\"}")?.message == "Unknown parameter 'workspace'. Use 'package'."
     assert expect_err("inspect", "{\"export_name\":\"go\"}")?.message == "Unknown parameter 'export_name'. Use 'symbol'."
     assert expect_err("inspect", "{\"kind\":\"symbol\",\"export_name\":\"go\"}")?.message == "Unknown parameter 'export_name'. Use 'symbol'."
     assert expect_err("trace", "{\"export_name\":\"go\"}")?.message == "Unknown parameter 'export_name'. Use 'symbol'."
@@ -119,6 +137,9 @@ test "rename, selector, wrong-kind, and v3 tool replacement hints match contract
     assert expect_err("trace", "{\"kind\":\"symbol\",\"from\":\"app\"}")?.message == "Parameter 'from' requires kind = import-path."
 
     assert fallow.tools.args.unknown_tool_message("project_info") == "Unknown tool 'project_info'. Use project with kind = info."
+    assert fallow.tools.args.unknown_tool_message("project_boundaries") == "Unknown tool 'project_boundaries'. Use project with kind = boundaries."
+    assert fallow.tools.args.unknown_tool_message("project_suppressions") == "Unknown tool 'project_suppressions'. Use project with kind = suppressions."
+    assert fallow.tools.args.unknown_tool_message("audit_brief") == "Unknown tool 'audit_brief'. Use audit with kind = brief."
     assert fallow.tools.args.unknown_tool_message("check_health") == "Unknown tool 'check_health'. Use analyze with kind = health."
     assert fallow.tools.args.unknown_tool_message("trace_export") == "Unknown tool 'trace_export'. Use inspect with kind = symbol."
     assert fallow.tools.args.unknown_tool_message("fallow_explain") == "Unknown tool 'fallow_explain'. Use explain with rules."
@@ -127,8 +148,8 @@ test "rename, selector, wrong-kind, and v3 tool replacement hints match contract
 
 test "type, required, multi-unknown, and protocol error formatting match TS wording" {
     assert expect_err("analyze", "{\"kind\":42}")?.message.starts_with("Parameter 'kind' must be a string, got integer. Choose one of ")
-    assert expect_err("trace", "{}")?.message == "trace requires kind. Choose one of symbol, import-path, dependency, clone."
-    assert expect_err("inspect", "{}")?.message == "inspect requires kind. Choose one of target, file, symbol."
+    assert expect_err("trace", "{}")?.message == "trace requires kind. Choose one of symbol, import-path, dependency, symbol-chain, clone, symbol-impact."
+    assert expect_err("inspect", "{}")?.message == "inspect requires kind. Choose one of target, file, symbol, impact-closure, query."
     assert expect_err("trace", "{\"kind\":\"import-path\",\"from\":\"app\"}")?.message == "Missing required parameter 'to' for trace (kind = import-path)."
     assert expect_err("guard", "{}")?.message == "Missing required parameter 'files' for guard."
     assert expect_err("guard", "{\"files\":[]}")?.message == "Parameter 'files' must contain at least 1 item, got 0."

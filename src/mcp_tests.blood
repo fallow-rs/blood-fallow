@@ -74,7 +74,8 @@ test "initialize, ping, notifications, tools/list, and resources follow the prot
         assert get(m[1], "result").is_object() && get(m[1], "id").as_u64() == .Some(2)
         let tools = get(m[2], "result.tools")
         let names = [text(tools, "$i.name") for i in 0..tools.len()]
-        assert names == ["analyze", "audit", "inspect", "trace", "guard", "explain", "security", "mutation", "fix_preview", "fix_apply", "doctor"]
+        assert names == ["analyze", "audit", "inspect", "trace", "guard", "explain", "security", "mutation", "project", "fix_preview", "fix_apply", "doctor"]
+        assert std.json.encode(get(m[2], "result")).len() <= 14500
         for i in 0..tools.len() {
             assert text(tools, "$i.inputSchema.type") == "object"
             assert get(tools, "$i.inputSchema.oneOf").is_null()
@@ -112,16 +113,24 @@ test "resources/list, resources/templates/list, and resources/read serve catalog
         input.push(request(16, "resources/read", "{\"uri\":\"skill://blood-fallow/%2e%2e/etc/passwd\"}"))
         input.push(request(17, "resources/read", "{\"uri\":\"skill://blood-fallow/references/../SKILL.md\"}"))
         input.push(request(18, "resources/read", "{\"uri\":\"skill://blood-fallow/missing.md\"}"))
+        input.push(request(19, "resources/read", "{\"uri\":\"blood-fallow://tools/inspect\"}"))
+        input.push(request(20, "resources/read", "{\"uri\":\"blood-fallow://tools/project\"}"))
+        input.push(request(21, "resources/read", "{\"uri\":\"blood-fallow://tools/no-such-tool\"}"))
+        input.push(request(22, "resources/read", "{\"uri\":\"blood-fallow://tools/check\"}"))
+        input.push(request(23, "resources/read", "{\"uri\":\"blood-fallow://tools/../etc/passwd\"}"))
+        input.push(request(24, "resources/read", "{\"uri\":\"blood-fallow://tools/%2e%2e/analyze\"}"))
         let m = session(input, 0)?
-        assert m.len() == 18
+        assert m.len() == 24
         let list = get(m[0], "result.resources")
         let uris = [text(list, "$i.uri") for i in 0..list.len()]
         assert uris == ["blood-fallow://schema", "blood-fallow://rules", "blood-fallow://tools", "blood-fallow://tasks"]
         let templates = get(m[1], "result.resourceTemplates")
-        assert templates.len() == 2
-        assert text(templates, "0.uriTemplate") == "blood-fallow://explain/{rule}"
-        assert text(templates, "1.uriTemplate") == "skill://blood-fallow/{path}"
-        assert text(templates, "1.mimeType") == "text/markdown"
+        assert templates.len() == 3
+        assert text(templates, "0.uriTemplate") == "blood-fallow://tools/{name}"
+        assert text(templates, "0.mimeType") == "application/json"
+        assert text(templates, "1.uriTemplate") == "blood-fallow://explain/{rule}"
+        assert text(templates, "2.uriTemplate") == "skill://blood-fallow/{path}"
+        assert text(templates, "2.mimeType") == "text/markdown"
         let schema = std.json.Value.parse(text(m[2], "result.contents.0.text"))?
         assert text(m[2], "result.contents.0.mimeType") == "application/schema+json"
         assert text(schema, "manifest_version") == "4"
@@ -130,7 +139,7 @@ test "resources/list, resources/templates/list, and resources/read serve catalog
         let rules = std.json.Value.parse(text(m[3], "result.contents.0.text"))?
         assert get(rules, "rules").len() > 0
         let tools = std.json.Value.parse(text(m[4], "result.contents.0.text"))?
-        assert get(tools, "tools").len() == 11
+        assert get(tools, "tools").len() == 12
         assert get(tools, "aliases").len() == 4
         let tasks = std.json.Value.parse(text(m[5], "result.contents.0.text"))?
         assert get(tasks, "task_matrix").len() > 0 && get(tasks, "agent_rules").len() > 0 && get(tasks, "exit_codes").is_object()
@@ -150,6 +159,14 @@ test "resources/list, resources/templates/list, and resources/read serve catalog
         assert get(m[15], "error.code").as_i64() == .Some(-32002)
         assert get(m[16], "error.code").as_i64() == .Some(-32002)
         assert get(m[17], "error.code").as_i64() == .Some(-32002)
+        let inspect_guide = std.json.Value.parse(text(m[18], "result.contents.0.text"))?
+        assert text(inspect_guide, "tool") == "inspect" && get(inspect_guide, "sections").len() > 0 && get(inspect_guide, "narrow.query.0").as_str() == .Some("queries")
+        let project_guide = std.json.Value.parse(text(m[19], "result.contents.0.text"))?
+        assert text(project_guide, "tool") == "project" && get(project_guide, "kinds").len() == 3
+        assert get(m[20], "error.code").as_i64() == .Some(-32002)
+        assert get(m[21], "error.code").as_i64() == .Some(-32002)
+        assert get(m[22], "error.code").as_i64() == .Some(-32002)
+        assert get(m[23], "error.code").as_i64() == .Some(-32002)
     }
 }
 
@@ -201,13 +218,23 @@ test "each read tool gives the same document as the command line" {
             ("check", "{\"analysis\":\"dead-code\"}", ["dead-code", "--report-only"])
             ("trace", "{\"symbol\":\"app.b.go\"}", ["trace", "app.b.go"])
             ("trace", "{\"kind\":\"symbol\",\"file\":\"b.blood\",\"export_name\":\"go\"}", ["trace", "b.blood:go"])
+            ("trace", "{\"kind\":\"symbol-chain\",\"symbol\":\"app.b.go\"}", ["trace", "app.b.go", "--depth=2"])
+            ("trace", "{\"kind\":\"symbol-impact\",\"symbol\":\"app.b.go\"}", ["trace", "--symbol-impact", "app.b.go"])
             ("trace", "{\"from\":\"app\",\"to\":\"app.b\"}", ["trace", "--path", "app", "app.b"])
             ("trace", "{\"dependency\":\"kit\"}", ["trace", "--dependency", "kit"])
             ("trace", "{\"kind\":\"dependency\",\"package_name\":\"kit\"}", ["trace", "--dependency", "kit"])
             ("inspect", "{\"file\":\"a.blood\"}", ["inspect", "--file", "a.blood"])
+            ("inspect", "{\"file\":\"a.blood\",\"format\":\"json\"}", ["inspect", "--file", "a.blood"])
             ("inspect", "{\"symbol\":\"app.b.go\"}", ["inspect", "--symbol", "app.b.go"])
             ("inspect", "{\"kind\":\"target\",\"target\":{\"type\":\"file\",\"file\":\"a.blood\"}}", ["inspect", "--file", "a.blood"])
             ("inspect", "{\"kind\":\"export\",\"file\":\"b.blood\",\"export_name\":\"go\"}", ["inspect", "--symbol", "b.blood:go"])
+            ("inspect", "{\"kind\":\"impact-closure\",\"file\":\"b.blood\"}", ["inspect", "--impact-closure", "b.blood"])
+            ("inspect", "{\"kind\":\"query\",\"queries\":[{\"op\":\"graph.modules\"}]}", ["inspect", "--query", "[{\"op\":\"graph.modules\"}]"])
+            ("project", "{}", ["project", "info"])
+            ("project", "{\"kind\":\"info\",\"sections\":[\"entry_points\",\"files\",\"boundaries\"]}", ["project", "info", "--entry-points", "--files", "--boundaries"])
+            ("project", "{\"kind\":\"boundaries\"}", ["project", "boundaries"])
+            ("project", "{\"kind\":\"suppressions\"}", ["project", "suppressions"])
+            ("project", "{\"kind\":\"suppressions\",\"files\":[\"a.blood\"]}", ["project", "suppressions", "--file=a.blood"])
             ("guard", "{\"files\":[\"a.blood\",\"b.blood\"]}", ["guard", "a.blood", "b.blood"])
             ("explain", "{\"rules\":[\"dead-public\"]}", ["explain", "dead-public"])
             ("security", "{\"candidates\":true}", ["security", "--candidates", "--report-only"])
@@ -338,5 +365,71 @@ test "a tool cannot get options and reports its errors" {
         for forbidden in ["fix", "watch", "lsp", "mcp", "init", "setup", "report"] {
             assert get(session(tool(forbidden, "{}"), 0)?[0], "error.code").as_i64() == .Some(-32602)
         }
+    }
+}
+
+test "inspect compact format omits structuredContent and max_output_bytes refuses oversized responses" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let compact = session(tool("inspect", "{\"file\":\"a.blood\",\"format\":\"compact\"}"), 0)?
+        assert get(compact[0], "result.isError").as_bool() == .Some(false)
+        assert get(compact[0], "result.structuredContent").is_null()
+        assert text(compact[0], "result.content.0.text").starts_with("blood-fallow a.blood\n")
+
+        let compact_target = session(tool("inspect", "{\"kind\":\"target\",\"target\":{\"type\":\"file\",\"file\":\"a.blood\"},\"format\":\"compact\"}"), 0)?
+        assert get(compact_target[0], "result.isError").as_bool() == .Some(false)
+        assert get(compact_target[0], "result.structuredContent").is_null()
+        assert text(compact_target[0], "result.content.0.text") == text(compact[0], "result.content.0.text")
+
+        let capped = session(tool("analyze", "{\"max_output_bytes\":40}"), 0)?
+        assert get(capped[0], "result.isError").as_bool() == .Some(true)
+        assert get(capped[0], "result.structuredContent").is_null()
+        let err = std.json.Value.parse(text(capped[0], "result.content.0.text"))?
+        assert get(err, "error").as_bool() == .Some(true)
+        assert get(err, "exit_code").as_u64() == .Some(2)
+        assert get(err, "truncated").as_bool() == .Some(true)
+        assert (get(err, "result_bytes").as_u64() ?? 0) > 40
+        assert get(err, "limit_bytes").as_u64() == .Some(40)
+        assert text(err, "code") == "BLOOD_FALLOW_MCP_OUTPUT_LIMIT"
+        assert !text(err, "message").is_empty() && !text(err, "help").is_empty()
+        assert text(err, "narrow.0") == "only_analyses"
+
+        let capped_compact = session(tool("inspect", "{\"file\":\"a.blood\",\"format\":\"compact\",\"max_output_bytes\":5}"), 0)?
+        assert get(capped_compact[0], "result.isError").as_bool() == .Some(true)
+        let cerr = std.json.Value.parse(text(capped_compact[0], "result.content.0.text"))?
+        assert text(cerr, "code") == "BLOOD_FALLOW_MCP_OUTPUT_LIMIT" && get(cerr, "narrow").len() == 0
+
+        let capped_callers = session(tool("trace", "{\"kind\":\"symbol-chain\",\"symbol\":\"app.b.go\",\"callers\":true,\"max_output_bytes\":5}"), 0)?
+        let terr = std.json.Value.parse(text(capped_callers[0], "result.content.0.text"))?
+        assert text(terr, "code") == "BLOOD_FALLOW_MCP_OUTPUT_LIMIT" && text(terr, "narrow.0") == "depth"
+
+        let capped_info = session(tool("project", "{\"kind\":\"info\",\"max_output_bytes\":5}"), 0)?
+        let perr = std.json.Value.parse(text(capped_info[0], "result.content.0.text"))?
+        assert text(perr, "code") == "BLOOD_FALLOW_MCP_OUTPUT_LIMIT" && get(perr, "narrow").len() == 0
+
+        // fix_apply rejects max_output_bytes before writing any file.
+        let before = std.sys.Fs.read_text("/p/a.blood")?
+        let preview = session(tool("fix_preview", "{}"), 0)?
+        let plan_id = text(preview[0], "result.structuredContent.plan_id")
+        let apply_bad = session(tool("fix_apply", "{\"plan_id\":\"$plan_id\",\"max_output_bytes\":10}"), 0)?
+        assert get(apply_bad[0], "result.isError").as_bool() == .Some(true)
+        assert std.sys.Fs.read_text("/p/a.blood")? == before
+
+        // max_output_bytes above the server cap (1,000,000) cannot raise the cap.
+        let huge = "{\"ok\":\"${"x".repeat(1_000_050)}\"}"
+        let raised_out = provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(tool("analyze", "{\"max_output_bytes\":2000000}"))
+            assert fallow.mcp.serve({ _ => fallow.rpc.Reply { ok: true, text: huge.clone() } })? == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        let raised = std.json.Value.parse(raised_out.trim())?
+        assert get(raised, "result.isError").as_bool() == .Some(true)
+        let rerr = std.json.Value.parse(text(raised, "result.content.0.text"))?
+        assert text(rerr, "code") == "BLOOD_FALLOW_MCP_OUTPUT_LIMIT" && get(rerr, "limit_bytes").as_u64() == .Some(1_000_000)
+
+        let bad_query = session(tool("inspect", "{\"kind\":\"query\",\"queries\":[]}"), 0)?
+        assert get(bad_query[0], "result.isError").as_bool() == .Some(true)
+        let qerr = std.json.Value.parse(text(bad_query[0], "result.content.0.text"))?
+        assert text(qerr, "code") == "BLOOD_FALLOW_INVALID_QUERY"
     }
 }

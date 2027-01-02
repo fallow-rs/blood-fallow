@@ -24,8 +24,17 @@ struct RuleRow {
     fixable: bool
 }
 
+@derive(std.Json)
+struct GuideSection {
+    topic: str
+    summary: str
+    detail: str
+}
+
 priv const EXPLAIN_PREFIX: str = "blood-fallow://explain/"
+priv const TOOLS_PREFIX: str = "blood-fallow://tools/"
 priv const SKILL_PREFIX: str = "skill://blood-fallow/"
+priv const TOOL_GUIDE_NOTE: str = "This guide explains parameters, kinds, and output for one tool. Read only the guide for the tool you are about to call."
 
 /// All MCP resources and resource templates in deterministic order.
 pub fn all() -> Vec<Resource> {
@@ -49,6 +58,11 @@ pub fn all() -> Vec<Resource> {
             uri: "blood-fallow://tasks", name: "tasks"
             description: "Coding agent task matrix, safety rules, exit codes, and rule groups."
             mime_type: "application/json", template: false
+        }
+        Resource {
+            uri: "blood-fallow://tools/{name}", name: "tool-guide"
+            description: "Detailed parameter, kind, and output guide for one canonical MCP tool."
+            mime_type: "application/json", template: true
         }
         Resource {
             uri: "blood-fallow://explain/{rule}", name: "explain"
@@ -145,6 +159,119 @@ priv fn skill_resource(uri: str, encoded_path: str) -> Content fails { NotFound 
     fail NotFound { message: "there is no resource `$uri`" }
 }
 
+priv fn section(topic: str, summary: str, detail: str) -> GuideSection {
+    GuideSection { topic: topic.clone(), summary: summary.clone(), detail: detail.clone() }
+}
+
+priv fn output_limit_section() -> GuideSection {
+    section(
+        "max_output_bytes"
+        "What to do when a response exceeds the output byte cap."
+        "The server refuses a response over its cap (1000000 bytes by default, or lower when max_output_bytes is passed) with isError true, exit_code 2, code BLOOD_FALLOW_MCP_OUTPUT_LIMIT, result_bytes, limit_bytes, and narrow[]. Retry with one or more parameters listed in narrow[] to reduce the payload."
+    )
+}
+
+priv fn guide_sections_core(name: str) -> Vec<GuideSection> {
+    match name {
+        "analyze" => [
+            section("kind", "Select one analysis or run all default checks.", "Default kind combined runs dead-code, architecture, duplication, and health. Use kind dead-code, architecture, duplication, health, or flags for focused scans. Legacy aliases check (mapping analysis to kind) and flags remain callable.")
+            section("filters", "Narrow findings by analysis or rule.", "Use only_analyses or skip_analyses on kind combined. Use only_rules or skip_rules on standalone kinds (dead-code, architecture, duplication, health). Set lean true to share repeated actions in _meta.actions.")
+            section("report_only", "Control enforced gate exit codes in the JSON document.", "report_only defaults to true so findings and gate_outcomes return with exit_code 0. Pass report_only false to receive the enforced exit_code 1 inside structuredContent.")
+            output_limit_section()
+        ]
+        "audit" => [
+            section("kind", "Choose diff findings, review brief, or decision surface.", "Default kind report returns findings introduced since base (default origin/main). Kind brief renders a review-ready audit-brief envelope with triage, impact closure, focus ranking, weakening signals, and decisions, always exiting 0. Kind decision-surface extracts 3 to 5 ranked structural review decisions, always exiting 0.")
+            section("fail_on_weakening", "Detect guardrail weakening on kind report.", "Pass fail_on_weakening true to arm all four Blood weakening kinds (suppression-added, test-weakened, threshold-lowered, security-check-removed), a list of specific kinds, or false to disable audit.failOnWeakening from blood-fallow.json.")
+            section("brief_options", "Join saved mutation survivors into kind brief.", "Pass mutation_report on kind brief to fold fresh added-line surviving mutants into focus scoring and mutation_focus. Pass max_decisions (3 to 5, default 4) on kind decision-surface.")
+            output_limit_section()
+        ]
+        "inspect" => [
+            section("kind", "Inspect targets, compute impact closure, or run batch graph queries.", "Use kind file, symbol (alias export), or target ({type, file?, symbol?, export_name?}) for definitions, references, complexity, and findings. Use kind impact-closure with file for transitive affected files, affected packages, and coordination gaps. Use kind query with queries (1 to 32 {op, params} entries) to query one shared graph build.")
+            section("format", "Request compact plain-text output on target, file, or symbol.", "Set format compact to receive a plain-text summary within 1024 UTF-8 bytes and no structuredContent in MCP (a JSON string in LSP). Default format is json.")
+            output_limit_section()
+        ]
+        "trace" => [
+            section("kind", "Trace symbol reachability, call chains, impact, paths, dependencies, or clones.", "Use kind symbol for depth-1 callers and callees, kind symbol-chain for multi-hop chains (depth defaults to 2, optional callers, callees, limit), kind symbol-impact for direct consumers, affected files, and targeted tests, kind import-path for namespace paths, kind dependency for package uses, and kind clone for duplication groups.")
+            section("symbol_target", "Identify symbols by full name, suffix, or file plus export_name.", "Pass symbol as a full path, unique suffix, or FILE:SYMBOL. Alternatively pass file and export_name together on kind symbol, symbol-chain, or symbol-impact.")
+            output_limit_section()
+        ]
+        "project" => [
+            section("kind", "Inspect project layout, boundary rules, or suppressions.", "Default kind info returns packages, file counts, and entry points; pass sections with any of entry_points, files, or boundaries for detailed lists. Kind boundaries lists configured namespace rules and namespaces. Kind suppressions lists fallow-ignore comments with reasons, validity, and staleness.")
+            section("suppressions_filters", "Scope suppression inventories to specific files or Git diffs.", "On kind suppressions, pass files (array of source paths) or changed_since (Git ref) to limit the inventory.")
+            output_limit_section()
+        ]
+        _ => []
+    }
+}
+
+priv fn guide_sections_extra(name: str) -> Vec<GuideSection> {
+    match name {
+        "guard" => [
+            section("files", "Check active boundary rules before editing.", "Pass one or more source file paths in files to inspect applicable namespace boundary rules and active violations before making edits.")
+        ]
+        "explain" => [
+            section("rules", "Read rule meanings and fix advice without scanning project files.", "Pass one or more rule names or rule groups (unused-deps, misplaced-deps, suppressions) in rules.")
+        ]
+        "security" => [
+            section("candidates", "Scan for local security candidates requiring human review.", "Default rules run high-confidence checks. Set candidates true to include lower-confidence rules. report_only defaults to true.")
+            output_limit_section()
+        ]
+        "mutation" => [
+            section("kind", "Plan mutants or read saved mutation reports without running tests.", "Default kind plan runs mutation --plan with optional paths, base, all, skipped, operators, exclude_operators, or mutants. Kind tasks lists surviving and uncovered mutants from a saved report. Kind inspect shows full source context for one mutant_id (full ID or unique prefix of at least 6 chars). Legacy aliases mutation_tasks and mutation_inspect remain callable.")
+            output_limit_section()
+        ]
+        "fix_preview" => [
+            section("workflow", "Preview autofix edits and capture plan_id.", "Returns the exact edit plan and plan_id without writing files. Present the preview to a person before calling fix_apply with the same plan_id and rule filters.")
+            output_limit_section()
+        ]
+        "fix_apply" => [
+            section("safety", "Apply only an exact, fresh approved plan.", "Requires the exact plan_id returned by fix_preview and matching only_rules or skip_rules filters. Fails closed without editing files if any target file changed on disk. Run blood check and blood test after applying.")
+        ]
+        "doctor" => [
+            section("checks", "Verify project layout, configuration, hooks, CI, and toolchain.", "Runs local health checks and returns exit_code 2 (isError true in MCP) when any check reports status error.")
+        ]
+        _ => []
+    }
+}
+
+priv fn narrow_map_json(t: fallow.tools.Tool) -> str {
+    let entries: Vec<str> = []
+    for r in t.routes {
+        let params = fallow.tools.narrow_params(t.name, r.kind)
+        if params.is_empty() { continue }
+        let key = if r.kind.is_empty() { "default" } else { r.kind.clone() }
+        entries.push("${std.json.encode(key)}:${std.json.encode(params)}")
+    }
+    "{${std.text.join(entries, ",")}}"
+}
+
+priv fn is_safe_tool_name(name: str) -> bool {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name == "." || name == ".." {
+        return false
+    }
+    true
+}
+
+priv fn tool_guide_resource(uri: str, encoded_name: str) -> Content fails { NotFound } {
+    if encoded_name.is_empty() { fail NotFound { message: "there is no resource `$uri`" } }
+    let decoded = ""
+    try { std.enc.push_percent_decode(mut decoded, encoded_name)? } catch {
+        std.Malformed { .. } => fail NotFound { message: "there is no resource `$uri`" }
+    }
+    if !is_safe_tool_name(decoded) { fail NotFound { message: "there is no resource `$uri`" } }
+    for t in fallow.tools.all() {
+        if t.name != decoded { continue }
+        let read_only = t.effect is .Reads
+        let modifies = t.effect is .Writes
+        let kinds = [r.kind.clone() for r in t.routes if !r.kind.is_empty()]
+        let sections = guide_sections_core(t.name)
+        if sections.is_empty() { sections = guide_sections_extra(t.name) }
+        let body = "{\"tool\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.about)},\"note\":${std.json.encode(TOOL_GUIDE_NOTE)},\"read_only\":$read_only,\"modifies_source\":$modifies,\"kinds\":${std.json.encode(kinds)},\"cli_commands\":${fallow.tools.cli_commands_json(t)},\"narrow\":${narrow_map_json(t)},\"sections\":${std.json.encode(sections)}}\n"
+        return Content { uri: uri.clone(), mime_type: "application/json", text: body }
+    }
+    fail NotFound { message: "there is no tool guide `$uri`" }
+}
+
 /// Reads one MCP resource by URI. `schema_doc` supplies `blood-fallow://schema` without creating a module cycle.
 pub fn read(uri: str, schema_doc: () -> str) -> Content fails { NotFound } {
     if uri == "blood-fallow://schema" {
@@ -159,6 +286,9 @@ pub fn read(uri: str, schema_doc: () -> str) -> Content fails { NotFound } {
     if uri == "blood-fallow://tasks" {
         let body = "{\"task_matrix\":${std.json.encode(fallow.agent.tasks())},\"agent_rules\":${std.json.encode(fallow.agent.rules())},\"exit_codes\":${fallow.agent.exit_codes_json()},\"rule_groups\":${fallow.agent.rule_groups_json()}}\n"
         return Content { uri: uri.clone(), mime_type: "application/json", text: body }
+    }
+    if uri.starts_with(TOOLS_PREFIX) {
+        return tool_guide_resource(uri, uri[TOOLS_PREFIX.len()..uri.len()])?
     }
     if uri.starts_with(EXPLAIN_PREFIX) {
         return explain_resource(uri, uri[EXPLAIN_PREFIX.len()..uri.len()])?

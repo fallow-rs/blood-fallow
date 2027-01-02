@@ -196,18 +196,23 @@ Find the first incorrect stage before editing:
   size guard.
 - `src/nearest.blood`: word-aligned nearest-name scoring, edit-distance typo
   fallback, and `camel_to_snake` normalization for MCP hints.
-- `src/tools.blood`: canonical kind-routed tool registry, legacy alias table,
-  and flat JSON Schema generation for LSP and MCP.
+- `src/tools.blood`: 12-tool canonical kind-routed registry (including
+  `project`, `audit` brief/decisions/weakening, `inspect` impact-closure/query/
+  compact, `trace` symbol-chain/symbol-impact), narrowing-parameter table,
+  legacy alias table, and flat JSON Schema generation for LSP and MCP.
 - `src/tools_args.blood`: MCP/LSP argument validation, route inference, target
-  lifting, legacy key mapping, and actionable error hints.
-- `src/resources.blood`: MCP resource catalog and schema-backed rule, tool, and
-  alias JSON arrays.
+  lifting, `max_output_bytes` extraction, legacy key mapping, and actionable
+  error hints.
+- `src/resources.blood`: MCP resource catalog, per-tool `blood-fallow://tools/{name}`
+  guides, and schema-backed rule, tool, and alias JSON arrays.
 - `src/agent.blood`, `src/agents.blood`: coding-agent rules, task matrix,
   embedded guides, and host setup definitions.
 - `src/lsp.blood`: stdio LSP server (diagnostics, hover, `executeCommand`
-  advertising canonical and legacy read-only tools).
+  advertising all canonical and legacy read-only tools and returning JSON
+  strings for `Call.text` calls).
 - `src/mcp.blood`: stdio MCP server (protocol versions `2025-11-25` down to
-  `2024-11-05`, kind-routed tools, protocol error documents).
+  `2024-11-05`, kind-routed tools, `max_output_bytes` cap with
+  `BLOOD_FALLOW_MCP_OUTPUT_LIMIT` and `narrow[]`, protocol error documents).
 
 ## System invariants
 

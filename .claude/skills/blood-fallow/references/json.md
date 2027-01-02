@@ -14,9 +14,10 @@ Every non-baseline JSON response includes the protocol header:
 
 ## Envelope Fields
 
-- **Standard command documents** add `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `audit`, `security`, `trace`, `inspect-target`, `guard`, `fix`, `mutation-plan`, `mutation`, `mutation-tasks`, `mutation-inspect`, `mutation-verify-tests`, `flags`, `explain`, `doctor`, `hooks`, `agent-setup`, `init`).
+- **Standard command documents** add `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `audit`, `audit-brief`, `decision-surface`, `security`, `trace`, `symbol-impact`, `inspect-target`, `impact-closure`, `graph-query`, `guard`, `project-info`, `list-boundaries`, `suppression-inventory`, `fix`, `mutation-plan`, `mutation`, `mutation-tasks`, `mutation-inspect`, `mutation-verify-tests`, `flags`, `explain`, `doctor`, `hooks`, `agent-setup`, `init`).
 - All standard command documents except `explain` also include `exit_code` (`0`, `1`, or `2`).
-- **Error documents** omit `kind` and include `error: true`, `message`, and `exit_code: 2`.
+- **Error documents** omit `kind` and include `error: true`, `message`, and `exit_code: 2`, plus optional `code`, `help`, `context`, `truncated`, `result_bytes`, `limit_bytes`, and `narrow`.
+- **Compact inspection output** (`inspect --format compact` or MCP `inspect` with `format: "compact"`) emits plain text within 1,024 UTF-8 bytes (`blood-fallow <path>`, `finding <kind> <path>:<line> <text>`, and `truncated <n> more` on overflow). Over MCP, it omits `structuredContent`. Over LSP, it returns a JSON string.
 
 ## Gate Outcomes
 
@@ -38,6 +39,27 @@ Analysis reports and mutation runs include `gate_outcomes`:
 Pass `--report-only` to keep `status` and `observed` while setting `enforced: false` and returning exit code `0`.
 
 Pass `--lean` on analysis reports to deduplicate repeated finding `actions` into `_meta.actions`.
+
+## Audit Intelligence Envelopes and Weakening Gate
+
+- When `--fail-on-weakening` (or `audit.failOnWeakening` in `blood-fallow.json`) is armed on `audit`, the report adds `weakening[]` (`{kind, file, evidence}`) and `gate_outcomes["guardrail-weakening"]` with `status` (`pass`, `fail`, or `skipped`) and `threshold_label`.
+- `audit --brief` emits `kind: "audit-brief"` with `verdict`, `changed_files_count`, `base_ref`, `head_sha`, `summary`, `triage`, `graph_facts`, `partition`, `impact_closure`, `focus`, `deltas`, `weakening`, `dead_code`, `duplication`, `complexity`, `cleared_complexity`, `decisions`, and optional `mutation_focus`. It exits `0` on valid runs.
+- `audit --decisions` emits `kind: "decision-surface"` with `decisions[]` (categories `coupling-boundary`, `public-api-contract`, `dependency`), `signal_count`, and optional `truncated`. It exits `0` on valid runs.
+
+## Impact, Query, and Project Envelopes
+
+- `inspect-target` includes additive `target` and `identity` fields alongside `file`, `definitions`, `references`, `complexity`, and `findings`.
+- `impact-closure` includes `seed[]`, `affected_count`, `affected_not_shown[]`, `affected_packages[]`, `coordination_gap[]`, and optional `unread_sources`.
+- `trace` includes additive `symbol_found`, `depth`, `best_effort`, per-hop `depth`, and optional `callees_omitted` and `unresolved_callees[]`.
+- `symbol-impact` includes `target`, `status`, `direct_consumers[]`, `total_direct_consumer_count`, `affected_files[]`, `total_affected_file_count`, `targeted_tests[]`, `total_targeted_test_count`, and `confidence`.
+- `graph-query` includes `results[]` (`{op, data}`) in request order. Invalid batch requests fail with `code: "BLOOD_FALLOW_INVALID_QUERY"`.
+- `project-info` includes `package_count`, `packages[]`, `file_count`, `entry_point_count`, and optional `files[]`, `entry_points[]`, `boundaries`, and `unread`.
+- `list-boundaries` includes `boundaries` (`configured`, `rule_count`, `rules[]`, `namespace_count`, `namespaces[]`).
+- `suppression-inventory` includes `summary` (`total`, `files`, `without_reason`, `stale`, `by_kind[]`) and `files[]`.
+
+## MCP Output Size Cap
+
+MCP tool responses over the output byte cap (default `1000000` bytes, lowered by `max_output_bytes`) return `isError: true` with `error: true`, `exit_code: 2`, `truncated: true`, `result_bytes`, `limit_bytes`, `code: "BLOOD_FALLOW_MCP_OUTPUT_LIMIT"`, `message`, `help`, and `narrow[]`.
 
 ## Saved Mutation Reports and Mutation Gates
 

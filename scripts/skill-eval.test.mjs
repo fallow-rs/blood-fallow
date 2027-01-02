@@ -265,12 +265,27 @@ if (argv[0] === "mcp") {
     }
     if (req.method === "resources/list") {
       reply(req.id, {
-        resources: manifest.mcp_resources.map((r) => ({
-          uri: r.uri,
-          name: r.name,
-          mimeType: r.mime_type,
-          description: r.description,
-        })),
+        resources: manifest.mcp_resources
+          .filter((r) => !r.template)
+          .map((r) => ({
+            uri: r.uri,
+            name: r.name,
+            mimeType: r.mime_type,
+            description: r.description,
+          })),
+      });
+      return;
+    }
+    if (req.method === "resources/templates/list") {
+      reply(req.id, {
+        resourceTemplates: manifest.mcp_resources
+          .filter((r) => r.template)
+          .map((r) => ({
+            uriTemplate: r.uri,
+            name: r.name,
+            mimeType: r.mime_type,
+            description: r.description,
+          })),
       });
       return;
     }
@@ -284,6 +299,23 @@ if (argv[0] === "mcp") {
         reply(req.id, {
           contents: [{ uri, mimeType: "text/markdown", text: "---\\nname: blood-fallow\\n---\\n# blood-fallow\\n" }],
         });
+      } else if (typeof uri === "string" && uri.startsWith("blood-fallow://tools/")) {
+        const toolName = uri.slice("blood-fallow://tools/".length);
+        const found = manifest.mcp_tools.find((t) => t.name === toolName);
+        if (!found || toolName.includes("/") || toolName.includes("..")) {
+          failRpc(req.id, -32002, "unknown tool guide");
+        } else {
+          reply(req.id, {
+            contents: [{
+              uri,
+              mimeType: "application/json",
+              text: JSON.stringify({
+                tool: found.name,
+                sections: [{ topic: "kind", summary: "s", detail: "d" }],
+              }),
+            }],
+          });
+        }
       } else {
         failRpc(req.id, -32002, "unknown resource URI");
       }
@@ -292,21 +324,190 @@ if (argv[0] === "mcp") {
     if (req.method === "tools/call") {
       const name = req.params?.name;
       const args = req.params?.arguments ?? {};
-      if (name === "analyze") {
-        const analysis = args.kind ?? "dead-code";
-        if (!["dead-code", "architecture", "duplication", "health"].includes(analysis)) {
+      const sendOk = (doc, narrow = []) => {
+        const text = JSON.stringify(doc);
+        const cap = typeof args.max_output_bytes === "number" ? Math.min(args.max_output_bytes, 1_000_000) : 1_000_000;
+        if (text.length > cap) {
+          const err = {
+            error: true,
+            exit_code: 2,
+            truncated: true,
+            result_bytes: text.length,
+            limit_bytes: cap,
+            code: "BLOOD_FALLOW_MCP_OUTPUT_LIMIT",
+            message: "output over cap",
+            help: "use narrow",
+            narrow,
+          };
+          reply(req.id, { content: [{ type: "text", text: JSON.stringify(err) }], isError: true });
+          return;
+        }
+        reply(req.id, {
+          content: [{ type: "text", text }],
+          structuredContent: doc,
+          isError: false,
+        });
+      };
+      if (name === "analyze" || name === "check" || name === "flags") {
+        const analysis = name === "flags" ? "flags" : (args.kind ?? args.analysis ?? "combined");
+        if (analysis === "flags") {
+          sendOk({ ...header, kind: "flags", exit_code: 0, total_flags: 0, dynamic_reads: 0, flags: [] });
+          return;
+        }
+        if (!["combined", "dead-code", "architecture", "duplication", "health"].includes(analysis)) {
           reply(req.id, {
-            content: [{ type: "text", text: "invalid analysis" }],
+            content: [{ type: "text", text: JSON.stringify({ error: true, message: "invalid analysis", exit_code: 2 }) }],
             isError: true,
           });
           return;
         }
-        const doc = makeReport(analysis, [analysis], [deadPrivateFinding("src/main.blood", "unused_helper")]);
-        reply(req.id, {
-          content: [{ type: "text", text: JSON.stringify(doc) }],
-          structuredContent: doc,
-          isError: false,
+        const checks = analysis === "combined" ? ["dead-code", "architecture", "duplication", "health"] : [analysis];
+        const doc = makeReport(analysis, checks, [deadPrivateFinding("src/main.blood", "unused_helper")]);
+        sendOk(doc, ["only_analyses", "skip_analyses", "kind", "lean"]);
+        return;
+      }
+      if (name === "audit") {
+        const kind = args.kind ?? "report";
+        if (kind === "brief") {
+          sendOk({
+            ...header,
+            kind: "audit-brief",
+            exit_code: 0,
+            verdict: "fail",
+            changed_files_count: 1,
+            base_ref: args.base ?? "origin/main",
+            head_sha: "abc123",
+            summary: { dead_code_findings: 1, dead_code_has_errors: true, duplication_clone_groups: 0, complexity_findings: 0, max_cyclomatic: null },
+            triage: { files: 1, hunks: 1, net_lines: 4, risk_class: "low", review_effort: "glance" },
+            graph_facts: { exports_added: 0, exports_removed: 0, api_width_delta: 0, boundaries_touched: [] },
+            partition: { units: [], order: [], independent_slices: [] },
+            impact_closure: { affected_count: 0, affected_not_shown: [], affected_by_dir: [], affected_by_dir_omitted: 0, coordination_gap: [] },
+            focus: { review_here: [], deprioritized: [] },
+            deltas: { boundary_introduced: [], cycle_introduced: [], public_api_added: [], public_api_removed: [], dependency_added: [], dependency_major_bumped: [] },
+            weakening: [],
+            dead_code: { introduced: 1, top: [] },
+            duplication: { introduced: 0, top: [] },
+            complexity: { introduced: 0, top: [] },
+            decisions: [],
+          });
+          return;
+        }
+        if (kind === "decision-surface") {
+          if (args.max_decisions !== undefined && (args.max_decisions < 3 || args.max_decisions > 5)) {
+            reply(req.id, { content: [{ type: "text", text: JSON.stringify({ error: true, message: "Parameter 'max_decisions' must be an integer from 3 to 5, got " + args.max_decisions + ".", context: "max_decisions", exit_code: 2 }) }], isError: true });
+            return;
+          }
+          sendOk({ ...header, kind: "decision-surface", exit_code: 0, decisions: [], signal_count: 0 });
+          return;
+        }
+        if (Array.isArray(args.fail_on_weakening) && args.fail_on_weakening.some((k) => !["suppression-added", "test-weakened", "threshold-lowered", "security-check-removed"].includes(k))) {
+          const bad = args.fail_on_weakening.find((k) => !["suppression-added", "test-weakened", "threshold-lowered", "security-check-removed"].includes(k));
+          reply(req.id, { content: [{ type: "text", text: JSON.stringify({ error: true, message: "Unknown fail_on_weakening '" + bad + "'.", context: "fail_on_weakening", exit_code: 2 }) }], isError: true });
+          return;
+        }
+        const doc = makeReport("audit", ["dead-code", "architecture"], [deadPrivateFinding("src/added.blood", "added_dead")]);
+        if (args.fail_on_weakening) {
+          doc.weakening = [];
+          doc.gate_outcomes["guardrail-weakening"] = { status: "pass", enforced: false, observed: 0, threshold: 0, threshold_label: "all" };
+        }
+        sendOk(doc, ["only_analyses", "skip_analyses", "lean"]);
+        return;
+      }
+      if (name === "inspect") {
+        if ("compact" in args) {
+          reply(req.id, { content: [{ type: "text", text: JSON.stringify({ error: true, message: "Unknown parameter 'compact'. Use 'format'.", exit_code: 2 }) }], isError: true });
+          return;
+        }
+        const kind = args.kind ?? (args.queries ? "query" : "file");
+        if (kind === "impact-closure") {
+          sendOk({ ...header, kind: "impact-closure", exit_code: 0, seed: [args.file], affected_count: 0, affected_not_shown: [], affected_packages: ["sample"], coordination_gap: [] });
+          return;
+        }
+        if (kind === "query") {
+          const ops = ["graph.modules", "graph.importers", "graph.imports", "graph.cycles", "graph.shortestPath", "graph.impactClosure", "graph.affectedPackages", "facts.imports", "facts.exports", "facts.callees", "facts.dependencies", "facts.complexity"];
+          if (!Array.isArray(args.queries) || args.queries.length === 0 || args.queries.some((q) => !ops.includes(q?.op))) {
+            reply(req.id, { content: [{ type: "text", text: JSON.stringify({ error: true, message: "unsupported query op", exit_code: 2, code: "BLOOD_FALLOW_INVALID_QUERY" }) }], isError: true });
+            return;
+          }
+          sendOk({ ...header, kind: "graph-query", exit_code: 0, results: args.queries.map((q) => ({ op: q.op, data: [] })) }, ["queries"]);
+          return;
+        }
+        if (args.format === "compact") {
+          reply(req.id, { content: [{ type: "text", text: "blood-fallow " + args.file + "\\n" }], isError: false });
+          return;
+        }
+        sendOk({ ...header, kind: "inspect-target", exit_code: 0, file: args.file ?? "src/main.blood", definitions: [], references: [], complexity: [], findings: [] }, ["format"]);
+        return;
+      }
+      if (name === "trace") {
+        const kind = args.kind ?? "symbol";
+        if (!["symbol", "import-path", "dependency", "symbol-chain", "clone", "symbol-impact"].includes(kind)) {
+          reply(req.id, { content: [{ type: "text", text: JSON.stringify({ error: true, message: "Unknown kind '" + kind + "'.", context: "kind", exit_code: 2 }) }], isError: true });
+          return;
+        }
+        if (kind === "symbol-impact") {
+          sendOk({
+            ...header,
+            kind: "symbol-impact",
+            exit_code: 0,
+            target: { symbol: "sample.add", kind: "fn", path: "src/main.blood", line: 3, end_line: 5 },
+            status: "complete",
+            direct_consumers: [],
+            total_direct_consumer_count: 0,
+            affected_files: [],
+            total_affected_file_count: 0,
+            targeted_tests: [{ path: "src/sentinel_tests.blood", relation: "targeted-test", distance: 1 }],
+            total_targeted_test_count: 1,
+            confidence: "high",
+          });
+          return;
+        }
+        sendOk({
+          ...header,
+          kind: "trace",
+          exit_code: 0,
+          definition: { symbol: "sample.add", kind: "fn", path: "src/main.blood", line: 3, end_line: 5 },
+          status: "live",
+          reason: "reached from main",
+          symbol_found: true,
+          depth: kind === "symbol-chain" ? (args.depth ?? 2) : 1,
+          best_effort: true,
+          callers: [],
+          callees: [],
         });
+        return;
+      }
+      if (name === "project") {
+        const kind = args.kind ?? "info";
+        if (kind === "suppressions" && "file" in args) {
+          reply(req.id, { content: [{ type: "text", text: JSON.stringify({ error: true, message: "Unknown parameter 'file'. Use 'files'.", exit_code: 2 }) }], isError: true });
+          return;
+        }
+        const bounds = { configured: true, rule_count: 1, rules: [{ from: "sample", deny: ["sample.forbidden"], reason: "" }], namespace_count: 1, namespaces: [{ name: "sample", file_count: 2 }] };
+        if (kind === "boundaries") {
+          sendOk({ ...header, kind: "list-boundaries", exit_code: 0, boundaries: bounds });
+          return;
+        }
+        if (kind === "suppressions") {
+          sendOk({ ...header, kind: "suppression-inventory", exit_code: 0, summary: { total: 0, files: 0, without_reason: 0, stale: 0, by_kind: [] }, files: [] });
+          return;
+        }
+        sendOk({
+          ...header,
+          kind: "project-info",
+          exit_code: 0,
+          package_count: 1,
+          packages: [{ name: "sample", path: ".", origin: "blood" }],
+          file_count: 2,
+          files: ["src/main.blood", "src/sentinel_tests.blood"],
+          entry_point_count: 1,
+          entry_points: [{ path: "src/main.blood", source: "package-entry", symbol: "sample.main" }],
+          boundaries: bounds,
+        });
+        return;
+      }
+      if (name === "project_info") {
+        failRpc(req.id, -32602, "Unknown tool 'project_info'. Use project with kind = info.");
         return;
       }
       if (name === "fix_preview") {

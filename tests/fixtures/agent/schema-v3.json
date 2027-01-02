@@ -2092,25 +2092,73 @@
       "task": "Audit findings introduced on the current branch",
       "mcp_tool": "audit",
       "cli": "blood-fallow audit --base origin/main --format json --quiet --report-only",
-      "note": "Compares against the merge base with the base ref."
+      "note": "Compares against the merge base with the base ref. Pass fail_on_weakening or --fail-on-weakening to detect guardrail weakening."
+    },
+    {
+      "task": "Render a review-ready branch audit brief",
+      "mcp_tool": "audit",
+      "cli": "blood-fallow audit --brief --base origin/main --format json --quiet",
+      "note": "Pass kind = brief (optional mutation_report). Summarizes triage, impact closure, focus ranking, weakening signals, and decisions; always exits 0."
+    },
+    {
+      "task": "Extract ranked structural review decisions for a branch",
+      "mcp_tool": "audit",
+      "cli": "blood-fallow audit --decisions --base origin/main --format json --quiet",
+      "note": "Pass kind = decision-surface and optional max_decisions (3 to 5). Always exits 0."
     },
     {
       "task": "Trace callers, callees, namespace paths, dependencies, or clones",
       "mcp_tool": "trace",
       "cli": "blood-fallow trace SYMBOL --format json --quiet",
-      "note": "Also supports --path FROM TO, --dependency NAME, and duplication --trace ID."
+      "note": "Supports symbol, import-path (--path), dependency (--dependency), and clone (duplication --trace)."
+    },
+    {
+      "task": "Trace multi-hop callers and callees of a symbol",
+      "mcp_tool": "trace",
+      "cli": "blood-fallow trace SYMBOL --depth 2 --format json --quiet",
+      "note": "Pass kind = symbol-chain (defaults depth to 2). Scope traversal with callers, callees, depth, and limit."
+    },
+    {
+      "task": "Find direct consumers, affected files, and targeted tests of a symbol",
+      "mcp_tool": "trace",
+      "cli": "blood-fallow trace --symbol-impact SYMBOL --format json --quiet",
+      "note": "Pass kind = symbol-impact. Accepts symbol or file plus export_name."
     },
     {
       "task": "Inspect definitions, references, complexity, and findings of a file or symbol",
       "mcp_tool": "inspect",
       "cli": "blood-fallow inspect --file PATH --format json --quiet",
-      "note": "Use --symbol SYMBOL to inspect one definition."
+      "note": "Use --symbol SYMBOL for one definition, or --format compact for a summary within 1024 bytes."
+    },
+    {
+      "task": "Find files transitively affected by changes to a file",
+      "mcp_tool": "inspect",
+      "cli": "blood-fallow inspect --impact-closure PATH --format json --quiet",
+      "note": "Pass kind = impact-closure. Reports affected files, affected packages, and coordination gaps."
+    },
+    {
+      "task": "Run 1 to 32 graph or fact queries in one pass",
+      "mcp_tool": "inspect",
+      "cli": "blood-fallow inspect --query '[{\"op\":\"graph.modules\"}]' --format json --quiet",
+      "note": "Pass kind = query. Builds the graph once for the batch; see Query Operations for op names."
     },
     {
       "task": "Check architecture boundary rules before editing files",
       "mcp_tool": "guard",
       "cli": "blood-fallow guard FILE... --format json --quiet",
       "note": "Reports active rules and violations for the listed files."
+    },
+    {
+      "task": "Inspect project packages, files, entry points, and boundaries",
+      "mcp_tool": "project",
+      "cli": "blood-fallow project info --format json --quiet",
+      "note": "Pass kind = info with optional sections (entry_points, files, boundaries), or kind = boundaries for blood-fallow project boundaries."
+    },
+    {
+      "task": "List fallow-ignore suppressions with reasons and staleness",
+      "mcp_tool": "project",
+      "cli": "blood-fallow project suppressions --format json --quiet",
+      "note": "Pass kind = suppressions with optional files or changed_since filters."
     },
     {
       "task": "Explain rules and their recommended fixes",
@@ -2170,6 +2218,8 @@
   "agent_rules": [
     "Pass --format json --quiet when running blood-fallow from a script or shell command.",
     "Use --report-only when you want findings and gate verdicts with exit code 0.",
+    "Use audit --brief (MCP audit kind = brief) and audit --decisions (MCP audit kind = decision-surface) for review-ready branch summaries that exit 0.",
+    "Read blood-fallow://tools/{name} over MCP for detailed tool parameters and narrow large responses with the parameters in narrow[] or max_output_bytes.",
     "Preview edits with fix_preview (or fix --dry-run --format json) before calling fix_apply (or fix --plan FILE).",
     "Pass the exact plan_id from fix_preview to fix_apply with the same rule filters.",
     "Run blood check and blood test after fix_apply, because autofix edits tokens without compiling.",
@@ -2178,7 +2228,7 @@
     "Ask a person before running init, setup, mutation without --plan, or mutation verify-tests.",
     "Never run watch, lsp, or mcp inside a one-shot shell command."
   ],
-  "agent_guide": "# Blood project checks\n\nUse `blood-fallow` through its MCP server or CLI with `--format json --quiet`.\n\n## Safety rules\n\n- Pass --format json --quiet when running blood-fallow from a script or shell command.\n- Use --report-only when you want findings and gate verdicts with exit code 0.\n- Preview edits with fix_preview (or fix --dry-run --format json) before calling fix_apply (or fix --plan FILE).\n- Pass the exact plan_id from fix_preview to fix_apply with the same rule filters.\n- Run blood check and blood test after fix_apply, because autofix edits tokens without compiling.\n- Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite.\n- Read surviving and uncovered mutants with mutation (kind = tasks or inspect; legacy aliases mutation_tasks and mutation_inspect) or CLI mutation tasks and mutation inspect after a mutation run.\n- Ask a person before running init, setup, mutation without --plan, or mutation verify-tests.\n- Never run watch, lsp, or mcp inside a one-shot shell command.\n\n## Task matrix\n\n| Task | MCP tool | CLI |\n| --- | --- | --- |\n| Run all default analyses without failing the exit code | `analyze` | `blood-fallow --format json --quiet --report-only` |\n| Audit findings introduced on the current branch | `audit` | `blood-fallow audit --base origin/main --format json --quiet --report-only` |\n| Trace callers, callees, namespace paths, dependencies, or clones | `trace` | `blood-fallow trace SYMBOL --format json --quiet` |\n| Inspect definitions, references, complexity, and findings of a file or symbol | `inspect` | `blood-fallow inspect --file PATH --format json --quiet` |\n| Check architecture boundary rules before editing files | `guard` | `blood-fallow guard FILE... --format json --quiet` |\n| Explain rules and their recommended fixes | `explain` | `blood-fallow explain RULE... --format json --quiet` |\n| Scan for security candidates | `security` | `blood-fallow security --format json --quiet --report-only` |\n| List environment variables, fixed switches, and feature flags | `analyze` | `blood-fallow flags --format json --quiet` |\n| Preview autofix edits without modifying source files | `fix_preview` | `blood-fallow fix --dry-run --format json --quiet` |\n| Apply a reviewed autofix plan | `fix_apply` | `blood-fallow fix --plan FILE --format json --quiet` |\n| Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` |\n| List surviving and uncovered mutants from a saved mutation report | `mutation` | `blood-fallow mutation tasks --format json --quiet` |\n| Inspect one mutant and its source context from a saved mutation report | `mutation` | `blood-fallow mutation inspect MUTANT_ID --format json --quiet` |\n| Check project layout, configuration, hooks, CI, and Blood toolchain | `doctor` | `blood-fallow doctor --format json --quiet` |\n\n## Exit codes\n\n- `0`: pass\n- `1`: gate failed\n- `2`: invalid input or execution error\n\n## Rule groups\n\n- `unused-deps`: `unused-dependency`\n- `misplaced-deps`: `test-only-dependency`\n- `suppressions`: `stale-suppression`\n",
+  "agent_guide": "# Blood project checks\n\nUse `blood-fallow` through its MCP server or CLI with `--format json --quiet`.\n\n## Safety rules\n\n- Pass --format json --quiet when running blood-fallow from a script or shell command.\n- Use --report-only when you want findings and gate verdicts with exit code 0.\n- Use audit --brief (MCP audit kind = brief) and audit --decisions (MCP audit kind = decision-surface) for review-ready branch summaries that exit 0.\n- Read blood-fallow://tools/{name} over MCP for detailed tool parameters and narrow large responses with the parameters in narrow[] or max_output_bytes.\n- Preview edits with fix_preview (or fix --dry-run --format json) before calling fix_apply (or fix --plan FILE).\n- Pass the exact plan_id from fix_preview to fix_apply with the same rule filters.\n- Run blood check and blood test after fix_apply, because autofix edits tokens without compiling.\n- Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite.\n- Read surviving and uncovered mutants with mutation (kind = tasks or inspect; legacy aliases mutation_tasks and mutation_inspect) or CLI mutation tasks and mutation inspect after a mutation run.\n- Ask a person before running init, setup, mutation without --plan, or mutation verify-tests.\n- Never run watch, lsp, or mcp inside a one-shot shell command.\n\n## Task matrix\n\n| Task | MCP tool | CLI |\n| --- | --- | --- |\n| Run all default analyses without failing the exit code | `analyze` | `blood-fallow --format json --quiet --report-only` |\n| Audit findings introduced on the current branch | `audit` | `blood-fallow audit --base origin/main --format json --quiet --report-only` |\n| Render a review-ready branch audit brief | `audit` | `blood-fallow audit --brief --base origin/main --format json --quiet` |\n| Extract ranked structural review decisions for a branch | `audit` | `blood-fallow audit --decisions --base origin/main --format json --quiet` |\n| Trace callers, callees, namespace paths, dependencies, or clones | `trace` | `blood-fallow trace SYMBOL --format json --quiet` |\n| Trace multi-hop callers and callees of a symbol | `trace` | `blood-fallow trace SYMBOL --depth 2 --format json --quiet` |\n| Find direct consumers, affected files, and targeted tests of a symbol | `trace` | `blood-fallow trace --symbol-impact SYMBOL --format json --quiet` |\n| Inspect definitions, references, complexity, and findings of a file or symbol | `inspect` | `blood-fallow inspect --file PATH --format json --quiet` |\n| Find files transitively affected by changes to a file | `inspect` | `blood-fallow inspect --impact-closure PATH --format json --quiet` |\n| Run 1 to 32 graph or fact queries in one pass | `inspect` | `blood-fallow inspect --query '[{\"op\":\"graph.modules\"}]' --format json --quiet` |\n| Check architecture boundary rules before editing files | `guard` | `blood-fallow guard FILE... --format json --quiet` |\n| Inspect project packages, files, entry points, and boundaries | `project` | `blood-fallow project info --format json --quiet` |\n| List fallow-ignore suppressions with reasons and staleness | `project` | `blood-fallow project suppressions --format json --quiet` |\n| Explain rules and their recommended fixes | `explain` | `blood-fallow explain RULE... --format json --quiet` |\n| Scan for security candidates | `security` | `blood-fallow security --format json --quiet --report-only` |\n| List environment variables, fixed switches, and feature flags | `analyze` | `blood-fallow flags --format json --quiet` |\n| Preview autofix edits without modifying source files | `fix_preview` | `blood-fallow fix --dry-run --format json --quiet` |\n| Apply a reviewed autofix plan | `fix_apply` | `blood-fallow fix --plan FILE --format json --quiet` |\n| Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` |\n| List surviving and uncovered mutants from a saved mutation report | `mutation` | `blood-fallow mutation tasks --format json --quiet` |\n| Inspect one mutant and its source context from a saved mutation report | `mutation` | `blood-fallow mutation inspect MUTANT_ID --format json --quiet` |\n| Check project layout, configuration, hooks, CI, and Blood toolchain | `doctor` | `blood-fallow doctor --format json --quiet` |\n\n## Exit codes\n\n- `0`: pass\n- `1`: gate failed\n- `2`: invalid input or execution error\n\n## Rule groups\n\n- `unused-deps`: `unused-dependency`\n- `misplaced-deps`: `test-only-dependency`\n- `suppressions`: `stale-suppression`\n",
   "mcp_tools": [
     {
       "name": "analyze",
@@ -2371,6 +2421,11 @@
           "lean": {
             "type": "boolean",
             "description": "Share repeated actions in _meta.actions."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
           }
         },
         "additionalProperties": false
@@ -2379,14 +2434,22 @@
     {
       "name": "audit",
       "title": "Audit changes since base ref",
-      "description": "Reports findings introduced since a Git base ref.",
+      "description": "Reports diff findings, review briefs, or structural review decisions since a Git base ref.",
       "read_only": true,
       "modifies_source": false,
-      "cli": "blood-fallow audit --report-only",
+      "cli": "blood-fallow audit --report-only | blood-fallow audit --brief | blood-fallow audit --decisions",
       "cli_commands": [
         {
           "kind": "report",
           "cli": "blood-fallow audit --report-only"
+        },
+        {
+          "kind": "brief",
+          "cli": "blood-fallow audit --brief"
+        },
+        {
+          "kind": "decision-surface",
+          "cli": "blood-fallow audit --decisions"
         }
       ],
       "input_schema": {
@@ -2395,7 +2458,9 @@
           "kind": {
             "type": "string",
             "enum": [
-              "report"
+              "report",
+              "brief",
+              "decision-surface"
             ],
             "default": "report"
           },
@@ -2474,6 +2539,42 @@
           "lean": {
             "type": "boolean",
             "description": "Share repeated actions in _meta.actions."
+          },
+          "fail_on_weakening": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "suppression-added",
+                    "test-weakened",
+                    "threshold-lowered",
+                    "security-check-removed"
+                  ]
+                }
+              }
+            ],
+            "description": "Arm guardrail-weakening gate (true, false, or kind list)."
+          },
+          "mutation_report": {
+            "type": "string",
+            "description": "Saved mutation report path for brief focus."
+          },
+          "max_decisions": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 5,
+            "description": "Maximum decisions (3 to 5, default 4)."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
           }
         },
         "additionalProperties": false
@@ -2481,11 +2582,11 @@
     },
     {
       "name": "inspect",
-      "title": "Inspect file or symbol",
-      "description": "Shows definitions, references, complexity, and findings of a file or symbol.",
+      "title": "Inspect file, symbol, impact, or queries",
+      "description": "Inspects a file or symbol, computes impact closure, or runs batch graph queries.",
       "read_only": true,
       "modifies_source": false,
-      "cli": "blood-fallow inspect --file {file} | blood-fallow inspect --symbol {symbol}",
+      "cli": "blood-fallow inspect --file {file} | blood-fallow inspect --symbol {symbol} | blood-fallow inspect --impact-closure {file} | blood-fallow inspect --query {queries}",
       "cli_commands": [
         {
           "kind": "target",
@@ -2498,6 +2599,14 @@
         {
           "kind": "symbol",
           "cli": "blood-fallow inspect --symbol {symbol}"
+        },
+        {
+          "kind": "impact-closure",
+          "cli": "blood-fallow inspect --impact-closure {file}"
+        },
+        {
+          "kind": "query",
+          "cli": "blood-fallow inspect --query {queries}"
         }
       ],
       "input_schema": {
@@ -2508,7 +2617,9 @@
             "enum": [
               "target",
               "file",
-              "symbol"
+              "symbol",
+              "impact-closure",
+              "query"
             ]
           },
           "target": {
@@ -2526,6 +2637,27 @@
           "export_name": {
             "type": "string",
             "description": "Exported symbol name paired with file."
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "json",
+              "compact"
+            ],
+            "description": "Output format: json or compact."
+          },
+          "queries": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object"
+            },
+            "description": "1 to 32 {op, params} graph or fact queries."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
           }
         },
         "additionalProperties": false
@@ -2533,11 +2665,11 @@
     },
     {
       "name": "trace",
-      "title": "Trace symbol, path, dependency, or clone",
-      "description": "Traces symbol callers/callees, namespace paths, dependency uses, or clone groups.",
+      "title": "Trace symbol, chain, impact, path, or clone",
+      "description": "Traces symbol callers/callees, symbol impact, namespace paths, dependencies, or clones.",
       "read_only": true,
       "modifies_source": false,
-      "cli": "blood-fallow trace {symbol} | blood-fallow trace --path {from} {to} | blood-fallow trace --dependency {package_name} | blood-fallow duplication --trace {fingerprint}",
+      "cli": "blood-fallow trace {symbol} | blood-fallow trace --path {from} {to} | blood-fallow trace --dependency {package_name} | blood-fallow trace {symbol} --depth {depth} | blood-fallow duplication --trace {fingerprint} | blood-fallow trace --symbol-impact {symbol}",
       "cli_commands": [
         {
           "kind": "symbol",
@@ -2552,8 +2684,16 @@
           "cli": "blood-fallow trace --dependency {package_name}"
         },
         {
+          "kind": "symbol-chain",
+          "cli": "blood-fallow trace {symbol} --depth {depth}"
+        },
+        {
           "kind": "clone",
           "cli": "blood-fallow duplication --trace {fingerprint}"
+        },
+        {
+          "kind": "symbol-impact",
+          "cli": "blood-fallow trace --symbol-impact {symbol}"
         }
       ],
       "input_schema": {
@@ -2565,7 +2705,9 @@
               "symbol",
               "import-path",
               "dependency",
-              "clone"
+              "symbol-chain",
+              "clone",
+              "symbol-impact"
             ]
           },
           "symbol": {
@@ -2595,6 +2737,30 @@
           "fingerprint": {
             "type": "string",
             "description": "Clone group ID, as dup:ID."
+          },
+          "callers": {
+            "type": "boolean",
+            "description": "Walk callers up from the symbol."
+          },
+          "callees": {
+            "type": "boolean",
+            "description": "Walk callees down from the symbol."
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 2,
+            "description": "Maximum chain depth (default 2)."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Maximum resolved callee hops."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
           }
         },
         "additionalProperties": false
@@ -2623,6 +2789,11 @@
               "type": "string"
             },
             "description": "Source files."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
           }
         },
         "required": [
@@ -2654,6 +2825,11 @@
               "type": "string"
             },
             "description": "Rule names or rule groups."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
           }
         },
         "required": [
@@ -2702,6 +2878,11 @@
               "type": "string"
             },
             "description": "Exclude these rules or rule groups."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
           }
         },
         "additionalProperties": false
@@ -2787,6 +2968,78 @@
           "mutant_id": {
             "type": "string",
             "description": "Full mutant_id or unique prefix (>= 6 chars)."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "project",
+      "title": "Inspect project structure and suppressions",
+      "description": "Lists packages, files, entry points, boundary rules, or fallow-ignore suppressions.",
+      "read_only": true,
+      "modifies_source": false,
+      "cli": "blood-fallow project info | blood-fallow project boundaries | blood-fallow project suppressions",
+      "cli_commands": [
+        {
+          "kind": "info",
+          "cli": "blood-fallow project info"
+        },
+        {
+          "kind": "boundaries",
+          "cli": "blood-fallow project boundaries"
+        },
+        {
+          "kind": "suppressions",
+          "cli": "blood-fallow project suppressions"
+        }
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "info",
+              "boundaries",
+              "suppressions"
+            ],
+            "default": "info"
+          },
+          "sections": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": [
+                "entry_points",
+                "files",
+                "boundaries"
+              ]
+            },
+            "description": "Optional sections for project info."
+          },
+          "files": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            },
+            "description": "Filter suppressions to these source files."
+          },
+          "changed_since": {
+            "type": "string",
+            "description": "Filter suppressions to files changed since this Git ref."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
           }
         },
         "additionalProperties": false
@@ -2823,6 +3076,11 @@
               "type": "string"
             },
             "description": "Exclude these rules or rule groups."
+          },
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
           }
         },
         "additionalProperties": false
@@ -2886,7 +3144,13 @@
       ],
       "input_schema": {
         "type": "object",
-        "properties": {},
+        "properties": {
+          "max_output_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Lower output byte cap."
+          }
+        },
         "additionalProperties": false
       }
     }
@@ -2941,6 +3205,13 @@
       "description": "Coding agent task matrix, safety rules, exit codes, and rule groups.",
       "mime_type": "application/json",
       "template": false
+    },
+    {
+      "uri": "blood-fallow://tools/{name}",
+      "name": "tool-guide",
+      "description": "Detailed parameter, kind, and output guide for one canonical MCP tool.",
+      "mime_type": "application/json",
+      "template": true
     },
     {
       "uri": "blood-fallow://explain/{rule}",
@@ -3170,6 +3441,18 @@
           "type": "string"
         },
         "context": {
+          "$ref": "#/$defs/strings"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "result_bytes": {
+          "$ref": "#/$defs/count"
+        },
+        "limit_bytes": {
+          "$ref": "#/$defs/count"
+        },
+        "narrow": {
           "$ref": "#/$defs/strings"
         }
       }

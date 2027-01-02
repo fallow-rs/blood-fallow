@@ -29,10 +29,18 @@ priv fn task(task: str, mcp_tool: str, cli: str, note: str) -> Task {
 pub fn tasks() -> Vec<Task> {
     [
         task("Run all default analyses without failing the exit code", "analyze", "blood-fallow --format json --quiet --report-only", "Covers dead-code, architecture, duplication, and health.")
-        task("Audit findings introduced on the current branch", "audit", "blood-fallow audit --base origin/main --format json --quiet --report-only", "Compares against the merge base with the base ref.")
-        task("Trace callers, callees, namespace paths, dependencies, or clones", "trace", "blood-fallow trace SYMBOL --format json --quiet", "Also supports --path FROM TO, --dependency NAME, and duplication --trace ID.")
-        task("Inspect definitions, references, complexity, and findings of a file or symbol", "inspect", "blood-fallow inspect --file PATH --format json --quiet", "Use --symbol SYMBOL to inspect one definition.")
+        task("Audit findings introduced on the current branch", "audit", "blood-fallow audit --base origin/main --format json --quiet --report-only", "Compares against the merge base with the base ref. Pass fail_on_weakening or --fail-on-weakening to detect guardrail weakening.")
+        task("Render a review-ready branch audit brief", "audit", "blood-fallow audit --brief --base origin/main --format json --quiet", "Pass kind = brief (optional mutation_report). Summarizes triage, impact closure, focus ranking, weakening signals, and decisions; always exits 0.")
+        task("Extract ranked structural review decisions for a branch", "audit", "blood-fallow audit --decisions --base origin/main --format json --quiet", "Pass kind = decision-surface and optional max_decisions (3 to 5). Always exits 0.")
+        task("Trace callers, callees, namespace paths, dependencies, or clones", "trace", "blood-fallow trace SYMBOL --format json --quiet", "Supports symbol, import-path (--path), dependency (--dependency), and clone (duplication --trace).")
+        task("Trace multi-hop callers and callees of a symbol", "trace", "blood-fallow trace SYMBOL --depth 2 --format json --quiet", "Pass kind = symbol-chain (defaults depth to 2). Scope traversal with callers, callees, depth, and limit.")
+        task("Find direct consumers, affected files, and targeted tests of a symbol", "trace", "blood-fallow trace --symbol-impact SYMBOL --format json --quiet", "Pass kind = symbol-impact. Accepts symbol or file plus export_name.")
+        task("Inspect definitions, references, complexity, and findings of a file or symbol", "inspect", "blood-fallow inspect --file PATH --format json --quiet", "Use --symbol SYMBOL for one definition, or --format compact for a summary within 1024 bytes.")
+        task("Find files transitively affected by changes to a file", "inspect", "blood-fallow inspect --impact-closure PATH --format json --quiet", "Pass kind = impact-closure. Reports affected files, affected packages, and coordination gaps.")
+        task("Run 1 to 32 graph or fact queries in one pass", "inspect", "blood-fallow inspect --query '[{\"op\":\"graph.modules\"}]' --format json --quiet", "Pass kind = query. Builds the graph once for the batch; see Query Operations for op names.")
         task("Check architecture boundary rules before editing files", "guard", "blood-fallow guard FILE... --format json --quiet", "Reports active rules and violations for the listed files.")
+        task("Inspect project packages, files, entry points, and boundaries", "project", "blood-fallow project info --format json --quiet", "Pass kind = info with optional sections (entry_points, files, boundaries), or kind = boundaries for blood-fallow project boundaries.")
+        task("List fallow-ignore suppressions with reasons and staleness", "project", "blood-fallow project suppressions --format json --quiet", "Pass kind = suppressions with optional files or changed_since filters.")
         task("Explain rules and their recommended fixes", "explain", "blood-fallow explain RULE... --format json --quiet", "Reads no project files.")
         task("Scan for security candidates", "security", "blood-fallow security --format json --quiet --report-only", "Pass --candidates for lower-confidence rules; a person must verify each finding.")
         task("List environment variables, fixed switches, and feature flags", "analyze", "blood-fallow flags --format json --quiet", "Pass kind = flags (or legacy alias flags). Shows reachability and dead branches for each switch.")
@@ -50,6 +58,8 @@ pub fn rules() -> Vec<str> {
     [
         "Pass --format json --quiet when running blood-fallow from a script or shell command."
         "Use --report-only when you want findings and gate verdicts with exit code 0."
+        "Use audit --brief (MCP audit kind = brief) and audit --decisions (MCP audit kind = decision-surface) for review-ready branch summaries that exit 0."
+        "Read blood-fallow://tools/{name} over MCP for detailed tool parameters and narrow large responses with the parameters in narrow[] or max_output_bytes."
         "Preview edits with fix_preview (or fix --dry-run --format json) before calling fix_apply (or fix --plan FILE)."
         "Pass the exact plan_id from fix_preview to fix_apply with the same rule filters."
         "Run blood check and blood test after fix_apply, because autofix edits tokens without compiling."

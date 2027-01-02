@@ -647,7 +647,9 @@ pub fn document() -> str {
             ]}}},
         "error":{"required":["error","message","exit_code"],
           "properties":{"error":{"const":true},"message":{"type":"string"},"exit_code":{"const":2},
-            "code":{"type":"string"},"help":{"type":"string"},"context":{"$$ref":"#/$$defs/strings"}}},
+            "code":{"type":"string"},"help":{"type":"string"},"context":{"$$ref":"#/$$defs/strings"},
+            "truncated":{"type":"boolean"},"result_bytes":{"$$ref":"#/$$defs/count"},
+            "limit_bytes":{"$$ref":"#/$$defs/count"},"narrow":{"$$ref":"#/$$defs/strings"}}},
         ${def_groups(kinds, analyses, checks, names)}
       }
     }

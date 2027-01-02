@@ -52,6 +52,14 @@ describe("generate-agent-docs tables phase", () => {
     assert.ok(mcpTable.includes("| Tool | Kinds |"));
     assert.ok(mcpTable.includes("`dead-code`"));
     assert.ok(mcpTable.includes("`tasks`"));
+    assert.ok(mcpTable.includes("| `project` |"));
+    assert.ok(mcpTable.includes("`brief`"));
+    assert.ok(mcpTable.includes("`decision-surface`"));
+    assert.ok(mcpTable.includes("`impact-closure`"));
+    assert.ok(mcpTable.includes("`symbol-chain`"));
+    assert.ok(mcpTable.includes("`symbol-impact`"));
+    const resourcesTable = renderBlock("mcp-resources", manifest);
+    assert.ok(resourcesTable.includes("`blood-fallow://tools/{name}`"));
     const queryOpsTable = renderBlock("query-ops", manifest);
     assert.ok(queryOpsTable.includes("| Op | Parameters | Result |"));
     assert.ok(queryOpsTable.includes("| `graph.modules` |"));
