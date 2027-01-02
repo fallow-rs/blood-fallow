@@ -108,6 +108,7 @@ priv fn manifest() -> str {
         manifest_cli()
         manifest_integrations()
         manifest_analyses()
+        fallow.schema.lookup.manifest()
         manifest_agent()
         manifest_mcp()
     ]
@@ -645,7 +646,8 @@ pub fn document() -> str {
                 "properties":{"enabled":{"const":true},"version":{"type":"string"},"unresolved":{"type":"integer","minimum":1}}}
             ]}}},
         "error":{"required":["error","message","exit_code"],
-          "properties":{"error":{"const":true},"message":{"type":"string"},"exit_code":{"const":2}}},
+          "properties":{"error":{"const":true},"message":{"type":"string"},"exit_code":{"const":2},
+            "code":{"type":"string"},"help":{"type":"string"},"context":{"$$ref":"#/$$defs/strings"}}},
         ${def_groups(kinds, analyses, checks, names)}
       }
     }

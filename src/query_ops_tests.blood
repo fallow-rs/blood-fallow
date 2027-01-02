@@ -1,0 +1,96 @@
+namespace fallow.query.ops.tests
+
+priv fn load_workspace(detail: fallow.analysis.Detail) -> fallow.analysis.Input needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    std.sys.Fs.make_dir_all("/w/core")?
+    std.sys.Fs.make_dir_all("/w/web")?
+    std.sys.write_text("/w/workspace.blood", "Workspace { members: [\"core\", \"web\"] }")?
+    std.sys.write_text("/w/core/package.blood", "Package { name: \"core\", deps: [Dep { name: \"ext-kit\" }] }")?
+    std.sys.write_text("/w/core/a.blood", "namespace core.a\npub fn fa(x: u64) -> u64 {\n  ext_kit.work()\n  if x > 0 { core.b.fb(x) } else { 0 }\n}\npriv fn secret() {}\n")?
+    std.sys.write_text("/w/core/b.blood", "namespace core.b\npub fn fb(x: u64) -> u64 { if x > 1 { core.a.fa(0) } else { 1 } }\n")?
+    std.sys.write_text("/w/core/dead.blood", "namespace core.dead\npriv fn unused() {}\n")?
+    std.sys.write_text("/w/web/package.blood", "Package { name: \"web\", deps: [Dep { name: \"core\" }] }")?
+    std.sys.write_text("/w/web/app.blood", "namespace web\npub fn main() { let _ = core.a.fa(2) }\n")?
+    std.sys.write_text("/w/web/app_tests.blood", "namespace web.tests\ntest \"covers\" { let _ = core.b.fb(1) }\n")?
+    fallow.analysis.prepare("/w", fallow.config.Config {}, [], detail)?
+}
+
+priv fn run_one(input: fallow.analysis.Input, raw: str) -> str needs { std.sys.Fs } fails { fallow.query.Invalid } {
+    let items = fallow.query.parse(raw)?
+    fallow.query.run(input, items)?
+}
+
+test "graph ops return accurate modules, importers, imports, cycles, shortestPath, impactClosure, affectedPackages" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let input = load_workspace(.Report)?
+
+        let mods = std.json.Cursor.new(run_one(input, "[{\"op\":\"graph.modules\",\"params\":{\"package\":[\"core\"],\"reachable\":true}}]")?).field("results")?.index(0)?.field("data")?
+        assert mods.index(0)?.field("path")?.as_str()? == "core/a.blood"
+        assert mods.index(0)?.field("package")?.as_str()? == "core"
+        assert mods.index(0)?.field("namespace")?.as_str()? == "core.a"
+        assert mods.index(0)?.field("exportCount")?.as_u64()? == 1
+        assert mods.index(1)?.field("path")?.as_str()? == "core/b.blood"
+
+        let imps = std.json.Cursor.new(run_one(input, "[{\"op\":\"graph.importers\",\"params\":{\"path\":\"core/a.blood\",\"exclude\":[\"core/*\"]}}]")?).field("results")?.index(0)?.field("data")?
+        assert imps.index(0)?.as_str()? == "web/app.blood"
+
+        let outs = std.json.Cursor.new(run_one(input, "[{\"op\":\"graph.imports\",\"params\":{\"path\":\"web/app.blood\"}}]")?).field("results")?.index(0)?.field("data")?
+        assert outs.index(0)?.as_str()? == "core/a.blood"
+
+        let cyc = std.json.Cursor.new(run_one(input, "[{\"op\":\"graph.cycles\",\"params\":{\"files\":[\"core/**/*.blood\"]}}]")?).field("results")?.index(0)?.field("data")?
+        assert cyc.index(0)?.index(0)?.as_str()? == "core/a.blood"
+        assert cyc.index(0)?.index(1)?.as_str()? == "core/b.blood"
+
+        let sp = std.json.Cursor.new(run_one(input, "[{\"op\":\"graph.shortestPath\",\"params\":{\"from\":\"web/app.blood\",\"to\":\"core/b.blood\"}}]")?).field("results")?.index(0)?.field("data")?
+        assert sp.field("reachable")?.as_bool()?
+        assert sp.field("hops")?.as_u64()? == 2
+        assert sp.field("path")?.index(0)?.as_str()? == "web/app.blood"
+        assert sp.field("path")?.index(2)?.as_str()? == "core/b.blood"
+        assert sp.field("edges")?.index(1)?.field("to")?.as_str()? == "core/b.blood"
+
+        let miss_sp = std.json.Cursor.new(run_one(input, "[{\"op\":\"graph.shortestPath\",\"params\":{\"from\":\"missing.blood\",\"to\":\"core/b.blood\"}}]")?).field("results")?.index(0)?.field("data")?
+        assert !miss_sp.field("reachable")?.as_bool()?
+        assert miss_sp.field("unresolved")?.index(0)?.as_str()? == "missing.blood"
+
+        let imp_cl = std.json.Cursor.new(run_one(input, "[{\"op\":\"graph.impactClosure\",\"params\":{\"files\":[\"core/b.blood\",\"nope.blood\"]}}]")?).field("results")?.index(0)?.field("data")?
+        assert imp_cl.field("inDiff")?.index(0)?.as_str()? == "core/b.blood"
+        assert imp_cl.field("affected")?.index(0)?.as_str()? == "core/a.blood"
+        assert imp_cl.field("affectedPackages")?.index(1)?.as_str()? == "web"
+        assert imp_cl.field("coordinationGaps")?.index(0)?.field("consumerFile")?.as_str()? == "core/a.blood"
+        assert imp_cl.field("unresolved")?.index(0)?.as_str()? == "nope.blood"
+
+        let aff_pkg = std.json.Cursor.new(run_one(input, "[{\"op\":\"graph.affectedPackages\",\"params\":{\"files\":[\"core/b.blood\"]}}]")?).field("results")?.index(0)?.field("data")?
+        assert aff_pkg.field("packages")?.index(0)?.as_str()? == "core"
+        assert aff_pkg.field("packages")?.index(1)?.as_str()? == "web"
+    }
+}
+
+test "facts ops return imports, exports, callees, dependencies, and complexity with deterministic sorting" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let input = load_workspace(.Sites)?
+
+        let imports = std.json.Cursor.new(run_one(input, "[{\"op\":\"facts.imports\",\"params\":{\"files\":[\"web/app.blood\"]}}]")?).field("results")?.index(0)?.field("data")?
+        assert imports.index(0)?.field("source")?.as_str()? == "core.a"
+        assert imports.index(0)?.field("packageName")?.as_str()? == "core"
+        assert imports.index(0)?.field("resolvedPath")?.as_str()? == "core/a.blood"
+        assert imports.index(0)?.field("names")?.index(0)?.as_str()? == "fa"
+
+        let exports = std.json.Cursor.new(run_one(input, "[{\"op\":\"facts.exports\",\"params\":{\"files\":[\"core/*.blood\"]}}]")?).field("results")?.index(0)?.field("data")?
+        assert exports.index(0)?.field("name")?.as_str()? == "fa"
+        assert exports.index(0)?.field("symbol")?.as_str()? == "core.a.fa"
+        assert exports.index(0)?.field("kind")?.as_str()? == "function"
+
+        let callees = std.json.Cursor.new(run_one(input, "[{\"op\":\"facts.callees\",\"params\":{\"files\":[\"core/a.blood\"]}}]")?).field("results")?.index(0)?.field("data")?
+        assert callees.index(0)?.field("name")?.as_str()? == "ext_kit.work"
+        assert callees.index(1)?.field("name")?.as_str()? == "core.b.fb"
+
+        let deps = std.json.Cursor.new(run_one(input, "[{\"op\":\"facts.dependencies\"}]")?).field("results")?.index(0)?.field("data")?
+        assert deps.index(0)?.field("packageName")?.as_str()? == "core"
+        assert deps.index(0)?.field("package")?.as_str()? == "web"
+        assert deps.index(1)?.field("packageName")?.as_str()? == "ext-kit"
+        assert deps.index(1)?.field("package")?.as_str()? == "core"
+
+        let comp = std.json.Cursor.new(run_one(input, "[{\"op\":\"facts.complexity\",\"params\":{\"minCyclomatic\":2}}]")?).field("results")?.index(0)?.field("data")?
+        assert comp.index(0)?.field("cyclomatic")?.as_u64()? == 2
+        assert comp.index(0)?.field("lineCount")?.as_u64()? == 4
+    }
+}

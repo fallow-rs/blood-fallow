@@ -136,3 +136,242 @@ pub fn closure(index: Index, seeds: Vec<u64>) -> Vec<u64> {
     }
     affected
 }
+
+/// Finds a shortest directed file path from `from` to `to`, or an empty list when unreachable.
+pub fn shortest(index: Index, from: u64, to: u64) -> Vec<u64> {
+    let n = index.files.len()
+    if from >= n || to >= n { return [] }
+    if from == to { return [from] }
+    let previous = Vec.filled<u64>(n, std.u64.MAX)
+    previous[from] = from
+    let queue: Vec<u64> = [from]
+    let head: u64 = 0
+    while head < queue.len() {
+        let at = queue[head]
+        head += 1
+        for edge in index.out[at] {
+            let next = edge.to
+            if previous[next] != std.u64.MAX { continue }
+            previous[next] = at
+            if next == to { return reconstruct_path(previous, next) }
+            queue.push(next)
+        }
+    }
+    []
+}
+
+priv fn reconstruct_path(previous: Vec<u64>, goal: u64) -> Vec<u64> {
+    let route: Vec<u64> = [goal]
+    let cur = goal
+    while previous[cur] != cur {
+        cur = previous[cur]
+        route.push(cur)
+    }
+    route.reverse()
+    route
+}
+
+priv const MAX_CYCLE_LEN: u64 = 32
+priv const MAX_CYCLES_PER_SCC: u64 = 64
+priv const MAX_CYCLE_STEPS: u64 = 10000
+
+struct TarjanState {
+    next_id: u64 = 0
+    disc: Vec<u64>
+    low: Vec<u64>
+    on_stack: Vec<bool>
+    stack: Vec<u64> = []
+    sccs: Vec<Vec<u64>> = []
+}
+
+priv fn tarjan_pop_scc(mut st: TarjanState, root: u64) {
+    let comp: Vec<u64> = []
+    while (try st.stack.pop()).ok() is .Some(w) {
+        st.on_stack[w] = false
+        comp.push(w)
+        if w == root { break }
+    }
+    if comp.len() > 1 { st.sccs.push(comp) }
+}
+
+priv fn tarjan_enter(mut st: TarjanState, v: u64, mut frames: Vec<(u64, u64)>) {
+    st.disc[v] = st.next_id
+    st.low[v] = st.next_id
+    st.next_id += 1
+    st.stack.push(v)
+    st.on_stack[v] = true
+    frames.push((v, 0))
+}
+
+priv fn tarjan_finish(mut st: TarjanState, v: u64, mut frames: Vec<(u64, u64)>) {
+    let _ = (try frames.pop()).ok()
+    if st.low[v] == st.disc[v] { tarjan_pop_scc(mut st, v) }
+    if !frames.is_empty() {
+        let p = frames[frames.len() - 1].0
+        if st.low[v] < st.low[p] { st.low[p] = st.low[v] }
+    }
+}
+
+priv fn tarjan_step(index: Index, allowed: Vec<bool>, mut st: TarjanState, mut frames: Vec<(u64, u64)>) {
+    let top = frames.len() - 1
+    let (v, ei) = frames[top]
+    if ei >= index.out[v].len() {
+        tarjan_finish(mut st, v, mut frames)
+        return
+    }
+    frames[top] = (v, ei + 1)
+    let w = index.out[v][ei].to
+    if !allowed.is_empty() && !allowed[w] { return }
+    if st.disc[w] == std.u64.MAX {
+        tarjan_enter(mut st, w, mut frames)
+    } else if st.on_stack[w] && st.disc[w] < st.low[v] {
+        st.low[v] = st.disc[w]
+    }
+}
+
+priv fn file_sccs(index: Index, allowed: Vec<bool>) -> Vec<Vec<u64>> {
+    let n = index.files.len()
+    let st = TarjanState {
+        disc: Vec.filled<u64>(n, std.u64.MAX)
+        low: Vec.filled<u64>(n, 0)
+        on_stack: Vec.filled<bool>(n, false)
+    }
+    let frames: Vec<(u64, u64)> = []
+    for root in 0..n {
+        if (!allowed.is_empty() && !allowed[root]) || st.disc[root] != std.u64.MAX { continue }
+        tarjan_enter(mut st, root, mut frames)
+        while !frames.is_empty() { tarjan_step(index, allowed, mut st, mut frames) }
+    }
+    st.sccs
+}
+
+priv fn path_ranks(files: Vec<str>) -> Vec<u64> {
+    let order = [i for i in 0..files.len()]
+    order.sort_by { a, b => files[a].cmp(files[b]) }
+    let ranks = Vec.filled<u64>(files.len(), 0)
+    for pos in 0..order.len() { ranks[order[pos]] = pos }
+    ranks
+}
+
+priv fn scc_adj(index: Index, group: Vec<u64>, rank: Vec<u64>) -> Vec<Vec<u64>> {
+    let n = index.files.len()
+    let in_group = Vec.filled<bool>(n, false)
+    for u in group { in_group[u] = true }
+    let adj: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..n]
+    for u in group {
+        for edge in index.out[u] {
+            if in_group[edge.to] { adj[u].push(edge.to) }
+        }
+        adj[u].sort_by { a, b => rank[a].cmp(rank[b]) }
+    }
+    adj
+}
+
+priv fn cycle_step(start: u64, rank: Vec<u64>, adj: Vec<Vec<u64>>, mut path: Vec<u64>, mut cursor: Vec<u64>, mut on_path: Vec<bool>, mut out: Vec<Vec<u64>>) {
+    let top = path.len() - 1
+    let u = path[top]
+    let ni = cursor[top]
+    if ni >= adj[u].len() {
+        on_path[u] = false
+        let _ = (try path.pop()).ok()
+        let _ = (try cursor.pop()).ok()
+        return
+    }
+    cursor[top] = ni + 1
+    let v = adj[u][ni]
+    if v == start {
+        out.push(path.clone())
+        return
+    }
+    if rank[v] <= rank[start] || on_path[v] || path.len() >= MAX_CYCLE_LEN { return }
+    on_path[v] = true
+    path.push(v)
+    cursor.push(0)
+}
+
+priv fn search_cycles_from(start: u64, rank: Vec<u64>, adj: Vec<Vec<u64>>, limit: u64, mut on_path: Vec<bool>, mut out: Vec<Vec<u64>>) {
+    let path: Vec<u64> = [start]
+    let cursor: Vec<u64> = [0]
+    on_path[start] = true
+    let steps: u64 = 0
+    while !path.is_empty() && out.len() < limit && steps < MAX_CYCLE_STEPS {
+        steps += 1
+        cycle_step(start, rank, adj, mut path, mut cursor, mut on_path, mut out)
+    }
+    for node in path { on_path[node] = false }
+}
+
+priv fn shortest_ring(adj: Vec<Vec<u64>>, start: u64) -> Vec<u64> {
+    let n = adj.len()
+    let previous = Vec.filled<u64>(n, std.u64.MAX)
+    let queue: Vec<u64> = []
+    for next in adj[start] {
+        if previous[next] == std.u64.MAX {
+            previous[next] = start
+            queue.push(next)
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let at = queue[head]
+        head += 1
+        for next in adj[at] {
+            if next == start {
+                let ring: Vec<u64> = [at]
+                let cur = at
+                while cur != start {
+                    cur = previous[cur]
+                    ring.push(cur)
+                }
+                ring.reverse()
+                return ring
+            }
+            if previous[next] != std.u64.MAX { continue }
+            previous[next] = at
+            queue.push(next)
+        }
+    }
+    []
+}
+
+priv fn compare_cycles(files: Vec<str>, a: Vec<u64>, b: Vec<u64>) -> std.Ordering {
+    let limit = std.num.min(a.len(), b.len())
+    for i in 0..limit {
+        if a[i] != b[i] { return files[a[i]].cmp(files[b[i]]) }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Finds directed file-level cycles, each rotated so the lexicographically smallest path comes first.
+/// Bounded per strongly connected component to at most 64 cycles, length 32, and 10,000 DFS steps
+/// (falling back to a shortest ring when the DFS cap stops before recording a cycle).
+pub fn cycles(index: Index) -> Vec<Vec<u64>> {
+    cycles_in(index, [])
+}
+
+/// Finds directed file-level cycles restricted to the subgraph where `allowed[i]` is true
+/// (or all files when `allowed` is empty), applying the filter before SCC discovery and caps.
+pub fn cycles_in(index: Index, allowed: Vec<bool>) -> Vec<Vec<u64>> {
+    let sccs = file_sccs(index, allowed)
+    if sccs.is_empty() { return [] }
+    let rank = path_ranks(index.files)
+    let on_path = Vec.filled<bool>(index.files.len(), false)
+    let out: Vec<Vec<u64>> = []
+    for group in sccs {
+        let sorted = group.clone()
+        sorted.sort_by { a, b => rank[a].cmp(rank[b]) }
+        let adj = scc_adj(index, sorted, rank)
+        let before = out.len()
+        let limit = before + MAX_CYCLES_PER_SCC
+        for start in sorted {
+            if out.len() >= limit { break }
+            search_cycles_from(start, rank, adj, limit, mut on_path, mut out)
+        }
+        if out.len() == before {
+            let fallback = shortest_ring(adj, sorted[0])
+            if fallback.len() > 1 { out.push(fallback) }
+        }
+    }
+    out.sort_by { a, b => compare_cycles(index.files, a, b) }
+    out
+}

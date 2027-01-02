@@ -104,3 +104,62 @@ test "closure matches naive fixpoint on diamonds, cycles, and multi-seed inputs"
         assert from_ab.len() == 2 && !from_ab.contains(a) && !from_ab.contains(b)
     }
 }
+
+test "shortest finds minimal directed file path and handles self or unreachable targets" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let idx = load_index([
+            ("a.blood", "namespace app.a\npub fn fa() { app.b.fb(); app.d.fd() }\n")
+            ("b.blood", "namespace app.b\npub fn fb() { app.c.fc() }\n")
+            ("c.blood", "namespace app.c\npub fn fc() { app.d.fd() }\n")
+            ("d.blood", "namespace app.d\npub fn fd() {}\n")
+            ("iso.blood", "namespace app.iso\npub fn fi() {}\n")
+        ])?
+        let a = file_idx(idx, "a.blood")
+        let b = file_idx(idx, "b.blood")
+        let c = file_idx(idx, "c.blood")
+        let d = file_idx(idx, "d.blood")
+        let iso = file_idx(idx, "iso.blood")
+        assert fallow.graph.index.shortest(idx, a, d) == [a, d]
+        assert fallow.graph.index.shortest(idx, b, d) == [b, c, d]
+        assert fallow.graph.index.shortest(idx, a, a) == [a]
+        assert fallow.graph.index.shortest(idx, d, a).is_empty()
+        assert fallow.graph.index.shortest(idx, a, iso).is_empty()
+        assert fallow.graph.index.shortest(idx, 999, a).is_empty()
+    }
+}
+
+test "cycles finds directed file cycles rotated to smallest path first" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let idx = load_index([
+            ("c.blood", "namespace app.c\npub fn fc() { app.a.fa() }\n")
+            ("a.blood", "namespace app.a\npub fn fa() { app.b.fb() }\n")
+            ("b.blood", "namespace app.b\npub fn fb() { app.c.fc(); app.a.fa() }\n")
+            ("leaf.blood", "namespace app.leaf\npub fn fl() {}\n")
+        ])?
+        let found = fallow.graph.index.cycles(idx)
+        let named = [[idx.files[u].clone() for u in cyc] for cyc in found]
+        assert named == [
+            ["a.blood", "b.blood"]
+            ["a.blood", "b.blood", "c.blood"]
+        ]
+    }
+}
+
+test "cycles_in applies file filter before SCC discovery and per-SCC cycle cap" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let files: Vec<(str, str)> = []
+        for i in 0..7 {
+            let calls: Vec<str> = []
+            for j in 0..7 { if j != i { calls.push("app.a$j.f()") } }
+            if i == 0 { calls.push("app.y.f()") }
+            files.push(("a$i.blood", "namespace app.a$i\npub fn f() { ${std.text.join(calls, "; ")} }\n"))
+        }
+        files.push(("y.blood", "namespace app.y\npub fn f() { app.z.f(); app.a0.f() }\n"))
+        files.push(("z.blood", "namespace app.z\npub fn f() { app.y.f() }\n"))
+        let idx = load_index(files)?
+        let allowed = [p == "y.blood" || p == "z.blood" for p in idx.files]
+        let found = fallow.graph.index.cycles_in(idx, allowed)
+        let named = [[idx.files[u].clone() for u in cyc] for cyc in found]
+        assert named == [["y.blood", "z.blood"]]
+    }
+}

@@ -3,7 +3,12 @@ namespace fallow.schema.lookup
 
 /// Top-level document kinds owned by lookup commands.
 pub fn kinds() -> Vec<str> {
-    ["trace", "inspect-target", "impact-closure", "symbol-impact", "guard"]
+    ["trace", "inspect-target", "impact-closure", "symbol-impact", "graph-query", "guard"]
+}
+
+/// Lookup manifest entries (`query_ops[{op, params, result}]`).
+pub fn manifest() -> str {
+    "\"query_ops\":${std.json.encode(fallow.query.ops())}"
 }
 
 priv fn shared_defs() -> str {
@@ -79,10 +84,37 @@ priv fn impact_defs() -> str {
     """
 }
 
+priv fn query_defs() -> str {
+    let ops = std.json.encode(fallow.query.op_names())
+    """
+    "graph-query":{"required":["kind","exit_code","results"],"properties":{
+      "kind":{"const":"graph-query"},"exit_code":{"const":0},
+      "results":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["op","data"],"properties":{
+        "op":{"enum":$ops},"data":{}
+      }}}
+    }}
+    """
+}
+
 priv fn target_defs() -> str {
     """
     "inspect-target":{"required":["kind","exit_code","file","definitions","references","complexity","findings"],"properties":{
-      "kind":{"const":"inspect-target"},"exit_code":{"const":0},"file":{"type":"string"},"definitions":{"$$ref":"#/$$defs/definitions"},
+      "kind":{"const":"inspect-target"},"exit_code":{"const":0},"file":{"type":"string"},
+      "target":{"oneOf":[
+        {"type":"object","required":["type","file"],"properties":{"type":{"const":"file"},"file":{"type":"string"}}},
+        {"type":"object","required":["type","symbol"],"properties":{"type":{"const":"symbol"},"symbol":{"type":"string"}}}
+      ]},
+      "identity":{"oneOf":[
+        {"type":"object","required":["file","is_reachable","is_entry_point","export_count","import_count","imported_by_count"],"properties":{
+          "file":{"type":"string"},"is_reachable":{"type":"boolean"},"is_entry_point":{"type":"boolean"},
+          "export_count":{"$$ref":"#/$$defs/count"},"import_count":{"$$ref":"#/$$defs/count"},"imported_by_count":{"$$ref":"#/$$defs/count"}
+        }},
+        {"type":"object","required":["symbol","file_reachable","is_entry_point","is_used","reason"],"properties":{
+          "symbol":{"type":"string"},"file_reachable":{"type":"boolean"},"is_entry_point":{"type":"boolean"},
+          "is_used":{"type":"boolean"},"reason":{"type":"string"}
+        }}
+      ]},
+      "definitions":{"$$ref":"#/$$defs/definitions"},
       "references":{"type":"array","items":{"type":"object","required":["from","to","path","line"]}},
       "complexity":{"type":"array","items":{"type":"object","required":["name","line","end_line","cyclomatic","cognitive"]}},
       "findings":{"$$ref":"#/$$defs/findings"}
@@ -97,5 +129,5 @@ priv fn target_defs() -> str {
 
 /// Returns the `$defs` fragment for lookup envelopes.
 pub fn defs() -> str {
-    std.text.join([shared_defs(), trace_defs(), target_defs(), impact_defs()], ",\n")
+    std.text.join([shared_defs(), trace_defs(), target_defs(), impact_defs(), query_defs()], ",\n")
 }

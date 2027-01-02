@@ -31,6 +31,7 @@ export const KNOWN_BLOCK_IDS = new Set([
   "rules",
   "mcp-tools",
   "mcp-resources",
+  "query-ops",
   "exit-codes",
 ]);
 
@@ -173,6 +174,19 @@ const renderMcpResources = (manifest) => {
   return renderTable(["URI", "Name", "MIME Type", "Template", "Description"], rows);
 };
 
+const renderQueryOps = (manifest) => {
+  const items = requireArray(manifest, "query_ops");
+  const rows = items.map((item) => {
+    const params = Array.isArray(item.params)
+      ? item.params.length > 0
+        ? item.params.map(formatCode).join(", ")
+        : "none"
+      : formatCode(item.params ?? "");
+    return [formatCode(item.op), params, formatCode(item.result)];
+  });
+  return renderTable(["Op", "Parameters", "Result"], rows);
+};
+
 const renderExitCodes = (manifest) => {
   const raw = manifest.exit_codes;
   let entries;
@@ -204,6 +218,8 @@ export const renderBlock = (blockId, manifest) => {
       return renderMcpTools(manifest);
     case "mcp-resources":
       return renderMcpResources(manifest);
+    case "query-ops":
+      return renderQueryOps(manifest);
     case "exit-codes":
       return renderExitCodes(manifest);
     default:

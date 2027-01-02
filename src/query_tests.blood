@@ -1,0 +1,131 @@
+namespace fallow.query.tests
+
+priv fn expect_err(raw: str) -> fallow.query.Invalid {
+    try {
+        let _ = fallow.query.parse(raw)?
+        assert false
+        fallow.query.Invalid { message: "" }
+    } catch { e => e }
+}
+
+test "parse accepts 1 to 32 valid queries and rejects empty or oversized batches" {
+    let one = fallow.query.parse("[{\"op\":\"graph.modules\",\"params\":null}]")?
+    assert one.len() == 1
+    assert !fallow.query.needs_sites(one)
+
+    let with_nulls = fallow.query.parse("[{\"op\":\"graph.modules\",\"params\":{\"reachable\":null,\"entry\":null,\"minFanIn\":null,\"minFanOut\":null}}]")?
+    assert with_nulls.len() == 1
+
+    let batch_parts: Vec<str> = []
+    for _ in 0..32 { batch_parts.push("{\"op\":\"graph.cycles\"}") }
+    let max_batch = fallow.query.parse("[${std.text.join(batch_parts, ",")}]")?
+    assert max_batch.len() == 32
+    assert !fallow.query.needs_sites(max_batch)
+
+    batch_parts.push("{\"op\":\"graph.cycles\"}")
+    let too_many = expect_err("[${std.text.join(batch_parts, ",")}]")
+    assert too_many.code == "BLOOD_FALLOW_INVALID_QUERY"
+    assert too_many.context == ["graph_query"]
+    assert too_many.message == "queries contains 33 items, exceeding the limit of 32"
+
+    let empty = expect_err("[]")
+    assert empty.message == "queries must contain at least one query item"
+    assert empty.help.contains("Supported ops:")
+    assert empty.help.contains("graph.affectedPackages")
+}
+
+test "needs_sites is true only when facts.imports or facts.callees is in the batch" {
+    let without_sites = fallow.query.parse("[{\"op\":\"graph.modules\"},{\"op\":\"graph.importers\",\"params\":{\"path\":\"a.blood\"}},{\"op\":\"graph.imports\",\"params\":{\"path\":\"a.blood\"}},{\"op\":\"graph.cycles\"},{\"op\":\"graph.shortestPath\",\"params\":{\"from\":\"a.blood\",\"to\":\"b.blood\"}},{\"op\":\"graph.impactClosure\"},{\"op\":\"graph.affectedPackages\"},{\"op\":\"facts.exports\"},{\"op\":\"facts.dependencies\"},{\"op\":\"facts.complexity\"}]")?
+    assert !fallow.query.needs_sites(without_sites)
+
+    let with_imports = fallow.query.parse("[{\"op\":\"graph.modules\"},{\"op\":\"facts.imports\"}]")?
+    assert fallow.query.needs_sites(with_imports)
+
+    let with_callees = fallow.query.parse("[{\"op\":\"facts.complexity\"},{\"op\":\"facts.callees\"}]")?
+    assert fallow.query.needs_sites(with_callees)
+}
+
+test "parse reports TS wording, rename hints, and nearest-name suggestions" {
+    let ws_op = expect_err("[{\"op\":\"graph.affectedWorkspaces\"}]")
+    assert ws_op.message.starts_with("unsupported query op 'graph.affectedWorkspaces'; expected one of:")
+    assert ws_op.help.contains("graph.affectedPackages")
+
+    let typo_op = expect_err("[{\"op\":\"graph.modulex\"}]")
+    assert typo_op.message.starts_with("unsupported query op 'graph.modulex'; expected one of:")
+    assert typo_op.help.contains("graph.modules")
+
+    let bad_params = expect_err("[{\"op\":\"graph.modules\",\"params\":[]}]")
+    assert bad_params.message == "query params must be a JSON object or null"
+
+    let ws_param = expect_err("[{\"op\":\"graph.modules\",\"params\":{\"workspace\":[\"app\"]}}]")
+    assert ws_param.message.contains("invalid query parameters:")
+    assert ws_param.message.contains("use 'package' instead")
+
+    let eager = expect_err("[{\"op\":\"graph.shortestPath\",\"params\":{\"from\":\"a.blood\",\"to\":\"b.blood\",\"eagerOnly\":true}}]")
+    assert eager.message.contains("invalid query parameters:")
+    assert eager.message.contains("eagerOnly")
+
+    let kind_param = expect_err("[{\"op\":\"facts.imports\",\"params\":{\"kind\":[\"static\"]}}]")
+    assert kind_param.message.contains("invalid query parameters:")
+    assert kind_param.message.contains("kind")
+
+    let re_exp = expect_err("[{\"op\":\"facts.exports\",\"params\":{\"includeReExports\":true}}]")
+    assert re_exp.message.contains("includeReExports")
+
+    let inc_new = expect_err("[{\"op\":\"facts.callees\",\"params\":{\"includeNew\":true}}]")
+    assert inc_new.message.contains("includeNew")
+
+    let snake = expect_err("[{\"op\":\"graph.modules\",\"params\":{\"min_fan_in\":2}}]")
+    assert snake.message.contains("did you mean 'minFanIn'?")
+
+    let missing_req = expect_err("[{\"op\":\"graph.importers\",\"params\":{}}]")
+    assert missing_req.message == "invalid query parameters: missing field 'path' for graph.importers"
+
+    let bad_type = expect_err("[{\"op\":\"facts.complexity\",\"params\":{\"minCyclomatic\":\"5\"}}]")
+    assert bad_type.message.contains("must be a non-negative integer, got string")
+
+    let json_doc = ws_op.json()
+    let cur = std.json.Cursor.new(json_doc)
+    assert cur.field("error")?.as_bool()?
+    assert cur.field("exit_code")?.as_u64()? == 2
+    assert cur.field("code")?.as_str()? == "BLOOD_FALLOW_INVALID_QUERY"
+    assert cur.field("context")?.index(0)?.as_str()? == "graph_query"
+}
+
+test "run executes multiple ops against one shared Input in positional order" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.blood", "Package { name: \"app\" }")?
+        std.sys.write_text("/p/core.blood", "namespace app.core\npub fn calc(x: u64) -> u64 { if x > 1 { return x } 0 }\n")?
+        std.sys.write_text("/p/main.blood", "namespace app\npub fn main() { let _ = app.core.calc(2) }\n")?
+        let c = fallow.config.Config {}
+        let input = fallow.analysis.prepare("/p", c, [], .Sites)?
+        let items = fallow.query.parse("[{\"op\":\"graph.modules\"},{\"op\":\"graph.importers\",\"params\":{\"path\":\"core.blood\"}},{\"op\":\"facts.complexity\",\"params\":{\"minCyclomatic\":2}}]")?
+        let out = fallow.query.run(input, items)?
+        let doc = std.json.Cursor.new(out)
+        assert doc.field("kind")?.as_str()? == "graph-query"
+        assert doc.field("exit_code")?.as_u64()? == 0
+        let results = doc.field("results")?
+        assert results.index(0)?.field("op")?.as_str()? == "graph.modules"
+        assert results.index(1)?.field("op")?.as_str()? == "graph.importers"
+        assert results.index(1)?.field("data")?.index(0)?.as_str()? == "main.blood"
+        assert results.index(2)?.field("op")?.as_str()? == "facts.complexity"
+        assert results.index(2)?.field("data")?.index(0)?.field("name")?.as_str()? == "app.core.calc"
+
+        let bad_items = fallow.query.parse("[{\"op\":\"graph.imports\",\"params\":{\"path\":\"missing.blood\"}}]")?
+        let err = try {
+            let _ = fallow.query.run(input, bad_items)?
+            assert false
+            ""
+        } catch { e => e.message }
+        assert err == "unknown module path 'missing.blood' in graph.imports"
+    }
+}
+
+test "ops catalog lists all 12 supported operations" {
+    let rows = fallow.query.ops()
+    let names = fallow.query.op_names()
+    assert rows.len() == 12
+    assert names.len() == 12
+    for i in 0..12 { assert rows[i].op == names[i] }
+}

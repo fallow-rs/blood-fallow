@@ -72,6 +72,25 @@ On invalid CLI arguments, invalid configuration, or execution errors, `--format 
 }
 ```
 
+## Query Operations
+
+<!-- generated:query-ops:start -->
+| Op | Parameters | Result |
+| --- | --- | --- |
+| `graph.modules` | `files[]`, `exclude[]`, `package[]`, `reachable?`, `entry?`, `minFanIn?`, `minFanOut?` | `[{path, package, namespace, isEntry, isReachable, isTestReachable, fanIn, fanOut, importCount, exportCount}]` |
+| `graph.importers` | `path`, `files[]`, `exclude[]` | `[path]` |
+| `graph.imports` | `path`, `files[]`, `exclude[]` | `[path]` |
+| `graph.cycles` | `files[]` | `[[path, ...]]` |
+| `graph.shortestPath` | `from`, `to` | `{reachable, hops, path[], edges[{from, to}], unresolved[]}` |
+| `graph.impactClosure` | `files[]` | `{inDiff[], affected[], affectedPackages[], coordinationGaps[{changedFile, consumerFile, symbols[]}], unresolved[]}` |
+| `graph.affectedPackages` | `files[]` | `{packages[], unresolved[]}` |
+| `facts.imports` | `files[]`, `exclude[]`, `source[]` | `[{path, line, source, packageName, resolvedPath, names[]}]` |
+| `facts.exports` | `files[]`, `exclude[]`, `name[]` | `[{path, line, name, symbol, kind}]` |
+| `facts.callees` | `files[]`, `exclude[]`, `name[]` | `[{path, line, name}]` |
+| `facts.dependencies` | `files[]`, `exclude[]`, `package[]` | `[{packageName, package, files[], importCount}]` |
+| `facts.complexity` | `files[]`, `exclude[]`, `minCyclomatic?`, `minCognitive?`, `minLines?` | `[{path, name, line, cyclomatic, cognitive, lineCount}]` |
+<!-- generated:query-ops:end -->
+
 ## Exit Codes
 
 <!-- generated:exit-codes:start -->

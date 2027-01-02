@@ -72,6 +72,7 @@ struct Options {
 priv const LOOKUP_HELP: str = """
     lookup options:
           --impact-closure PATH   files transitively affected by changes to PATH (inspect)
+          --query JSON            run 1 to 32 graph or fact queries in one batch (inspect)
           --symbol-impact SYMBOL  direct consumers, affected files, and targeted tests (trace)
           --callers               walk callers up from the traced symbol (trace SYMBOL)
           --callees               walk callees down from the traced symbol (trace SYMBOL)
@@ -131,6 +132,7 @@ priv const HELP: str = """
       inspect --file PATH        definitions, references, complexity, and findings
       inspect --symbol SYMBOL    the same details for one definition
       inspect --impact-closure PATH  files transitively affected by changes to PATH
+      inspect --query JSON       run 1 to 32 graph or fact queries in one batch
       guard FILE...     boundary rules and violations for each file
       project info               project packages, file count, entry points, and optional listings
       project boundaries         configured namespace boundary rules and project namespaces
@@ -328,6 +330,7 @@ priv fn parse_target_query(flag: str, move value: str, args: Vec<str>, mut i: u6
     match flag {
         "--symbol" => .Symbol(value)
         "--impact-closure" => .Impact(value)
+        "--query" => .Batch(value)
         "--symbol-impact" => .SymbolImpact(value)
         "--path" => .Path(value, take_value(flag, .None, args, mut i, false)?)
         "--dependency" => .Dependency(value)
@@ -375,7 +378,7 @@ priv fn parse_lookup_flag(a: str, inline: Option<str>, args: Vec<str>, mut i: u6
     }
     if parse_chain_flag(a, inline, args, mut i, mut o)? { return true }
     match a {
-        "--symbol" | "--impact-closure" | "--symbol-impact" | "--path" | "--dependency" | "--trace" => {
+        "--symbol" | "--impact-closure" | "--query" | "--symbol-impact" | "--path" | "--dependency" | "--trace" => {
             if o.query.is_some() { fail problem("select only one lookup target") }
             let value = take_value(a, inline, args, mut i, false)?
             o.query = .Some(parse_target_query(a, move value, args, mut i)?)
@@ -809,6 +812,20 @@ priv fn warn_unread(paths: Vec<fallow.project.Unread>) needs { std.sys.Stdio } {
 }
 
 priv fn warn_partial(messages: Vec<str>) needs { std.sys.Stdio } { for m in messages { complain(m) } }
+
+priv fn dispatch_batch_query(o: Options) -> Option<(str, u8)> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem, fallow.query.Invalid } {
+    if o.command != "inspect" { return .None }
+    let .Some(.Batch(raw)) = o.query else { return .None }
+    if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
+    if !(o.format is .Human | .Json) { fail problem("use `--format human` or `--format json` for `inspect --query`") }
+    let c = settings(o)?
+    let items = fallow.query.parse(raw)?
+    let detail: fallow.analysis.Detail = if fallow.query.needs_sites(items) { .Sites } else { .Report }
+    let input = fallow.analysis.prepare(o.root, c, [], detail)?
+    warn_unread(input.project.unread)
+    warn_partial(fallow.partial.messages(input.sources, input.facts))
+    .Some((fallow.query.render(input, c, items, o.format is .Json)?, 0))
+}
 
 priv fn lookup(o: Options, q: fallow.lookup.Query) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     let c = settings(o)?
@@ -1256,10 +1273,14 @@ priv fn answer(server: Options, root: str, call: fallow.tools.Call) -> fallow.rp
                 fail problem("`mutation` cannot run tests from `lsp` or `mcp`; use `--plan`, `tasks`, or `inspect`")
             }
         }
-        let (text, code) = run(o)?
+        let (text, code) = if dispatch_batch_query(o)? is .Some(res) { res } else { run(o)? }
         fallow.rpc.Reply { ok: code < 2, text }
     } catch {
         fallow.project.Problem { message } => fallow.rpc.Reply { ok: false, text: message }
+        fallow.query.Invalid { message, code, help, context } => {
+            let err = fallow.query.Invalid { message, code, help, context }
+            fallow.rpc.Reply { ok: false, text: err.json() }
+        }
         std.sys.IoError { kind, .. } => fallow.rpc.Reply { ok: false, text: kind.message() }
     }
 }
@@ -1279,6 +1300,13 @@ pub fn refuse(args: Vec<str>, message: str) -> u8 needs { std.sys.Stdio } {
     let format: fallow.report.Format = if wants_json(args) { .Json } else { .Human }
     complain(message)
     let _ = (try fallow.text.send(fallow.report.failure(format, message))).ok()
+    2
+}
+
+priv fn refuse_query(args: Vec<str>, err: fallow.query.Invalid) -> u8 needs { std.sys.Stdio } {
+    complain(err.message)
+    if !err.help.is_empty() { complain(err.help) }
+    if wants_json(args) { let _ = (try fallow.text.send(err.json())).ok() }
     2
 }
 
@@ -1321,7 +1349,7 @@ pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
             o.command = "combined"
             if !o.flags.contains("--once") { return watch(o)? }
         }
-        let (text, code) = run(o)?
+        let (text, code) = if dispatch_batch_query(o)? is .Some(res) { res } else { run(o)? }
         try { o.files.send(move text, o.format is .Json || o.command == "schema")? } catch {
             // A reader such as `head` can stop early. The gate result stays the same.
             std.sys.IoError { kind, .. } if kind is .BrokenPipe => return code
@@ -1329,9 +1357,8 @@ pub fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         }
         code
     } catch {
-        fallow.project.Problem { message } => {
-            refuse(args, message)
-        }
+        fallow.project.Problem { message } => refuse(args, message)
+        fallow.query.Invalid { message, code, help, context } => refuse_query(args, fallow.query.Invalid { message, code, help, context })
         std.sys.IoError { kind, .. } => {
             if kind is .BrokenPipe { return 0 }
             fallow.text.say("blood-fallow: cannot read the input or write the output: ${kind.message()}")

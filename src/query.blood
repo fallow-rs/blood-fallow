@@ -1,0 +1,390 @@
+/// Batch graph and extraction query catalog, validation, hints, and envelope runner.
+namespace fallow.query
+
+/// Maximum number of operations in one `inspect --query` batch.
+pub const MAX_BATCH: u64 = 32
+
+/// Structured error code for invalid batch query requests.
+pub const INVALID_CODE: str = "BLOOD_FALLOW_INVALID_QUERY"
+
+/// Structured validation or runtime error for `inspect --query`.
+pub struct Invalid {
+    pub message: str
+    pub code: str = INVALID_CODE
+    pub help: str = ""
+    pub context: Vec<str> = ["graph_query"]
+}
+
+/// Renders an `Invalid` query error as the protocol v1 JSON error document.
+pub fn Invalid.json(e: Invalid) -> str {
+    let out = "{${fallow.report.HEADER},\"error\":true,\"message\":${std.json.encode(e.message)},\"exit_code\":2,\"code\":${std.json.encode(e.code)}"
+    if !e.help.is_empty() { out.push(",\"help\":${std.json.encode(e.help)}") }
+    out.push(",\"context\":${std.json.encode(e.context)}}\n")
+    out
+}
+
+/// One validated query item in a batch request.
+pub struct Item {
+    pub op: str
+    pub params: std.json.Value
+}
+
+@derive(Copy, Eq)
+enum ParamKind { Str, Strs, Bool, Count }
+
+struct ParamSpec {
+    name: str
+    kind: ParamKind
+    required: bool = false
+}
+
+struct OpSpec {
+    op: str
+    params: Vec<ParamSpec>
+    result: str
+}
+
+/// Schema manifest row for `query_ops[{op, params, result}]`.
+@derive(std.Json)
+pub struct OpRow {
+    pub op: str
+    pub params: Vec<str>
+    pub result: str
+}
+
+priv fn req_str_param(name: str) -> ParamSpec { ParamSpec { name: name.clone(), kind: .Str, required: true } }
+priv fn strs_param(name: str) -> ParamSpec { ParamSpec { name: name.clone(), kind: .Strs, required: false } }
+priv fn bool_param(name: str) -> ParamSpec { ParamSpec { name: name.clone(), kind: .Bool, required: false } }
+priv fn count_param(name: str) -> ParamSpec { ParamSpec { name: name.clone(), kind: .Count, required: false } }
+
+priv fn graph_catalog() -> Vec<OpSpec> {
+    [
+        OpSpec {
+            op: "graph.modules"
+            params: [strs_param("files"), strs_param("exclude"), strs_param("package"), bool_param("reachable"), bool_param("entry"), count_param("minFanIn"), count_param("minFanOut")]
+            result: "[{path, package, namespace, isEntry, isReachable, isTestReachable, fanIn, fanOut, importCount, exportCount}]"
+        }
+        OpSpec {
+            op: "graph.importers"
+            params: [req_str_param("path"), strs_param("files"), strs_param("exclude")]
+            result: "[path]"
+        }
+        OpSpec {
+            op: "graph.imports"
+            params: [req_str_param("path"), strs_param("files"), strs_param("exclude")]
+            result: "[path]"
+        }
+        OpSpec {
+            op: "graph.cycles"
+            params: [strs_param("files")]
+            result: "[[path, ...]]"
+        }
+        OpSpec {
+            op: "graph.shortestPath"
+            params: [req_str_param("from"), req_str_param("to")]
+            result: "{reachable, hops, path[], edges[{from, to}], unresolved[]}"
+        }
+        OpSpec {
+            op: "graph.impactClosure"
+            params: [strs_param("files")]
+            result: "{inDiff[], affected[], affectedPackages[], coordinationGaps[{changedFile, consumerFile, symbols[]}], unresolved[]}"
+        }
+        OpSpec {
+            op: "graph.affectedPackages"
+            params: [strs_param("files")]
+            result: "{packages[], unresolved[]}"
+        }
+    ]
+}
+
+priv fn fact_catalog() -> Vec<OpSpec> {
+    [
+        OpSpec {
+            op: "facts.imports"
+            params: [strs_param("files"), strs_param("exclude"), strs_param("source")]
+            result: "[{path, line, source, packageName, resolvedPath, names[]}]"
+        }
+        OpSpec {
+            op: "facts.exports"
+            params: [strs_param("files"), strs_param("exclude"), strs_param("name")]
+            result: "[{path, line, name, symbol, kind}]"
+        }
+        OpSpec {
+            op: "facts.callees"
+            params: [strs_param("files"), strs_param("exclude"), strs_param("name")]
+            result: "[{path, line, name}]"
+        }
+        OpSpec {
+            op: "facts.dependencies"
+            params: [strs_param("files"), strs_param("exclude"), strs_param("package")]
+            result: "[{packageName, package, files[], importCount}]"
+        }
+        OpSpec {
+            op: "facts.complexity"
+            params: [strs_param("files"), strs_param("exclude"), count_param("minCyclomatic"), count_param("minCognitive"), count_param("minLines")]
+            result: "[{path, name, line, cyclomatic, cognitive, lineCount}]"
+        }
+    ]
+}
+
+priv fn catalog() -> Vec<OpSpec> {
+    let out = graph_catalog()
+    for s in fact_catalog() { out.push(s.clone()) }
+    out
+}
+
+priv fn param_label(p: ParamSpec) -> str {
+    match p.kind {
+        .Str => p.name.clone()
+        .Strs => "${p.name}[]"
+        .Bool | .Count => "${p.name}?"
+    }
+}
+
+/// Supported query op names in canonical catalog order.
+pub fn op_names() -> Vec<str> { [s.op.clone() for s in catalog()] }
+
+/// Manifest catalog entries for `schema` (`query_ops[{op, params, result}]`).
+pub fn ops() -> Vec<OpRow> {
+    [OpRow { op: s.op.clone(), params: [param_label(p) for p in s.params], result: s.result.clone() } for s in catalog()]
+}
+
+/// Returns `true` only when the batch requires `Detail.Sites` (`facts.imports` or `facts.callees`).
+pub fn needs_sites(items: Vec<Item>) -> bool {
+    items.any({ item => item.op == "facts.imports" || item.op == "facts.callees" })
+}
+
+priv fn fail_query(message: str, help: str) -> Invalid {
+    Invalid { message: message.clone(), code: INVALID_CODE.clone(), help: help.clone(), context: ["graph_query"] }
+}
+
+priv fn supported_help() -> str {
+    "Pass one or more { op, params } entries. Supported ops: ${std.text.join(op_names(), ", ")}."
+}
+
+priv fn json_type(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(_) => "boolean"
+        .Number(_) => if v.as_i64().is_some() || v.as_u64().is_some() { "integer" } else { "number" }
+        .Str(_) => "string"
+        .List { .. } => "array"
+        .Object { .. } => "object"
+    }
+}
+
+priv fn empty_object() -> std.json.Value {
+    std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+}
+
+priv fn find_spec(op: str) -> Option<OpSpec> {
+    for s in catalog() { if s.op == op { return .Some(s.clone()) } }
+    .None
+}
+
+priv fn unknown_op_error(op: str) -> Invalid {
+    let names = op_names()
+    let message = "unsupported query op '$op'; expected one of: ${std.text.join(names, ", ")}"
+    if op == "graph.affectedWorkspaces" {
+        return fail_query(message, "Blood uses packages instead of workspaces. Use 'graph.affectedPackages'.")
+    }
+    let hits = fallow.nearest.names(op, names, 3)
+    let help = if hits.is_empty() {
+        ""
+    } else {
+        let quoted = ["'$h'" for h in hits]
+        "Did you mean ${std.text.join(quoted, ", ")}?"
+    }
+    fail_query(message, help)
+}
+
+priv const TS_PARAM_HINTS: [(str, str, str); 6] = [
+    ("graph.modules", "workspace", "use 'package' instead")
+    ("graph.shortestPath", "eagerOnly", "Blood has no lazy or dynamic import distinction")
+    ("facts.imports", "kind", "Blood has no import kinds (static, re-export, require, dynamic)")
+    ("facts.exports", "isTypeOnly", "Blood has no type-only or re-export syntax")
+    ("facts.exports", "includeReExports", "Blood has no type-only or re-export syntax")
+    ("facts.callees", "includeNew", "Blood has no `new` expression")
+]
+
+priv fn ts_param_hint(op: str, key: str) -> Option<str> {
+    for (hint_op, hint_key, text) in TS_PARAM_HINTS {
+        if hint_op == op && hint_key == key { return .Some(text.clone()) }
+    }
+    .None
+}
+
+priv fn suggest_param(key: str, spec: OpSpec) -> Option<str> {
+    let valid = [p.name.clone() for p in spec.params]
+    let snake = fallow.nearest.camel_to_snake(key)
+    for name in valid {
+        if fallow.nearest.camel_to_snake(name) == snake { return .Some(name.clone()) }
+    }
+    let hits = fallow.nearest.names(key, valid, 1)
+    if hits.is_empty() { .None } else { .Some(hits[0].clone()) }
+}
+
+priv fn unknown_param_error(spec: OpSpec, key: str) -> Invalid {
+    if ts_param_hint(spec.op, key) is .Some(hint) {
+        return fail_query("invalid query parameters: unknown field '$key' for ${spec.op}; $hint", "")
+    }
+    if suggest_param(key, spec) is .Some(best) {
+        return fail_query("invalid query parameters: unknown field '$key' for ${spec.op}; did you mean '$best'?", "")
+    }
+    fail_query("invalid query parameters: unknown field '$key' for ${spec.op}", "")
+}
+
+priv fn check_str_param(op: str, name: str, val: std.json.Value) fails { Invalid } {
+    let .Some(text) = val.as_str() else {
+        fail fail_query("invalid query parameters: field '$name' for $op must be a string, got ${json_type(val)}", "")
+    }
+    if text.is_empty() {
+        fail fail_query("invalid query parameters: field '$name' for $op must not be empty", "")
+    }
+}
+
+priv fn check_strs_param(op: str, name: str, val: std.json.Value) fails { Invalid } {
+    if !val.is_array() {
+        fail fail_query("invalid query parameters: field '$name' for $op must be an array of strings, got ${json_type(val)}", "")
+    }
+    for i in 0..val.len() {
+        if !(val.at_view(i) is .Some(v) && v.as_str().is_some()) {
+            fail fail_query("invalid query parameters: field '$name' for $op must contain only strings", "")
+        }
+    }
+}
+
+priv fn check_param_value(op: str, p: ParamSpec, val: std.json.Value) fails { Invalid } {
+    if !p.required && val.is_null() { return }
+    match p.kind {
+        .Str => check_str_param(op, p.name, val)?
+        .Strs => check_strs_param(op, p.name, val)?
+        .Bool => if val.as_bool().is_none() {
+            fail fail_query("invalid query parameters: field '${p.name}' for $op must be a boolean, got ${json_type(val)}", "")
+        }
+        .Count => if val.as_u64().is_none() {
+            fail fail_query("invalid query parameters: field '${p.name}' for $op must be a non-negative integer, got ${json_type(val)}", "")
+        }
+    }
+}
+
+priv fn find_param(spec: OpSpec, key: str) -> Option<ParamSpec> {
+    for p in spec.params { if p.name == key { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn validate_params(spec: OpSpec, raw: std.json.Value) -> std.json.Value fails { Invalid } {
+    if raw.is_null() {
+        for p in spec.params {
+            if p.required { fail fail_query("invalid query parameters: missing field '${p.name}' for ${spec.op}", "") }
+        }
+        return empty_object()
+    }
+    let .Object { keys, values } = raw else {
+        fail fail_query("query params must be a JSON object or null", "")
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if !seen.insert(key.clone()) {
+            fail fail_query("invalid query parameters: duplicate field '$key' for ${spec.op}", "")
+        }
+        let .Some(param) = find_param(spec, key) else { fail unknown_param_error(spec, key) }
+        check_param_value(spec.op, param, values[i])?
+    }
+    for p in spec.params {
+        if p.required && !seen.contains(p.name) {
+            fail fail_query("invalid query parameters: missing field '${p.name}' for ${spec.op}", "")
+        }
+    }
+    raw.clone()
+}
+
+priv fn parse_item(raw: std.json.Value) -> Item fails { Invalid } {
+    let .Object { keys, values } = raw else {
+        fail fail_query("each query item must be a JSON object with an 'op' field", supported_help())
+    }
+    let op_val: Option<std.json.Value> = .None
+    let params_val: std.json.Value = empty_object()
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !seen.insert(k.clone()) { fail fail_query("duplicate field '$k' in query item", "") }
+        if k == "op" {
+            op_val = .Some(values[i].clone())
+        } else if k == "params" {
+            params_val = values[i].clone()
+        } else {
+            fail fail_query("unknown field '$k' in query item; expected 'op' and optional 'params'", "")
+        }
+    }
+    let .Some(v) = op_val else {
+        fail fail_query("each query item must include a string 'op' field", supported_help())
+    }
+    let .Some(op) = v.as_str() else {
+        fail fail_query("query 'op' must be a string, got ${json_type(v)}", supported_help())
+    }
+    let .Some(spec) = find_spec(op) else { fail unknown_op_error(op) }
+    let validated = validate_params(spec, params_val)?
+    Item { op: op.clone(), params: validated }
+}
+
+/// Parses and validates a JSON batch of 1..32 query operations before building the graph.
+pub fn parse(raw_json: str) -> Vec<Item> fails { Invalid } {
+    let doc = std.json.Value.parse(raw_json) ?? {
+        fail fail_query("invalid query JSON", supported_help())
+    }
+    let .List { items } = doc else {
+        fail fail_query("queries must be a JSON array of { op, params } items", supported_help())
+    }
+    if items.len() == 0 {
+        fail fail_query("queries must contain at least one query item", supported_help())
+    }
+    if items.len() > MAX_BATCH {
+        fail fail_query("queries contains ${items.len()} items, exceeding the limit of $MAX_BATCH", "")
+    }
+    let out: Vec<Item> = []
+    for i in 0..items.len() { out.push(parse_item(items[i])?) }
+    out
+}
+
+priv fn run_with(input: fallow.analysis.Input, internal_packages: Vec<str>, items: Vec<Item>) -> str needs { std.sys.Fs } fails { Invalid } {
+    let needs = fallow.query.ops.Needs {
+        modules: items.any({ item => item.op == "graph.modules" })
+        imports: items.any({ item => item.op == "facts.imports" })
+        callees: items.any({ item => item.op == "facts.callees" })
+    }
+    let ctx = fallow.query.ops.prepare_context(input, internal_packages, needs)
+    let results: Vec<str> = []
+    for item in items {
+        let data = match fallow.query.ops.execute(input, ctx, item.op, item.params) {
+            .Ok(json_data) => json_data
+            .Err(msg) => fail fail_query(msg, "")
+        }
+        results.push("{\"op\":${std.json.encode(item.op)},\"data\":$data}")
+    }
+    fallow.lookup.base.envelope("graph-query", "\"results\":[${std.text.join(results, ",")}]")
+}
+
+/// Executes a validated batch of operations against one shared `Input` and returns the `graph-query` JSON envelope.
+pub fn run(input: fallow.analysis.Input, items: Vec<Item>) -> str needs { std.sys.Fs } fails { Invalid } {
+    run_with(input, [], items)?
+}
+
+/// Renders a validated batch in human or JSON format against one shared `Input` and config.
+pub fn render(input: fallow.analysis.Input, c: fallow.config.Config, items: Vec<Item>, json: bool) -> str needs { std.sys.Fs } fails { Invalid } {
+    let body = if c.internalPackages.is_empty() { run(input, items)? } else { run_with(input, c.internalPackages, items)? }
+    if json { return body }
+    let doc = std.json.Value.parse(body) ?? { return body }
+    let out = "blood-fallow inspect --query (${items.len()})\n"
+    if doc.get_view("results") is .Some(arr) {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(entry) {
+                let op = if entry.get_view("op") is .Some(v) { v.as_str() ?? "" } else { "" }
+                let data = if entry.get_view("data") is .Some(v) { std.json.encode(v.to_owned()) } else { "null" }
+                out.push("  $op: $data\n")
+            }
+        }
+    }
+    out
+}
