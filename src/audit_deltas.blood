@@ -85,18 +85,33 @@ priv fn diff_boundaries(base_edges: Vec<fallow.audit.snapshot.BoundaryEdge>, hea
     (introduced, files, zones)
 }
 
+priv fn cycle_members(cycle: str) -> Set<str> {
+    let members: Set<str> = Set.new()
+    for m in cycle.split(",") { if !m.is_empty() { let _ = members.insert(m.clone()) } }
+    members
+}
+
+priv fn is_subset_of_any(cycle: str, base_sets: Vec<Set<str>>) -> bool {
+    let members = cycle_members(cycle)
+    if members.is_empty() { return true }
+    base_sets.any({ base => members.items_view().all({ m => base.contains(m) }) })
+}
+
 priv fn diff_cycles(base_cycles: Vec<str>, head_cycles: Vec<str>) -> Vec<str> {
-    let base_set: Set<str> = Set.new()
-    for c in base_cycles { let _ = base_set.insert(c.clone()) }
+    let base_sets = [cycle_members(c) for c in base_cycles]
     let out: Vec<str> = []
     for c in head_cycles {
-        if !base_set.contains(c) && !out.contains(c) { out.push(c.clone()) }
+        if !is_subset_of_any(c, base_sets) && !out.contains(c) { out.push(c.clone()) }
     }
     out.sort()
     out
 }
 
-priv fn diff_public_api(base_api: Vec<fallow.audit.snapshot.PublicSymbol>, head_api: Vec<fallow.audit.snapshot.PublicSymbol>) -> (Vec<str>, Vec<PublicApiRemoval>, Vec<str>) {
+priv fn is_broken_path(broken: Vec<str>, path: str) -> bool {
+    broken.any({ b => b == path || (b.ends_with("/") && path.starts_with(b)) })
+}
+
+priv fn diff_public_api(base_api: Vec<fallow.audit.snapshot.PublicSymbol>, head_api: Vec<fallow.audit.snapshot.PublicSymbol>, base_broken: Vec<str>) -> (Vec<str>, Vec<PublicApiRemoval>, Vec<str>) {
     let base_map: Map<str, fallow.audit.snapshot.PublicSymbol> = Map.new()
     let head_set: Set<str> = Set.new()
     for s in base_api { base_map.insert(s.symbol.clone(), s.clone()) }
@@ -104,7 +119,7 @@ priv fn diff_public_api(base_api: Vec<fallow.audit.snapshot.PublicSymbol>, head_
     let added_files: Vec<str> = []
     for s in head_api {
         let _ = head_set.insert(s.symbol.clone())
-        if !base_map.contains(s.symbol) {
+        if !base_map.contains(s.symbol) && !is_broken_path(base_broken, s.file) {
             added.push(s.symbol.clone())
             added_files.push(s.file.clone())
         }
@@ -191,7 +206,7 @@ pub fn compute(base: Option<fallow.audit.snapshot.Snapshot>, head: fallow.audit.
     }
     let (boundary_introduced, boundary_files, boundaries_touched) = diff_boundaries(b.boundary_edges, head.boundary_edges)
     let cycle_introduced = diff_cycles(b.cycles, head.cycles)
-    let (public_api_added, public_api_removed, public_api_added_files) = diff_public_api(b.public_api, head.public_api)
+    let (public_api_added, public_api_removed, public_api_added_files) = diff_public_api(b.public_api, head.public_api, b.broken_files)
     let (dependency_added, dependency_major_bumped) = diff_dependencies(b.dependencies, head.dependencies)
     Deltas {
         boundary_introduced, cycle_introduced, public_api_added, public_api_removed

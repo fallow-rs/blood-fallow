@@ -1,9 +1,9 @@
-/// JSON Schema `$defs` for `audit` weakening signals, gate outcomes, and `audit-brief`.
+/// JSON Schema `$defs` for `audit` weakening signals, gate outcomes, `audit-brief`, and `decision-surface`.
 namespace fallow.schema.audit
 
 /// Top-level document kinds owned by audit commands.
 pub fn kinds() -> Vec<str> {
-    ["audit-brief"]
+    ["audit-brief", "decision-surface"]
 }
 
 priv fn brief_helper_defs() -> str {
@@ -138,7 +138,47 @@ priv fn brief_doc_tail_props() -> str {
         "cleared_complexity":{"$$ref":"#/$$defs/brief_cleared_complexity"},
         "mutation_focus":{"$$ref":"#/$$defs/brief_mutation_focus"},
         "unread_sources":{"$$ref":"#/$$defs/strings"},
-        "decisions":{"type":"array"}
+        "decisions":{"type":"array","items":{"$$ref":"#/$$defs/decision"}}
+    """
+}
+
+priv fn decision_defs() -> str {
+    """
+    "decision_category":{"enum":["coupling-boundary","public-api-contract","dependency"]},
+    "decision_action":{"type":"object","required":["type","description","auto_fixable"],"additionalProperties":false,"properties":{
+      "type":{"type":"string","minLength":1},
+      "description":{"type":"string"},
+      "command":{"type":"string"},
+      "auto_fixable":{"type":"boolean"}
+    }},
+    "decision":{"type":"object","required":["signal_id","category","question","anchor_file","anchor_line","signal_key","blast","consequence","internal_consumer_count","tradeoff","actions"],"additionalProperties":false,"properties":{
+      "signal_id":{"type":"string","minLength":1},
+      "category":{"$$ref":"#/$$defs/decision_category"},
+      "question":{"type":"string","minLength":1},
+      "anchor_file":{"type":"string","minLength":1},
+      "anchor_line":{"type":"integer","minimum":1},
+      "signal_key":{"type":"string","minLength":1},
+      "blast":{"$$ref":"#/$$defs/count"},
+      "consequence":{"$$ref":"#/$$defs/count"},
+      "internal_consumer_count":{"$$ref":"#/$$defs/count"},
+      "tradeoff":{"type":"string","minLength":1},
+      "actions":{"type":"array","items":{"$$ref":"#/$$defs/decision_action"}}
+    }},
+    "decision_truncated":{"type":"object","required":["collapsed","reason"],"additionalProperties":false,"properties":{
+      "collapsed":{"type":"integer","minimum":1},
+      "reason":{"type":"string","minLength":1}
+    }},
+    "decision-surface":{
+      "required":["kind","exit_code","decisions","signal_count"],
+      "properties":{
+        "kind":{"const":"decision-surface"},
+        "exit_code":{"const":0},
+        "decisions":{"type":"array","items":{"$$ref":"#/$$defs/decision"}},
+        "truncated":{"$$ref":"#/$$defs/decision_truncated"},
+        "signal_count":{"$$ref":"#/$$defs/count"},
+        "unread_sources":{"$$ref":"#/$$defs/strings"}
+      }
+    }
     """
 }
 
@@ -173,6 +213,7 @@ pub fn defs() -> str {
       "threshold_label":{"type":"string","minLength":1}
     }},
     ${brief_helper_defs()},
+    ${decision_defs()},
     ${brief_doc_def()}
     """
 }

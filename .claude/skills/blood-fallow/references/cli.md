@@ -115,6 +115,8 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--entry-points` | none | none | project info | Include entry points in project info. |
 | `--boundaries` | none | none | project info | Include boundary rules and namespaces in project info. |
 | `--brief` | none | none | audit | Render a review-ready audit brief (always exits 0 unless invalid input). |
+| `--decisions` | none | none | audit | Render ranked structural review decisions (always exits 0 unless invalid input). |
+| `--max-decisions` | none | `N` | audit | Maximum decisions returned by audit --decisions, from 3 to 5 (default: 4). |
 | `--mutation-report` | none | `FILE` | audit | Saved mutation JSON report for audit --brief focus scoring and survivors. |
 | `--fail-on-weakening` | none | none | audit | Fail when the change weakens guardrails (optional =KINDS list; bare means all). |
 | `--no-fail-on-weakening` | none | none | audit | Disable audit.failOnWeakening from blood-fallow.json for this run. |

@@ -1,0 +1,115 @@
+namespace fallow.audit.decisions
+
+test "derive_signal_id is deterministic and namespaced by category" {
+    let a = derive_signal_id(.CouplingBoundary, "ui->db")
+    let b = derive_signal_id(.CouplingBoundary, "ui->db")
+    let c = derive_signal_id(.PublicApiContract, "ui->db")
+    assert a == b
+    assert a != c
+    assert a.starts_with("sig:") && a.len() == 20
+}
+
+test "rank_and_cap orders by consequence, category weight, anchor_file, and signal_id and clamps cap" {
+    let items: Vec<Decision> = [
+        make_decision(.CouplingBoundary, "a->b", "q1?", "src/b.blood", 2, 1, 1, "t1", .None)
+        make_decision(.PublicApiContract, "api", "q2?", "src/a.blood", 3, 2, 1, "t2", .None)
+        make_decision(.Dependency, "package.blood::x", "q3?", "package.blood", 4, 2, 0, "t3", .None)
+        make_decision(.CouplingBoundary, "c->d", "q4?", "src/c.blood", 5, 1, 0, "t4", .None)
+        make_decision(.CouplingBoundary, "e->f", "q5?", "src/d.blood", 6, 1, 0, "t5", .None)
+        make_decision(.CouplingBoundary, "g->h", "q6?", "src/e.blood", 7, 1, 0, "t6", .None)
+    ]
+
+    let def4 = rank_and_cap(items.clone(), 4)
+    assert def4.signal_count == 6
+    assert def4.decisions.len() == 4
+    assert def4.decisions[0].category is .Dependency && def4.decisions[0].consequence == 10
+    assert def4.decisions[1].category is .PublicApiContract && def4.decisions[1].consequence == 6
+    assert def4.decisions[2].anchor_file == "src/b.blood"
+    assert def4.decisions[3].anchor_file == "src/c.blood"
+    let .Some(note) = def4.truncated else { assert false; return }
+    assert note.collapsed == 2 && note.reason.contains("2 more structural decisions collapsed below the cap of 4")
+
+    let low = rank_and_cap(items.clone(), 1)
+    assert low.decisions.len() == MIN_CAP
+
+    let high = rank_and_cap(items.clone(), 9)
+    assert high.decisions.len() == MAX_CAP
+}
+
+test "rank_and_cap breaks equal-consequence ties by reversibility weight then anchor_file" {
+    let items: Vec<Decision> = [
+        make_decision(.CouplingBoundary, "z->x", "qb?", "src/a.blood", 1, 3, 0, "tb", .None)
+        make_decision(.PublicApiContract, "sym", "qp?", "src/z.blood", 1, 2, 0, "tp", .None)
+        make_decision(.Dependency, "package.blood::dep", "qd?", "package.blood", 1, 0, 0, "td", .None)
+    ]
+    let surface = rank_and_cap(move items, 4)
+    assert surface.decisions.len() == 3
+    // Consequence 6 tie: PublicApiContract (weight 3) beats CouplingBoundary (weight 2).
+    assert surface.decisions[0].category is .PublicApiContract
+    assert surface.decisions[1].category is .CouplingBoundary
+    assert surface.decisions[2].category is .Dependency
+    assert surface.truncated.is_none()
+}
+
+test "render_human escapes control characters and newlines in untrusted fields" {
+    let d = make_decision(
+        .CouplingBoundary
+        "ui->db"
+        "bad\nforged question?"
+        "src/ui\x1b[31m.blood"
+        2
+        1
+        0
+        "trade\noff"
+        .None
+    )
+    let surface = Surface { decisions: [d], truncated: .None, signal_count: 1 }
+    let (human, json) = render(surface, ["bad\nfile.blood:1: parse error"], .HumanAndJson)
+    assert !human.contains("\nforged")
+    assert !human.contains("\x1b")
+    assert !human.contains("\noff")
+    assert !human.contains("\nfile.blood")
+    assert human.contains("Decisions to make (1):")
+    assert json.contains("\"kind\":\"decision-surface\"")
+    assert json.contains("\"actions\":[]")
+    assert !json.contains("suppress")
+}
+
+test "render_human handles empty surface cleanly" {
+    let surface = Surface { decisions: [], truncated: .None, signal_count: 0 }
+    let (human, json) = render(surface, [], .HumanAndJson)
+    assert human == "Decisions: none (no consequential structural decision in this change)\n"
+    assert json.contains("\"decisions\":[]")
+    assert json.contains("\"signal_count\":0")
+    assert !json.contains("\"truncated\"")
+    assert !json.contains("\"unread_sources\"")
+}
+
+test "group_dep_entries parses added and major-bumped dependency keys per manifest" {
+    let added = group_dep_entries(["package.blood::json", "package.blood::http", "sub/package.blood::kit"], false)
+    assert (added.get_cloned("package.blood") ?? []).len() == 2
+    assert (added.get_cloned("sub/package.blood") ?? []).len() == 1
+
+    let bumped = group_dep_entries(["package.blood::http@v1.0.0->v2.0.0"], true)
+    let list = bumped.get_cloned("package.blood") ?? []
+    assert list.len() == 1
+    assert list[0].name == "http" && list[0].from_ver == "v1.0.0" && list[0].to_ver == "v2.0.0" && list[0].is_bump
+}
+
+test "hunk_mentions_symbol matches removed declaration and ignores comments" {
+    let comment_hunk = fallow.audit.changes.Hunk {
+        old_start: 2, old_count: 1, new_start: 2, new_count: 1
+        added: ["// updated gone note"], removed: ["// old gone note"]
+    }
+    let decl_hunk = fallow.audit.changes.Hunk {
+        old_start: 5, old_count: 1, new_start: 5, new_count: 0
+        added: [], removed: ["pub fn gone() {}"]
+    }
+    assert !hunk_mentions_symbol(comment_hunk, "gone")
+    assert hunk_mentions_symbol(decl_hunk, "gone")
+    let changes = fallow.audit.changes.Changes {
+        commit: "abc", git_root: "/r", prefix: "", files: [], ci_files: []
+        diffs: [fallow.audit.changes.FileDiff { path: "src/a.blood", old_path: "src/a.blood", hunks: [comment_hunk, decl_hunk] }]
+    }
+    assert first_removed_hunk_line(changes, "src/a.blood", "app.gone") == 5
+}

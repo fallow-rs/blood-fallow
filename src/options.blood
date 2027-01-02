@@ -241,6 +241,8 @@ priv fn project_rows() -> Vec<OptionRow> {
 priv fn audit_rows() -> Vec<OptionRow> {
     [
         row("--brief", [], "", "audit", "Render a review-ready audit brief (always exits 0 unless invalid input).")
+        row("--decisions", [], "", "audit", "Render ranked structural review decisions (always exits 0 unless invalid input).")
+        row("--max-decisions", [], "N", "audit", "Maximum decisions returned by audit --decisions, from 3 to 5 (default: 4).")
         row("--mutation-report", [], "FILE", "audit", "Saved mutation JSON report for audit --brief focus scoring and survivors.")
         row("--fail-on-weakening", [], "", "audit", "Fail when the change weakens guardrails (optional =KINDS list; bare means all).")
         row("--no-fail-on-weakening", [], "", "audit", "Disable audit.failOnWeakening from blood-fallow.json for this run.")

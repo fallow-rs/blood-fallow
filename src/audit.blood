@@ -180,6 +180,9 @@ priv fn has_word(text: str, word: str) -> bool {
 
 priv fn capture_base_snapshot(root: str, input: fallow.analysis.Input, capture: Option<fallow.audit.snapshot.Scope>) -> Option<fallow.audit.snapshot.Snapshot> needs { std.sys.Fs } {
     let .Some(scope) = capture else { return .None }
+    if !scope.include_config {
+        return .Some(fallow.audit.snapshot.take(root, input, fallow.config.Config {}, scope))
+    }
     let (base_cfg, _, cfg_err) = fallow.audit.snapshot.load_config(root, scope.config_rel)
     let snap = fallow.audit.snapshot.take(root, input, base_cfg, scope)
     if cfg_err is .Some(err) { snap.incomplete.push(err) }
@@ -254,4 +257,80 @@ pub fn base_report(root: str, base: str, resolved_commit: str, known_prefix: Opt
             fail fallow.project.Problem { message: "base $base: $message" }
         }
     }
+}
+
+/// Inputs required to compute and render `blood-fallow audit --decisions`.
+pub struct DecisionsRequest {
+    pub root: str
+    pub base: str
+    pub config: fallow.config.Config
+    pub input: fallow.analysis.Input
+    pub max_decisions: u64
+    pub mode: fallow.audit.decisions.RenderMode
+}
+
+/// Collects sorted, deduplicated unreadable files, parse errors, and incomplete comparison messages.
+pub fn collect_unread(input: fallow.analysis.Input, base_incomplete: Option<str>, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in input.project.unread { out.push(u.failure()) }
+    for f in 0..input.facts.len() {
+        if input.facts[f].failure is .Some(line) { out.push("${input.sources[f].path}:$line: parse error") }
+    }
+    if base_incomplete is .Some(msg) && !msg.is_empty() { out.push(msg.clone()) }
+    for m in extra { if !m.is_empty() { out.push(m.clone()) } }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Returns indices of non-deleted changed files in `sources`.
+pub fn changed_file_ids(sources: Vec<fallow.facts.Source>, changes: fallow.audit.changes.Changes) -> Vec<u64> {
+    let changed: Set<str> = Set.new()
+    for c in changes.files {
+        if c.status != "D" && !c.path.is_empty() { let _ = changed.insert(c.path.clone()) }
+    }
+    let ids: Vec<u64> = []
+    for i in 0..sources.len() {
+        if changed.contains(sources[i].path) { ids.push(i) }
+    }
+    ids
+}
+
+/// Executes `blood-fallow audit --decisions` over an already-opened head analysis.
+/// Returns `(primary_output, json_output)` according to `req.mode`.
+pub fn run_decisions(req: DecisionsRequest) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let changes = fallow.audit.changes.read(req.root, req.base, false)?
+    let snap_scope = fallow.audit.snapshot.Scope {
+        test_paths: .Some([]), changed_ci_paths: .Some([]), config_rel: ""
+        include_tests: false, include_ci: false, include_config: false
+        include_deltas: true, delta_config: .Some(req.config.clone())
+    }
+    let (base_res, diffs_res) = scope {
+        let t_diffs = fork { try unified_diffs(req.root.clone(), changes.commit.clone()) }
+        let base_r = try base_report(req.root, req.base, changes.commit, .Some(changes.prefix.clone()), req.config, [], [], .Some(snap_scope.clone()))
+        (base_r, std.tasks.Task.join_ok(move t_diffs))
+    }
+    let base_opt = base_res?
+    changes.diffs = diffs_res?
+    let base_snap: Option<fallow.audit.snapshot.Snapshot> = .None
+    let base_incomplete: Option<str> = .None
+    let extra: Vec<str> = []
+    if base_opt is .Some(base) {
+        base_snap = base.snapshot.clone()
+        base_incomplete = base.incomplete.clone()
+        if base.snapshot is .Some(bs) {
+            for msg in bs.incomplete { extra.push(msg.clone()) }
+        }
+    }
+    let head_snap = fallow.audit.snapshot.take(req.root, req.input, req.config, snap_scope)
+    for msg in head_snap.incomplete { extra.push(msg.clone()) }
+    let unread_sources = collect_unread(req.input, base_incomplete, extra)
+    let deltas = fallow.audit.deltas.compute(base_snap, head_snap)
+    let index = fallow.graph.index.build(req.input.graph, req.input.sources)
+    let changed_ids = changed_file_ids(req.input.sources, changes)
+    let affected_count = if changed_ids.is_empty() { 0 } else { fallow.graph.index.closure(index, changed_ids).len() }
+    let surface = fallow.audit.decisions.extract(req.input, req.config, index, changes, fallow.audit.decisions.Inputs {
+        base_snapshot: base_snap, deltas, affected_count, cap: req.max_decisions
+    })
+    fallow.audit.decisions.render(surface, unread_sources, req.mode)
 }
