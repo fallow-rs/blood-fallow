@@ -1,0 +1,427 @@
+/// Unit and end-to-end tests for `mutation verify-tests`.
+namespace fallow.mutation.verify
+
+priv const VERIFY_PKG: str = "Package { name: \"app\", entry: \"app.main\" }\n"
+
+priv fn write_files(root: str, files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    for (rel, text) in files {
+        let full = fallow.project.join(root, rel)
+        if (try std.path.parent(full)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(full, text)?
+    }
+}
+
+priv fn run_git(dir: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = dir.clone()
+    cmd.args = [
+        "-c", "user.name=Test", "-c", "user.email=test@example.com"
+        "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"
+    ]
+    for a in args { cmd.args.push(a.clone()) }
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code(0)
+}
+
+priv fn run_cli(dir: str, extra: [str]) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { std.Malformed } {
+    let argv: Vec<str> = ["mutation", "verify-tests", "--root", dir.clone(), "--quiet"]
+    for a in extra { argv.push(a.clone()) }
+    provide { std.sys.Stdio.Capture } {
+        let code = fallow.cli.command(argv)
+        (std.sys.Stdio.Capture.stdout_text()?, code)
+    }
+}
+
+test "extract_file_spans unquotes test names and separates test and production spans" {
+    let src = """
+        namespace app.math
+
+        pub fn add(a: u64, b: u64) -> u64 {
+            a + b
+        }
+
+        @timeout(ms: 500)
+        test "handles \\"quoted\\" values" {
+            assert add(1, 2) == 3
+        }
+
+        prop "commutes"(a: u64) {
+            assert add(a, 0) == a
+        }
+        """
+    let spans = extract_file_spans("src/math.blood", src)
+    assert spans.prod_items.len() == 1
+    assert spans.prod_items[0].first == 3 && spans.prod_items[0].last == 5
+    assert spans.tests.len() == 2
+    assert spans.tests[0].name == "app.math.handles \"quoted\" values"
+    assert spans.tests[0].first_line == 7 && spans.tests[0].line == 8 && spans.tests[0].last_line == 10
+    assert spans.tests[1].name == "app.math.commutes"
+    assert spans.tests[1].first_line == 12 && spans.tests[1].line == 12 && spans.tests[1].last_line == 14
+}
+
+test "collect_modified_file separates production hunks, rewrites offsets, skips comments and deleted tests, and flags mixed hunks" {
+    let src = "namespace app\npub fn adult(age: u64) -> bool {\n    age >= 18\n}\n\ntest \"t adult\" {\n    assert adult(18)\n}\n"
+    let meta = SourceMeta { text: src.clone(), in_test: false, ignored: false }
+
+    // Separate production hunk and inline test hunk: only the production hunk goes into revert_patch.
+    let separate_diff = "diff --git a/a.blood b/a.blood\n--- a/a.blood\n+++ b/a.blood\n@@ -3 +3 @@\n-    age > 18\n+    age >= 18\n@@ -7 +7 @@\n-    assert adult(20)\n+    assert adult(18)\n"
+    let tests: Vec<TestItem> = []
+    let seen: Set<str> = Set.new()
+    let patch = ""
+    let warnings: Vec<Warning> = []
+    let (count, mixed) = collect_modified_file("a.blood", meta, separate_diff, mut tests, mut seen, mut patch, mut warnings)
+    assert count == 1 && mixed == 0 && tests.len() == 1 && tests[0].name == "app.t adult"
+    assert warnings.is_empty()
+    assert patch.contains("+    age >= 18") && !patch.contains("assert adult(18)")
+
+    // Single contiguous hunk touching both production code and test item: mixed hunk warning, no revert, mixed count = 1.
+    let mixed_diff = "diff --git a/a.blood b/a.blood\n--- a/a.blood\n+++ b/a.blood\n@@ -3,5 +3,5 @@\n-    age > 18\n-}\n-\n-test \"t adult\" {\n-    assert adult(20)\n+    age >= 18\n+}\n+\n+test \"t adult\" {\n+    assert adult(18)\n"
+    let tests2: Vec<TestItem> = []
+    let seen2: Set<str> = Set.new()
+    let patch2 = ""
+    let warnings2: Vec<Warning> = []
+    let (count2, mixed2) = collect_modified_file("a.blood", meta, mixed_diff, mut tests2, mut seen2, mut patch2, mut warnings2)
+    assert count2 == 0 && mixed2 == 1 && patch2.is_empty()
+    assert tests2.len() == 1 && tests2[0].name == "app.t adult"
+    assert warnings2.len() == 1 && warnings2[0].file == "a.blood" && warnings2[0].line == 3 && warnings2[0].end_line == 7
+
+    // Adding a blank line and comment before a new inline test is a pure test hunk (no false mixed warning).
+    let src_with_second = "${src}\n// Added test.\ntest \"t second\" {\n    assert adult(25)\n}\n"
+    let meta_second = SourceMeta { text: src_with_second, in_test: false, ignored: false }
+    let append_diff = "diff --git a/a.blood b/a.blood\n--- a/a.blood\n+++ b/a.blood\n@@ -8,0 +9,5 @@\n+\n+// Added test.\n+test \"t second\" {\n+    assert adult(25)\n+}\n"
+    let tests3: Vec<TestItem> = []
+    let seen3: Set<str> = Set.new()
+    let patch3 = ""
+    let warnings3: Vec<Warning> = []
+    let (count3, mixed3) = collect_modified_file("a.blood", meta_second, append_diff, mut tests3, mut seen3, mut patch3, mut warnings3)
+    assert count3 == 0 && mixed3 == 0 && patch3.is_empty() && warnings3.is_empty()
+    assert tests3.len() == 1 && tests3[0].name == "app.t second"
+
+    // Comment-only edit or deleted inline test does not count as a production hunk.
+    let comment_src = "namespace app\n// Updated comment.\npub fn adult(age: u64) -> bool {\n    age >= 18\n}\n"
+    let comment_meta = SourceMeta { text: comment_src, in_test: false, ignored: false }
+    let comment_diff = "diff --git a/a.blood b/a.blood\n--- a/a.blood\n+++ b/a.blood\n@@ -2 +2 @@\n-// Old comment.\n+// Updated comment.\n@@ -6,3 +5,0 @@\n-test \"t old\" {\n-    assert adult(20)\n-}\n"
+    let tests_c: Vec<TestItem> = []
+    let seen_c: Set<str> = Set.new()
+    let patch_c = ""
+    let warnings_c: Vec<Warning> = []
+    let (count_c, mixed_c) = collect_modified_file("a.blood", comment_meta, comment_diff, mut tests_c, mut seen_c, mut patch_c, mut warnings_c)
+    assert count_c == 0 && mixed_c == 0 && patch_c.is_empty()
+
+    // Test file changes never emit production hunks or mixed warnings, and helper edits select all tests in that file.
+    let helper_src = "namespace app\npriv fn age() -> u64 { 18 }\ntest \"t adult\" { assert adult(age()) }\n"
+    let test_file_meta = SourceMeta { text: helper_src, in_test: true, ignored: false }
+    let helper_diff = "diff --git a/a_tests.blood b/a_tests.blood\n--- a/a_tests.blood\n+++ b/a_tests.blood\n@@ -2 +2 @@\n-priv fn age() -> u64 { 30 }\n+priv fn age() -> u64 { 18 }\n"
+    let tests4: Vec<TestItem> = []
+    let seen4: Set<str> = Set.new()
+    let patch4 = ""
+    let warnings4: Vec<Warning> = []
+    let (count4, mixed4) = collect_modified_file("a_tests.blood", test_file_meta, helper_diff, mut tests4, mut seen4, mut patch4, mut warnings4)
+    assert count4 == 0 && mixed4 == 0 && patch4.is_empty() && warnings4.is_empty()
+    assert tests4.len() == 1 && tests4[0].name == "app.t adult"
+}
+
+test "status_for, classify_test, refusal_location, and gate_observed match the verdict matrix" {
+    let t = TestItem { name: "app.t", file: "a_tests.blood", line: 2, first_line: 2, last_line: 2, byte_lo: 0, byte_hi: 10 }
+
+    let pass_ans = fallow.mutation.blood.Answer {
+        evaluated: "h1"
+        choices: [fallow.mutation.blood.Choice { name: "app.t", observation: .Some(fallow.mutation.blood.Observation { stop: "Complete" }) }]
+        refusals: [], passed: 1, failed: 0
+    }
+    let fail_ans = fallow.mutation.blood.Answer {
+        evaluated: "h2"
+        choices: [fallow.mutation.blood.Choice { name: "app.t", observation: .Some(fallow.mutation.blood.Observation { stop: "Failed", detail: "assert failed\n1 != 2" }) }]
+        refusals: [], passed: 0, failed: 1
+    }
+    let timeout_ans = fallow.mutation.blood.Answer {
+        evaluated: "h3"
+        choices: [fallow.mutation.blood.Choice { name: "app.t", observation: .Some(fallow.mutation.blood.Observation { stop: "Timeout", detail: "exceeded 200ms" }) }]
+        refusals: [], passed: 0, failed: 1
+    }
+    let load_refusal_ans = fallow.mutation.blood.Answer {
+        evaluated: "", choices: []
+        refusals: [fallow.mutation.blood.Refusal { name: "request", why: "[load] rejected unbound_name: bonus (a_tests.blood) at a_tests.blood:4:25\nmore" }]
+        passed: 0, failed: 0
+    }
+    let check_refusal_ans = fallow.mutation.blood.Answer {
+        evaluated: "h4"
+        choices: [fallow.mutation.blood.Choice { name: "app.t", refusal: "[check] rejected type_mismatch\nmore" }]
+        refusals: [fallow.mutation.blood.Refusal { name: "app.t", why: "[check] rejected type_mismatch\nmore" }]
+        passed: 0, failed: 0
+    }
+    let dup_def_ans = fallow.mutation.blood.Answer {
+        evaluated: "", choices: []
+        refusals: [fallow.mutation.blood.Refusal { name: "request", why: "[load] rejected duplicate_definition: app.adult at a.blood:2:1" }]
+        passed: 0, failed: 0
+    }
+    let syntax_err_ans = fallow.mutation.blood.Answer {
+        evaluated: "", choices: []
+        refusals: [fallow.mutation.blood.Refusal { name: "request", why: "[load] rejected syntax_error: unsupported item at a.blood:12:5" }]
+        passed: 0, failed: 0
+    }
+
+    assert refusal_location("[load] rejected unbound_name: bonus (a_tests.blood) at a_tests.blood:4:25\nmore") == .Some(("a_tests.blood", 4u64))
+
+    let v_f2p = classify_test(t, status_for(.Done(pass_ans.clone(), 10), "app.t", false), status_for(.Done(fail_ans.clone(), 10), "app.t", true))?
+    assert v_f2p.verdict == "fail_to_pass" && v_f2p.head == "pass" && v_f2p.base == "failed" && v_f2p.detail == "assert failed"
+
+    let v_load = classify_test(t, status_for(.Done(pass_ans.clone(), 10), "app.t", false), status_for(.Done(load_refusal_ans, 10), "app.t", true))?
+    assert v_load.verdict == "needs_new_code" && v_load.head == "pass" && v_load.base == "compile_error"
+
+    let v_check = classify_test(t, status_for(.Done(pass_ans.clone(), 10), "app.t", false), status_for(.Done(check_refusal_ans.clone(), 10), "app.t", true))?
+    assert v_check.verdict == "needs_new_code" && v_check.head == "pass" && v_check.base == "compile_error"
+
+    // Broken base compilation (duplicate_definition or syntax_error) must never pass as needs_new_code.
+    assert (try classify_test(t, status_for(.Done(pass_ans.clone(), 10), "app.t", false), status_for(.Done(dup_def_ans, 10), "app.t", true))).is_err()
+    assert (try classify_test(t, status_for(.Done(pass_ans.clone(), 10), "app.t", false), status_for(.Done(syntax_err_ans, 10), "app.t", true))).is_err()
+
+    let v_pob = classify_test(t, status_for(.Done(pass_ans.clone(), 10), "app.t", false), status_for(.Done(pass_ans.clone(), 10), "app.t", true))?
+    assert v_pob.verdict == "passes_on_base" && v_pob.head == "pass" && v_pob.base == "pass" && v_pob.detail.is_empty()
+
+    let v_foh = classify_test(t, status_for(.Done(fail_ans.clone(), 10), "app.t", false), status_for(.Done(pass_ans.clone(), 10), "app.t", true))?
+    assert v_foh.verdict == "fails_on_head" && v_foh.head == "failed" && v_foh.base == "pass"
+
+    let v_foh_to = classify_test(t, status_for(.Done(timeout_ans.clone(), 10), "app.t", false), status_for(.Done(pass_ans.clone(), 10), "app.t", true))?
+    assert v_foh_to.verdict == "fails_on_head" && v_foh_to.head == "timeout"
+
+    let v_foh_ce = classify_test(t, status_for(.Done(check_refusal_ans, 10), "app.t", false), status_for(.Done(pass_ans.clone(), 10), "app.t", true))?
+    assert v_foh_ce.verdict == "fails_on_head" && v_foh_ce.head == "compile_error"
+
+    let v_to = classify_test(t, status_for(.Done(pass_ans, 10), "app.t", false), status_for(.Done(timeout_ans, 10), "app.t", true))?
+    assert v_to.verdict == "timeout" && v_to.head == "pass" && v_to.base == "timeout"
+
+    assert gate_observed(VerifySummary { total: 1, fail_to_pass: 1, needs_new_code: 0, passes_on_base: 0, fails_on_head: 0, timeout: 0 }, 1, 0) == 0
+    assert gate_observed(VerifySummary { total: 1, fail_to_pass: 0, needs_new_code: 1, passes_on_base: 0, fails_on_head: 0, timeout: 0 }, 1, 0) == 0
+    assert gate_observed(VerifySummary { total: 1, fail_to_pass: 0, needs_new_code: 0, passes_on_base: 1, fails_on_head: 0, timeout: 0 }, 0, 0) == 0
+    assert gate_observed(VerifySummary { total: 1, fail_to_pass: 0, needs_new_code: 0, passes_on_base: 1, fails_on_head: 0, timeout: 0 }, 0, 1) == 1
+    assert gate_observed(VerifySummary { total: 1, fail_to_pass: 0, needs_new_code: 0, passes_on_base: 1, fails_on_head: 0, timeout: 0 }, 1, 0) == 1
+    assert gate_observed(VerifySummary { total: 0, fail_to_pass: 0, needs_new_code: 0, passes_on_base: 0, fails_on_head: 0, timeout: 0 }, 1, 0) == 1
+    assert gate_observed(VerifySummary { total: 0, fail_to_pass: 0, needs_new_code: 0, passes_on_base: 0, fails_on_head: 0, timeout: 0 }, 0, 0) == 0
+    assert gate_observed(VerifySummary { total: 2, fail_to_pass: 1, needs_new_code: 0, passes_on_base: 0, fails_on_head: 1, timeout: 0 }, 1, 0) == 1
+    assert gate_observed(VerifySummary { total: 1, fail_to_pass: 0, needs_new_code: 0, passes_on_base: 0, fails_on_head: 0, timeout: 1 }, 1, 0) == 1
+}
+
+test "mutation verify-tests rejects unsupported flags and invalid refs with exit 2" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic } {
+        write_files("/p", [("package.blood", VERIFY_PKG), ("a.blood", "namespace app\npub fn main() {}\n")])?
+        let invalid_cases: Vec<Vec<str>> = [
+            ["--plan"], ["--all"], ["--skipped"], ["--report", "x.json"], ["--operators", "default"]
+            ["--mutants", "m.json"], ["--format", "sarif"], ["extra-arg"], ["--base", "-bad"]
+        ]
+        for extra in invalid_cases {
+            let (out, code) = run_cli("/p", extra)?
+            assert code == 2
+            let _ = out
+        }
+        // `--plan` placed before `verify-tests` is also refused with exit 2.
+        let code = provide { std.sys.Stdio.Capture } {
+            fallow.cli.command(["mutation", "--plan", "verify-tests", "--root", "/p", "--quiet"])
+        }
+        assert code == 2
+    }
+}
+
+@timeout(ms: 180000)
+test "live verify-tests classifies fail_to_pass, needs_new_code, passes_on_base, fails_on_head, and load isolation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-verify")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        let base_code = "namespace app\npub fn main() {}\npub fn adult(age: u64) -> bool { age > 18 }\npub fn ok(x: u64) -> u64 { x + 1 }\n"
+        let base_tests = "namespace app\ntest \"t adult\" { assert adult(30) }\ntest \"t ok\" { assert ok(1) == 2 }\n"
+        write_files(dir, [("package.blood", VERIFY_PKG), ("a.blood", base_code), ("a_tests.blood", base_tests)])?
+        run_git(dir, ["init", "-q", "-b", "main", "."])?
+        run_git(dir, ["add", "."])?
+        run_git(dir, ["commit", "-q", "-m", "base"])?
+        run_git(dir, ["checkout", "-q", "-b", "feat"])?
+
+        // Production change with zero changed tests fails the gate without spawning blood.
+        std.sys.write_text("$dir/a.blood", "namespace app\npub fn main() {}\npub fn adult(age: u64) -> bool { age >= 18 }\npub fn ok(x: u64) -> u64 { x + 1 }\n")?
+        let (no_tests_json, no_tests_code) = run_cli(dir, ["--base", "main", "-f", "json"])?
+        assert no_tests_code == 1
+        let no_tests_doc = std.json.Value.parse(no_tests_json)?
+        assert no_tests_doc.get("kind")?.as_str() == .Some("mutation-verify-tests")
+        assert no_tests_doc.get("production_hunks")?.as_u64() == .Some(1)
+        assert no_tests_doc.get("summary")?.get("total")?.as_u64() == .Some(0)
+        assert no_tests_doc.get("gate_outcomes")?.get("tests-detect-change")?.get("status")?.as_str() == .Some("fail")
+
+        // Change only t ok (still passes on base): passes_on_base fails gate; --report-only exits 0.
+        std.sys.write_text("$dir/a_tests.blood", "namespace app\ntest \"t adult\" { assert adult(30) }\ntest \"t ok\" { assert ok(1) == 2 && ok(2) == 3 }\n")?
+        let (pob_json, pob_code) = run_cli(dir, ["--base", "main", "-f", "json"])?
+        assert pob_code == 1
+        let pob_doc = std.json.Value.parse(pob_json)?
+        assert pob_doc.get("summary")?.get("passes_on_base")?.as_u64() == .Some(1)
+        assert pob_doc.get("tests")?.at(0)?.get("verdict")?.as_str() == .Some("passes_on_base")
+        assert pob_doc.get("gate_outcomes")?.get("tests-detect-change")?.get("enforced")?.as_bool() == .Some(true)
+
+        let (ro_json, ro_code) = run_cli(dir, ["--base", "main", "-f", "json", "--report-only"])?
+        assert ro_code == 0
+        let ro_doc = std.json.Value.parse(ro_json)?
+        assert ro_doc.get("gate_outcomes")?.get("tests-detect-change")?.get("enforced")?.as_bool() == .Some(false)
+        assert ro_doc.get("gate_outcomes")?.get("tests-detect-change")?.get("status")?.as_str() == .Some("fail")
+
+        // Strengthen t adult so it fails on base: fail_to_pass + passes_on_base passes gate (also test --workers 1).
+        std.sys.write_text("$dir/a_tests.blood", "namespace app\ntest \"t adult\" { assert adult(18) }\ntest \"t ok\" { assert ok(1) == 2 && ok(2) == 3 }\n")?
+        let (f2p_json, f2p_code) = run_cli(dir, ["--base", "main", "-f", "json"])?
+        assert f2p_code == 0
+        let f2p_doc = std.json.Value.parse(f2p_json)?
+        assert f2p_doc.get("summary")?.get("fail_to_pass")?.as_u64() == .Some(1)
+        assert f2p_doc.get("summary")?.get("passes_on_base")?.as_u64() == .Some(1)
+        assert f2p_doc.get("gate_outcomes")?.get("tests-detect-change")?.get("status")?.as_str() == .Some("pass")
+
+        let (serial_human, serial_code) = run_cli(dir, ["--base", "main", "--workers", "1"])?
+        assert serial_code == 0 && serial_human.contains("fail_to_pass") && serial_human.contains("gate tests-detect-change: pass")
+
+        // Failing test on head yields fails_on_head and fails the gate even when another test is fail_to_pass.
+        std.sys.write_text("$dir/a_tests.blood", "namespace app\ntest \"t adult\" { assert adult(18) }\ntest \"t ok\" { assert ok(1) == 99 }\n")?
+        let (foh_json, foh_code) = run_cli(dir, ["--base", "main", "-f", "json"])?
+        assert foh_code == 1
+        let foh_doc = std.json.Value.parse(foh_json)?
+        assert foh_doc.get("summary")?.get("fails_on_head")?.as_u64() == .Some(1)
+        assert foh_doc.get("gate_outcomes")?.get("tests-detect-change")?.get("status")?.as_str() == .Some("fail")
+
+        // New function + t bonus (needs_new_code) alongside changed t ok (passes_on_base) isolates verdicts per test.
+        std.sys.write_text("$dir/a.blood", "namespace app\npub fn main() {}\npub fn adult(age: u64) -> bool { age > 18 }\npub fn ok(x: u64) -> u64 { x + 1 }\npub fn bonus(x: u64) -> u64 { x * 2 }\n")?
+        std.sys.write_text("$dir/a_tests.blood", "namespace app\ntest \"t adult\" { assert adult(30) }\ntest \"t ok\" { assert ok(1) == 2 && ok(2) == 3 }\ntest \"t bonus\" { assert bonus(3) == 6 }\n")?
+        let (nnc_json, nnc_code) = run_cli(dir, ["--base", "main", "-f", "json"])?
+        assert nnc_code == 0
+        let nnc_doc = std.json.Value.parse(nnc_json)?
+        assert nnc_doc.get("summary")?.get("needs_new_code")?.as_u64() == .Some(1)
+        assert nnc_doc.get("summary")?.get("passes_on_base")?.as_u64() == .Some(1)
+        assert nnc_doc.get("gate_outcomes")?.get("tests-detect-change")?.get("status")?.as_str() == .Some("pass")
+
+        // Invalid base ref returns exit 2.
+        let (_, bad_ref_code) = run_cli(dir, ["--base", "no-such-ref", "-f", "json"])?
+        assert bad_ref_code == 2
+    }
+}
+
+@timeout(ms: 180000)
+test "live verify-tests handles mixed hunks, new mixed modules, file moves, offset shifts, git config, helper edits, and base timeout" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-verify-edge")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        let base_code = """
+            namespace app
+            pub fn main() {}
+            pub fn adult(age: u64) -> bool { age > 18 }
+            test "t inline" { assert adult(30) }
+            pub fn bump(x: u64) -> u64 {
+                let y = x
+                y += 1  
+                y
+            }
+            pub fn spin(go: bool) -> u64 {
+                while go {}
+                1
+            }
+
+            """
+        write_files(dir, [("package.blood", VERIFY_PKG), ("src/a.blood", base_code.clone())])?
+        run_git(dir, ["init", "-q", "-b", "main", "."])?
+        // Hostile user Git config must not break diff parsing or reverse apply.
+        run_git(dir, ["config", "diff.noprefix", "true"])?
+        run_git(dir, ["config", "apply.whitespace", "error"])?
+        run_git(dir, ["add", "."])?
+        run_git(dir, ["commit", "-q", "-m", "base"])?
+        run_git(dir, ["checkout", "-q", "-b", "feat"])?
+
+        // Mixed hunk in modified file: emits warning AND fails the gate (cannot use no-production-hunk exemption).
+        let mixed_code = base_code.replace("pub fn adult(age: u64) -> bool { age > 18 }\ntest \"t inline\" { assert adult(30) }", "pub fn adult(age: u64) -> bool { age >= 18 }\ntest \"t inline\" { assert adult(18) }")
+        std.sys.write_text("$dir/src/a.blood", mixed_code)?
+        let (mix_json, mix_code) = run_cli(dir, ["--base", "main", "-f", "json"])?
+        assert mix_code == 1
+        let mix_doc = std.json.Value.parse(mix_json)?
+        assert mix_doc.get("warnings")?.len() == 1
+        assert mix_doc.get("warnings")?.at(0)?.get("file")?.as_str() == .Some("src/a.blood")
+        assert mix_doc.get("gate_outcomes")?.get("tests-detect-change")?.get("status")?.as_str() == .Some("fail")
+
+        // Growing an omitted inline test above a kept deletion hunk (with trailing whitespace in base):
+        // recomputed hunk header puts `y += 1` back inside `bump`, so the test detects the change.
+        let shifted = base_code
+            .replace("test \"t inline\" { assert adult(30) }", "test \"t inline\" {\n    let a = 30\n    let b = bump(1)\n    assert adult(a) && b == 1\n}")
+            .replace("    y += 1  \n", "")
+        std.sys.write_text("$dir/src/a.blood", shifted)?
+        let (shift_json, shift_code) = run_cli(dir, ["--base", "main", "-f", "json"])?
+        assert shift_code == 0
+        let shift_doc = std.json.Value.parse(shift_json)?
+        assert shift_doc.get("production_hunks")?.as_u64() == .Some(1)
+        assert shift_doc.get("summary")?.get("fail_to_pass")?.as_u64() == .Some(1)
+
+        // New mixed module with a vacuous inline test must fail the gate (production items stripped in base).
+        std.sys.write_text("$dir/src/a.blood", base_code)?
+        std.sys.write_text("$dir/src/vacuous.blood", "namespace app.vac\npub fn extra() -> u64 { 7 }\ntest \"t vacuous\" { assert 1u64 == 1 }\n")?
+        let (vac_json, vac_code) = run_cli(dir, ["--base", "main", "-f", "json"])?
+        assert vac_code == 1
+        let vac_doc = std.json.Value.parse(vac_json)?
+        assert vac_doc.get("production_hunks")?.as_u64() == .Some(1)
+        assert vac_doc.get("summary")?.get("passes_on_base")?.as_u64() == .Some(1)
+        std.sys.Fs.remove("$dir/src/vacuous.blood")?
+
+        // Moving an inline test out of a production file into a test file must not duplicate it in base.
+        std.sys.write_text("$dir/src/a.blood", base_code.replace("test \"t inline\" { assert adult(30) }\n", ""))?
+        std.sys.write_text("$dir/src/a_tests.blood", "namespace app\ntest \"t inline\" { assert adult(30) }\n")?
+        let (mv_test_json, mv_test_code) = run_cli(dir, ["--base", "main", "-f", "json"])?
+        assert mv_test_code == 0
+        let mv_test_doc = std.json.Value.parse(mv_test_json)?
+        assert mv_test_doc.get("production_hunks")?.as_u64() == .Some(0)
+        assert mv_test_doc.get("summary")?.get("passes_on_base")?.as_u64() == .Some(1)
+        std.sys.Fs.remove("$dir/src/a_tests.blood")?
+
+        // Renaming a file with an inline test and no behavior change must fail the gate cleanly (no duplicate_definition).
+        std.sys.write_text("$dir/src/a.blood", base_code)?
+        run_git(dir, ["mv", "src/a.blood", "src/moved.blood"])?
+        let (rename_json, rename_code) = run_cli(dir, ["--base", "main", "-f", "json"])?
+        assert rename_code == 1
+        let rename_doc = std.json.Value.parse(rename_json)?
+        assert rename_doc.get("summary")?.get("passes_on_base")?.as_u64() == .Some(1)
+        run_git(dir, ["mv", "src/moved.blood", "src/a.blood"])?
+
+        // Changing a helper in a test file selects the file's tests.
+        std.sys.write_text("$dir/src/helper_tests.blood", "namespace app\npriv fn sample_age() -> u64 { 30 }\ntest \"t helper\" { assert adult(sample_age()) }\n")?
+        run_git(dir, ["add", "src/helper_tests.blood"])?
+        run_git(dir, ["commit", "-q", "-m", "base with helper"])?
+        run_git(dir, ["branch", "-f", "helper-base", "HEAD"])?
+        std.sys.write_text("$dir/src/a.blood", base_code.replace("age > 18", "age >= 18"))?
+        std.sys.write_text("$dir/src/helper_tests.blood", "namespace app\npriv fn sample_age() -> u64 { 18 }\ntest \"t helper\" { assert adult(sample_age()) }\n")?
+        let (hlp_json, hlp_code) = run_cli(dir, ["--base", "helper-base", "-f", "json"])?
+        assert hlp_code == 0
+        let hlp_doc = std.json.Value.parse(hlp_json)?
+        assert hlp_doc.get("summary")?.get("fail_to_pass")?.as_u64() == .Some(1)
+
+        // Base timeout: head fixes infinite loop, base times out under @timeout(ms: 200).
+        std.sys.write_text("$dir/src/a.blood", base_code.replace("while go {}", "if !go { return 0 }"))?
+        std.sys.write_text("$dir/src/helper_tests.blood", "namespace app\npriv fn sample_age() -> u64 { 30 }\ntest \"t helper\" { assert adult(sample_age()) }\n")?
+        std.sys.write_text("$dir/src/spin_tests.blood", "namespace app\n@timeout(ms: 200)\ntest \"t spin\" { assert spin(true) == 1 }\n")?
+        let (to_json, to_code) = run_cli(dir, ["--base", "helper-base", "-f", "json"])?
+        assert to_code == 1
+        let to_doc = std.json.Value.parse(to_json)?
+        assert to_doc.get("summary")?.get("timeout")?.as_u64() == .Some(1)
+        assert to_doc.get("tests")?.at(0)?.get("verdict")?.as_str() == .Some("timeout")
+        assert to_doc.get("tests")?.at(0)?.get("head")?.as_str() == .Some("pass")
+        assert to_doc.get("tests")?.at(0)?.get("base")?.as_str() == .Some("timeout")
+
+        // Comment-only production edit + passing test -> 0 production hunks, passes gate.
+        std.sys.write_text("$dir/src/a.blood", "// Comment.\n$base_code")?
+        std.sys.write_text("$dir/src/spin_tests.blood", "namespace app\ntest \"t only\" { assert adult(30) }\n")?
+        let (only_json, only_code) = run_cli(dir, ["--base", "helper-base", "-f", "json"])?
+        assert only_code == 0
+        let only_doc = std.json.Value.parse(only_json)?
+        assert only_doc.get("production_hunks")?.as_u64() == .Some(0)
+        assert only_doc.get("summary")?.get("passes_on_base")?.as_u64() == .Some(1)
+        assert only_doc.get("gate_outcomes")?.get("tests-detect-change")?.get("status")?.as_str() == .Some("pass")
+
+        // Untracked new production file + untracked new test file yields needs_new_code.
+        std.sys.write_text("$dir/src/a.blood", base_code)?
+        std.sys.write_text("$dir/src/extra.blood", "namespace app\npub fn extra() -> u64 { 7 }\n")?
+        std.sys.write_text("$dir/src/spin_tests.blood", "namespace app\ntest \"t extra\" { assert extra() == 7 }\n")?
+        let (untracked_json, untracked_code) = run_cli(dir, ["--base", "helper-base", "-f", "json"])?
+        assert untracked_code == 0
+        let untracked_doc = std.json.Value.parse(untracked_json)?
+        assert untracked_doc.get("production_hunks")?.as_u64() == .Some(1)
+        assert untracked_doc.get("summary")?.get("needs_new_code")?.as_u64() == .Some(1)
+    }
+}

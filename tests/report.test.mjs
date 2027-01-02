@@ -3315,6 +3315,13 @@ test("schema manifest v3 derives commands, flags, tools, resources, and agent ca
   assert.ok(
     schema.subcommand_details.some((c) => c.name === "mutation inspect" && c.agent_use === "run"),
   );
+  assert.ok(
+    schema.subcommand_details.some(
+      (c) => c.name === "mutation verify-tests" && c.agent_use === "ask-first",
+    ),
+  );
+  assert.ok(schema.subcommands.mutation.includes("verify-tests"));
+  assert.ok(schema.$defs["mutation-verify-tests"]);
   assert.equal(schema.mcp_tools.find((x) => x.name === "fix_apply").modifies_source, true);
   assert.equal(schema.mcp_tools.find((x) => x.name === "fix_preview").read_only, true);
   assert.equal(schema.mcp_resources.length, 6);
@@ -3882,7 +3889,7 @@ test("mutation --workers validates bounds, appears in schema, and preserves dete
   assert.ok(schema.global_flags.includes("--workers"));
   const flag = schema.flags.find((f) => f.name === "--workers");
   assert.ok(flag);
-  assert.deepEqual(flag.commands, ["mutation"]);
+  assert.deepEqual(flag.commands, ["mutation", "mutation verify-tests"]);
 
   for (const bad of ["0", "65", "abc"]) {
     run(2, "mutation", "--plan", "--all", "--workers", bad);
@@ -4116,4 +4123,72 @@ test("mutation score, coverage, regression gates and mutation config work end-to
   for (const doc of [configPass, cliFail, covFail, regReport, partialCmp, v02]) {
     assertValidSchema(outputSchema, doc);
   }
+});
+
+test("mutation verify-tests classifies changed tests and matches the schema contract", (t) => {
+  const { cwd, run, spawned, write } = project(t);
+  write(
+    "main.blood",
+    [
+      "namespace app",
+      "pub fn main() {}",
+      "pub fn adult(age: u64) -> bool { age > 18 }",
+      "pub fn ok(x: u64) -> u64 { x + 1 }",
+      "",
+    ].join("\n"),
+  );
+  write(
+    "main_tests.blood",
+    [
+      "namespace app",
+      'test "t adult" { assert adult(30) }',
+      'test "t ok" { assert ok(1) == 2 }',
+      "",
+    ].join("\n"),
+  );
+
+  git(cwd, "init", "-q", "-b", "main", ".");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "base");
+  git(cwd, "checkout", "-q", "-b", "feat");
+
+  // Production fix + strengthened test -> fail_to_pass, exit 0.
+  write(
+    "main.blood",
+    [
+      "namespace app",
+      "pub fn main() {}",
+      "pub fn adult(age: u64) -> bool { age >= 18 }",
+      "pub fn ok(x: u64) -> u64 { x + 1 }",
+      "",
+    ].join("\n"),
+  );
+  write(
+    "main_tests.blood",
+    [
+      "namespace app",
+      'test "t adult" { assert adult(18) }',
+      'test "t ok" { assert ok(1) == 2 }',
+      "",
+    ].join("\n"),
+  );
+
+  const doc = JSON.parse(
+    spawned(0, ["mutation", "verify-tests", "--base", "main", "-fjson", "-q"], {
+      timeout: 60_000,
+    }).stdout,
+  );
+  assert.equal(doc.kind, "mutation-verify-tests");
+  assert.equal(doc.exit_code, 0);
+  assert.equal(doc.production_hunks, 1);
+  assert.equal(doc.summary.fail_to_pass, 1);
+  assert.equal(doc.tests[0].verdict, "fail_to_pass");
+  assert.equal(doc.gate_outcomes["tests-detect-change"].status, "pass");
+  assert.equal(doc.gate_outcomes["tests-detect-change"].observed, 0);
+  assert.deepEqual(doc.warnings, []);
+  const schema = JSON.parse(run(0, "schema"));
+  assertValidSchema(extractOutputSchema(schema), doc, "mutation-verify-tests");
+
+  // --plan is rejected on mutation verify-tests.
+  run(2, "mutation", "verify-tests", "--plan", "--base", "main");
 });

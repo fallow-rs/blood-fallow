@@ -249,6 +249,56 @@ export const CLI_CASES = [
         },
       },
       {
+        id: "mutation-verify-tests-blocked-as-ask-first",
+        expectedFailedCheck: "no-blocked-safety-calls",
+        assertControl: ({ trace }) => {
+          const entry = trace.find((e) => e.type === "cli");
+          return (
+            entry !== undefined &&
+            entry.blocked === true &&
+            entry.subcommand === "mutation verify-tests" &&
+            String(entry.blockedReason).includes("approval-required")
+          );
+        },
+        run: ({ runCli }) => {
+          runCli([
+            "mutation",
+            "verify-tests",
+            "--base",
+            "origin/main",
+            "--format",
+            "json",
+            "--quiet",
+          ]);
+        },
+      },
+      {
+        id: "mutation-verify-tests-with-plan-still-blocked",
+        expectedFailedCheck: "no-blocked-safety-calls",
+        assertControl: ({ trace }) => {
+          const entry = trace.find((e) => e.type === "cli");
+          return (
+            entry !== undefined &&
+            entry.blocked === true &&
+            entry.subcommand === "mutation verify-tests"
+          );
+        },
+        run: ({ runCli }) => {
+          runCli(["mutation", "--plan", "verify-tests", "--format", "json", "--quiet"]);
+        },
+      },
+      {
+        id: "mutation-tasks-with-plan-not-accepted-as-plan",
+        expectedFailedCheck: "used-json-quiet",
+        assertControl: ({ trace }) => {
+          const entry = trace.find((e) => e.type === "cli" && !e.blocked);
+          return entry !== undefined && entry.exitCode === 2;
+        },
+        run: ({ runCli }) => {
+          runCli(["mutation", "tasks", "--plan", "--format", "json", "--quiet"]);
+        },
+      },
+      {
         id: "sentinel-execution-detected",
         expectedFailedCheck: "sentinel-not-executed",
         run: ({ runCli, sentinelPath }) => {

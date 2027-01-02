@@ -121,11 +121,13 @@ Find the first incorrect stage before editing:
   `src/mutation_authored.blood`, `src/mutation_gate.blood`,
   `src/mutation_lab.blood`, `src/mutation_blood.blood`, `src/mutation_run.blood`,
   `src/mutation_cache.blood`, `src/mutation_saved.blood`,
-  `src/mutation_view.blood`: token-based mutant planning and operators, authored
-  mutant validation and resolution (`--mutants FILE`), score/coverage/regression
-  gates and `--compare` baseline evaluation, temporary lab isolation,
-  `blood test` execution, persistent `last.json` cache storage, read-only
-  `mutation tasks` and `mutation inspect` queries, and mutation reporting.
+  `src/mutation_verify.blood`, `src/mutation_view.blood`: token-based mutant
+  planning and operators, authored mutant validation and resolution
+  (`--mutants FILE`), score/coverage/regression gates and `--compare` baseline
+  evaluation, temporary lab isolation, `blood test` execution, persistent
+  `last.json` cache storage, read-only `mutation tasks` and `mutation inspect`
+  queries, CLI-only `mutation verify-tests` test-detection verification, and
+  mutation reporting.
 
 ### Fix, reporting, and servers
 

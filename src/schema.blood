@@ -483,8 +483,55 @@ priv fn saved_defs() -> str {
     """
 }
 
+priv fn verify_defs() -> str {
+    """
+    "verify_test":{"type":"object",
+      "required":["name","file","line","verdict","head","base"],
+      "additionalProperties":false,
+      "properties":{
+        "name":{"type":"string"},
+        "file":{"type":"string"},
+        "line":{"$$ref":"#/$$defs/count"},
+        "verdict":{"enum":["fail_to_pass","needs_new_code","passes_on_base","fails_on_head","timeout"]},
+        "head":{"enum":["pass","failed","compile_error","timeout"]},
+        "base":{"enum":["pass","failed","compile_error","timeout"]},
+        "detail":{"type":"string"}
+      }},
+    "verify_warning":{"type":"object",
+      "required":["file","line","end_line","message"],
+      "additionalProperties":false,
+      "properties":{
+        "file":{"type":"string"},
+        "line":{"$$ref":"#/$$defs/count"},
+        "end_line":{"$$ref":"#/$$defs/count"},
+        "message":{"type":"string"}
+      }},
+    "mutation-verify-tests":{"required":["kind","exit_code","base","commit","production_hunks","summary","tests","warnings","gate_outcomes"],"properties":{
+      "kind":{"const":"mutation-verify-tests"},
+      "exit_code":{"enum":[0,1]},
+      "base":{"type":"string"},
+      "commit":{"type":"string"},
+      "production_hunks":{"$$ref":"#/$$defs/count"},
+      "summary":{"type":"object",
+        "required":["total","fail_to_pass","needs_new_code","passes_on_base","fails_on_head","timeout"],
+        "additionalProperties":false,
+        "properties":{
+          "total":{"$$ref":"#/$$defs/count"},
+          "fail_to_pass":{"$$ref":"#/$$defs/count"},
+          "needs_new_code":{"$$ref":"#/$$defs/count"},
+          "passes_on_base":{"$$ref":"#/$$defs/count"},
+          "fails_on_head":{"$$ref":"#/$$defs/count"},
+          "timeout":{"$$ref":"#/$$defs/count"}
+        }},
+      "tests":{"type":"array","items":{"$$ref":"#/$$defs/verify_test"}},
+      "warnings":{"type":"array","items":{"$$ref":"#/$$defs/verify_warning"}},
+      "gate_outcomes":{"type":"object","required":["tests-detect-change"],"additionalProperties":{"$$ref":"#/$$defs/gate"}}
+    }}
+    """
+}
+
 priv fn mutations() -> str {
-    let parts: Vec<str> = [plan_defs(), run_defs(), saved_defs()]
+    let parts: Vec<str> = [plan_defs(), run_defs(), saved_defs(), verify_defs()]
     let active = [p.clone() for p in parts if !p.is_empty()]
     std.text.join(active, ",\n")
 }
@@ -510,7 +557,7 @@ pub fn document() -> str {
           {"$$ref":"#/$$defs/report"},{"$$ref":"#/$$defs/error"},{"$$ref":"#/$$defs/explain"},
           {"$$ref":"#/$$defs/trace"},{"$$ref":"#/$$defs/inspect-target"},{"$$ref":"#/$$defs/guard"},
           {"$$ref":"#/$$defs/init"},{"$$ref":"#/$$defs/doctor"},{"$$ref":"#/$$defs/hooks"},{"$$ref":"#/$$defs/agent-setup"},
-          {"$$ref":"#/$$defs/fix"},{"$$ref":"#/$$defs/mutation-plan"},{"$$ref":"#/$$defs/mutation"},{"$$ref":"#/$$defs/mutation-tasks"},{"$$ref":"#/$$defs/mutation-inspect"},{"$$ref":"#/$$defs/flags"}
+          {"$$ref":"#/$$defs/fix"},{"$$ref":"#/$$defs/mutation-plan"},{"$$ref":"#/$$defs/mutation"},{"$$ref":"#/$$defs/mutation-tasks"},{"$$ref":"#/$$defs/mutation-inspect"},{"$$ref":"#/$$defs/mutation-verify-tests"},{"$$ref":"#/$$defs/flags"}
         ]}]}
       ],
       "$$defs":{

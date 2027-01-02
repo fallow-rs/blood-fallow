@@ -188,13 +188,12 @@ describe("check-contract-surfaces", () => {
     assert.ok(kindMutResult.errors.some((e) => e.includes("must pass --plan")));
 
     const askFirstMutationSub = structuredClone(manifest);
-    askFirstMutationSub.subcommands.mutation.push("verify-tests");
-    askFirstMutationSub.subcommand_details.push({
-      name: "mutation verify-tests",
-      usage: "blood-fallow mutation verify-tests",
-      summary: "Verify tests",
-      agent_use: "ask-first",
-    });
+    assert.ok(askFirstMutationSub.subcommands.mutation.includes("verify-tests"));
+    assert.ok(
+      askFirstMutationSub.subcommand_details.some(
+        (s) => s.name === "mutation verify-tests" && s.agent_use === "ask-first",
+      ),
+    );
     askFirstMutationSub.mcp_tools.push({
       name: "mutation_verify",
       title: "Verify",

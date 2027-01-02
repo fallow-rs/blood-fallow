@@ -55,7 +55,7 @@ pub fn rules() -> Vec<str> {
         "Run blood check and blood test after fix_apply, because autofix edits tokens without compiling."
         "Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite."
         "Read surviving and uncovered mutants with mutation_tasks and mutation_inspect (or mutation tasks and mutation inspect) after a mutation run."
-        "Ask a person before running init, setup, or mutation without --plan."
+        "Ask a person before running init, setup, mutation without --plan, or mutation verify-tests."
         "Never run watch, lsp, or mcp inside a one-shot shell command."
     ]
 }

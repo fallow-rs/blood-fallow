@@ -41,6 +41,7 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `version` | `blood-fallow --version` | Print the blood-fallow version. | run |
 | `mutation tasks` | `blood-fallow mutation tasks [--report FILE]` | List surviving and uncovered mutants from a saved mutation report with source context. | run |
 | `mutation inspect` | `blood-fallow mutation inspect MUTANT_ID [--report FILE]` | Show full details and source context for one mutant from a saved mutation report. | run |
+| `mutation verify-tests` | `blood-fallow mutation verify-tests [--base REF]` | Verify that changed tests detect production changes since a Git base ref. | ask-first |
 <!-- generated:commands:end -->
 
 ## Flags
@@ -48,12 +49,12 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 <!-- generated:flags:start -->
 | Flag | Aliases | Value | Commands | Description |
 | --- | --- | --- | --- | --- |
-| `--root` | `-r` | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema, lsp, mcp, setup hooks run | Project folder (default: current folder). |
-| `--config` | `-c` | `FILE` | combined, dead-code, architecture, duplication, health, security, audit, watch, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, flags, doctor, lsp, mcp | Path to a blood-fallow.json configuration file. |
-| `--quiet` | `-q` | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema, lsp, mcp | Suppress progress output. |
-| `--format` | `-f` | `FORMAT` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema | Output format. |
-| `--output-file` | `-o` | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema | Write the primary report to PATH instead of stdout. |
-| `--pretty` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, flags, explain, init, doctor, setup, schema | Indent JSON output. |
+| `--root` | `-r` | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema, lsp, mcp, setup hooks run | Project folder (default: current folder). |
+| `--config` | `-c` | `FILE` | combined, dead-code, architecture, duplication, health, security, audit, watch, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation verify-tests, flags, doctor, lsp, mcp | Path to a blood-fallow.json configuration file. |
+| `--quiet` | `-q` | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema, lsp, mcp | Suppress progress output. |
+| `--format` | `-f` | `FORMAT` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Output format. |
+| `--output-file` | `-o` | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Write the primary report to PATH instead of stdout. |
+| `--pretty` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Indent JSON output. |
 | `--json-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write the full JSON report to PATH. |
 | `--sarif-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write SARIF output to PATH. |
 | `--report-path-prefix` | none | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Project folder relative to the repository root for CI reports. |
@@ -65,11 +66,11 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--skip-analyses` | none | `LIST` | combined, audit, watch | Skip the listed analyses. |
 | `--only-rules` | none | `LIST` | dead-code, architecture, duplication, health, security, fix | Report or fix only the listed rules or rule groups. |
 | `--skip-rules` | none | `LIST` | dead-code, architecture, duplication, health, security, fix | Exclude the listed rules or rule groups. |
-| `--changed-since` | `--base` | `REF` | audit, mutation | Git base ref for audit and mutation (default: origin/main). |
+| `--changed-since` | `--base` | `REF` | audit, mutation, mutation verify-tests | Git base ref for audit, mutation, and mutation verify-tests (default: origin/main). |
 | `--save-baseline` | none | `FILE` | combined, dead-code, architecture, duplication, health, security | Write current findings to a baseline file. |
 | `--baseline` | none | `FILE` | combined, dead-code, architecture, duplication, health, security, watch, inspect, guard | Omit findings present in the baseline file. |
 | `--no-baseline` | none | none | combined, dead-code, architecture, duplication, health, security, watch, inspect, guard | Ignore a baseline configured in blood-fallow.json. |
-| `--report-only` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, mutation | Print findings and gate verdicts with exit code 0. |
+| `--report-only` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, mutation, mutation verify-tests | Print findings and gate verdicts with exit code 0. |
 | `--fail-on-findings` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch | Promote warnings and fail the gate on any finding. |
 | `--ci` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch | Equivalent to --format sarif --fail-on-findings --quiet. |
 | `--mode` | none | `MODE` | combined, duplication, duplication --trace, health, audit, watch, inspect, fix | Duplication mode: exact, structural, or loose. |
@@ -104,7 +105,7 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--skipped` | none | none | mutation | Include equivalent skipped mutants in mutation --plan output. |
 | `--max-mutants` | none | `N` | mutation | Test at most N mutants. |
 | `--mutant-time-cap` | none | `TIME` | mutation | Maximum time for one mutant (default: 3m). |
-| `--workers` | none | `N` | mutation | Number of parallel worker benches for mutation runs (1 to 64; default: auto). |
+| `--workers` | none | `N` | mutation, mutation verify-tests | Number of parallel worker benches for mutation runs (1 to 64; default: auto). |
 | `--operators` | none | `LIST` | mutation | Run only these mutation operators or groups (default, opt-in, all). |
 | `--exclude-operators` | none | `LIST` | mutation | Exclude these mutation operators or groups. |
 | `--report` | none | `FILE` | mutation tasks, mutation inspect | Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json). |

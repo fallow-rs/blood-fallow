@@ -454,3 +454,23 @@ pub fn create(base: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env
         n += 1
     }
 }
+
+/// Creates a temporary lab layout for `root` and copies the workspace into `clean`.
+/// The caller must remove `layout.dir` with `discard` when finished.
+pub fn open(root: str) -> Layout needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { fallow.project.Problem, std.sys.IoError } {
+    let project = std.sys.Fs.resolve(root) ?? { fail problem("cannot resolve `$root`") }
+    let base = fallow.project.workspace(project)
+    let dir = create(base)?
+    let base_name = std.path.file_name(base) ?? ""
+    let clean = fallow.project.join("$dir/clean", base_name)
+    let prefix = if project == base { "" } else { std.path.relative(base, project) }
+    try {
+        copy_project(base, clean)?
+        Layout { dir, clean, base_name, prefix }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let _ = discard(dir)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+}

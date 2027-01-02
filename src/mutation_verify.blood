@@ -1,0 +1,925 @@
+/// Verifies that changed tests detect production changes since a Git base ref.
+/// Runs project tests in isolated head and base benches, so this module is CLI-only.
+namespace fallow.mutation.verify
+
+priv const SECOND: u64 = 1_000_000_000
+/// Maximum number of load-refusal isolation rounds on the base bench.
+priv const MAX_ISOLATION_ROUNDS: u64 = 4
+
+struct TestItem {
+    name: str
+    file: str
+    line: u64
+    first_line: u64
+    last_line: u64
+    byte_lo: u64
+    byte_hi: u64
+}
+
+@derive(Copy)
+struct LineSpan {
+    first: u64
+    last: u64
+}
+
+struct FileSpans {
+    tests: Vec<TestItem>
+    prod_items: Vec<LineSpan>
+    token_lines: Set<u64>
+}
+
+struct DiffHunk {
+    lines: fallow.mutation.scope.Lines
+    old_start: u64
+    old_count: u64
+    new_start: u64
+    new_count: u64
+    tail: str
+    body: str
+    raw: str
+}
+
+struct ParsedDiff {
+    header: str
+    hunks: Vec<DiffHunk>
+}
+
+@derive(std.Json)
+struct Warning {
+    file: str
+    line: u64
+    end_line: u64
+    message: str
+}
+
+enum RunStatus {
+    Pass
+    Fail(str)
+    Timeout(str)
+    Rejected(str)
+    Error(str)
+}
+
+@derive(Copy, std.Json)
+struct VerifySummary {
+    total: u64
+    fail_to_pass: u64
+    needs_new_code: u64
+    passes_on_base: u64
+    fails_on_head: u64
+    timeout: u64
+}
+
+/// Request options for `mutation verify-tests`.
+pub struct Request {
+    pub root: str
+    pub base: str
+    pub workers: Option<u64>
+    pub json: bool
+    pub enforced: bool
+    pub quiet: bool
+}
+
+struct TestVerdict {
+    name: str
+    file: str
+    line: u64
+    verdict: str
+    head: str
+    base: str
+    detail: str
+}
+
+struct FileReplacement {
+    path: str
+    text: str
+}
+
+struct ChangePlan {
+    commit: str
+    changed_tests: Vec<TestItem>
+    production_hunks: u64
+    mixed_hunks: u64
+    revert_patch: str
+    remove_in_base: Vec<str>
+    replace_in_base: Vec<FileReplacement>
+    strip_tests_after_apply: Vec<str>
+    warnings: Vec<Warning>
+}
+
+struct SourceMeta {
+    text: str
+    in_test: bool
+    ignored: bool
+}
+
+struct BenchReply {
+    reply: Option<fallow.mutation.blood.Reply>
+    error: Option<fallow.project.Problem>
+}
+
+struct StatusEntry {
+    path: str
+    kind: u8
+}
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+priv fn short_sha(sha: str) -> str {
+    if sha.len() <= 12 { sha.clone() } else { sha[0..12].clone() }
+}
+
+priv fn diff_args(more: [str]) -> Vec<str> {
+    let args: Vec<str> = [
+        "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text"
+        "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "--relative"
+    ]
+    for a in more { args.push(a.clone()) }
+    args
+}
+
+/// Parses `git diff --name-status -z --no-renames` entries.
+/// Kind codes: 1 = added, 2 = deleted, 3 = modified/other.
+priv fn parse_status_entries(text: str) -> Vec<StatusEntry> {
+    let out: Vec<StatusEntry> = []
+    let fields = text.split("\0")
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let status = fields[i]
+        let moved = status.starts_with("R") || status.starts_with("C")
+        if moved && i + 2 < fields.len() {
+            if !fields[i + 1].is_empty() { out.push(StatusEntry { path: fields[i + 1].clone(), kind: 2 }) }
+            if !fields[i + 2].is_empty() { out.push(StatusEntry { path: fields[i + 2].clone(), kind: 1 }) }
+            i += 3
+            continue
+        }
+        let path = fields[i + 1]
+        if !path.is_empty() {
+            let kind: u8 = if status.starts_with("A") { 1 } else if status.starts_with("D") { 2 } else { 3 }
+            out.push(StatusEntry { path: path.clone(), kind })
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn is_ignored(path: str, c: fallow.config.Config) -> bool {
+    c.ignore.any({ g => fallow.project.glob(g, path) }) || c.mutation.ignore.any({ g => fallow.project.glob(g, path) })
+}
+
+priv fn is_deleted_prod_blood(path: str, c: fallow.config.Config) -> bool {
+    if !path.ends_with(".blood") { return false }
+    if path == "package.blood" || path == "workspace.blood" || path.ends_with("/package.blood") || path.ends_with("/workspace.blood") { return false }
+    let stem = path[0..path.len() - 6]
+    if stem == "tests" || stem.ends_with("/tests") || stem.ends_with("_tests") || stem.ends_with("_test") || stem.ends_with("_spec") { return false }
+    if path.starts_with("tests/") || path.contains("/tests/") { return false }
+    !is_ignored(path, c)
+}
+
+/// Extracts test items, non-test item spans, and token line numbers for one Blood file.
+priv fn extract_file_spans(path: str, text: str) -> FileSpans {
+    let l = fallow.lex.lex(text)
+    let namespaces: Vec<str> = []
+    let items = fallow.syntax.items(text, l.tokens, mut namespaces)
+    let tests: Vec<TestItem> = []
+    let prod_items: Vec<LineSpan> = []
+    let token_lines: Set<u64> = Set.new()
+    for tok in l.tokens { let _ = token_lines.insert(tok.line) }
+    for item in items {
+        let first_line = if item.start < l.tokens.len() { l.tokens[item.start].line } else { item.line }
+        let last_line = item.end_line
+        let byte_lo = if item.start < l.tokens.len() { l.tokens[item.start].lo } else { 0 }
+        let byte_hi = if item.end > 0 && item.end <= l.tokens.len() { l.tokens[item.end - 1].hi } else { text.len() }
+        if item.kind is .Test {
+            let title = if item.name_at < l.tokens.len() && l.tokens[item.name_at].kind is .Text {
+                fallow.project.unquote(text, l.tokens[item.name_at])
+            } else if item.name_at < l.tokens.len() {
+                fallow.syntax.text_of(text, l.tokens[item.name_at]).to_owned()
+            } else {
+                item.path.clone()
+            }
+            let name = if item.ns.is_empty() { title } else { "${item.ns}.$title" }
+            tests.push(TestItem { name, file: path.clone(), line: item.line, first_line, last_line, byte_lo, byte_hi })
+        } else {
+            prod_items.push(LineSpan { first: first_line, last: last_line })
+        }
+    }
+    FileSpans { tests, prod_items, token_lines }
+}
+
+/// Replaces bytes in `lo..hi` with spaces while preserving `\n` so line numbers remain stable.
+priv fn blank_byte_span(text: str, lo: u64, hi: u64) -> str {
+    let from = std.num.min(lo, text.len())
+    let to = std.num.min(hi, text.len())
+    if from >= to { return text.clone() }
+    let out = text[0..from].clone()
+    for i in from..to {
+        out.push(if text.byte(i) == '\n' { "\n" } else { " " })
+    }
+    out.push(text[to..text.len()])
+    out
+}
+
+/// Removes either production items (`keep_tests == true`) or test items (`keep_tests == false`)
+/// from `text`, preserving `namespace` lines and comments.
+priv fn strip_items(text: str, keep_tests: bool) -> str {
+    let l = fallow.lex.lex(text)
+    let namespaces: Vec<str> = []
+    let items = fallow.syntax.items(text, l.tokens, mut namespaces)
+    let out = text.clone()
+    let idx = items.len()
+    while idx > 0 {
+        idx -= 1
+        let item = items[idx]
+        let remove = if keep_tests { !(item.kind is .Test) } else { item.kind is .Test }
+        if !remove || item.start >= l.tokens.len() || item.end == 0 || item.end > l.tokens.len() { continue }
+        out = blank_byte_span(out, l.tokens[item.start].lo, l.tokens[item.end - 1].hi)
+    }
+    out
+}
+
+priv fn parse_range_pair(spec: str) -> (u64, u64) {
+    let parts = spec.split(",")
+    let start = std.num.parse_u64(parts[0]) ?? 0
+    let count = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 1 } else { 1 }
+    (start, count)
+}
+
+/// Splits a single-file unified diff (`--unified=0`) into its file header and individual hunks.
+priv fn split_file_diff(diff: str) -> ParsedDiff {
+    let header = ""
+    let hunks: Vec<DiffHunk> = []
+    let current = ""
+    let in_hunk = false
+    let raw_lines = diff.split("\n")
+    let last_idx = if raw_lines.len() > 0 && raw_lines[raw_lines.len() - 1].is_empty() { raw_lines.len() - 1 } else { raw_lines.len() }
+    for i in 0..last_idx {
+        let line = raw_lines[i]
+        if line.starts_with("@@ ") {
+            if in_hunk { push_hunk(mut hunks, current) }
+            current = "$line\n"
+            in_hunk = true
+        } else if in_hunk {
+            current.push("$line\n")
+        } else {
+            header.push("$line\n")
+        }
+    }
+    if in_hunk { push_hunk(mut hunks, current) }
+    ParsedDiff { header, hunks }
+}
+
+priv fn push_hunk(mut hunks: Vec<DiffHunk>, raw: str) {
+    let parsed = fallow.mutation.scope.hunks(raw)
+    if parsed.is_empty() { return }
+    let nl = raw.find("\n") ?? raw.len()
+    let header_line = raw[0..nl].clone()
+    let body = if nl + 1 <= raw.len() { raw[nl + 1..raw.len()].clone() } else { "" }
+    let words = header_line.split(" ")
+    if words.len() < 4 || !words[1].starts_with("-") || !words[2].starts_with("+") { return }
+    let (old_start, old_count) = parse_range_pair(words[1][1..words[1].len()])
+    let (new_start, new_count) = parse_range_pair(words[2][1..words[2].len()])
+    let tail_at = header_line.find_from(" @@", 3) ?? header_line.len()
+    let tail = if tail_at + 3 <= header_line.len() { header_line[tail_at + 3..header_line.len()].clone() } else { "" }
+    hunks.push(DiffHunk { lines: parsed[0], old_start, old_count, new_start, new_count, tail, body, raw: raw.clone() })
+}
+
+/// Rewrites one kept hunk header so `git apply -R --unidiff-zero` targets the exact line in `head`
+/// even when earlier hunks in the same file were omitted.
+priv fn rewrite_hunk(h: DiffHunk, delta: i64) -> (str, i64) {
+    let new_i = h.new_start.to_i64()
+    let adj_raw = if h.new_count == 0 {
+        new_i - delta + 1
+    } else if h.old_count == 0 {
+        new_i - delta - 1
+    } else {
+        new_i - delta
+    }
+    let adj_old: u64 = if adj_raw < 0 { 0 } else { adj_raw.to_u64() }
+    let old_part = if h.old_count == 1 { "$adj_old" } else { "$adj_old,${h.old_count}" }
+    let new_part = if h.new_count == 1 { "${h.new_start}" } else { "${h.new_start},${h.new_count}" }
+    let next_delta = delta + (h.new_count.to_i64() - h.old_count.to_i64())
+    ("@@ -$old_part +$new_part @@${h.tail}\n${h.body}", next_delta)
+}
+
+priv fn line_in_tests(line: u64, tests: [TestItem]) -> bool {
+    for t in tests {
+        if line >= t.first_line && line <= t.last_line { return true }
+    }
+    false
+}
+
+/// True when a deleted line in the hunk begins a top-level production declaration at column 0.
+priv fn hunk_deletes_prod_decl(raw: str) -> bool {
+    for line in raw.split("\n") {
+        if !line.starts_with("-") || line.starts_with("---") { continue }
+        if line.len() < 2 { continue }
+        let c = line.byte(1)
+        if c == ' ' || c == '\t' || c == '/' { continue }
+        let body = line[1..line.len()].clone()
+        for w in body.split(" ") {
+            match w {
+                "pub" | "priv" => {}
+                "fn" | "const" | "struct" | "enum" | "type" | "trait" | "impl" | "service" | "layer" | "bundle" => return true
+                _ => break
+            }
+        }
+    }
+    false
+}
+
+/// Reconstructs the deleted (`-`) lines of a hunk or diff body as text.
+priv fn deleted_text_of(raw: str) -> str {
+    let out = ""
+    for line in raw.split("\n") {
+        if line.starts_with("-") && !line.starts_with("---") {
+            out.push(line[1..line.len()])
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// True when the deleted text contains tokens that belong outside complete `ItemKind.Test` items.
+priv fn deleted_has_prod_code(deleted: str) -> bool {
+    let l = fallow.lex.lex(deleted)
+    if l.tokens.is_empty() { return false }
+    let namespaces: Vec<str> = []
+    let items = fallow.syntax.items(deleted, l.tokens, mut namespaces)
+    if items.is_empty() { return true }
+    if items.any({ it => !(it.kind is .Test) }) { return true }
+    let covered: Vec<bool> = Vec.filled(l.tokens.len(), false)
+    for it in items {
+        let stop = std.num.min(it.end, l.tokens.len())
+        for k in it.start..stop { covered[k] = true }
+    }
+    for k in 0..l.tokens.len() {
+        if !covered[k] { return true }
+    }
+    false
+}
+
+/// True when a hunk outside head test items changes real production code rather than only comments,
+/// blank lines, or deleted inline test items.
+priv fn hunk_has_prod_change(h: DiffHunk, spans: FileSpans) -> bool {
+    if !h.lines.gap {
+        for line in h.lines.from..h.lines.to + 1 {
+            if spans.token_lines.contains(line) { return true }
+        }
+    }
+    deleted_has_prod_code(deleted_text_of(h.body))
+}
+
+/// True when a hunk overlaps production code in addition to touching a test item.
+priv fn overlaps_prod(h: DiffHunk, spans: FileSpans) -> bool {
+    if spans.prod_items.any({ p => h.lines.touches(p.first, p.last) }) { return true }
+    if hunk_deletes_prod_decl(h.raw) { return true }
+    if h.lines.gap || spans.prod_items.is_empty() { return false }
+    for line in h.lines.from..h.lines.to + 1 {
+        if spans.token_lines.contains(line) && !line_in_tests(line, spans.tests) { return true }
+    }
+    false
+}
+
+/// True when a hunk in a test file modifies helper code outside all `ItemKind.Test` items.
+priv fn hunk_touches_test_helper(h: DiffHunk, spans: FileSpans) -> bool {
+    if spans.prod_items.any({ p => h.lines.touches(p.first, p.last) }) { return true }
+    if !h.lines.gap {
+        for line in h.lines.from..h.lines.to + 1 {
+            if spans.token_lines.contains(line) && !line_in_tests(line, spans.tests) { return true }
+        }
+    }
+    false
+}
+
+priv fn load_sources(root: str, c: fallow.config.Config) -> Map<str, SourceMeta> needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let input = fallow.analysis.load(root, c)?
+    for u in input.project.unread { fail problem("cannot list ${u.path}: ${u.reason}") }
+    let full = std.sys.Fs.resolve(root) ?? { fail problem("cannot resolve `$root`") }
+    fallow.facts.check_workspace(full, true)?
+    let out: Map<str, SourceMeta> = Map.new()
+    for i in 0..input.sources.len() {
+        let s = input.sources[i]
+        let loaded = input.project.loads(s.path, s.package)
+        if !loaded && (!s.intact || input.facts[i].failure.is_some()) { continue }
+        if !s.intact { fail problem("${s.path} is not UTF-8 text") }
+        if input.facts[i].failure is .Some(line) { fail problem("cannot read ${s.path}:$line; run `blood check` and correct the syntax error") }
+        if !loaded { continue }
+        let ignored = is_ignored(s.path, c)
+        out.insert(s.path.clone(), SourceMeta { text: s.text.clone(), in_test: s.in_test, ignored })
+    }
+    out
+}
+
+/// Processes a modified file's diff, returning `(reverted_prod_hunks, mixed_hunks)`.
+priv fn collect_modified_file(path: str, meta: SourceMeta, diff: str, mut changed_tests: Vec<TestItem>, mut seen_tests: Set<str>, mut revert_patch: str, mut warnings: Vec<Warning>) -> (u64, u64) {
+    let parsed = split_file_diff(diff)
+    if parsed.hunks.is_empty() { return (0, 0) }
+    let spans = extract_file_spans(path, meta.text)
+    let select_all_tests = meta.in_test && parsed.hunks.any({ h => hunk_touches_test_helper(h, spans) })
+    for t in spans.tests {
+        if select_all_tests || parsed.hunks.any({ h => h.lines.touches(t.first_line, t.last_line) }) {
+            if seen_tests.insert(t.name.clone()) { changed_tests.push(t.clone()) }
+        }
+    }
+    if meta.in_test || meta.ignored { return (0, 0) }
+    let kept: Vec<str> = []
+    let delta: i64 = 0
+    let mixed: u64 = 0
+    for h in parsed.hunks {
+        let hits_test = spans.tests.any({ t => h.lines.touches(t.first_line, t.last_line) })
+        if !hits_test {
+            if hunk_has_prod_change(h, spans) {
+                let (rewritten, next_delta) = rewrite_hunk(h, delta)
+                kept.push(rewritten)
+                delta = next_delta
+            }
+        } else if overlaps_prod(h, spans) {
+            mixed += 1
+            warnings.push(Warning {
+                file: path.clone()
+                line: h.lines.from
+                end_line: h.lines.to
+                message: "hunk overlaps both production code and test items; left unchanged in base"
+            })
+        }
+    }
+    if !kept.is_empty() {
+        revert_patch.push(parsed.header)
+        for raw in kept { revert_patch.push(raw) }
+    }
+    (kept.len(), mixed)
+}
+
+/// Processes a newly added (staged or untracked) file, splitting mixed production-and-test files
+/// at item level so production definitions are removed in `base` while inline tests stay runnable.
+priv fn collect_added_file(path: str, meta: SourceMeta, mut changed_tests: Vec<TestItem>, mut seen_tests: Set<str>, mut remove_in_base: Vec<str>, mut replace_in_base: Vec<FileReplacement>) -> u64 {
+    let spans = extract_file_spans(path, meta.text)
+    for t in spans.tests {
+        if seen_tests.insert(t.name.clone()) { changed_tests.push(t.clone()) }
+    }
+    if meta.in_test || meta.ignored || spans.prod_items.is_empty() { return 0 }
+    if spans.tests.is_empty() {
+        remove_in_base.push(path.clone())
+    } else {
+        replace_in_base.push(FileReplacement { path: path.clone(), text: strip_items(meta.text, true) })
+    }
+    1
+}
+
+/// Processes a deleted production file, restoring production items in `base` while stripping any
+/// old inline tests so moved tests never trigger duplicate definitions.
+priv fn collect_deleted_file(path: str, diff: str, mut revert_patch: str, mut strip_tests_after_apply: Vec<str>) -> u64 {
+    let parsed = split_file_diff(diff)
+    if parsed.hunks.is_empty() { return 0 }
+    let old_text = deleted_text_of(diff)
+    let old_spans = extract_file_spans(path, old_text)
+    if old_spans.prod_items.is_empty() { return 0 }
+    revert_patch.push(diff)
+    if !old_spans.tests.is_empty() { strip_tests_after_apply.push(path.clone()) }
+    parsed.hunks.len()
+}
+
+priv fn build_change_plan(root: str, base: str, c: fallow.config.Config) -> ChangePlan needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
+    if base.starts_with("-") { fail problem("`$base` is not a Git revision") }
+    let commit = fallow.audit.merge_base(root, base)?
+    let sources = load_sources(root, c)?
+    let status_text = fallow.audit.git_fields(root, diff_args(["--name-status", "-z", commit.clone(), "--"]))?
+    let changed_tests: Vec<TestItem> = []
+    let seen_tests: Set<str> = Set.new()
+    let revert_patch = ""
+    let production_hunks: u64 = 0
+    let mixed_hunks: u64 = 0
+    let remove_in_base: Vec<str> = []
+    let replace_in_base: Vec<FileReplacement> = []
+    let strip_tests_after_apply: Vec<str> = []
+    let warnings: Vec<Warning> = []
+
+    for entry in parse_status_entries(status_text) {
+        if entry.kind == 2 {
+            if !is_deleted_prod_blood(entry.path, c) { continue }
+            let args = diff_args(["--unified=0", "--inter-hunk-context=0", commit.clone(), "--", entry.path.clone()])
+            let diff = fallow.audit.git_output(root, args)?
+            production_hunks += collect_deleted_file(entry.path, diff, mut revert_patch, mut strip_tests_after_apply)
+            continue
+        }
+        let .Some(meta) = sources.get_view(entry.path) else { continue }
+        if entry.kind == 1 {
+            production_hunks += collect_added_file(entry.path, meta, mut changed_tests, mut seen_tests, mut remove_in_base, mut replace_in_base)
+            continue
+        }
+        let args = diff_args(["--unified=0", "--inter-hunk-context=0", commit.clone(), "--", entry.path.clone()])
+        let diff = fallow.audit.git_output(root, args)?
+        let (prod, mixed) = collect_modified_file(entry.path, meta, diff, mut changed_tests, mut seen_tests, mut revert_patch, mut warnings)
+        production_hunks += prod
+        mixed_hunks += mixed
+    }
+
+    for path in fallow.audit.git_fields(root, ["ls-files", "--others", "--exclude-standard", "-z"])?.split("\0") {
+        if path.is_empty() { continue }
+        let .Some(meta) = sources.get_view(path) else { continue }
+        production_hunks += collect_added_file(path, meta, mut changed_tests, mut seen_tests, mut remove_in_base, mut replace_in_base)
+    }
+
+    changed_tests.sort_by { a, b =>
+        let fc = a.file.cmp(b.file)
+        if !(fc is .Equal) { fc } else if a.line != b.line { if a.line < b.line { .Less } else { .Greater } } else { a.name.cmp(b.name) }
+    }
+    warnings.sort_by { a, b =>
+        let fc = a.file.cmp(b.file)
+        if !(fc is .Equal) { fc } else if a.line != b.line { if a.line < b.line { .Less } else { .Greater } } else if a.end_line != b.end_line { if a.end_line < b.end_line { .Less } else { .Greater } } else { .Equal }
+    }
+
+    ChangePlan { commit, changed_tests, production_hunks, mixed_hunks, revert_patch, remove_in_base, replace_in_base, strip_tests_after_apply, warnings }
+}
+
+/// Applies the production-only reverse patch, removes added production files, replaces mixed new
+/// files with test-only copies, and strips old inline tests from restored deleted files.
+priv fn revert_in_base(layout: fallow.mutation.lab.Layout, base_bench: fallow.mutation.lab.Bench, plan: ChangePlan) needs { std.sys.Fs, std.sys.Process } fails { fallow.project.Problem, std.sys.IoError } {
+    let base_dir = fallow.project.join(base_bench.tree, base_bench.prefix)
+    if !plan.revert_patch.is_empty() {
+        let patch_path = "${layout.dir}/revert.patch"
+        std.sys.write_text(patch_path, plan.revert_patch)?
+        let cmd = std.sys.command("env")
+        cmd.cwd = base_dir.clone()
+        cmd.args = []
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"] {
+            cmd.args.push("-u")
+            cmd.args.push(name.clone())
+        }
+        cmd.args.push("GIT_CEILING_DIRECTORIES=${base_bench.run_dir}")
+        cmd.args.push("git")
+        cmd.args.push("apply")
+        cmd.args.push("-R")
+        cmd.args.push("--unidiff-zero")
+        cmd.args.push("--whitespace=nowarn")
+        cmd.args.push(patch_path)
+        let out = try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { kind, .. } => fail problem("cannot run git apply: ${kind.message()}")
+        }
+        if !(out.status is .Code(0)) {
+            let err = fallow.mutation.blood.first_line(out.stderr)
+            fail problem("cannot revert production hunks in base bench: $err")
+        }
+    }
+    for rel in plan.strip_tests_after_apply {
+        let target = fallow.project.join(base_dir, rel)
+        let restored = try { std.sys.Fs.read_text(target)? } catch {
+            std.Malformed { .. } => fail problem("$rel is not UTF-8 text")
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        std.sys.write_text(target, strip_items(restored, false))?
+    }
+    for rel in plan.remove_in_base {
+        let target = fallow.project.join(base_dir, rel)
+        if std.sys.Fs.exists(target)? { std.sys.Fs.remove(target)? }
+    }
+    for rep in plan.replace_in_base {
+        let target = fallow.project.join(base_dir, rep.path)
+        std.sys.write_text(target, rep.text)?
+    }
+}
+
+priv fn run_bench_tests(bench: fallow.mutation.lab.Bench, test_names: Vec<str>, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> BenchReply needs { std.sys.Process, std.tasks.Tasks } {
+    try {
+        let r = fallow.mutation.blood.run(bench, false, test_names, ["BLOOD_NO_VERDICT_CACHE=1"], fallow.mutation.blood.SETUP_SECONDS, stop_flag, abort_flag)?
+        BenchReply { reply: .Some(r), error: .None }
+    } catch {
+        fallow.project.Problem { message } => {
+            let _ = abort_flag.swap(true, .SeqCst)
+            BenchReply { reply: .None, error: .Some(problem(message)) }
+        }
+    }
+}
+
+priv fn unpack_bench(res: BenchReply) -> fallow.mutation.blood.Reply fails { fallow.project.Problem } {
+    if res.error is .Some(p) { fail p.clone() }
+    let .Some(r) = res.reply else { fail problem("test runner produced no reply") }
+    r.clone()
+}
+
+/// True when a compiler refusal on the base bench indicates a broken partial revert rather than
+/// a test referencing new or changed production APIs.
+priv fn is_broken_base_refusal(why: str) -> bool {
+    why.contains("] rejected duplicate_definition")
+        || why.contains("] rejected syntax_error")
+        || why.contains("] rejected parse_error")
+        || why.contains("] rejected lex_error")
+}
+
+priv fn refusal_status(why: str, is_base: bool) -> RunStatus {
+    let line = fallow.mutation.blood.first_line(why)
+    if !why.contains("] rejected ") { return .Error(line) }
+    if is_base && is_broken_base_refusal(why) { return .Error("base bench did not compile cleanly: $line") }
+    .Rejected(line)
+}
+
+/// Extracts `(<path>, <line>)` from a Blood refusal containing ` at <path>:<line>:<col>`.
+priv fn refusal_location(why: str) -> Option<(str, u64)> {
+    let first = fallow.mutation.blood.first_line(why)
+    let at = first.find(" at ") ?? { return .None }
+    let rest = first[at + 4..first.len()]
+    let end = rest.find(" ") ?? rest.len()
+    let loc = rest[0..end].clone()
+    let parts = loc.split(":")
+    if parts.len() < 2 { return .None }
+    let line = (try std.num.parse_u64(parts[parts.len() - 2])).ok() ?? { return .None }
+    let file = std.text.join(parts.slice(0, parts.len() - 2), ":")
+    if file.is_empty() || line == 0 { return .None }
+    .Some((file, line))
+}
+
+/// Extracts the execution status of `test_name` from one `blood test --json` reply.
+priv fn status_for(reply: fallow.mutation.blood.Reply, test_name: str, is_base: bool) -> RunStatus {
+    match reply {
+        .TooSlow => .Timeout("test run timed out")
+        .Broken(why) => .Error(why.clone())
+        .Done(a, _) => {
+            for c in a.choices {
+                if c.name != test_name { continue }
+                if !c.refusal.is_empty() { return refusal_status(c.refusal, is_base) }
+                if c.observation is .Some(obs) {
+                    return match obs.stop {
+                        "Complete" => .Pass
+                        "Timeout" => .Timeout(fallow.mutation.blood.first_line(obs.detail))
+                        "Failed" => .Fail(fallow.mutation.blood.first_line(obs.detail))
+                        _ => .Fail(obs.stop.clone())
+                    }
+                }
+            }
+            for r in a.refusals {
+                if r.name == test_name { return refusal_status(r.why, is_base) }
+            }
+            for r in a.refusals {
+                if r.why.contains("] rejected ") { return refusal_status(r.why, is_base) }
+            }
+            if !a.refusals.is_empty() { return .Error(fallow.mutation.blood.first_line(a.refusals[0].why)) }
+            .Error("Blood gave no result for `$test_name`")
+        }
+    }
+}
+
+/// When a workspace-level `[load] rejected` refusal points inside specific changed test items on
+/// `base`, isolates those tests as `needs_new_code`, blanks them in `base_bench`, and re-runs the
+/// remaining changed tests so each test receives its own verdict.
+priv fn resolve_base_statuses(base_bench: fallow.mutation.lab.Bench, tests: [TestItem], initial: fallow.mutation.blood.Reply, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> Map<str, RunStatus> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    let resolved: Map<str, RunStatus> = Map.new()
+    let remaining: Vec<TestItem> = [t.clone() for t in tests]
+    let current = initial.clone()
+    let base_dir = fallow.project.join(base_bench.tree, base_bench.prefix)
+
+    for _ in 0..MAX_ISOLATION_ROUNDS {
+        if remaining.len() <= 1 { break }
+        let .Done(a, _) = current else { break }
+        if !a.choices.is_empty() || a.refusals.is_empty() { break }
+        let matched: Vec<TestItem> = []
+        let matched_why: Map<str, str> = Map.new()
+        for r in a.refusals {
+            if !r.why.contains("] rejected ") || is_broken_base_refusal(r.why) { continue }
+            let .Some((file, line)) = refusal_location(r.why) else { continue }
+            for t in remaining {
+                let prefixed = fallow.project.join(base_bench.prefix, t.file)
+                if (file == t.file || file == prefixed) && line >= t.first_line && line <= t.last_line {
+                    if !matched_why.contains(t.name) {
+                        matched_why.insert(t.name.clone(), fallow.mutation.blood.first_line(r.why))
+                        matched.push(t.clone())
+                    }
+                }
+            }
+        }
+        if matched.is_empty() || matched.len() == remaining.len() { break }
+        for t in matched {
+            let why = matched_why.get_cloned(t.name) ?? ""
+            resolved.insert(t.name.clone(), .Rejected(why))
+            let target = fallow.project.join(base_dir, t.file)
+            if std.sys.Fs.exists(target)? {
+                let text = try { std.sys.Fs.read_text(target)? } catch {
+                    std.Malformed { .. } => fail problem("${t.file} is not UTF-8 text")
+                    std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+                }
+                std.sys.write_text(target, blank_byte_span(text, t.byte_lo, t.byte_hi))?
+            }
+        }
+        remaining = [t.clone() for t in remaining if !resolved.contains(t.name)]
+        let next_names = [t.name.clone() for t in remaining]
+        current = fallow.mutation.blood.run(base_bench, false, next_names, ["BLOOD_NO_VERDICT_CACHE=1"], fallow.mutation.blood.SETUP_SECONDS, stop_flag, abort_flag)?
+    }
+
+    for t in remaining {
+        resolved.insert(t.name.clone(), status_for(current, t.name, true))
+    }
+    resolved
+}
+
+priv fn run_benches(layout: fallow.mutation.lab.Layout, plan: ChangePlan, parallel: bool, quiet: bool, signals: std.sys.SignalWatcher) -> (fallow.mutation.blood.Reply, Map<str, RunStatus>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem, std.sys.IoError } {
+    let head_bench = fallow.mutation.lab.bench(layout, 0, .Copy)
+    fallow.mutation.lab.renew(mut head_bench)?
+    let test_names: Vec<str> = [t.name.clone() for t in plan.changed_tests]
+    let stop_flag = std.sync.Atomic.new(false)
+    let abort_flag = std.sync.Atomic.new(false)
+
+    if plan.production_hunks == 0 {
+        if !quiet { fallow.text.say("blood-fallow: running ${plural(test_names.len(), "changed test")} in head bench (no reverted production hunks)") }
+        let res = scope {
+            let t_head = fork { run_bench_tests(head_bench, test_names, stop_flag, abort_flag) }
+            while !t_head.is_finished() {
+                if (try std.sys.Signals.wait(signals, .Some(SECOND / 50))).ok() is .Some(.Some(_)) {
+                    let _ = stop_flag.swap(true, .SeqCst)
+                }
+            }
+            std.tasks.Task.join_ok(move t_head)
+        }
+        if stop_flag.load(.Acquire) { fail problem("a signal stopped the command") }
+        let head_reply = unpack_bench(res)?
+        let base_map: Map<str, RunStatus> = Map.new()
+        for t in plan.changed_tests { base_map.insert(t.name.clone(), status_for(head_reply, t.name, false)) }
+        return (head_reply, base_map)
+    }
+
+    let base_bench = fallow.mutation.lab.bench(layout, 1, .Copy)
+    fallow.mutation.lab.renew(mut base_bench)?
+    revert_in_base(layout, base_bench, plan)?
+
+    if !quiet { fallow.text.say("blood-fallow: running ${plural(test_names.len(), "changed test")} in head and base benches") }
+
+    let (head_res, base_res) = if parallel {
+        scope {
+            let t_head = fork { run_bench_tests(head_bench, test_names.clone(), stop_flag, abort_flag) }
+            let t_base = fork { run_bench_tests(base_bench, test_names.clone(), stop_flag, abort_flag) }
+            while !t_head.is_finished() || !t_base.is_finished() {
+                if (try std.sys.Signals.wait(signals, .Some(SECOND / 50))).ok() is .Some(.Some(_)) {
+                    let _ = stop_flag.swap(true, .SeqCst)
+                }
+            }
+            (std.tasks.Task.join_ok(move t_head), std.tasks.Task.join_ok(move t_base))
+        }
+    } else {
+        scope {
+            let task = fork {
+                let h = run_bench_tests(head_bench, test_names.clone(), stop_flag, abort_flag)
+                let b = if h.error.is_some() || stop_flag.load(.Acquire) {
+                    BenchReply { reply: .None, error: h.error.clone() }
+                } else {
+                    run_bench_tests(base_bench, test_names.clone(), stop_flag, abort_flag)
+                }
+                (h, b)
+            }
+            while !task.is_finished() {
+                if (try std.sys.Signals.wait(signals, .Some(SECOND / 50))).ok() is .Some(.Some(_)) {
+                    let _ = stop_flag.swap(true, .SeqCst)
+                }
+            }
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+
+    if stop_flag.load(.Acquire) { fail problem("a signal stopped the command") }
+    let head_reply = unpack_bench(head_res)?
+    let base_initial = unpack_bench(base_res)?
+    let base_map = resolve_base_statuses(base_bench, plan.changed_tests, base_initial, stop_flag, abort_flag)?
+    (head_reply, base_map)
+}
+
+priv fn status_label(s: RunStatus) -> str {
+    match s {
+        .Pass => "pass"
+        .Fail(_) => "failed"
+        .Timeout(_) => "timeout"
+        .Rejected(_) => "compile_error"
+        .Error(_) => "error"
+    }
+}
+
+priv fn make_verdict(t: TestItem, head: RunStatus, base: RunStatus, verdict: str, detail: str) -> TestVerdict {
+    let base_label = match base {
+        .Error(_) => "failed"
+        _ => status_label(base)
+    }
+    TestVerdict { name: t.name.clone(), file: t.file.clone(), line: t.line, verdict: verdict.clone(), head: status_label(head), base: base_label, detail: detail.clone() }
+}
+
+/// Classifies one changed test from its head and base run statuses.
+priv fn classify_test(t: TestItem, head: RunStatus, base: RunStatus) -> TestVerdict fails { fallow.project.Problem } {
+    if head is .Error(why) { fail problem("head test run failed for `${t.name}`: $why") }
+    match head {
+        .Fail(d) | .Timeout(d) | .Rejected(d) => return make_verdict(t, head, base, "fails_on_head", d)
+        .Error(why) => fail problem("head test run failed for `${t.name}`: $why")
+        .Pass => {}
+    }
+    match base {
+        .Fail(d) => make_verdict(t, head, base, "fail_to_pass", d)
+        .Rejected(d) => make_verdict(t, head, base, "needs_new_code", d)
+        .Pass => make_verdict(t, head, base, "passes_on_base", "")
+        .Timeout(d) => make_verdict(t, head, base, "timeout", d)
+        .Error(why) => fail problem("base test run failed for `${t.name}`: $why")
+    }
+}
+
+priv fn summarize_verdicts(verdicts: [TestVerdict]) -> VerifySummary {
+    let s = VerifySummary { total: verdicts.len(), fail_to_pass: 0, needs_new_code: 0, passes_on_base: 0, fails_on_head: 0, timeout: 0 }
+    for v in verdicts {
+        match v.verdict {
+            "fail_to_pass" => s.fail_to_pass += 1
+            "needs_new_code" => s.needs_new_code += 1
+            "passes_on_base" => s.passes_on_base += 1
+            "fails_on_head" => s.fails_on_head += 1
+            _ => s.timeout += 1
+        }
+    }
+    s
+}
+
+/// Evaluates the `tests-detect-change` gate.
+/// Passes when every head run passes AND (`fail_to_pass + needs_new_code >= 1` OR no production change exists).
+priv fn gate_observed(s: VerifySummary, production_hunks: u64, mixed_hunks: u64) -> u64 {
+    let has_prod_change = production_hunks > 0 || mixed_hunks > 0
+    let undetected: u64 = if has_prod_change && s.fail_to_pass + s.needs_new_code == 0 { 1 } else { 0 }
+    s.fails_on_head + undetected
+}
+
+priv fn render_json(base: str, commit: str, production_hunks: u64, verdicts: [TestVerdict], summary: VerifySummary, warnings: Vec<Warning>, enforced: bool, observed: u64, code: u8) -> str {
+    let out = "{${fallow.report.HEADER},\"kind\":\"mutation-verify-tests\",\"exit_code\":$code,\"base\":${std.json.encode(base)},\"commit\":${std.json.encode(commit)},\"production_hunks\":$production_hunks,\"summary\":${std.json.encode(summary)},\"tests\":["
+    for i in 0..verdicts.len() {
+        let v = verdicts[i]
+        if i > 0 { out.push(",") }
+        let detail = if v.detail.is_empty() { "" } else { ",\"detail\":${std.json.encode(v.detail)}" }
+        out.push("{\"name\":${std.json.encode(v.name)},\"file\":${std.json.encode(v.file)},\"line\":${v.line},\"verdict\":${std.json.encode(v.verdict)},\"head\":${std.json.encode(v.head)},\"base\":${std.json.encode(v.base)}$detail}")
+    }
+    let gate_status = if observed == 0 { "pass" } else { "fail" }
+    out.push("],\"warnings\":${std.json.encode(warnings)},\"gate_outcomes\":{\"tests-detect-change\":{\"status\":\"$gate_status\",\"enforced\":$enforced,\"observed\":$observed,\"threshold\":0}}}\n")
+    out
+}
+
+priv fn render_human(base: str, commit: str, production_hunks: u64, verdicts: [TestVerdict], summary: VerifySummary, warnings: [Warning], observed: u64) -> str {
+    let out = "blood-fallow mutation verify-tests\n"
+    out.push("base: ${fallow.text.line(base)} (${short_sha(commit)}), ${plural(production_hunks, "production hunk")}, ${plural(verdicts.len(), "changed test")}\n")
+    if !verdicts.is_empty() {
+        out.push("\n")
+        for v in verdicts {
+            let detail = if v.detail.is_empty() { "" } else { "  (${fallow.text.line(v.detail)})" }
+            out.push("  ${v.verdict}  ${fallow.text.line(v.name)}  ${fallow.text.line(v.file)}:${v.line}$detail\n")
+        }
+    }
+    if !warnings.is_empty() {
+        out.push("\nwarnings (${warnings.len()})\n")
+        for w in warnings {
+            out.push("  ${fallow.text.line(w.file)}:${w.line}-${w.end_line}: ${fallow.text.line(w.message)}\n")
+        }
+    }
+    out.push("\n${plural(summary.total, "test")}: ${summary.fail_to_pass} fail_to_pass, ${summary.needs_new_code} needs_new_code, ${summary.passes_on_base} passes_on_base, ${summary.fails_on_head} fails_on_head, ${summary.timeout} timeout\n")
+    out.push("gate tests-detect-change: ${if observed == 0 { "pass" } else { "fail" }}\n")
+    out
+}
+
+priv fn execute(root: str, plan: ChangePlan, parallel: bool, quiet: bool) -> (fallow.mutation.blood.Reply, Map<str, RunStatus>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? { fail problem("cannot watch for signals") }
+    defer std.sys.Signals.close(move signals) ?? {}
+    let layout = try { fallow.mutation.lab.open(root)? } catch {
+        std.sys.IoError { kind, path } => fail problem("cannot copy project in $path: ${kind.message()}")
+        fallow.project.Problem { message } => fail problem(message)
+    }
+    try {
+        let replies = run_benches(layout, plan, parallel, quiet, signals)?
+        if !fallow.mutation.lab.discard(layout.dir) { std.sys.Stdio.eprintln("blood-fallow: cannot remove the temporary folder ${layout.dir}") }
+        replies
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let left = if fallow.mutation.lab.discard(layout.dir) { "" } else { "; remove ${layout.dir} yourself" }
+            fail problem("cannot use the temporary copy in $path: ${kind.message()}$left")
+        }
+        fallow.project.Problem { message } => {
+            let left = if fallow.mutation.lab.discard(layout.dir) { "" } else { "; remove ${layout.dir} yourself" }
+            fail problem("$message$left")
+        }
+    }
+}
+
+/// Runs `mutation verify-tests [--base REF]`. Returns stdout text and exit code.
+pub fn command(r: Request, c: fallow.config.Config) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let plan = build_change_plan(r.root, r.base, c)?
+    let verdicts: Vec<TestVerdict> = []
+    if !plan.changed_tests.is_empty() {
+        let parallel = match r.workers {
+            .Some(1) => false
+            .Some(_) => true
+            .None => c.mutation.workers != 1
+        }
+        let (head_reply, base_map) = provide { std.sys.Signals.Live } { execute(r.root, plan, parallel, r.quiet)? }
+        for t in plan.changed_tests {
+            let h = status_for(head_reply, t.name, false)
+            let b = base_map.get_cloned(t.name) ?? .Error("missing base status for `${t.name}`")
+            verdicts.push(classify_test(t, h, b)?)
+        }
+    }
+    let summary = summarize_verdicts(verdicts)
+    let observed = gate_observed(summary, plan.production_hunks, plan.mixed_hunks)
+    let code: u8 = if r.enforced && observed > 0 { 1 } else { 0 }
+    let text = if r.json {
+        render_json(r.base, plan.commit, plan.production_hunks, verdicts, summary, plan.warnings, r.enforced, observed, code)
+    } else {
+        render_human(r.base, plan.commit, plan.production_hunks, verdicts, summary, plan.warnings, observed)
+    }
+    (text, code)
+}
