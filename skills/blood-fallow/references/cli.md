@@ -114,6 +114,8 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--files` | none | none | project info | Include the sorted list of project source files in project info. |
 | `--entry-points` | none | none | project info | Include entry points in project info. |
 | `--boundaries` | none | none | project info | Include boundary rules and namespaces in project info. |
+| `--brief` | none | none | audit | Render a review-ready audit brief (always exits 0 unless invalid input). |
+| `--mutation-report` | none | `FILE` | audit | Saved mutation JSON report for audit --brief focus scoring and survivors. |
 | `--fail-on-weakening` | none | none | audit | Fail when the change weakens guardrails (optional =KINDS list; bare means all). |
 | `--no-fail-on-weakening` | none | none | audit | Disable audit.failOnWeakening from blood-fallow.json for this run. |
 | `--dry-run` | none | none | fix, setup | Preview autofix edits or setup agent changes without modifying files. |

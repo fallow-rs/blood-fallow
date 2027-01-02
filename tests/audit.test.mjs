@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
+import { assertValidSchema, extractOutputSchema } from "../scripts/lib/json-schema-lite.mjs";
 import { clean, git, project } from "./support.mjs";
 
 const BASE_TEST = [
@@ -555,4 +556,419 @@ test("invalid weakening flags and config values exit 2 with helpful messages", (
 
   write("blood-fallow.json", JSON.stringify({ audit: { failOnWeakening: ["policy-relaxed"] } }));
   spawned(2, ["audit", "--base", "main", "-fjson", "-q"]);
+});
+
+test("audit --brief exits 0 on a failing diff, stays deterministic, and omits TS-only fields", (t) => {
+  const { write, spawned } = auditRepo(t);
+  write("main.blood", `${BASE_MAIN}pub fn dead_added() -> i64 { 42 }\n`);
+
+  // Plain audit fails on the introduced dead-public error.
+  spawned(1, ["audit", "--base", "main", "-fjson", "-q"]);
+
+  // audit --brief reports verdict fail with the finding, but exits 0.
+  const first = spawned(0, ["audit", "--base", "main", "--brief", "-fjson", "-q"]);
+  const second = spawned(0, ["audit", "--base", "main", "--brief", "-fjson", "-q"]);
+  assert.equal(first.stdout, second.stdout);
+
+  const doc = JSON.parse(first.stdout);
+  const schema = extractOutputSchema(JSON.parse(spawned(0, ["schema"]).stdout));
+  assertValidSchema(schema, doc, "audit-brief failing diff");
+  assert.equal(doc.protocol_version, 1);
+  assert.equal(doc.schema_version, 1);
+  assert.equal(doc.kind, "audit-brief");
+  assert.equal(doc.exit_code, 0);
+  assert.equal(doc.verdict, "fail");
+  assert.equal(doc.changed_files_count, 1);
+  assert.equal(doc.base_ref, "main");
+  assert.match(doc.head_sha, /^[0-9a-f]{40}$/u);
+  assert.equal(doc.diff_risk, undefined);
+  assert.equal(doc.elapsed_ms, undefined);
+  assert.deepEqual(doc.decisions, []);
+  assert.equal(doc.dead_code.introduced, 1);
+  assert.equal(doc.dead_code.top[0].rule, "dead-public");
+  assert.equal(doc.summary.dead_code_findings, 1);
+  assert.equal(doc.summary.dead_code_has_errors, true);
+  assert.equal(doc.graph_facts.exports_added, 1);
+  assert.equal(doc.graph_facts.exports_removed, 0);
+  assert.equal(doc.graph_facts.api_width_delta, 1);
+  assert.deepEqual(doc.deltas.public_api_added, ["app.dead_added"]);
+
+  const human = spawned(0, ["audit", "--base", "main", "--brief"]);
+  assert.match(human.stdout, /blood-fallow audit brief:/);
+  assert.match(human.stdout, /verdict: fail/);
+});
+
+test("audit --brief computes API, boundary, cycle, dependency, partition, impact, and focus facts", (t) => {
+  const { cwd, write, spawned } = project(t);
+  write(
+    "package.blood",
+    [
+      'Package { name: "app", entry: "app.main", deps: [',
+      '  Dep { name: "http", source: .Git { url: "https://example.invalid/http", tag: "v1.0.0" } }',
+      "] }",
+      "",
+    ].join("\n"),
+  );
+  write("blood-fallow.json", JSON.stringify({ boundaries: [{ from: "ui", deny: ["db"] }] }));
+  write("src/core/mod.blood", "namespace core\npub fn keep() {}\npub fn old_api() {}\n");
+  write(
+    "src/consumer/use.blood",
+    "namespace consumer\npub fn run() { core.old_api(); core.keep() }\n",
+  );
+  write("src/ui/view.blood", "namespace ui\npub fn show() { core.keep() }\n");
+  write("src/db/store.blood", "namespace db\npub fn query() {}\n");
+  write(
+    "src/main.blood",
+    "namespace app\npub fn main() { consumer.run(); ui.show(); db.query() }\n",
+  );
+  git(cwd, "init", "-q", "-b", "main");
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "base");
+
+  write(
+    "package.blood",
+    [
+      'Package { name: "app", entry: "app.main", deps: [',
+      '  Dep { name: "http", source: .Git { url: "https://example.invalid/http", tag: "v2.0.0" } },',
+      '  Dep { name: "json", source: .Git { url: "https://example.invalid/json", tag: "v1.0.0" } }',
+      "] }",
+      "",
+    ].join("\n"),
+  );
+  write("src/core/mod.blood", "namespace core\npub fn keep() {}\npub fn new_api() {}\n");
+  write(
+    "src/ui/view.blood",
+    "namespace ui\npub fn show() { core.keep(); core.new_api(); db.query() }\n",
+  );
+  write("src/db/store.blood", "namespace db\npub fn query() { ui.show() }\n");
+
+  const doc = JSON.parse(spawned(0, ["audit", "--base", "main", "--brief", "-fjson", "-q"]).stdout);
+  assert.deepEqual(doc.deltas.boundary_introduced, ["ui->db"]);
+  assert.deepEqual(doc.deltas.cycle_introduced, ["db,ui"]);
+  assert.deepEqual(doc.deltas.public_api_added, ["core.new_api"]);
+  assert.deepEqual(doc.deltas.public_api_removed, [
+    { symbol: "core.old_api", consumers: ["src/consumer/use.blood"] },
+  ]);
+  assert.deepEqual(doc.deltas.dependency_added, ["package.blood::json"]);
+  assert.deepEqual(doc.deltas.dependency_major_bumped, ["package.blood::http@v1.0.0->v2.0.0"]);
+  assert.deepEqual(doc.graph_facts.boundaries_touched, ["db", "ui"]);
+  assert.equal(doc.graph_facts.exports_added, 1);
+  assert.equal(doc.graph_facts.exports_removed, 1);
+  assert.equal(doc.graph_facts.api_width_delta, 0);
+
+  // src/core defines what src/ui consumes, so src/core precedes src/ui in review order.
+  assert.ok(doc.partition.order.indexOf("src/core") < doc.partition.order.indexOf("src/ui"));
+  assert.ok(doc.impact_closure.affected_count >= 1);
+  assert.ok(
+    doc.impact_closure.coordination_gap.some(
+      (g) =>
+        g.changed_file === "src/core/mod.blood" && g.consumer_file === "src/consumer/use.blood",
+    ),
+  );
+  // Complete focus partition: every changed source file appears once.
+  assert.equal(doc.focus.review_here.length + doc.focus.deprioritized.length, 3);
+  const coreUnit = doc.focus.review_here.find((u) => u.file === "src/core/mod.blood");
+  assert.ok(coreUnit, "expected src/core/mod.blood in focus.review_here");
+  assert.equal(coreUnit.label, "review_here");
+  assert.ok(coreUnit.score.risk_zone >= 2);
+  assert.ok(coreUnit.score.change_shape >= 2);
+});
+
+test("audit --brief tracks cleared_complexity when splitting an over-limit function", (t) => {
+  const { cwd, write, spawned } = auditRepo(
+    t,
+    JSON.stringify({ health: { maxCyclomatic: 3, maxCognitive: 3 } }),
+  );
+  write(
+    "main.blood",
+    [
+      "namespace app",
+      "pub fn main() { let _ = decide(1, true) }",
+      "pub fn decide(n: i64, flag: bool) -> i64 {",
+      "    if flag {",
+      "        if n > 0 {",
+      "            if n > 10 { return 10 }",
+      "            return n",
+      "        }",
+      "    }",
+      "    0",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  git(cwd, "add", ".");
+  git(cwd, "commit", "-q", "-m", "complex base");
+
+  write(
+    "main.blood",
+    [
+      "namespace app",
+      "pub fn main() { let _ = decide(1, true) }",
+      "pub fn decide(n: i64, flag: bool) -> i64 {",
+      "    if !flag { return 0 }",
+      "    clamp_pos(n)",
+      "}",
+      "priv fn clamp_pos(n: i64) -> i64 {",
+      "    if n > 10 { return 10 }",
+      "    if n > 0 { return n }",
+      "    0",
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  const doc = JSON.parse(spawned(0, ["audit", "--base", "HEAD", "--brief", "-fjson", "-q"]).stdout);
+  const schema = extractOutputSchema(JSON.parse(spawned(0, ["schema"]).stdout));
+  assertValidSchema(schema, doc, "audit-brief cleared_complexity");
+  assert.equal(doc.summary.max_cyclomatic, null);
+  assert.ok(doc.cleared_complexity, "expected cleared_complexity section");
+  assert.equal(doc.cleared_complexity.functions.length, 1);
+  const fn = doc.cleared_complexity.functions[0];
+  assert.equal(fn.path, "main.blood");
+  assert.equal(fn.name, "app.decide");
+  assert.ok(fn.cognitive.current < fn.cognitive.previous);
+  assert.ok(fn.expanded_cognitive.current > fn.cognitive.current);
+  assert.equal(fn.new_helpers.length, 1);
+  assert.equal(fn.new_helpers[0].name, "app.clamp_pos");
+  assert.equal(fn.new_helpers[0].call_sites, 1);
+});
+
+test("audit --brief --mutation-report joins fresh added-line survivors and skips stale files", (t) => {
+  const { cwd, write, spawned } = auditRepo(t);
+  write(
+    "main.blood",
+    [
+      "namespace app",
+      "pub fn main() { let _ = double(1); let _ = extra(2) }",
+      "pub fn double(n: i64) -> i64 { n * 2 }",
+      "pub fn extra(n: i64) -> i64 { n + 1 }",
+      "",
+    ].join("\n"),
+  );
+  write(
+    "main_tests.blood",
+    [
+      BASE_TEST.trimEnd(),
+      'test "calls extra without checking result" {',
+      "    let _ = app.extra(2)",
+      "    assert true",
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  // Run a real mutation pass so saved file digests and survived statuses match production output.
+  const mutOut = spawned(0, ["mutation", "--all", "--no-cache", "--report-only", "-fjson", "-q"], {
+    timeout: 60_000,
+  }).stdout;
+  const mutDoc = JSON.parse(mutOut);
+  assert.ok(
+    mutDoc.mutants.some((m) => m.file === "main.blood" && m.line === 4 && m.status === "survived"),
+    "expected a surviving mutant on added line 4 of main.blood",
+  );
+  const reportPath = join(cwd, "mut.json");
+  write("mut.json", mutOut);
+
+  const freshDoc = JSON.parse(
+    spawned(0, [
+      "audit",
+      "--base",
+      "main",
+      "--brief",
+      "--mutation-report",
+      reportPath,
+      "-fjson",
+      "-q",
+    ]).stdout,
+  );
+  const schema = extractOutputSchema(JSON.parse(spawned(0, ["schema"]).stdout));
+  assertValidSchema(schema, freshDoc, "audit-brief mutation_focus");
+  assert.ok(freshDoc.mutation_focus.survivors.length >= 1);
+  assert.ok(
+    freshDoc.mutation_focus.survivors.every((s) => s.file === "main.blood" && s.line === 4),
+  );
+  assert.deepEqual(freshDoc.mutation_focus.skipped_files, []);
+  const unit = [...freshDoc.focus.review_here, ...freshDoc.focus.deprioritized].find(
+    (u) => u.file === "main.blood",
+  );
+  assert.ok(unit.score.mutation >= 1);
+
+  // Editing main.blood after the mutation run makes the saved report stale.
+  write(
+    "main.blood",
+    [
+      "namespace app",
+      "pub fn main() { let _ = double(1); let _ = extra(2) }",
+      "pub fn double(n: i64) -> i64 { n * 2 }",
+      "pub fn extra(n: i64) -> i64 { n + 2 }",
+      "",
+    ].join("\n"),
+  );
+  const staleDoc = JSON.parse(
+    spawned(0, [
+      "audit",
+      "--base",
+      "main",
+      "--brief",
+      "--mutation-report",
+      reportPath,
+      "-fjson",
+      "-q",
+    ]).stdout,
+  );
+  assert.deepEqual(staleDoc.mutation_focus.survivors, []);
+  assert.deepEqual(staleDoc.mutation_focus.skipped_files, ["main.blood"]);
+  const staleUnit = [...staleDoc.focus.review_here, ...staleDoc.focus.deprioritized].find(
+    (u) => u.file === "main.blood",
+  );
+  assert.equal(staleUnit.score.mutation, 0);
+
+  // Passing a mutation-plan document exits 2.
+  const planOut = spawned(0, ["mutation", "--plan", "--all", "-fjson", "-q"]).stdout;
+  write("plan.json", planOut);
+  spawned(2, [
+    "audit",
+    "--base",
+    "main",
+    "--brief",
+    "--mutation-report",
+    "plan.json",
+    "-fjson",
+    "-q",
+  ]);
+});
+
+test("audit --brief handles parse errors, broken base manifest, and empty base safely", (t) => {
+  const r1 = auditRepo(t);
+  const schema = extractOutputSchema(JSON.parse(r1.spawned(0, ["schema"]).stdout));
+  r1.write("main.blood", "namespace app\npub fn broken( {\n");
+  const parseDoc = JSON.parse(
+    r1.spawned(0, ["audit", "--base", "main", "--brief", "-fjson", "-q"]).stdout,
+  );
+  assertValidSchema(schema, parseDoc, "audit-brief parse error");
+  assert.equal(parseDoc.kind, "audit-brief");
+  assert.equal(parseDoc.exit_code, 0);
+  assert.ok(
+    Array.isArray(parseDoc.unread_sources) &&
+      parseDoc.unread_sources.some((s) => s.includes("main.blood")),
+    "expected main.blood parse error in unread_sources",
+  );
+
+  // Empty base commit keeps deltas empty instead of flagging every symbol as new.
+  const r2 = project(t);
+  r2.write("main.blood", clean);
+  git(r2.cwd, "init", "-q", "-b", "main");
+  git(r2.cwd, "commit", "-q", "--allow-empty", "-m", "empty base");
+  git(r2.cwd, "add", ".");
+  git(r2.cwd, "commit", "-q", "-m", "add project");
+  const emptyBase = JSON.parse(
+    r2.spawned(0, ["audit", "--base", "main~1", "--brief", "-fjson", "-q"]).stdout,
+  );
+  assertValidSchema(schema, emptyBase, "audit-brief empty base");
+  assert.equal(emptyBase.kind, "audit-brief");
+  assert.equal(emptyBase.exit_code, 0);
+  assert.deepEqual(emptyBase.deltas.public_api_added, []);
+  assert.deepEqual(emptyBase.deltas.dependency_added, []);
+
+  // Broken base manifest keeps deltas empty and reports the incomplete base in unread_sources.
+  const r3 = project(t);
+  r3.write("package.blood", "Package { name: 123 }\n");
+  r3.write("main.blood", BASE_MAIN);
+  git(r3.cwd, "init", "-q", "-b", "main");
+  git(r3.cwd, "add", ".");
+  git(r3.cwd, "commit", "-q", "-m", "broken base manifest");
+  r3.write("package.blood", 'Package { name: "app", entry: "app.main" }\n');
+  const brokenBase = JSON.parse(
+    r3.spawned(0, ["audit", "--base", "main", "--brief", "-fjson", "-q"]).stdout,
+  );
+  assertValidSchema(schema, brokenBase, "audit-brief broken base manifest");
+  assert.equal(brokenBase.exit_code, 0);
+  assert.deepEqual(brokenBase.deltas.public_api_added, []);
+  assert.ok(
+    Array.isArray(brokenBase.unread_sources) && brokenBase.unread_sources.length > 0,
+    "expected unread_sources to report the broken base manifest",
+  );
+});
+
+test("audit --brief applies effective config to both trees for external --config and newly added rules", (t) => {
+  // External --config outside --root detects boundary deltas.
+  const r1 = project(t);
+  r1.write("sub/package.blood", 'Package { name: "app", entry: "app.main" }\n');
+  r1.write("sub/ui.blood", "namespace ui\npub fn show() {}\n");
+  r1.write("sub/db.blood", "namespace db\npub fn query() {}\n");
+  r1.write("sub/main.blood", "namespace app\npub fn main() { ui.show(); db.query() }\n");
+  r1.write("rules.json", JSON.stringify({ boundaries: [{ from: "ui", deny: ["db"] }] }));
+  git(r1.cwd, "init", "-q", "-b", "main");
+  git(r1.cwd, "add", ".");
+  git(r1.cwd, "commit", "-q", "-m", "base");
+  r1.write("sub/ui.blood", "namespace ui\npub fn show() { db.query() }\n");
+  const extDoc = JSON.parse(
+    r1.spawned(0, [
+      "audit",
+      "--root",
+      "sub",
+      "--config",
+      "rules.json",
+      "--base",
+      "main",
+      "--brief",
+      "-fjson",
+      "-q",
+    ]).stdout,
+  );
+  assert.deepEqual(extDoc.deltas.boundary_introduced, ["ui->db"]);
+
+  // Adding a boundary rule without changing code does not claim pre-existing edges as introduced.
+  const r2 = project(t);
+  r2.write("ui.blood", "namespace ui\npub fn show() { db.query() }\n");
+  r2.write("db.blood", "namespace db\npub fn query() {}\n");
+  r2.write("main.blood", "namespace app\npub fn main() { ui.show() }\n");
+  r2.write("blood-fallow.json", "{}\n");
+  git(r2.cwd, "init", "-q", "-b", "main");
+  git(r2.cwd, "add", ".");
+  git(r2.cwd, "commit", "-q", "-m", "base without rule");
+  r2.write("blood-fallow.json", JSON.stringify({ boundaries: [{ from: "ui", deny: ["db"] }] }));
+  const ruleOnly = JSON.parse(
+    r2.spawned(0, ["audit", "--base", "main", "--brief", "-fjson", "-q"]).stdout,
+  );
+  assert.deepEqual(ruleOnly.deltas.boundary_introduced, []);
+  assert.deepEqual(ruleOnly.graph_facts.boundaries_touched, ["db", "ui"]);
+});
+
+test("audit --brief flag conflicts and --mutation-report without --brief exit 2", (t) => {
+  const { spawned } = auditRepo(t);
+
+  const noBrief = spawned(2, [
+    "audit",
+    "--base",
+    "main",
+    "--mutation-report",
+    "mut.json",
+    "-fjson",
+    "-q",
+  ]);
+  assert.equal(
+    JSON.parse(noBrief.stdout).message,
+    "`--mutation-report` has no effect on `blood-fallow audit` without --brief. Add --brief or remove --mutation-report",
+  );
+
+  spawned(2, ["audit", "--base", "main", "--brief", "--fail-on-weakening", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--brief", "--no-fail-on-weakening", "-fjson", "-q"]);
+  spawned(2, [
+    "audit",
+    "--base",
+    "main",
+    "--brief",
+    "--only-analyses",
+    "dead-code",
+    "-fjson",
+    "-q",
+  ]);
+  spawned(2, ["audit", "--base", "main", "--brief", "--skip-analyses", "health", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--brief", "--fail-on-findings", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--brief", "--ci", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--brief", "--report-path-prefix", "pkg", "-fjson", "-q"]);
+  spawned(2, ["audit", "--base", "main", "--brief", "--format", "sarif", "-q"]);
+  spawned(2, ["dead-code", "--brief", "-fjson", "-q"]);
+  spawned(2, ["dead-code", "--mutation-report", "mut.json", "-fjson", "-q"]);
 });

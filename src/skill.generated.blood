@@ -216,6 +216,8 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--files` | none | none | project info | Include the sorted list of project source files in project info. |
 | `--entry-points` | none | none | project info | Include entry points in project info. |
 | `--boundaries` | none | none | project info | Include boundary rules and namespaces in project info. |
+| `--brief` | none | none | audit | Render a review-ready audit brief (always exits 0 unless invalid input). |
+| `--mutation-report` | none | `FILE` | audit | Saved mutation JSON report for audit --brief focus scoring and survivors. |
 | `--fail-on-weakening` | none | none | audit | Fail when the change weakens guardrails (optional =KINDS list; bare means all). |
 | `--no-fail-on-weakening` | none | none | audit | Disable audit.failOnWeakening from blood-fallow.json for this run. |
 | `--dry-run` | none | none | fix, setup | Preview autofix edits or setup agent changes without modifying files. |
@@ -641,4 +643,4 @@ pub fn files() -> Vec<File> {
     ]
 }
 
-pub fn tree_hash() -> str { "ea885a9ce63f47395ebbe6125cd3916b1ead642fcfabbd2477ee8e1dde65f3ee" }
+pub fn tree_hash() -> str { "d42680b80cc165a7a39694c65afa16a912e951ea079046003ef55ec03e83c218" }

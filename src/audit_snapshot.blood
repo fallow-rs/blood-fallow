@@ -53,6 +53,40 @@ pub struct CiFile {
     pub lines: Vec<str>
 }
 
+/// One public production symbol and its non-test consumer files.
+pub struct PublicSymbol {
+    pub symbol: str
+    pub file: str
+    pub consumers: Vec<str>
+}
+
+/// One boundary violation zone pair with the violating source file.
+pub struct BoundaryEdge {
+    pub from_zone: str
+    pub to_zone: str
+    pub from_file: str
+}
+
+/// One declared package dependency with its manifest path and optional Git tag.
+pub struct Dependency {
+    pub manifest: str
+    pub name: str
+    pub version: str
+}
+
+/// Plain-data complexity and same-file call facts for one production function.
+pub struct FunctionSnap {
+    pub path: str
+    pub name: str
+    pub line: u64
+    pub cyclomatic: u64
+    pub cognitive: u64
+    pub expanded_cognitive: u64
+    pub over_limit: bool
+    pub call_sites: u64
+    pub callees: Vec<str>
+}
+
 /// Plain-data snapshot of one tree (base or head).
 pub struct Snapshot {
     pub suppressions: Vec<Suppression>
@@ -60,6 +94,11 @@ pub struct Snapshot {
     pub config: ConfigSnap
     pub ci_files: Vec<CiFile>
     pub incomplete: Vec<str>
+    pub public_api: Vec<PublicSymbol> = []
+    pub boundary_edges: Vec<BoundaryEdge> = []
+    pub cycles: Vec<str> = []
+    pub dependencies: Vec<Dependency> = []
+    pub functions: Vec<FunctionSnap> = []
 }
 
 /// Which paths to scan when capturing a snapshot.
@@ -70,6 +109,9 @@ pub struct Scope {
     pub config_rel: str = ""
     pub include_tests: bool = true
     pub include_ci: bool = true
+    pub include_deltas: bool = false
+    /// Effective audit config used for boundary and complexity delta captures on both trees.
+    pub delta_config: Option<fallow.config.Config> = .None
 }
 
 /// Maximum size of a CI file read into a snapshot (4 MiB).
@@ -312,6 +354,254 @@ priv fn record_unread(unread: Vec<fallow.project.Unread>, scope: Scope, mut inco
     }
 }
 
+priv fn def_consumers(g: fallow.graph.Graph, sources: [fallow.facts.Source]) -> Vec<Vec<str>> {
+    let consumers: Vec<Vec<str>> = [[] for _ in 0..g.defs.len()]
+    for caller in 0..g.defs.len() {
+        let d = g.defs[caller]
+        if d.in_test || d.kind is .Test || sources[d.file].in_test { continue }
+        let caller_path = sources[d.file].path
+        for target in g.resolved(caller) {
+            if g.defs[target].file == d.file { continue }
+            consumers[target].push(caller_path.clone())
+        }
+    }
+    consumers
+}
+
+priv fn is_public_prod(d: fallow.graph.Def, in_test_file: bool) -> bool {
+    (d.visibility is .Pub) && !d.in_test && !(d.kind is .Test) && !in_test_file && fallow.graph.is_named(d.kind)
+}
+
+priv fn merge_public_symbol(mut by_sym: Map<str, PublicSymbol>, symbol: str, file: str, move list: Vec<str>) {
+    if by_sym.get_cloned(symbol) is .Some(prev) {
+        for p in list { prev.consumers.push(p.clone()) }
+        prev.consumers.sort()
+        prev.consumers.dedup()
+        by_sym.insert(symbol.clone(), prev)
+    } else {
+        list.sort()
+        list.dedup()
+        by_sym.insert(symbol.clone(), PublicSymbol { symbol: symbol.clone(), file: file.clone(), consumers: list })
+    }
+}
+
+priv fn capture_public_api(input: fallow.analysis.Input) -> Vec<PublicSymbol> {
+    let g: view fallow.graph.Graph = input.graph
+    let consumers = def_consumers(g, input.sources)
+    let by_sym: Map<str, PublicSymbol> = Map.new()
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if !is_public_prod(d, input.sources[d.file].in_test) { continue }
+        merge_public_symbol(mut by_sym, d.path, input.sources[d.file].path, consumers[id].clone())
+    }
+    let out = [sym.clone() for sym in by_sym.values_view()]
+    out.sort_by { a, b => a.symbol.cmp(b.symbol) }
+    out
+}
+
+priv fn record_target_edges(from_zone: str, deny_list: Vec<str>, file: str, target_ns: str, mut seen: Set<str>, mut out: Vec<BoundaryEdge>) {
+    for deny in deny_list {
+        if !fallow.boundaries.covers(deny, target_ns) { continue }
+        let key = "$from_zone\0$deny\0$file"
+        if seen.insert(key) {
+            out.push(BoundaryEdge { from_zone: from_zone.clone(), to_zone: deny.clone(), from_file: file.clone() })
+        }
+    }
+}
+
+priv fn is_boundary_suppressed(input: fallow.analysis.Input, config: fallow.config.Config, d: fallow.graph.Def) -> bool {
+    let file = input.sources[d.file].path
+    if config.ignore.any({ g => fallow.project.glob(g, file) }) { return true }
+    !fallow.facts.matching(input.facts[d.file], "boundary-violation", d.line).is_empty()
+}
+
+priv fn record_layer_edges(input: fallow.analysis.Input, config: fallow.config.Config, layer: fallow.config.Layer, mut seen: Set<str>, mut out: Vec<BoundaryEdge>) {
+    let g: view fallow.graph.Graph = input.graph
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if d.in_test || d.kind is .Test || !fallow.boundaries.covers(layer.from, d.ns) { continue }
+        if is_boundary_suppressed(input, config, d) { continue }
+        let file = input.sources[d.file].path
+        for e in g.resolved(id) {
+            record_target_edges(layer.from, layer.deny, file, g.defs[e].ns, mut seen, mut out)
+        }
+    }
+}
+
+priv fn capture_boundary_edges(input: fallow.analysis.Input, config: fallow.config.Config) -> Vec<BoundaryEdge> {
+    if (config.rules.get_cloned("boundary-violation") ?? "") == "off" { return [] }
+    let seen: Set<str> = Set.new()
+    let out: Vec<BoundaryEdge> = []
+    for layer in config.boundaries {
+        record_layer_edges(input, config, layer, mut seen, mut out)
+    }
+    out.sort_by { a, b =>
+        if a.from_zone != b.from_zone { a.from_zone.cmp(b.from_zone) } else if a.to_zone != b.to_zone { a.to_zone.cmp(b.to_zone) } else { a.from_file.cmp(b.from_file) }
+    }
+    out
+}
+
+priv fn scc_visit(edges: Vec<Vec<u64>>, start: u64, mut seen: Vec<bool>, mut out: Vec<u64>) {
+    let work: Vec<(u64, bool)> = [(start, false)]
+    while (try work.pop()).ok() is .Some((node, done)) {
+        if done {
+            out.push(node)
+        } else if !seen[node] {
+            seen[node] = true
+            work.push((node, true))
+            for to in edges[node] { if !seen[to] { work.push((to, false)) } }
+        }
+    }
+}
+
+priv fn capture_cycles(input: fallow.analysis.Input) -> Vec<str> {
+    let s = fallow.boundaries.spaces(input.graph, true)
+    let n = s.names.len()
+    let rev: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for u in 0..n {
+        for v in s.out[u] { rev[v].push(u) }
+    }
+    let order: Vec<u64> = []
+    let seen = Vec.filled<bool>(n, false)
+    for i in 0..n { scc_visit(s.out, i, mut seen, mut order) }
+    let done = Vec.filled<bool>(n, false)
+    let out: Vec<str> = []
+    for k in 0..n {
+        let group: Vec<u64> = []
+        scc_visit(rev, order[n - 1 - k], mut done, mut group)
+        if group.len() <= 1 { continue }
+        let names = [s.names[i].clone() for i in group]
+        names.sort()
+        out.push(std.text.join(names, ","))
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Extracts a Git `tag` string literal from one `Dep { .. }` slice, or `""` when absent.
+priv fn dep_tag(source: str, lo: u64, hi: u64) -> str {
+    if lo >= hi || hi > source.len() { return "" }
+    let slice = source[lo..hi]
+    let tokens = fallow.lex.lex(slice).tokens
+    for i in 0..tokens.len() {
+        if fallow.syntax.word_at(slice, tokens, i) != "tag" { continue }
+        if i + 2 >= tokens.len() || fallow.sign.at(tokens, i + 1) != .Colon { continue }
+        if tokens[i + 2].kind is .Text { return fallow.project.unquote(slice, tokens[i + 2]) }
+    }
+    ""
+}
+
+priv fn capture_dependencies(project: fallow.project.Project) -> Vec<Dependency> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<Dependency> = []
+    for p in project.packages {
+        let manifest = fallow.project.join(p.dir, "package.blood")
+        for d in p.deps {
+            if d.name.is_empty() { continue }
+            let key = "$manifest::${d.name}"
+            if !seen.insert(key) { continue }
+            let version = if d.origin is .Git { dep_tag(p.source, d.lo, d.hi) } else { "" }
+            out.push(Dependency { manifest: manifest.clone(), name: d.name.clone(), version })
+        }
+    }
+    out.sort_by { a, b => if a.manifest != b.manifest { a.manifest.cmp(b.manifest) } else { a.name.cmp(b.name) } }
+    out
+}
+
+priv fn resolved_call_counts(g: fallow.graph.Graph, sources: [fallow.facts.Source]) -> Vec<u64> {
+    let counts = Vec.filled<u64>(g.defs.len(), 0)
+    for caller in 0..g.defs.len() {
+        let d = g.defs[caller]
+        if d.in_test || d.kind is .Test || sources[d.file].in_test { continue }
+        for target in g.resolved(caller) { counts[target] += 1 }
+    }
+    counts
+}
+
+priv fn is_complexity_suppressed(facts: fallow.facts.Facts, config: fallow.config.Config, line: u64) -> bool {
+    if (config.rules.get_cloned("complexity") ?? "") == "off" { return true }
+    !fallow.facts.matching(facts, "complexity", line).is_empty()
+}
+
+priv fn expanded_cog(start: u64, cognitives: Vec<u64>, single_use: Vec<bool>, same_callees: Vec<Vec<u64>>) -> u64 {
+    let total = cognitives[start]
+    let seen = Vec.filled<bool>(cognitives.len(), false)
+    seen[start] = true
+    let stack = same_callees[start].clone()
+    while (try stack.pop()).ok() is .Some(next) {
+        if seen[next] || !single_use[next] { continue }
+        seen[next] = true
+        total += cognitives[next]
+        for child in same_callees[next] { stack.push(child) }
+    }
+    total
+}
+
+priv fn local_callees(g: fallow.graph.Graph, def_id: u64, by_def: Map<u64, u64>) -> Vec<u64> {
+    let local: Vec<u64> = []
+    for target in g.resolved(def_id) {
+        if target == def_id { continue }
+        if by_def.get_cloned(target) is .Some(idx) && !local.contains(idx) { local.push(idx) }
+    }
+    local
+}
+
+priv fn fn_is_over_limit(f: fallow.syntax.Function, facts: fallow.facts.Facts, config: fallow.config.Config) -> bool {
+    let exceeds = f.cyclomatic > config.health.maxCyclomatic || f.cognitive > config.health.maxCognitive
+    exceeds && !is_complexity_suppressed(facts, config, f.line)
+}
+
+priv fn callee_names(functions: Vec<fallow.syntax.Function>, indices: Vec<u64>) -> Vec<str> {
+    let callees = [functions[idx].name.clone() for idx in indices]
+    callees.sort()
+    callees.dedup()
+    callees
+}
+
+priv fn capture_file_functions(input: fallow.analysis.Input, config: fallow.config.Config, file_idx: u64, offset: u64, call_counts: Vec<u64>, mut out: Vec<FunctionSnap>) {
+    let facts = input.facts[file_idx]
+    let n = facts.functions.len()
+    if n == 0 { return }
+    let by_def: Map<u64, u64> = Map.new()
+    for k in 0..n { by_def.insert(offset + facts.owners[k], k) }
+    let cognitives = [f.cognitive for f in facts.functions]
+    let single_use: Vec<bool> = []
+    let same_callees: Vec<Vec<u64>> = []
+    for k in 0..n {
+        let def_id = offset + facts.owners[k]
+        single_use.push((input.graph.defs[def_id].visibility is .Priv) && call_counts[def_id] == 1)
+        same_callees.push(local_callees(input.graph, def_id, by_def))
+    }
+    let path = input.sources[file_idx].path
+    for k in 0..n {
+        let f = facts.functions[k]
+        let def_id = offset + facts.owners[k]
+        out.push(FunctionSnap {
+            path: path.clone(), name: f.name.clone(), line: f.line, cyclomatic: f.cyclomatic, cognitive: f.cognitive
+            expanded_cognitive: expanded_cog(k, cognitives, single_use, same_callees)
+            over_limit: fn_is_over_limit(f, facts, config)
+            call_sites: call_counts[def_id], callees: callee_names(facts.functions, same_callees[k])
+        })
+    }
+}
+
+priv fn capture_functions(input: fallow.analysis.Input, config: fallow.config.Config) -> Vec<FunctionSnap> {
+    let call_counts = resolved_call_counts(input.graph, input.sources)
+    let out: Vec<FunctionSnap> = []
+    let offset: u64 = 0
+    for f in 0..input.sources.len() {
+        if !input.sources[f].in_test && !config.ignore.any({ g => fallow.project.glob(g, input.sources[f].path) }) {
+            capture_file_functions(input, config, f, offset, call_counts, mut out)
+        }
+        offset += input.facts[f].items.len()
+    }
+    out.sort_by { a, b =>
+        if a.path != b.path { a.path.cmp(b.path) } else if a.line != b.line { a.line.cmp(b.line) } else { a.name.cmp(b.name) }
+    }
+    out
+}
+
 /// Captures a plain-data snapshot of `root` from an open analysis `input` and its `config`.
 pub fn take(root: str, input: fallow.analysis.Input, config: fallow.config.Config, scope: Scope) -> Snapshot needs { std.sys.Fs } {
     let incomplete: Vec<str> = []
@@ -328,11 +618,22 @@ pub fn take(root: str, input: fallow.analysis.Input, config: fallow.config.Confi
     }
     let test_files = capture_tests(root, input, scope, mut incomplete)
     let ci_files = if scope.include_ci { capture_ci_files(root, scope.changed_ci_paths, mut incomplete) } else { [] }
+    let eff = scope.delta_config.clone() ?? config.clone()
+    let public_api = if scope.include_deltas { capture_public_api(input) } else { [] }
+    let boundary_edges = if scope.include_deltas { capture_boundary_edges(input, eff) } else { [] }
+    let cycles = if scope.include_deltas { capture_cycles(input) } else { [] }
+    let dependencies = if scope.include_deltas { capture_dependencies(input.project) } else { [] }
+    let functions = if scope.include_deltas { capture_functions(input, eff) } else { [] }
     Snapshot {
         suppressions
         test_files
         config: config_snap(config, scope.config_rel)
         ci_files
         incomplete
+        public_api
+        boundary_edges
+        cycles
+        dependencies
+        functions
     }
 }

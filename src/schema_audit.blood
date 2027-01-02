@@ -1,12 +1,160 @@
-/// JSON Schema `$defs` for `audit` weakening signals and gate outcomes.
+/// JSON Schema `$defs` for `audit` weakening signals, gate outcomes, and `audit-brief`.
 namespace fallow.schema.audit
 
 /// Top-level document kinds owned by audit commands.
 pub fn kinds() -> Vec<str> {
-    []
+    ["audit-brief"]
 }
 
-/// Returns the `$defs` fragment for audit weakening signals and gates.
+priv fn brief_helper_defs() -> str {
+    """
+    "brief_focus_score":{"type":"object","required":["fan_io","risk_zone","change_shape","churn","worsened","test_reach","mutation","total"],"additionalProperties":false,"properties":{
+      "fan_io":{"$$ref":"#/$$defs/count"},
+      "risk_zone":{"$$ref":"#/$$defs/count"},
+      "change_shape":{"$$ref":"#/$$defs/count"},
+      "churn":{"$$ref":"#/$$defs/count"},
+      "worsened":{"$$ref":"#/$$defs/count"},
+      "test_reach":{"$$ref":"#/$$defs/count"},
+      "mutation":{"$$ref":"#/$$defs/count"},
+      "total":{"$$ref":"#/$$defs/count"}
+    }},
+    "brief_focus_unit":{"type":"object","required":["file","score","label","reason"],"additionalProperties":false,"properties":{
+      "file":{"type":"string"},
+      "score":{"$$ref":"#/$$defs/brief_focus_score"},
+      "label":{"enum":["review_here","not_prioritized","skip"]},
+      "reason":{"type":"string"}
+    }},
+    "brief_finding_bucket":{"type":"object","required":["introduced","top"],"additionalProperties":false,"properties":{
+      "introduced":{"$$ref":"#/$$defs/count"},
+      "top":{"type":"array","items":{"$$ref":"#/$$defs/finding-core"}}
+    }},
+    "brief_metric_pair":{"type":"object","required":["previous","current"],"additionalProperties":false,"properties":{
+      "previous":{"$$ref":"#/$$defs/count"},
+      "current":{"$$ref":"#/$$defs/count"}
+    }},
+    "brief_cleared_complexity":{"type":"object","required":["functions","not_compared"],"additionalProperties":false,"properties":{
+      "functions":{"type":"array","items":{"type":"object","required":["path","name","line","cognitive","expanded_cognitive","new_helpers"],"additionalProperties":false,"properties":{
+        "path":{"type":"string"},
+        "name":{"type":"string"},
+        "line":{"$$ref":"#/$$defs/count"},
+        "cognitive":{"$$ref":"#/$$defs/brief_metric_pair"},
+        "expanded_cognitive":{"$$ref":"#/$$defs/brief_metric_pair"},
+        "new_helpers":{"type":"array","items":{"type":"object","required":["name","line","call_sites"],"additionalProperties":false,"properties":{
+          "name":{"type":"string"},
+          "line":{"$$ref":"#/$$defs/count"},
+          "call_sites":{"$$ref":"#/$$defs/count"}
+        }}}
+      }}},
+      "not_compared":{"$$ref":"#/$$defs/count"}
+    }},
+    "brief_mutation_focus":{"type":"object","required":["report","survivors","skipped_files"],"additionalProperties":false,"properties":{
+      "report":{"type":"string"},
+      "survivors":{"type":"array","items":{"type":"object","required":["mutant_id","file","line","operator"],"additionalProperties":false,"properties":{
+        "mutant_id":{"type":"string"},
+        "file":{"type":"string"},
+        "line":{"$$ref":"#/$$defs/count"},
+        "operator":{"type":"string"}
+      }}},
+      "skipped_files":{"$$ref":"#/$$defs/strings"}
+    }}
+    """
+}
+
+priv fn brief_doc_head_props() -> str {
+    """
+        "kind":{"const":"audit-brief"},
+        "exit_code":{"const":0},
+        "verdict":{"enum":["pass","warn","fail"]},
+        "changed_files_count":{"$$ref":"#/$$defs/count"},
+        "base_ref":{"type":"string"},
+        "head_sha":{"type":"string"},
+        "summary":{"type":"object","required":["dead_code_findings","dead_code_has_errors","duplication_clone_groups","complexity_findings","max_cyclomatic"],"additionalProperties":false,"properties":{
+          "dead_code_findings":{"$$ref":"#/$$defs/count"},
+          "dead_code_has_errors":{"type":"boolean"},
+          "duplication_clone_groups":{"$$ref":"#/$$defs/count"},
+          "complexity_findings":{"$$ref":"#/$$defs/count"},
+          "max_cyclomatic":{"anyOf":[{"type":"null"},{"$$ref":"#/$$defs/count"}]}
+        }},
+        "triage":{"type":"object","required":["files","hunks","net_lines","risk_class","review_effort"],"additionalProperties":false,"properties":{
+          "files":{"$$ref":"#/$$defs/count"},
+          "hunks":{"$$ref":"#/$$defs/count"},
+          "net_lines":{"type":"integer"},
+          "risk_class":{"enum":["low","medium","high"]},
+          "review_effort":{"enum":["glance","review","deep_dive"]}
+        }},
+        "graph_facts":{"type":"object","required":["exports_added","exports_removed","api_width_delta","boundaries_touched"],"additionalProperties":false,"properties":{
+          "exports_added":{"$$ref":"#/$$defs/count"},
+          "exports_removed":{"$$ref":"#/$$defs/count"},
+          "api_width_delta":{"type":"integer"},
+          "boundaries_touched":{"$$ref":"#/$$defs/strings"}
+        }},
+        "partition":{"type":"object","required":["units","order","independent_slices"],"additionalProperties":false,"properties":{
+          "units":{"type":"array","items":{"type":"object","required":["module_dir","files"],"additionalProperties":false,"properties":{
+            "module_dir":{"type":"string"},
+            "files":{"$$ref":"#/$$defs/strings"}
+          }}},
+          "order":{"$$ref":"#/$$defs/strings"},
+          "independent_slices":{"type":"array","items":{"$$ref":"#/$$defs/strings"}}
+        }}
+    """
+}
+
+priv fn brief_doc_tail_props() -> str {
+    """
+        "impact_closure":{"type":"object","required":["affected_count","affected_not_shown","affected_by_dir","affected_by_dir_omitted","coordination_gap"],"additionalProperties":false,"properties":{
+          "affected_count":{"$$ref":"#/$$defs/count"},
+          "affected_not_shown":{"$$ref":"#/$$defs/strings"},
+          "affected_by_dir":{"type":"array","items":{"type":"object","required":["dir","count"],"additionalProperties":false,"properties":{
+            "dir":{"type":"string"},
+            "count":{"$$ref":"#/$$defs/count"}
+          }}},
+          "affected_by_dir_omitted":{"$$ref":"#/$$defs/count"},
+          "coordination_gap":{"type":"array","items":{"type":"object","required":["changed_file","consumer_file","consumed_symbols","note"],"additionalProperties":false,"properties":{
+            "changed_file":{"type":"string"},
+            "consumer_file":{"type":"string"},
+            "consumed_symbols":{"$$ref":"#/$$defs/strings"},
+            "note":{"type":"string"}
+          }}}
+        }},
+        "focus":{"type":"object","required":["review_here","deprioritized"],"additionalProperties":false,"properties":{
+          "review_here":{"type":"array","items":{"$$ref":"#/$$defs/brief_focus_unit"}},
+          "deprioritized":{"type":"array","items":{"$$ref":"#/$$defs/brief_focus_unit"}}
+        }},
+        "deltas":{"type":"object","required":["boundary_introduced","cycle_introduced","public_api_added","public_api_removed","dependency_added","dependency_major_bumped"],"additionalProperties":false,"properties":{
+          "boundary_introduced":{"$$ref":"#/$$defs/strings"},
+          "cycle_introduced":{"$$ref":"#/$$defs/strings"},
+          "public_api_added":{"$$ref":"#/$$defs/strings"},
+          "public_api_removed":{"type":"array","items":{"type":"object","required":["symbol","consumers"],"additionalProperties":false,"properties":{
+            "symbol":{"type":"string"},
+            "consumers":{"$$ref":"#/$$defs/strings"}
+          }}},
+          "dependency_added":{"$$ref":"#/$$defs/strings"},
+          "dependency_major_bumped":{"$$ref":"#/$$defs/strings"}
+        }},
+        "weakening":{"$$ref":"#/$$defs/weakening_signals"},
+        "dead_code":{"$$ref":"#/$$defs/brief_finding_bucket"},
+        "duplication":{"$$ref":"#/$$defs/brief_finding_bucket"},
+        "complexity":{"$$ref":"#/$$defs/brief_finding_bucket"},
+        "cleared_complexity":{"$$ref":"#/$$defs/brief_cleared_complexity"},
+        "mutation_focus":{"$$ref":"#/$$defs/brief_mutation_focus"},
+        "unread_sources":{"$$ref":"#/$$defs/strings"},
+        "decisions":{"type":"array"}
+    """
+}
+
+priv fn brief_doc_def() -> str {
+    """
+    "audit-brief":{
+      "required":["kind","exit_code","verdict","changed_files_count","base_ref","head_sha","summary","triage","graph_facts","partition","impact_closure","focus","deltas","weakening","dead_code","duplication","complexity","decisions"],
+      "properties":{
+        ${brief_doc_head_props()},
+        ${brief_doc_tail_props()}
+      }
+    }
+    """
+}
+
+/// Returns the `$defs` fragment for audit weakening signals, gates, and `audit-brief`.
 pub fn defs() -> str {
     let kinds = std.json.encode([k.clone() for k in fallow.audit.weakening.KINDS])
     """
@@ -23,6 +171,8 @@ pub fn defs() -> str {
       "observed":{"$$ref":"#/$$defs/count"},
       "threshold":{"const":0},
       "threshold_label":{"type":"string","minLength":1}
-    }}
+    }},
+    ${brief_helper_defs()},
+    ${brief_doc_def()}
     """
 }

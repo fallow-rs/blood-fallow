@@ -89,3 +89,24 @@ test "load_config returns incomplete error when config exists but is invalid" {
         assert err.is_some()
     }
 }
+
+test "take with include_deltas captures public API, boundaries, cycles, dependencies, and functions" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        write_project([
+            ("/p/package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"http\", source: .Git { url: \"https://example.invalid/http\", tag: \"v1.2.0\" } }] }\n")
+            ("/p/blood-fallow.json", "{\"boundaries\":[{\"from\":\"ui\",\"deny\":[\"db\"]}]}\n")
+            ("/p/main.blood", "namespace app\npub fn main() { ui.show() }\n")
+            ("/p/ui.blood", "namespace ui\npub fn show() { db.query(); helper() }\npriv fn helper() { if true { let _ = 1 } }\n")
+            ("/p/db.blood", "namespace db\npub fn query() { ui.show() }\n")
+        ])?
+        let (cfg, _, err) = load_config("/p", "")
+        assert err.is_none()
+        let input = fallow.analysis.open("/p", cfg, ["dead-code", "architecture", "health"], false, [], [], false)?
+        let snap = take("/p", input, cfg, Scope { include_tests: false, include_ci: false, include_deltas: true })
+        assert snap.public_api.any({ s => s.symbol == "db.query" && s.consumers == ["ui.blood"] })
+        assert snap.boundary_edges.len() == 1 && snap.boundary_edges[0].from_zone == "ui" && snap.boundary_edges[0].to_zone == "db"
+        assert snap.cycles == ["db,ui"]
+        assert snap.dependencies.len() == 1 && snap.dependencies[0].name == "http" && snap.dependencies[0].version == "v1.2.0"
+        assert snap.functions.any({ f => f.name == "ui.show" && f.callees == ["ui.helper"] && f.expanded_cognitive >= 1 })
+    }
+}
