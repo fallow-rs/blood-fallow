@@ -65,6 +65,7 @@ priv const MUTATION_HELP: str = """
           --all                   use all production code, not only changed functions
           --max-mutants N         test only the first N mutants
           --mutant-time-cap TIME  maximum time for one mutant, for example 90s or 10m (default: 3m)
+          --workers N             number of parallel worker benches, from 1 to 64 (default: auto)
           --operators LIST        run only these mutation operators or groups (default, opt-in, all)
           --exclude-operators LIST  exclude these mutation operators or groups
           --no-cache              do not save .blood-fallow/cache/mutation/last.json

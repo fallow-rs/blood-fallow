@@ -245,6 +245,7 @@
     "--skipped",
     "--max-mutants",
     "--mutant-time-cap",
+    "--workers",
     "--operators",
     "--exclude-operators",
     "--report",
@@ -1091,6 +1092,15 @@
         "mutation"
       ],
       "description": "Maximum time for one mutant (default: 3m)."
+    },
+    {
+      "name": "--workers",
+      "aliases": [],
+      "value": "N",
+      "commands": [
+        "mutation"
+      ],
+      "description": "Number of parallel worker benches for mutation runs (1 to 64; default: auto)."
     },
     {
       "name": "--operators",

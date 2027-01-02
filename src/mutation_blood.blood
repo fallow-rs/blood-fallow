@@ -1,4 +1,4 @@
-/// Runs `blood test` inside a temporary lab, watches deadlines and signals, and parses JSON output.
+/// Runs `blood test` inside a worker bench, watches deadlines and stop flags, and parses JSON output.
 namespace fallow.mutation.blood
 
 priv const SECOND: u64 = 1_000_000_000
@@ -12,19 +12,43 @@ priv const STOP: i32 = if std.os.linux() { 19 } else { 17 }
 pub struct Observation { pub stop: str }
 
 @derive(std.Json)
-pub struct Choice { pub name: str, pub depth: u64 = 0, pub observation: Option<Observation> = .None }
+pub struct Choice {
+    pub name: str
+    pub depth: u64 = 0
+    pub cone: str = ""
+    pub tier: str = ""
+    pub process: bool = false
+    pub observation: Option<Observation> = .None
+}
 
 @derive(std.Json)
 pub struct Refusal { name: str, pub why: str }
 
+@derive(std.Json)
+pub struct Slow { pub name: str, pub elapsed_ms: u64 }
+
 /// The fields of `blood test --json` that tell the result.
 @derive(std.Json)
-pub struct Answer { pub evaluated: str, pub choices: Vec<Choice>, pub refusals: Vec<Refusal>, pub passed: u64, pub failed: u64 }
+pub struct Answer {
+    pub evaluated: str
+    pub choices: Vec<Choice>
+    pub refusals: Vec<Refusal>
+    pub passed: u64
+    pub failed: u64
+    pub slowest: Vec<Slow> = []
+}
 
 pub enum Reply { Done(Answer, u64), TooSlow, Broken(str) }
 
-/// The tests that reach a function, as names for `blood test`. No test does when `names` is empty.
-pub struct Reach { pub names: Vec<str>, pub tests: u64, pub covering: Vec<str> = [] }
+/// One test that reaches a target, with its call-graph depth from `blood test --list`.
+pub struct ReachingTest { pub name: str, pub depth: u64 }
+
+/// The tests that reach a function, with individual depths and a compact target fallback.
+pub struct Reach {
+    pub tests_list: Vec<ReachingTest>
+    pub fallback: Vec<str>
+    pub tests: u64
+}
 
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
 
@@ -51,7 +75,7 @@ pub fn started(list: str, parent: u64, store: str) -> Vec<u64> {
         if words.len() < 4 { continue }
         let row = (std.num.parse_u64(words[0]) ?? 0, std.num.parse_u64(words[1]) ?? 0, std.num.parse_u64(words[2]) ?? 0)
         if row.0 < 2 { continue }
-        if row.1 == parent && line.contains(" --db $store test ") { out.push(row.0) }
+        if row.1 == parent && (line.contains(" --db $store test ") || line.contains(" --db $store load ")) { out.push(row.0) }
         rows.push(row)
     }
     let i: u64 = 0
@@ -79,21 +103,33 @@ priv fn stop(store: str) needs { std.sys.Process } {
     for pid in known { let _ = (try std.sys.Process.kill(pid, KILL)).ok() }
 }
 
-/// Runs the command. Stops it after `seconds`, and when a signal comes.
-priv fn watch(lab: fallow.mutation.lab.Lab, cmd: std.sys.Command, seconds: u64, signals: std.sys.SignalWatcher) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
-    let end = std.perf.now_ns() + seconds * SECOND
+priv fn remaining_seconds(deadline_ns: u64) -> u64 {
+    let now = std.perf.now_ns()
+    if now >= deadline_ns { return 0 }
+    let left = deadline_ns - now
+    (left + SECOND - 1) / SECOND
+}
+
+/// Runs the command, stopping it at `deadline_ns` or when `stop_flag` or `abort_flag` is set.
+priv fn watch(store: str, cmd: std.sys.Command, deadline_ns: u64, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> Option<std.sys.Output> needs { std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, fallow.project.Problem } {
+    if stop_flag.load(.Acquire) { fail problem("a signal stopped the command") }
+    if abort_flag.load(.Acquire) { fail problem("stopped after another worker failed") }
     let stopped = false
+    let aborted = false
     let late = false
     let result = scope {
         let task = fork { try std.sys.Process.run_status(cmd) }
         while !task.is_finished() {
-            if (try std.sys.Signals.wait(signals, .Some(SECOND / 50))).ok() is .Some(.Some(_)) { stopped = true }
-            if !late && std.perf.now_ns() >= end { late = true }
-            if stopped || late { stop(lab.store) }
+            if stop_flag.load(.Acquire) { stopped = true }
+            if abort_flag.load(.Acquire) { aborted = true }
+            if !late && std.perf.now_ns() >= deadline_ns { late = true }
+            if stopped || aborted || late { stop(store) }
+            let _ = (try std.tasks.sleep(std.time.millis(20))).ok()
         }
         std.tasks.Task.join_ok(move task)
     }
     if stopped { fail problem("a signal stopped the command") }
+    if aborted { fail problem("stopped after another worker failed") }
     if late { return .None }
     match result {
         .Ok(out) => if out.timed_out { .None } else { .Some(out) }
@@ -101,26 +137,34 @@ priv fn watch(lab: fallow.mutation.lab.Lab, cmd: std.sys.Command, seconds: u64, 
     }
 }
 
-/// Runs `blood test` in the copy. The store and the files of the tests are also in the folder.
-pub fn run(lab: fallow.mutation.lab.Lab, args: [str], variables: [str], seconds: u64, signals: std.sys.SignalWatcher) -> Reply needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+priv fn env_command(bench: fallow.mutation.lab.Bench, variables: [str], blood_args: [str], seconds: u64) -> std.sys.Command {
     let cmd = std.sys.command("env")
-    cmd.cwd = lab.tree.clone()
+    cmd.cwd = bench.tree.clone()
     cmd.args = []
     // These variables can name the real project.
     for name in ["OLDPWD", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"] {
         cmd.args.push("-u")
         cmd.args.push(name.clone())
     }
-    cmd.args.push("PWD=${lab.tree}")
-    cmd.args.push("TMPDIR=${lab.tmp}")
+    cmd.args.push("PWD=${bench.tree}")
+    cmd.args.push("TMPDIR=${bench.tmp}")
     // Git must not find a repository around the temporary folder.
-    cmd.args.push("GIT_CEILING_DIRECTORIES=${lab.dir}/run")
+    cmd.args.push("GIT_CEILING_DIRECTORIES=${bench.run_dir}")
     for v in variables { cmd.args.push(v.clone()) }
-    for a in ["blood", "--json", "--db", lab.store.clone(), "test", "--all-reaching"] { cmd.args.push(a.clone()) }
-    for a in args { cmd.args.push(a.clone()) }
+    for a in blood_args { cmd.args.push(a.clone()) }
     // `watch` stops the command first, together with all programs that it started.
     std.sys.timeout(mut cmd, (seconds + 30) * SECOND)
-    let done = try { watch(lab, cmd, seconds, signals)? } catch {
+    cmd
+}
+
+priv fn run_once(bench: fallow.mutation.lab.Bench, all_reaching: bool, args: [str], variables: [str], deadline_ns: u64, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> Reply needs { std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let seconds = remaining_seconds(deadline_ns)
+    if seconds == 0 { return .TooSlow }
+    let blood_args: Vec<str> = ["blood", "--json", "--db", bench.store.clone(), "test"]
+    if all_reaching { blood_args.push("--all-reaching") }
+    for a in args { blood_args.push(a.clone()) }
+    let cmd = env_command(bench, variables, blood_args, seconds)
+    let done = try { watch(bench.store, cmd, deadline_ns, stop_flag, abort_flag)? } catch {
         std.sys.IoError { kind, .. } => fail problem("cannot run blood: ${kind.message()}")
         fallow.project.Problem { message } => fail problem(message)
     }
@@ -130,22 +174,51 @@ pub fn run(lab: fallow.mutation.lab.Lab, args: [str], variables: [str], seconds:
     .Broken(first_line(if out.stderr.trim().is_empty() { "${out.status}" } else { out.stderr.clone() }))
 }
 
+priv fn is_workspace_mismatch(reply: Reply) -> bool {
+    match reply {
+        .Broken(why) => why.contains("belongs to workspace")
+        .Done(a, _) => a.refusals.any({ r => r.why.contains("belongs to workspace") })
+        .TooSlow => false
+    }
+}
+
+priv fn rebind_store(bench: fallow.mutation.lab.Bench, deadline_ns: u64, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> bool needs { std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let seconds = remaining_seconds(deadline_ns)
+    if seconds == 0 { return false }
+    let cmd = env_command(bench, [], ["blood", "--db", bench.store.clone(), "load", "."], seconds)
+    let out = try { watch(bench.store, cmd, deadline_ns, stop_flag, abort_flag)? } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot run blood: ${kind.message()}")
+        fallow.project.Problem { message } => fail problem(message)
+    }
+    out.is_some()
+}
+
+/// Runs `blood test` in `bench`. If a seeded store belongs to another workspace path, rebinds once
+/// with `blood load .` and retries within the same deadline.
+pub fn run(bench: fallow.mutation.lab.Bench, all_reaching: bool, args: [str], variables: [str], seconds: u64, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> Reply needs { std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let deadline_ns = std.perf.now_ns() + seconds * SECOND
+    let reply = run_once(bench, all_reaching, args, variables, deadline_ns, stop_flag, abort_flag)?
+    if !is_workspace_mismatch(reply) { return reply }
+    if !rebind_store(bench, deadline_ns, stop_flag, abort_flag)? { return .TooSlow }
+    run_once(bench, all_reaching, args, variables, deadline_ns, stop_flag, abort_flag)?
+}
+
 pub fn first_line(text: str) -> str {
     for line in text.lines() { if !line.trim().is_empty() { return line.trim().clone() } }
     ""
 }
 
-/// Finds the tests that reach a function, without running them. A test that calls an operation reaches its
-/// type and its trait, so only the tests that reach all known targets count.
-pub fn reach(lab: fallow.mutation.lab.Lab, targets: Vec<str>, signals: std.sys.SignalWatcher) -> Reach needs { std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+/// Finds the tests that reach a function, with their depths, without running them.
+/// A test that calls an operation reaches its type and its trait, so only the tests that reach all known targets count.
+pub fn reach(bench: fallow.mutation.lab.Bench, targets: Vec<str>, stop_flag: std.sync.Atomic<bool>, abort_flag: std.sync.Atomic<bool>) -> Reach needs { std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
     let found: Option<Reach> = .None
-    let common: Vec<(u64, str)> = []
+    let common: Vec<ReachingTest> = []
     for t in targets {
         let is_file = t.starts_with("./")
         // The file selects more tests than the names in it.
         if is_file && found.is_some() { break }
-        let name = if is_file { fallow.project.join(lab.prefix, t[2..t.len()].clone()) } else { t.clone() }
-        match run(lab, ["--list", name.clone()], [], SETUP_SECONDS, signals)? {
+        let name = if is_file { fallow.project.join(bench.prefix, t[2..t.len()].clone()) } else { t.clone() }
+        match run(bench, true, ["--list", name.clone()], [], SETUP_SECONDS, stop_flag, abort_flag)? {
             .TooSlow => fail problem("`blood test --list` took more than $SETUP_SECONDS seconds")
             .Broken(why) => fail problem("`blood test --list $name` failed: $why")
             .Done(a, _) => {
@@ -153,18 +226,36 @@ pub fn reach(lab: fallow.mutation.lab.Lab, targets: Vec<str>, signals: std.sys.S
                     if r.why != "unknown test target" && r.why != "no matching tests" { fail problem("the project does not compile without a mutant: ${first_line(r.why)}") }
                 }
                 if a.refusals.any({ r => r.why == "unknown test target" }) { continue }
-                let tests = [c.name.clone() for c in a.choices]
-                let ranked: Vec<(u64, str)> = [(c.depth, c.name.clone()) for c in a.choices]
-                common = if found.is_none() { ranked } else { [(d, n.clone()) for (d, n) in common if tests.contains(n)] }
-                common.sort_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
-                let test_names = [n.clone() for (_, n) in common]
+                let depths: Map<str, u64> = Map.new()
+                let ordered: Vec<ReachingTest> = []
+                for c in a.choices {
+                    if depths.get_cloned(c.name) is .Some(prev) {
+                        if c.depth < prev { depths.insert(c.name.clone(), c.depth) }
+                    } else {
+                        depths.insert(c.name.clone(), c.depth)
+                        ordered.push(ReachingTest { name: c.name.clone(), depth: c.depth })
+                    }
+                }
+                for i in 0..ordered.len() {
+                    if depths.get_cloned(ordered[i].name) is .Some(d) { ordered[i].depth = d }
+                }
+                if found.is_none() {
+                    common = ordered.clone()
+                } else {
+                    let next: Vec<ReachingTest> = []
+                    for prev in common {
+                        if depths.get_cloned(prev.name) is .Some(d) {
+                            next.push(ReachingTest { name: prev.name.clone(), depth: std.num.min(prev.depth, d) })
+                        }
+                    }
+                    common = next
+                }
                 // One name is shorter than the names of all its tests.
-                let names: Vec<str> = if test_names.is_empty() { [] } else if test_names.len() == tests.len() { [name.clone()] } else { test_names.clone() }
-                if found is .Some(before) { if test_names.len() == before.tests { names = before.names.clone() } }
-                let covering = test_names.slice(0, std.num.min(test_names.len(), 5))
-                found = .Some(Reach { names, tests: test_names.len(), covering })
+                let fallback: Vec<str> = if common.is_empty() { [] } else if common.len() == ordered.len() { [name.clone()] } else { [c.name.clone() for c in common] }
+                if found is .Some(before) { if common.len() == before.tests { fallback = before.fallback.clone() } }
+                found = .Some(Reach { tests_list: common.clone(), fallback, tests: common.len() })
             }
         }
     }
-    found ?? Reach { names: [], tests: 0, covering: [] }
+    found ?? Reach { tests_list: [], fallback: [], tests: 0 }
 }

@@ -12,6 +12,7 @@ pub struct Options {
     max_mutants: u64 = std.u64.MAX
     /// Seconds.
     time_cap: u64 = 180
+    workers: Option<u64> = .None
     operators: Vec<str> = []
     operators_set: bool = false
     exclude_operators: Vec<str> = []
@@ -92,7 +93,7 @@ pub fn flag_kind(flag: str, for_mutation: bool) -> Option<FlagKind> {
     match flag {
         "--plan" if for_mutation => .Some(.Bool)
         "--skipped" | "--no-cache" => .Some(.Bool)
-        "--max-mutants" | "--mutant-time-cap" | "--report" | "--operators" | "--exclude-operators" | "--mutants" => .Some(.Value)
+        "--max-mutants" | "--mutant-time-cap" | "--workers" | "--report" | "--operators" | "--exclude-operators" | "--mutants" => .Some(.Value)
         _ => .None
     }
 }
@@ -148,6 +149,12 @@ pub fn Options.set(mut o: Options, flag: str, value: str) fails { fallow.project
     }
     if flag == "--mutant-time-cap" {
         o.time_cap = seconds(value) ?? { fail problem("`$flag` needs a duration such as 90s, 10m or 1h (at most 24h), got `$value`") }
+        return
+    }
+    if flag == "--workers" {
+        let n = std.num.parse_u64(value) ?? 0
+        if n == 0 || n > 64 { fail problem("`$flag` needs an integer from 1 to 64, got `$value`") }
+        o.workers = .Some(n)
         return
     }
     let n = std.num.parse_u64(value) ?? 0
@@ -559,6 +566,11 @@ pub fn command(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
     provide { std.sys.Signals.Live } { tested(o, r, c)? }
 }
 
+priv fn default_workers() -> u64 needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width() / 4
+    if w < 1 { 1 } else if w > 4 { 4 } else { w }
+}
+
 /// Runs the tests of the mutants.
 priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
     // The threads of the plan must also leave the signals to the watcher, so it comes first.
@@ -578,7 +590,8 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
         fallow.text.say("blood-fallow: none of the ${p.authored.len()} authored mutants in ${fallow.text.line(o.mutants)} applied; check authored[].reason")
     }
     for m in p.mutants { run_list.push(m.clone()) }
-    let all_results: Vec<fallow.mutation.run.Outcome> = if run_list.is_empty() { [] } else { fallow.mutation.run.run(r.root, run_list, p.sources, o.max_mutants, o.time_cap, r.quiet, signals)? }
+    let workers = o.workers ?? default_workers()
+    let all_results: Vec<fallow.mutation.run.Outcome> = if run_list.is_empty() { [] } else { fallow.mutation.run.run(r.root, run_list, p.sources, o.max_mutants, o.time_cap, workers, r.quiet, signals)? }
     let authored_outcomes: Map<u64, fallow.mutation.run.Outcome> = Map.new()
     let authored_survived: u64 = 0
     let authored_pending: u64 = 0

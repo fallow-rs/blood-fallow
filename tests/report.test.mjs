@@ -3853,3 +3853,49 @@ test("mutation --mutants validates, plans, runs authored mutants, and feeds task
   assert.equal(relocated.tasks[0].state, "relocated");
   assert.equal(relocated.tasks[0].line, 7);
 });
+
+test("mutation --workers validates bounds, appears in schema, and preserves deterministic JSON order", (t) => {
+  const { run, spawned, write } = project(t);
+  write(
+    "main.blood",
+    [
+      "namespace app",
+      "pub fn main() {}",
+      "pub fn adult(age: u64) -> bool { age >= 18 }",
+      "pub fn limit() -> u64 { 18 }",
+      "",
+    ].join("\n"),
+  );
+  write(
+    "main_tests.blood",
+    [
+      "namespace app",
+      'test "t adult" { assert adult(30) && !adult(5) }',
+      'test "t limit" { assert limit() == 18 }',
+      "",
+    ].join("\n"),
+  );
+
+  const schema = JSON.parse(run(0, "schema"));
+  assert.ok(schema.global_flags.includes("--workers"));
+  const flag = schema.flags.find((f) => f.name === "--workers");
+  assert.ok(flag);
+  assert.deepEqual(flag.commands, ["mutation"]);
+
+  for (const bad of ["0", "65", "abc"]) {
+    run(2, "mutation", "--plan", "--all", "--workers", bad);
+  }
+  run(2, "health", "--workers", "2");
+
+  const serial = JSON.parse(
+    spawned(1, ["mutation", "--all", "--workers", "1", "--no-cache", "-fjson", "--quiet"], {
+      timeout: 60000,
+    }).stdout,
+  );
+  const parallel = JSON.parse(
+    spawned(1, ["mutation", "--all", "--workers", "2", "--no-cache", "-fjson", "--quiet"], {
+      timeout: 60000,
+    }).stdout,
+  );
+  assert.deepEqual(parallel, serial);
+});
