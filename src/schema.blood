@@ -73,11 +73,13 @@ priv fn manifest_integrations() -> str {
 priv fn manifest_analyses() -> str {
     let formats = [f.clone() for f in fallow.report.FORMATS]
     let severities = [fallow.report.level(s) for s in [fallow.finding.Severity.Error, .Warn, .Off]]
+    let weakening = [k.clone() for k in fallow.audit.weakening.KINDS]
     """
     "output_formats":${std.json.encode(formats)},
     "exit_codes":${fallow.agent.exit_codes_json()},
     "security_candidates":${std.json.encode([c.clone() for c in fallow.security.CANDIDATES])},
     "mutation_operators":${std.json.encode(fallow.mutation.catalog())},
+    "weakening_kinds":${std.json.encode(weakening)},
     "severity_levels":${std.json.encode(severities)}
     """
 }
@@ -164,7 +166,8 @@ priv fn reports(kinds: Vec<str>, analyses: Vec<str>, checks: Vec<str>, names: Ve
         "_meta":{"type":"object","required":["actions"],"properties":{
           "actions":{"type":"object","additionalProperties":{"$$ref":"#/$$defs/actions"}}
         }},
-        "gate_outcomes":{"type":"object","additionalProperties":{"$$ref":"#/$$defs/gate"}},
+        "weakening":{"$$ref":"#/$$defs/weakening_signals"},
+        "gate_outcomes":{"type":"object","properties":{"guardrail-weakening":{"$$ref":"#/$$defs/weakening_gate"}},"additionalProperties":{"$$ref":"#/$$defs/gate"}},
         "health":{"$$ref":"#/$$defs/health"},
         $HEALTH_SECTIONS
       },
@@ -584,6 +587,7 @@ priv fn one_of_groups() -> str {
         ["report", "error", "explain"]
         fallow.schema.lookup.kinds()
         fallow.schema.project.kinds()
+        fallow.schema.audit.kinds()
         ["init", "doctor", "hooks", "agent-setup"]
         ["fix", "mutation-plan", "mutation", "mutation-tasks", "mutation-inspect", "mutation-verify-tests", "flags"]
     ]
@@ -596,6 +600,7 @@ priv fn def_groups(kinds: Vec<str>, analyses: Vec<str>, checks: Vec<str>, names:
         reports(kinds, analyses, checks, names)
         "${fallow.schema.lookup.defs()},\n$EXPLAIN"
         fallow.schema.project.defs()
+        fallow.schema.audit.defs()
         FIX.clone()
         FLAGS.clone()
         mutations()

@@ -31,6 +31,33 @@ pub struct Mutation {
 }
 
 @derive(std.Json)
+pub struct Audit {
+    failOnWeakening: std.json.Value = .Bool(false)
+}
+
+priv const WEAKENING_KINDS: [str; 4] = [
+    "suppression-added"
+    "test-weakened"
+    "threshold-lowered"
+    "security-check-removed"
+]
+
+/// Expands `audit.failOnWeakening` into the configured weakening kind names.
+pub fn Audit.weakening_kinds(a: Audit) -> Vec<str> {
+    match a.failOnWeakening {
+        .Bool(true) => [k.clone() for k in WEAKENING_KINDS]
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(name) && !out.contains(name) { out.push(name.clone()) }
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+@derive(std.Json)
 pub struct Config {
     /// Globs of files that give no findings. Their code still counts as a user of other code.
     ignore: Vec<str> = []
@@ -41,6 +68,7 @@ pub struct Config {
     health: Health = Health {}
     duplication: Duplication = Duplication {}
     mutation: Mutation = Mutation {}
+    audit: Audit = Audit {}
     baseline: str = ""
 }
 
@@ -86,6 +114,24 @@ priv fn validate_mutation(m: Mutation, source: str) fails { fallow.project.Probl
     }
 }
 
+priv fn validate_audit(a: Audit, source: str) fails { fallow.project.Problem } {
+    match a.failOnWeakening {
+        .Bool(_) => {}
+        .List { items } => {
+            let valid = std.text.join([k.clone() for k in WEAKENING_KINDS], ", ")
+            for i in 0..items.len() {
+                let .Some(name) = items[i].as_str() else {
+                    fail fallow.project.Problem { message: "$source: `audit.failOnWeakening` entries must be strings; valid kinds are: $valid" }
+                }
+                if !WEAKENING_KINDS.any({ k => k == name }) {
+                    fail fallow.project.Problem { message: "$source: unknown weakening kind `$name` in `audit.failOnWeakening`; valid kinds are: $valid" }
+                }
+            }
+        }
+        _ => fail fallow.project.Problem { message: "$source: `audit.failOnWeakening` must be a boolean or an array of weakening kinds" }
+    }
+}
+
 pub fn validate(c: Config, source: str) fails { fallow.project.Problem } {
     let known = fallow.finding.rules()
     for name in c.rules.keys_view() {
@@ -99,6 +145,7 @@ pub fn validate(c: Config, source: str) fails { fallow.project.Problem } {
     if !fallow.health.number.is_limit(c.health.maxCrap) { fail fallow.project.Problem { message: "$source: `maxCrap` must be a number from 0 to 1000000000" } }
     if c.duplication.minLines < 1 { fail fallow.project.Problem { message: "$source: `minLines` must be 1 or more" } }
     validate_mutation(c.mutation, source)?
+    validate_audit(c.audit, source)?
 }
 
 /// Fails on a member of `value` that `known` does not have. A setting with a spelling error would have no effect.
@@ -120,7 +167,7 @@ priv fn check_settings(text: str, source: str) fails { fallow.project.Problem, s
         let seen: Set<str> = Set.new()
         for i in 0..keys.len() { if !seen.insert(keys[i].clone()) { fail fallow.project.Problem { message: "$source: the rule `${keys[i]}` occurs twice" } } }
     }
-    for section in ["health", "duplication", "mutation"] {
+    for section in ["health", "duplication", "mutation", "audit"] {
         if doc.get_view(section) is .Some(part) && known.get_view(section) is .Some(names) {
             check_names(part.to_owned(), names.to_owned(), "$source: $section")?
         }
@@ -131,6 +178,29 @@ priv fn check_settings(text: str, source: str) fails { fallow.project.Problem, s
     }
 }
 
+/// Parses and validates `blood-fallow.json` text from `source`.
+pub fn parse(text: str, source: str) -> Config fails { fallow.project.Problem } {
+    if (try std.json.Cursor.new(text).field("limits")).ok().is_some() {
+        fail fallow.project.Problem { message: "$source: `limits` was renamed; use `health`" }
+    }
+    if (try std.json.Cursor.new(text).field("duplicates")).ok().is_some() {
+        fail fallow.project.Problem { message: "$source: `duplicates` was renamed; use `duplication`" }
+    }
+    let c = try {
+        let decoded = std.json.decode<Config>(text)?
+        check_settings(text, source)?
+        decoded
+    } catch {
+        std.json.Bad { at, field, expected, .. } => {
+            let place = if field is .Some(name) { " for `$name`" } else { "" }
+            fail fallow.project.Problem { message: "$source: expected $expected$place at byte $at" }
+        }
+        _ => ?
+    }
+    validate(c, source)?
+    c
+}
+
 pub fn load(root: str, explicit_path: str) -> Config needs { std.sys.Fs } fails { fallow.project.Problem } {
     let explicit = !explicit_path.is_empty()
     let path = if explicit { explicit_path.clone() } else { fallow.project.join(root, FILE) }
@@ -139,23 +209,5 @@ pub fn load(root: str, explicit_path: str) -> Config needs { std.sys.Fs } fails 
         std.sys.IoError { kind, .. } => fail fallow.project.Problem { message: "cannot read $path: ${kind.message()}" }
         std.Malformed { .. } => fail fallow.project.Problem { message: "$path is not UTF-8 text" }
     }
-    if (try std.json.Cursor.new(text).field("limits")).ok().is_some() {
-        fail fallow.project.Problem { message: "$path: `limits` was renamed; use `health`" }
-    }
-    if (try std.json.Cursor.new(text).field("duplicates")).ok().is_some() {
-        fail fallow.project.Problem { message: "$path: `duplicates` was renamed; use `duplication`" }
-    }
-    let c = try {
-        let decoded = std.json.decode<Config>(text)?
-        check_settings(text, path)?
-        decoded
-    } catch {
-        std.json.Bad { at, field, expected, .. } => {
-            let place = if field is .Some(name) { " for `$name`" } else { "" }
-            fail fallow.project.Problem { message: "$path: expected $expected$place at byte $at" }
-        }
-        _ => ?
-    }
-    validate(c, path)?
-    c
+    parse(text, path)?
 }

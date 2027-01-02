@@ -572,9 +572,17 @@ a string argument of `dbg`, `eprintln`, `write_err*`, `fail_msg`, or the label o
     "workers": 2,
     "mutantTimeCap": "3m",
     "ignore": ["src/generated/**"]
+  },
+  "audit": {
+    "failOnWeakening": false
   }
 }
 ```
+
+`audit.failOnWeakening` accepts `true`, `false`, or an array of weakening kinds
+(`suppression-added`, `test-weakened`, `threshold-lowered`, `security-check-removed`).
+CLI `--fail-on-weakening` overrides the configured kinds, and `--no-fail-on-weakening` turns the
+gate off for one run.
 
 A setting with an unknown name, or a rule that occurs twice, stops the run with exit code 2. The key `$schema` is permitted.
 `baseline` names a file from `--save-baseline`. Its path and the path in `health.coverage` start at the

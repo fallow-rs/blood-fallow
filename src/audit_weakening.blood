@@ -1,0 +1,626 @@
+/// Guardrail-weakening detectors and gate evaluation for `blood-fallow audit`.
+namespace fallow.audit.weakening
+
+/// Canonical Blood weakening kinds in declaration order (L0 catalog).
+pub const KINDS: [str; 4] = [
+    "suppression-added"
+    "test-weakened"
+    "threshold-lowered"
+    "security-check-removed"
+]
+
+/// CI check commands guarded by `security-check-removed`.
+priv const CI_CHECKS: [str; 4] = [
+    "blood-fallow"
+    "blood test"
+    "blood lint"
+    "blood check"
+]
+
+/// One weakening signal detected between base and head.
+@derive(Eq, Show, std.Json)
+pub struct Signal {
+    pub kind: str
+    pub file: str
+    pub evidence: str
+}
+
+/// Armed weakening kinds. Off when all slots are false.
+@derive(Copy, Eq, Show)
+pub struct Gate {
+    armed: [bool; 4]
+}
+
+/// Result of evaluating the guardrail-weakening gate on one audit run.
+pub struct Result {
+    pub gate: Gate
+    pub signals: Vec<Signal>
+    /// Reasons that prevented a complete comparison. Any entry fails the gate.
+    pub incomplete: Vec<str>
+    /// `true` when the base tree is unavailable and the gate stands down.
+    pub skipped: bool = false
+}
+
+pub fn valid_kinds_list() -> str {
+    std.text.join([k.clone() for k in KINDS], ", ")
+}
+
+priv fn kind_index(name: str) -> Option<u64> {
+    for i in 0..KINDS.len() {
+        if KINDS[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Parses a comma-separated `--fail-on-weakening=KINDS` value.
+pub fn parse_kinds(raw: str) -> Vec<str> fails { fallow.project.Problem } {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let token = part.trim()
+        if token.is_empty() { continue }
+        if token == "all" {
+            for k in KINDS { if !out.contains(k) { out.push(k.clone()) } }
+            continue
+        }
+        if kind_index(token).is_none() {
+            fail fallow.project.Problem {
+                message: "unknown weakening kind `$token`; valid kinds are: ${valid_kinds_list()}"
+            }
+        }
+        if !out.contains(token) { out.push(token.clone()) }
+    }
+    if out.is_empty() {
+        fail fallow.project.Problem {
+            message: "`--fail-on-weakening` has no kinds; use `all` or one or more of: ${valid_kinds_list()}"
+        }
+    }
+    out
+}
+
+pub fn Gate.none() -> Gate { Gate { armed: [false, false, false, false] } }
+
+pub fn Gate.from_kinds(kinds: Vec<str>) -> Gate {
+    let armed = [false, false, false, false]
+    for k in kinds {
+        if kind_index(k) is .Some(idx) { armed[idx] = true }
+    }
+    Gate { armed }
+}
+
+pub fn Gate.is_on(g: Gate) -> bool {
+    g.armed[0] || g.armed[1] || g.armed[2] || g.armed[3]
+}
+
+pub fn Gate.arms(g: Gate, kind: str) -> bool {
+    if kind_index(kind) is .Some(idx) { g.armed[idx] } else { false }
+}
+
+/// `all` when every kind is armed, else the armed kinds in declaration order.
+pub fn Gate.label(g: Gate) -> str {
+    if g.armed[0] && g.armed[1] && g.armed[2] && g.armed[3] { return "all" }
+    let out: Vec<str> = []
+    for i in 0..KINDS.len() {
+        if g.armed[i] { out.push(KINDS[i].clone()) }
+    }
+    std.text.join(out, ",")
+}
+
+pub fn skipped_result(gate: Gate) -> Result {
+    Result { gate, signals: [], incomplete: [], skipped: true }
+}
+
+pub fn incomplete_result(gate: Gate, reason: str) -> Result {
+    Result { gate, signals: [], incomplete: [reason.clone()], skipped: false }
+}
+
+pub fn Result.fails(r: Result) -> bool {
+    !r.skipped && (!r.signals.is_empty() || !r.incomplete.is_empty())
+}
+
+pub fn Result.status(r: Result) -> str {
+    if r.skipped { "skipped" } else if r.fails() { "fail" } else { "pass" }
+}
+
+pub fn Result.gate_json(r: Result, enforced: bool) -> str {
+    "{\"status\":\"${r.status()}\",\"enforced\":$enforced,\"observed\":${r.signals.len()},\"threshold\":0,\"threshold_label\":${std.json.encode(r.gate.label())}}"
+}
+
+pub fn Result.signals_json(r: Result) -> str {
+    std.json.encode(r.signals)
+}
+
+/// Formats the exact stderr failure report matching TS fallow.
+pub fn Result.failure_lines(r: Result) -> str {
+    let count = r.signals.len()
+    let noun = if count == 1 { "signal" } else { "signals" }
+    let out = "Guardrail-weakening gate failed: the change gives $count weakening $noun (${r.gate.label()}).\n"
+    for s in r.signals {
+        out.push("  ${fallow.text.line(s.file)}: ${s.kind}: ${fallow.text.line(s.evidence)}\n")
+    }
+    for reason in r.incomplete {
+        out.push("  ${fallow.text.line(reason)} (blood-fallow cannot compare everything, so the gate fails)\n")
+    }
+    out
+}
+
+pub fn print_failure(r: Result) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_err_bytes(r.failure_lines())).ok()
+}
+
+priv fn rename_map(changes: Vec<fallow.audit.changes.Change>) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    for c in changes {
+        if c.status == "R" && !c.old_path.is_empty() && c.old_path != c.path {
+            map.insert(c.path.clone(), c.old_path.clone())
+        }
+    }
+    map
+}
+
+priv fn suppression_key(s: fallow.audit.snapshot.Suppression) -> str {
+    let scope = if s.target == 0 { "file" } else { "line" }
+    "$scope:${s.rule}"
+}
+
+priv fn suppression_evidence(key: str) -> str {
+    if key.starts_with("file:") {
+        "fallow-ignore-file ${key[5..key.len()]} added"
+    } else if key.starts_with("line:") {
+        "fallow-ignore-next-line ${key[5..key.len()]} added"
+    } else {
+        "$key added"
+    }
+}
+
+priv fn group_suppressions(list: Vec<fallow.audit.snapshot.Suppression>) -> Map<str, Map<str, u64>> {
+    let by_file: Map<str, Map<str, u64>> = Map.new()
+    for s in list {
+        let counts = by_file.get_cloned(s.path) ?? Map.new()
+        let key = suppression_key(s)
+        counts.insert(key.clone(), (counts.get_cloned(key) ?? 0) + 1)
+        by_file.insert(s.path.clone(), counts)
+    }
+    by_file
+}
+
+priv fn normalize_pattern(pat: str) -> str {
+    if pat.starts_with("./") { pat[2..pat.len()].clone() } else { pat.clone() }
+}
+
+priv fn detect_ignore_list_additions(key: str, file: str, base_list: Vec<str>, head_list: Vec<str>, mut out: Vec<Signal>) {
+    let base_norm = [normalize_pattern(p) for p in base_list]
+    for raw in head_list {
+        let entry = normalize_pattern(raw)
+        if base_norm.contains(entry) { continue }
+        out.push(Signal { kind: "suppression-added", file: file.clone(), evidence: "$key: + $entry" })
+    }
+}
+
+priv fn suppression_totals(list: Vec<fallow.audit.snapshot.Suppression>) -> Map<str, u64> {
+    let totals: Map<str, u64> = Map.new()
+    for s in list {
+        let key = suppression_key(s)
+        totals.insert(key.clone(), (totals.get_cloned(key) ?? 0) + 1)
+    }
+    totals
+}
+
+priv fn suppression_budget(base: Vec<fallow.audit.snapshot.Suppression>, head: Vec<fallow.audit.snapshot.Suppression>) -> Map<str, u64> {
+    let bt = suppression_totals(base)
+    let ht = suppression_totals(head)
+    let left: Map<str, u64> = Map.new()
+    for key in ht.keys_view() {
+        let h = ht.get_cloned(key) ?? 0
+        let b = bt.get_cloned(key) ?? 0
+        if h > b { left.insert(key.clone(), h - b) }
+    }
+    left
+}
+
+priv fn emit_file_suppressions(path: str, base_counts: Map<str, u64>, head_counts: Map<str, u64>, mut budget: Map<str, u64>, mut out: Vec<Signal>) {
+    for key in head_counts.keys_view() {
+        let h = head_counts.get_cloned(key) ?? 0
+        let b = base_counts.get_cloned(key) ?? 0
+        let rem = budget.get_cloned(key) ?? 0
+        if h <= b || rem == 0 { continue }
+        let n = std.num.min(h - b, rem)
+        budget.insert(key.clone(), rem - n)
+        for _ in 0..n { out.push(Signal { kind: "suppression-added", file: path.clone(), evidence: suppression_evidence(key) }) }
+    }
+}
+
+priv fn detect_suppressions(base: fallow.audit.snapshot.Snapshot, head: fallow.audit.snapshot.Snapshot, renames: Map<str, str>, mut out: Vec<Signal>) {
+    let base_files = group_suppressions(base.suppressions)
+    let head_files = group_suppressions(head.suppressions)
+    let budget = suppression_budget(base.suppressions, head.suppressions)
+    let paths: Vec<str> = [p.clone() for p in head_files.keys_view()]
+    paths.sort()
+    for path in paths {
+        let head_counts = head_files.get_cloned(path) ?? Map.new()
+        let old_path = renames.get_cloned(path) ?? path.clone()
+        let base_counts = base_files.get_cloned(old_path) ?? Map.new()
+        emit_file_suppressions(path, base_counts, head_counts, mut budget, mut out)
+    }
+    detect_ignore_list_additions("ignore", head.config.path, base.config.ignore, head.config.ignore, mut out)
+    detect_ignore_list_additions("mutation.ignore", head.config.path, base.config.mutation_ignore, head.config.mutation_ignore, mut out)
+}
+
+priv fn severity_rank(level: str) -> u64 {
+    match level {
+        "error" => 2
+        "warn" => 1
+        _ => 0
+    }
+}
+
+priv fn check_u64_raised(file: str, key: str, base_val: u64, head_val: u64, mut out: Vec<Signal>) {
+    if head_val > base_val {
+        out.push(Signal { kind: "threshold-lowered", file: file.clone(), evidence: "$key: $base_val -> $head_val" })
+    }
+}
+
+priv fn format_num(v: f64) -> str {
+    let text = "$v"
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}
+
+priv fn check_min_percent(file: str, key: str, base_val: Option<f64>, head_val: Option<f64>, mut out: Vec<Signal>) {
+    let .Some(b) = base_val else { return }
+    let bs = format_num(b)
+    match head_val {
+        .None => out.push(Signal { kind: "threshold-lowered", file: file.clone(), evidence: "$key: $bs -> unset" })
+        .Some(h) => if h < b {
+            out.push(Signal { kind: "threshold-lowered", file: file.clone(), evidence: "$key: $bs -> ${format_num(h)}" })
+        }
+    }
+}
+
+priv fn detect_health_thresholds(base: fallow.audit.snapshot.ConfigSnap, head: fallow.audit.snapshot.ConfigSnap, mut out: Vec<Signal>) {
+    let file = head.path
+    check_u64_raised(file, "health.maxCyclomatic", base.max_cyclomatic, head.max_cyclomatic, mut out)
+    check_u64_raised(file, "health.maxCognitive", base.max_cognitive, head.max_cognitive, mut out)
+    check_u64_raised(file, "health.maxFunctionLines", base.max_function_lines, head.max_function_lines, mut out)
+    if base.max_crap > 0.0 && head.max_crap == 0.0 {
+        out.push(Signal { kind: "threshold-lowered", file: file.clone(), evidence: "health.maxCrap: ${format_num(base.max_crap)} -> 0 (disabled)" })
+    } else if base.max_crap > 0.0 && head.max_crap > base.max_crap {
+        out.push(Signal { kind: "threshold-lowered", file: file.clone(), evidence: "health.maxCrap: ${format_num(base.max_crap)} -> ${format_num(head.max_crap)}" })
+    }
+}
+
+priv fn detect_duplication_and_mutation_thresholds(base: fallow.audit.snapshot.ConfigSnap, head: fallow.audit.snapshot.ConfigSnap, mut out: Vec<Signal>) {
+    let file = head.path
+    check_u64_raised(file, "duplication.minTokens", base.min_tokens, head.min_tokens, mut out)
+    check_u64_raised(file, "duplication.minLines", base.min_lines, head.min_lines, mut out)
+    check_u64_raised(file, "duplication.minOccurrences", base.min_occurrences, head.min_occurrences, mut out)
+    if !base.skip_local && head.skip_local {
+        out.push(Signal { kind: "threshold-lowered", file: file.clone(), evidence: "duplication.skipLocal: false -> true" })
+    }
+    check_min_percent(file, "mutation.minScore", base.min_score, head.min_score, mut out)
+    check_min_percent(file, "mutation.minCoverage", base.min_coverage, head.min_coverage, mut out)
+}
+
+priv fn detect_rule_severities(base: fallow.audit.snapshot.ConfigSnap, head: fallow.audit.snapshot.ConfigSnap, mut out: Vec<Signal>) {
+    let rule_names: Vec<str> = [r.name.clone() for r in fallow.finding.rules()]
+    rule_names.sort()
+    for name in rule_names {
+        let b = base.rules.get_cloned(name) ?? "warn"
+        let h = head.rules.get_cloned(name) ?? "warn"
+        if severity_rank(h) < severity_rank(b) {
+            out.push(Signal { kind: "threshold-lowered", file: head.path.clone(), evidence: "$name: $b -> $h" })
+        }
+    }
+}
+
+priv fn detect_thresholds(base: fallow.audit.snapshot.ConfigSnap, head: fallow.audit.snapshot.ConfigSnap, mut out: Vec<Signal>) {
+    detect_health_thresholds(base, head, mut out)
+    detect_duplication_and_mutation_thresholds(base, head, mut out)
+    detect_rule_severities(base, head, mut out)
+}
+
+priv fn active_count(tf: fallow.audit.snapshot.TestFile) -> u64 {
+    let n: u64 = 0
+    for c in tf.cases { if !c.skipped { n += 1 } }
+    n
+}
+
+priv fn skipped_names(tf: fallow.audit.snapshot.TestFile) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for c in tf.cases {
+        if c.skipped { out.insert(c.name.clone(), (out.get_cloned(c.name) ?? 0) + 1) }
+    }
+    out
+}
+
+priv fn active_asserts_by_name(tf: fallow.audit.snapshot.TestFile) -> Map<str, Vec<u64>> {
+    let out: Map<str, Vec<u64>> = Map.new()
+    for c in tf.cases {
+        if c.skipped { continue }
+        let list = out.get_cloned(c.name) ?? []
+        list.push(c.asserts)
+        out.insert(c.name.clone(), list)
+    }
+    out
+}
+
+priv fn detect_skipped_tests(path: str, base_tf: fallow.audit.snapshot.TestFile, head_tf: fallow.audit.snapshot.TestFile, mut out: Vec<Signal>) -> u64 {
+    let base_skip = skipped_names(base_tf)
+    let head_skip = skipped_names(head_tf)
+    let added: u64 = 0
+    for name in head_skip.keys_view() {
+        let h = head_skip.get_cloned(name) ?? 0
+        let b = base_skip.get_cloned(name) ?? 0
+        if h > b {
+            added += h - b
+            for _ in 0..h - b {
+                out.push(Signal { kind: "test-weakened", file: path.clone(), evidence: "@skip added on \"$name\"" })
+            }
+        }
+    }
+    added
+}
+
+priv fn detect_assert_drops_in_file(path: str, base_tf: fallow.audit.snapshot.TestFile, head_tf: fallow.audit.snapshot.TestFile, mut out: Vec<Signal>) {
+    let base_map = active_asserts_by_name(base_tf)
+    let head_map = active_asserts_by_name(head_tf)
+    let reported_named = false
+    for name in head_map.keys_view() {
+        let .Some(b_list) = base_map.get_view(name) else { continue }
+        let .Some(h_list) = head_map.get_view(name) else { continue }
+        if b_list.len() == 1 && h_list.len() == 1 && h_list[0] < b_list[0] {
+            reported_named = true
+            out.push(Signal {
+                kind: "test-weakened"
+                file: path.clone()
+                evidence: "assertions in \"$name\": ${b_list[0]} -> ${h_list[0]}"
+            })
+        }
+    }
+    if !reported_named && head_tf.total_asserts < base_tf.total_asserts {
+        out.push(Signal {
+            kind: "test-weakened"
+            file: path.clone()
+            evidence: "assertions: ${base_tf.total_asserts} -> ${head_tf.total_asserts}"
+        })
+    }
+}
+
+priv fn empty_test_file(path: str) -> fallow.audit.snapshot.TestFile {
+    fallow.audit.snapshot.TestFile { path: path.clone(), total_asserts: 0, cases: [] }
+}
+
+struct TestTotals {
+    by_path: Map<str, fallow.audit.snapshot.TestFile>
+    cases: u64
+    asserts: u64
+}
+
+priv fn index_test_files(list: Vec<fallow.audit.snapshot.TestFile>) -> TestTotals {
+    let by_path: Map<str, fallow.audit.snapshot.TestFile> = Map.new()
+    let (cases, asserts) = (0u64, 0u64)
+    for tf in list {
+        cases += active_count(tf)
+        asserts += tf.total_asserts
+        by_path.insert(tf.path.clone(), tf.clone())
+    }
+    TestTotals { by_path, cases, asserts }
+}
+
+priv fn active_renamed_sources(renames: Map<str, str>, head_paths: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for path in renames.keys_view() {
+        if !head_paths.contains(path) { continue }
+        if renames.get_cloned(path) is .Some(old) { let _ = out.insert(old) }
+    }
+    out
+}
+
+priv fn total_new_skips(b: TestTotals, h: TestTotals, renames: Map<str, str>) -> u64 {
+    let total: u64 = 0
+    for path in h.by_path.keys_view() {
+        let head_tf = h.by_path.get_cloned(path) ?? empty_test_file(path)
+        let old_path = renames.get_cloned(path) ?? path.clone()
+        let base_tf = b.by_path.get_cloned(old_path) ?? empty_test_file(old_path)
+        let hs = skipped_names(head_tf)
+        let bs = skipped_names(base_tf)
+        for name in hs.keys_view() {
+            let hc = hs.get_cloned(name) ?? 0
+            let bc = bs.get_cloned(name) ?? 0
+            if hc > bc { total += hc - bc }
+        }
+    }
+    total
+}
+
+priv fn compare_test_file(path: str, base_tf: fallow.audit.snapshot.TestFile, head_tf: fallow.audit.snapshot.TestFile, cases_dropped: bool, asserts_dropped: bool, mut out: Vec<Signal>) {
+    let new_skips = detect_skipped_tests(path, base_tf, head_tf, mut out)
+    let b_cases = active_count(base_tf)
+    let h_cases = active_count(head_tf) + new_skips
+    if cases_dropped && h_cases < b_cases {
+        out.push(Signal { kind: "test-weakened", file: path.clone(), evidence: "test cases: $b_cases -> ${active_count(head_tf)}" })
+    } else if asserts_dropped && h_cases >= b_cases && head_tf.total_asserts < base_tf.total_asserts {
+        detect_assert_drops_in_file(path, base_tf, head_tf, mut out)
+    }
+}
+
+priv fn detect_tests(base: fallow.audit.snapshot.Snapshot, head: fallow.audit.snapshot.Snapshot, renames: Map<str, str>, mut out: Vec<Signal>) {
+    let b = index_test_files(base.test_files)
+    let h = index_test_files(head.test_files)
+    let head_keys: Set<str> = Set.new()
+    for path in h.by_path.keys_view() { let _ = head_keys.insert(path.clone()) }
+    let renamed_old = active_renamed_sources(renames, head_keys)
+    let skipped_delta = total_new_skips(b, h, renames)
+    let cases_dropped = h.cases + skipped_delta < b.cases
+    let asserts_dropped = h.asserts < b.asserts
+    for path in h.by_path.keys_view() {
+        let head_tf = h.by_path.get_cloned(path) ?? empty_test_file(path)
+        let old_path = renames.get_cloned(path) ?? path.clone()
+        let base_tf = b.by_path.get_cloned(old_path) ?? empty_test_file(old_path)
+        compare_test_file(path, base_tf, head_tf, cases_dropped, asserts_dropped, mut out)
+    }
+    if !cases_dropped { return }
+    for path in b.by_path.keys_view() {
+        if h.by_path.contains(path) || renamed_old.contains(path) { continue }
+        let b_cases = active_count(b.by_path.get_cloned(path) ?? empty_test_file(path))
+        if b_cases > 0 { out.push(Signal { kind: "test-weakened", file: path.clone(), evidence: "test cases: $b_cases -> 0" }) }
+    }
+}
+
+priv const META_PREFIXES: [str; 10] = [
+    "#", "//", "name:", "- name:", "title:", "description:", "uses:", "image:", "group:", "echo "
+]
+
+priv const NON_CHECK_BEFORE: [str; 9] = [
+    "http://", "https://", "fallow-rs/", " -o ", "--bin ", "blood build ", "asset=", "BLOOD_FALLOW", "--title "
+]
+
+priv const NON_CHECK_LINE: [str; 2] = ["--version", "SHA256SUMS"]
+
+priv fn is_cmd_delim(b: u8) -> bool {
+    match b {
+        ' ' | '\t' | ';' | '|' | '&' | '"' | '\'' | '(' | ')' | '`' => true
+        _ => false
+    }
+}
+
+priv fn is_comment_start(line: str, i: u64) -> bool {
+    line.byte(i) == '#' && (i == 0 || line.byte(i - 1) is ' ' | '\t')
+}
+
+priv fn strip_inline_comment(line: str) -> str {
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b is '"' | '\'' {
+            quote = b
+        } else if is_comment_start(line, i) {
+            return line[0..i].trim().clone()
+        }
+    }
+    line.trim().clone()
+}
+
+priv fn is_echo_command(trimmed: str) -> bool {
+    let rest = if trimmed.starts_with("- run:") { trimmed[6..trimmed.len()].trim() } else if trimmed.starts_with("run:") { trimmed[4..trimmed.len()].trim() } else { trimmed.clone() }
+    rest.starts_with("echo ") || rest.starts_with("printf ")
+}
+
+priv fn is_metadata_line(trimmed: str) -> bool {
+    trimmed.is_empty() || META_PREFIXES.any({ p => trimmed.starts_with(p) }) || is_echo_command(trimmed)
+}
+
+priv fn line_uses_blood_fallow_integration(trimmed: str) -> bool {
+    if (trimmed.starts_with("uses:") || trimmed.starts_with("- uses:")) && trimmed.contains("fallow-rs/blood-fallow@") { return true }
+    (trimmed.starts_with("remote:") || trimmed.starts_with("- remote:")) && trimmed.contains("fallow-rs/blood-fallow") && trimmed.contains("gitlab-ci.yml")
+}
+
+priv fn has_word_command(line: str, cmd: str) -> bool {
+    let at: u64 = 0
+    loop {
+        let i = line.find_from(cmd, at) ?? { return false }
+        let after = i + cmd.len()
+        let ok_after = after == line.len() || is_cmd_delim(line.byte(after))
+        let ok_before = i == 0 || is_cmd_delim(line.byte(i - 1)) || line.byte(i - 1) == '/'
+        if ok_before && ok_after { return true }
+        at = i + 1
+    }
+}
+
+priv fn is_non_check_blood_fallow_line(trimmed: str, at: u64) -> bool {
+    let before = trimmed[0..at]
+    NON_CHECK_BEFORE.any({ tok => before.contains(tok) }) || NON_CHECK_LINE.any({ tok => trimmed.contains(tok) })
+}
+
+priv fn line_runs_blood_fallow(trimmed: str) -> bool {
+    let at: u64 = 0
+    loop {
+        let i = trimmed.find_from("blood-fallow", at) ?? { return false }
+        let after = i + 12
+        let ok_after = after == trimmed.len() || is_cmd_delim(trimmed.byte(after))
+        let ok_before = i == 0 || is_cmd_delim(trimmed.byte(i - 1)) || trimmed.byte(i - 1) == '/'
+        if ok_before && ok_after && !is_non_check_blood_fallow_line(trimmed, i) { return true }
+        at = i + 1
+    }
+}
+
+/// Counts occurrences of each Blood CI check command in one CI file's lines.
+pub fn count_ci_checks(lines: Vec<str>) -> [u64; 4] {
+    let counts = [0u64, 0, 0, 0]
+    for raw in lines {
+        let trimmed = strip_inline_comment(raw)
+        if trimmed.is_empty() { continue }
+        if line_uses_blood_fallow_integration(trimmed) {
+            counts[0] += 1
+            continue
+        }
+        if is_metadata_line(trimmed) { continue }
+        if line_runs_blood_fallow(trimmed) { counts[0] += 1 }
+        if has_word_command(trimmed, "blood test") { counts[1] += 1 }
+        if has_word_command(trimmed, "blood lint") { counts[2] += 1 }
+        if has_word_command(trimmed, "blood check") { counts[3] += 1 }
+    }
+    counts
+}
+
+struct CiTotals {
+    by_path: Map<str, [u64; 4]>
+    totals: [u64; 4]
+}
+
+priv fn index_ci_files(files: Vec<fallow.audit.snapshot.CiFile>) -> CiTotals {
+    let by_path: Map<str, [u64; 4]> = Map.new()
+    let totals = [0u64, 0, 0, 0]
+    for f in files {
+        let c = count_ci_checks(f.lines)
+        for k in 0..4 { totals[k] += c[k] }
+        by_path.insert(f.path.clone(), c)
+    }
+    CiTotals { by_path, totals }
+}
+
+priv fn push_removed_checks(path: str, bc: [u64; 4], hc: [u64; 4], total_base: [u64; 4], total_head: [u64; 4], mut out: Vec<Signal>) {
+    for k in 0..4 {
+        if total_head[k] < total_base[k] && hc[k] < bc[k] {
+            out.push(Signal { kind: "security-check-removed", file: path.clone(), evidence: "${CI_CHECKS[k]} step removed" })
+        }
+    }
+}
+
+priv fn detect_ci_checks(base: fallow.audit.snapshot.Snapshot, head: fallow.audit.snapshot.Snapshot, ci_renames: Map<str, str>, mut out: Vec<Signal>) {
+    let b = index_ci_files(base.ci_files)
+    let h = index_ci_files(head.ci_files)
+    let head_keys: Set<str> = Set.new()
+    for path in h.by_path.keys_view() { let _ = head_keys.insert(path.clone()) }
+    let renamed_old = active_renamed_sources(ci_renames, head_keys)
+    for path in h.by_path.keys_view() {
+        let hc = h.by_path.get_cloned(path) ?? [0u64, 0, 0, 0]
+        let old = ci_renames.get_cloned(path) ?? path.clone()
+        let bc = b.by_path.get_cloned(old) ?? [0u64, 0, 0, 0]
+        push_removed_checks(path, bc, hc, b.totals, h.totals, mut out)
+    }
+    for path in b.by_path.keys_view() {
+        if h.by_path.contains(path) || renamed_old.contains(path) { continue }
+        let bc = b.by_path.get_cloned(path) ?? [0u64, 0, 0, 0]
+        push_removed_checks(path, bc, [0u64, 0, 0, 0], b.totals, h.totals, mut out)
+    }
+}
+
+/// Evaluates the armed weakening detectors between `base` and `head` snapshots.
+pub fn evaluate(gate: Gate, base: fallow.audit.snapshot.Snapshot, head: fallow.audit.snapshot.Snapshot, changes: fallow.audit.changes.Changes) -> Result {
+    if !gate.is_on() { return skipped_result(gate) }
+    let signals: Vec<Signal> = []
+    let file_renames = rename_map(changes.files)
+    let ci_renames = rename_map(changes.ci_files)
+    if gate.arms("suppression-added") { detect_suppressions(base, head, file_renames, mut signals) }
+    if gate.arms("test-weakened") { detect_tests(base, head, file_renames, mut signals) }
+    if gate.arms("threshold-lowered") { detect_thresholds(base.config, head.config, mut signals) }
+    if gate.arms("security-check-removed") { detect_ci_checks(base, head, ci_renames, mut signals) }
+    signals.sort_by { a, b =>
+        if a.file != b.file { a.file.cmp(b.file) } else if a.kind != b.kind { a.kind.cmp(b.kind) } else { a.evidence.cmp(b.evidence) }
+    }
+    let incomplete: Vec<str> = []
+    for m in base.incomplete { if !incomplete.contains(m) { incomplete.push(m.clone()) } }
+    for m in head.incomplete { if !incomplete.contains(m) { incomplete.push(m.clone()) } }
+    Result { gate, signals, incomplete }
+}

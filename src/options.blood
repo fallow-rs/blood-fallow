@@ -232,7 +232,10 @@ priv fn project_rows() -> Vec<OptionRow> {
 }
 
 priv fn audit_rows() -> Vec<OptionRow> {
-    []
+    [
+        row("--fail-on-weakening", [], "", "audit", "Fail when the change weakens guardrails (optional =KINDS list; bare means all).")
+        row("--no-fail-on-weakening", [], "", "audit", "Disable audit.failOnWeakening from blood-fallow.json for this run.")
+    ]
 }
 
 priv fn command_options() -> Vec<OptionRow> {

@@ -1,0 +1,83 @@
+namespace fallow.audit.changes
+
+test "parse_status handles added, modified, deleted, renamed, and copied entries" {
+    let raw = "A\0src/new.blood\0M\0src/mod.blood\0D\0src/old.blood\0R100\0src/from.blood\0src/to.blood\0C090\0src/a.blood\0src/b.blood\0"
+    let list = parse_status(raw)
+    assert list.len() == 5
+    assert list[0].status == "A" && list[0].path == "src/new.blood" && list[0].old_path == "src/new.blood"
+    assert list[1].status == "M" && list[1].path == "src/mod.blood"
+    assert list[2].status == "D" && list[2].path == "src/old.blood"
+    assert list[3].status == "R" && list[3].old_path == "src/from.blood" && list[3].path == "src/to.blood"
+    assert list[4].status == "C" && list[4].old_path == "src/a.blood" && list[4].path == "src/b.blood"
+}
+
+test "parse_diff extracts file paths, renames, hunks, added lines, and removed lines" {
+    let diff = """
+        diff --git a/src/old.blood b/src/new.blood
+        similarity index 80%
+        rename from src/old.blood
+        rename to src/new.blood
+        --- a/src/old.blood
+        +++ b/src/new.blood
+        @@ -2,2 +2,3 @@
+        -let x = 1
+        -assert x == 1
+        +let x = 2
+        +let y = 3
+        +assert x == 2
+        diff --git a/src/gone.blood b/src/gone.blood
+        deleted file mode 100644
+        --- a/src/gone.blood
+        +++ /dev/null
+        @@ -1 +0,0 @@
+        -namespace app
+        """
+    let parsed = parse_diff(diff)
+    assert parsed.len() == 2
+    assert parsed[0].old_path == "src/old.blood" && parsed[0].path == "src/new.blood"
+    assert parsed[0].hunks.len() == 1
+    let h = parsed[0].hunks[0]
+    assert h.old_start == 2 && h.old_count == 2 && h.new_start == 2 && h.new_count == 3
+    assert h.removed == ["let x = 1", "assert x == 1"]
+    assert h.added == ["let x = 2", "let y = 3", "assert x == 2"]
+    assert parsed[1].path == "src/gone.blood" && parsed[1].hunks.len() == 1
+    assert parsed[1].hunks[0].removed == ["namespace app"] && parsed[1].hunks[0].added.is_empty()
+}
+
+test "changed_blood_paths deduplicates current and pre-rename blood paths" {
+    let changes = Changes {
+        commit: "abc"
+        git_root: "/repo"
+        prefix: ""
+        files: [
+            Change { path: "src/to.blood", old_path: "src/from.blood", status: "R" }
+            Change { path: "README.md", old_path: "README.md", status: "M" }
+        ]
+        diffs: [
+            FileDiff { path: "src/to.blood", old_path: "src/from.blood", hunks: [] }
+        ]
+        ci_files: []
+    }
+    let paths = changed_blood_paths(changes)
+    assert paths.len() == 2
+    assert paths.contains("src/to.blood") && paths.contains("src/from.blood")
+}
+
+test "parse_diff keeps --- and +++ content lines inside hunk bodies" {
+    let diff = """
+        diff --git a/a.md b/a.md
+        --- a/a.md
+        +++ b/a.md
+        @@ -1,2 +1,2 @@
+        --- old divider
+        -old line
+        +++ new divider
+        +new line
+        """
+    let parsed = parse_diff(diff)
+    assert parsed.len() == 1
+    assert parsed[0].path == "a.md" && parsed[0].old_path == "a.md"
+    assert parsed[0].hunks.len() == 1
+    assert parsed[0].hunks[0].removed == ["-- old divider", "old line"]
+    assert parsed[0].hunks[0].added == ["++ new divider", "new line"]
+}

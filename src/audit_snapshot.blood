@@ -1,0 +1,338 @@
+/// Plain-data snapshot of a project tree for audit comparisons.
+/// Captured while a temporary base checkout still exists so downstream
+/// detectors compare plain data without keeping two `Input` values alive.
+namespace fallow.audit.snapshot
+
+/// One `fallow-ignore` suppression comment in a Blood source file.
+pub struct Suppression {
+    pub path: str
+    pub rule: str
+    pub line: u64
+    /// `0` for `fallow-ignore-file`, otherwise the protected target line.
+    pub target: u64
+}
+
+/// One `test` or `prop` block in a Blood source file.
+pub struct TestCase {
+    pub path: str
+    pub name: str
+    pub line: u64
+    pub skipped: bool
+    pub asserts: u64
+}
+
+/// Summary of tests and assertions in one Blood source file.
+pub struct TestFile {
+    pub path: str
+    pub total_asserts: u64
+    pub cases: Vec<TestCase>
+}
+
+/// Snapshot of `blood-fallow.json` thresholds, ignore lists, and effective rule severities.
+pub struct ConfigSnap {
+    pub path: str
+    pub ignore: Vec<str>
+    pub mutation_ignore: Vec<str>
+    pub max_cyclomatic: u64
+    pub max_cognitive: u64
+    pub max_function_lines: u64
+    pub max_crap: f64
+    pub min_tokens: u64
+    pub min_lines: u64
+    pub min_occurrences: u64
+    pub skip_local: bool
+    pub min_score: Option<f64>
+    pub min_coverage: Option<f64>
+    /// Effective severity (`error`, `warn`, `off`) for every known rule.
+    pub rules: Map<str, str>
+}
+
+/// Captured lines of one CI workflow or hook configuration file.
+pub struct CiFile {
+    pub path: str
+    pub lines: Vec<str>
+}
+
+/// Plain-data snapshot of one tree (base or head).
+pub struct Snapshot {
+    pub suppressions: Vec<Suppression>
+    pub test_files: Vec<TestFile>
+    pub config: ConfigSnap
+    pub ci_files: Vec<CiFile>
+    pub incomplete: Vec<str>
+}
+
+/// Which paths to scan when capturing a snapshot.
+/// `.None` for `test_paths` captures all files containing tests; `.Some([])` captures none.
+pub struct Scope {
+    pub test_paths: Option<Vec<str>> = .None
+    pub changed_ci_paths: Option<Vec<str>> = .None
+    pub config_rel: str = ""
+    pub include_tests: bool = true
+    pub include_ci: bool = true
+}
+
+/// Maximum size of a CI file read into a snapshot (4 MiB).
+priv const MAX_CI_BYTES: u64 = 4 * 1024 * 1024
+
+priv const CI_SCRIPT_EXTS: [str; 6] = [".sh", ".bash", ".yml", ".yaml", ".pkl", ".ps1"]
+
+/// Whether `path` is a CI workflow, GitLab CI, hook config, or CI script file.
+pub fn is_ci_path(path: str) -> bool {
+    if path == "hk.pkl" || path == ".gitlab-ci.yml" || path == ".gitlab-ci.yaml" { return true }
+    if path.starts_with(".github/workflows/") && (path.ends_with(".yml") || path.ends_with(".yaml")) { return true }
+    path.starts_with("ci/") && CI_SCRIPT_EXTS.any({ ext => path.ends_with(ext) })
+}
+
+priv fn severity_name(s: fallow.finding.Severity) -> str {
+    match s {
+        .Error => "error"
+        .Warn => "warn"
+        .Off => "off"
+    }
+}
+
+pub fn config_snap(c: fallow.config.Config, path: str) -> ConfigSnap {
+    let rules: Map<str, str> = Map.new()
+    for r in fallow.finding.rules() {
+        let eff = c.rules.get_cloned(r.name) ?? severity_name(r.severity)
+        rules.insert(r.name.clone(), eff)
+    }
+    let display = if path.is_empty() { fallow.config.FILE.clone() } else { path.clone() }
+    ConfigSnap {
+        path: display
+        ignore: c.ignore.clone()
+        mutation_ignore: c.mutation.ignore.clone()
+        max_cyclomatic: c.health.maxCyclomatic
+        max_cognitive: c.health.maxCognitive
+        max_function_lines: c.health.maxFunctionLines
+        max_crap: c.health.maxCrap
+        min_tokens: c.duplication.minTokens
+        min_lines: c.duplication.minLines
+        min_occurrences: c.duplication.minOccurrences
+        skip_local: c.duplication.skipLocal
+        min_score: c.mutation.minScore
+        min_coverage: c.mutation.minCoverage
+        rules
+    }
+}
+
+/// Parses raw `blood-fallow.json` text into a `Config` and optional incomplete note.
+pub fn parse_config_text(text: str, display: str) -> (fallow.config.Config, Option<str>) {
+    try {
+        (fallow.config.parse(text, display)?, .None)
+    } catch {
+        fallow.project.Problem { message, .. } => (fallow.config.Config {}, .Some("cannot read config $display: $message"))
+    }
+}
+
+/// Loads `blood-fallow.json` (or an explicit relative config path) under `root`.
+/// Missing config falls back to defaults; parse or validation errors return an incomplete note.
+pub fn load_config(root: str, config_rel: str) -> (fallow.config.Config, str, Option<str>) needs { std.sys.Fs } {
+    let display = if config_rel.is_empty() { fallow.config.FILE.clone() } else { config_rel.clone() }
+    let full = fallow.project.join(root, display)
+    let exists = (try std.sys.Fs.exists(full)).ok() ?? false
+    if !exists { return (fallow.config.Config {}, display, .None) }
+    try {
+        let loaded = fallow.config.load(root, full)?
+        (loaded, display, .None)
+    } catch {
+        fallow.project.Problem { message, .. } => (fallow.config.Config {}, display, .Some("cannot read config $display: $message"))
+    }
+}
+
+priv fn has_skip_attr(text: str, tokens: [fallow.lex.Token], start: u64, limit: u64) -> bool {
+    let i = start
+    while i < limit {
+        if fallow.sign.at(tokens, i) == .At {
+            if fallow.syntax.word_at(text, tokens, i + 1) == "skip" { return true }
+            i = fallow.syntax.attr_end(text, tokens, i)
+            continue
+        }
+        if fallow.sign.is_modifier(fallow.sign.at(tokens, i)) {
+            i += 1
+            continue
+        }
+        break
+    }
+    false
+}
+
+priv fn test_title(text: str, tokens: [fallow.lex.Token], at: u64) -> str {
+    if at >= tokens.len() { return "" }
+    if tokens[at].kind is .Text { return fallow.project.unquote(text, tokens[at]) }
+    fallow.syntax.text_of(text, tokens[at]).to_owned()
+}
+
+priv fn count_asserts(tokens: [fallow.lex.Token], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for k in from..to {
+        if !tokens[k].inner && tokens[k].sign == .Assert { n += 1 }
+    }
+    n
+}
+
+/// Extracts test cases, `@skip` flags, and assertion counts from Blood source text.
+pub fn scan_test_text(path: str, text: str) -> TestFile {
+    let l = fallow.lex.lex(text)
+    let namespaces: Vec<str> = []
+    let items = fallow.syntax.items(text, l.tokens, mut namespaces)
+    let cases: Vec<TestCase> = []
+    for item in items {
+        if !(item.kind is .Test) { continue }
+        let name = test_title(text, l.tokens, item.name_at)
+        let skipped = has_skip_attr(text, l.tokens, item.start, item.name_at)
+        let asserts = count_asserts(l.tokens, item.start, item.end)
+        cases.push(TestCase { path: path.clone(), name, line: item.line, skipped, asserts })
+    }
+    let total_asserts = count_asserts(l.tokens, 0, l.tokens.len())
+    TestFile { path: path.clone(), total_asserts, cases }
+}
+
+priv fn wants_test_path(scope: Scope, path: str) -> bool {
+    match scope.test_paths {
+        .None => true
+        .Some(paths) => paths.contains(path)
+    }
+}
+
+priv fn read_test_file(root: str, src: fallow.facts.Source, fact: fallow.facts.Facts, mut incomplete: Vec<str>) -> Option<TestFile> needs { std.sys.Fs } {
+    if fact.failure is .Some(line) {
+        incomplete.push("${src.path}:$line: parse error prevents complete test comparison")
+        return .None
+    }
+    if !src.in_test && !fact.items.any({ it => it.kind is .Test }) { return .None }
+    let text = if !src.text.is_empty() {
+        src.text.clone()
+    } else {
+        try { fallow.text.read(fallow.project.join(root, src.path))? } catch {
+            std.sys.IoError { kind, .. } => {
+                incomplete.push("cannot read ${src.path}: ${kind.message()}")
+                return .None
+            }
+            std.Malformed { .. } => {
+                incomplete.push("${src.path} is not UTF-8 text")
+                return .None
+            }
+        }
+    }
+    let tf = scan_test_text(src.path, text)
+    if !tf.cases.is_empty() || tf.total_asserts > 0 { .Some(tf) } else { .None }
+}
+
+priv fn capture_tests(root: str, input: fallow.analysis.Input, scope: Scope, mut incomplete: Vec<str>) -> Vec<TestFile> needs { std.sys.Fs } {
+    let out: Vec<TestFile> = []
+    if !scope.include_tests { return out }
+    for i in 0..input.sources.len() {
+        if !wants_test_path(scope, input.sources[i].path) { continue }
+        if read_test_file(root, input.sources[i], input.facts[i], mut incomplete) is .Some(tf) { out.push(tf) }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+priv fn ci_error_relevant(changed_ci: Option<Vec<str>>, rel: str) -> bool {
+    match changed_ci {
+        .None => true
+        .Some(paths) => paths.contains(rel)
+    }
+}
+
+priv fn push_ci_incomplete(changed_ci: Option<Vec<str>>, rel: str, reason: str, mut incomplete: Vec<str>) {
+    if ci_error_relevant(changed_ci, rel) { incomplete.push(reason.clone()) }
+}
+
+priv fn read_ci_file(root: str, rel: str, changed_ci: Option<Vec<str>>, mut incomplete: Vec<str>) -> Option<CiFile> needs { std.sys.Fs } {
+    let full = fallow.project.join(root, rel)
+    let stat = try { std.sys.Fs.lstat(full)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return .None
+        std.sys.IoError { kind, .. } => {
+            push_ci_incomplete(changed_ci, rel, "cannot inspect CI file $rel: ${kind.message()}", mut incomplete)
+            return .None
+        }
+    }
+    if !(stat.kind is .File) { return .None }
+    if stat.len > MAX_CI_BYTES {
+        push_ci_incomplete(changed_ci, rel, "CI file $rel exceeds size limit", mut incomplete)
+        return .None
+    }
+    let text = try { fallow.text.read(full)? } catch {
+        std.sys.IoError { kind, .. } => {
+            push_ci_incomplete(changed_ci, rel, "cannot read CI file $rel: ${kind.message()}", mut incomplete)
+            return .None
+        }
+        std.Malformed { .. } => {
+            push_ci_incomplete(changed_ci, rel, "CI file $rel is not UTF-8 text", mut incomplete)
+            return .None
+        }
+    }
+    let lines = [line.clone() for line in text.lines()]
+    .Some(CiFile { path: rel.clone(), lines })
+}
+
+priv fn collect_ci_dir(root: str, dir_rel: str, changed_ci: Option<Vec<str>>, mut out: Vec<CiFile>, mut incomplete: Vec<str>) needs { std.sys.Fs } {
+    let full = fallow.project.join(root, dir_rel)
+    let entries = try { std.sys.Fs.list(full)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => return
+        std.sys.IoError { kind, .. } => {
+            incomplete.push("cannot list CI folder $dir_rel: ${kind.message()}")
+            return
+        }
+    }
+    for entry in entries {
+        let child = fallow.project.join(dir_rel, entry.name)
+        if entry.kind is .Dir {
+            collect_ci_dir(root, child, changed_ci, mut out, mut incomplete)
+        } else if entry.kind is .File && is_ci_path(child) {
+            if read_ci_file(root, child, changed_ci, mut incomplete) is .Some(f) { out.push(f) }
+        }
+    }
+}
+
+/// Reads CI workflow and hook files under `root`.
+priv fn capture_ci_files(root: str, changed_ci: Option<Vec<str>>, mut incomplete: Vec<str>) -> Vec<CiFile> needs { std.sys.Fs } {
+    let out: Vec<CiFile> = []
+    for single in ["hk.pkl", ".gitlab-ci.yml", ".gitlab-ci.yaml"] {
+        if read_ci_file(root, single, changed_ci, mut incomplete) is .Some(f) { out.push(f) }
+    }
+    collect_ci_dir(root, ".github/workflows", changed_ci, mut out, mut incomplete)
+    collect_ci_dir(root, "ci", changed_ci, mut out, mut incomplete)
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+priv fn unread_relevant(u: fallow.project.Unread, scope: Scope) -> bool {
+    let .Some(paths) = scope.test_paths else { return true }
+    paths.contains(u.path) || (u.folder && paths.any({ p => p.starts_with("${u.path}/") }))
+}
+
+priv fn record_unread(unread: Vec<fallow.project.Unread>, scope: Scope, mut incomplete: Vec<str>) {
+    for u in unread {
+        if unread_relevant(u, scope) { incomplete.push(u.failure()) }
+    }
+}
+
+/// Captures a plain-data snapshot of `root` from an open analysis `input` and its `config`.
+pub fn take(root: str, input: fallow.analysis.Input, config: fallow.config.Config, scope: Scope) -> Snapshot needs { std.sys.Fs } {
+    let incomplete: Vec<str> = []
+    record_unread(input.project.unread, scope, mut incomplete)
+    let suppressions: Vec<Suppression> = []
+    for i in 0..input.sources.len() {
+        let path = input.sources[i].path
+        for s in input.facts[i].suppressions {
+            suppressions.push(Suppression { path: path.clone(), rule: s.rule.clone(), line: s.line, target: s.target })
+        }
+    }
+    suppressions.sort_by { a, b =>
+        if a.path != b.path { a.path.cmp(b.path) } else if a.line != b.line { a.line.cmp(b.line) } else { a.rule.cmp(b.rule) }
+    }
+    let test_files = capture_tests(root, input, scope, mut incomplete)
+    let ci_files = if scope.include_ci { capture_ci_files(root, scope.changed_ci_paths, mut incomplete) } else { [] }
+    Snapshot {
+        suppressions
+        test_files
+        config: config_snap(config, scope.config_rel)
+        ci_files
+        incomplete
+    }
+}

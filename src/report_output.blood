@@ -93,10 +93,20 @@ priv fn emit(c: Context, list: Vec<fallow.finding.Finding>, sections: Option<fal
 pub struct Policy { pub enforced: bool, pub fail_on_findings: bool }
 
 pub fn live(r: fallow.analysis.Report, format: Format, files: Output, kind: str, policy: Policy, all: bool) -> (str, u8) needs { std.sys.Fs } fails { fallow.project.Problem } {
-    let failed = if policy.fail_on_findings { !r.findings.is_empty() } else { errors(r.findings) > 0 }
-    let code: u8 = if policy.enforced && failed { 1 } else { 0 }
+    live_audit(r, format, files, kind, policy, all, .None)?
+}
+
+priv fn weakening_parts(weakening: Option<fallow.audit.weakening.Result>, enforced: bool) -> (bool, str, str) {
+    let .Some(w) = weakening else { return (false, "", "") }
+    (w.fails(), ",\"weakening\":${w.signals_json()}", "\"guardrail-weakening\":${w.gate_json(enforced)}")
+}
+
+pub fn live_audit(r: fallow.analysis.Report, format: Format, files: Output, kind: str, policy: Policy, all: bool, weakening: Option<fallow.audit.weakening.Result>) -> (str, u8) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let findings_failed = if policy.fail_on_findings { !r.findings.is_empty() } else { errors(r.findings) > 0 }
+    let (weakening_failed, weakening_part, extra_gate) = weakening_parts(weakening, policy.enforced)
+    let code: u8 = if policy.enforced && (findings_failed || weakening_failed) { 1 } else { 0 }
     let c = context(r, kind, code)
     c.prefix = files.prefix.clone() ?? ""
-    let full = if format is .Json || !files.json.is_empty() { json(r, c, policy.enforced, policy.fail_on_findings) } else { "" }
+    let full = if format is .Json || !files.json.is_empty() { json(r, c, policy.enforced, policy.fail_on_findings, weakening_part, extra_gate) } else { "" }
     (emit(c, shown(r), r.view, format, files, all, full)?, code)
 }

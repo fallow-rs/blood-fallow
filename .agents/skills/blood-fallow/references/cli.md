@@ -107,6 +107,8 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--files` | none | none | project info | Include the sorted list of project source files in project info. |
 | `--entry-points` | none | none | project info | Include entry points in project info. |
 | `--boundaries` | none | none | project info | Include boundary rules and namespaces in project info. |
+| `--fail-on-weakening` | none | none | audit | Fail when the change weakens guardrails (optional =KINDS list; bare means all). |
+| `--no-fail-on-weakening` | none | none | audit | Disable audit.failOnWeakening from blood-fallow.json for this run. |
 | `--dry-run` | none | none | fix, setup | Preview autofix edits or setup agent changes without modifying files. |
 | `--plan` | none | `[FILE]` | fix, mutation | Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan). |
 | `--skipped` | none | none | mutation | Include equivalent skipped mutants in mutation --plan output. |

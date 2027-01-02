@@ -36,13 +36,18 @@ priv fn run_git(root: str, args: Vec<str>, env: Option<Vec<str>>) -> str needs {
 /// Writes the files of `commit` below `dir` and returns the folder that agrees with `root`. `git archive` is not
 /// correct here, because it leaves out each file with the attribute `export-ignore`. The manifest of the workspace around
 /// `root` also goes there, because the patterns of a member start at its folder.
-priv fn extract(root: str, commit: str, dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { fallow.project.Problem, std.sys.IoError } {
+priv fn extract(root: str, commit: str, dir: str, known_prefix: Option<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { fallow.project.Problem, std.sys.IoError } {
     let env = ["$name=$value" for (name, value) in std.sys.Env.vars() if name != "GIT_INDEX_FILE"]
     env.push("GIT_INDEX_FILE=$dir/index")
     // A split index would write a file to the repository.
     let _ = run_git(root, ["-c", "core.splitIndex=false", "read-tree", commit.clone()], .Some(env.clone()))?
-    let below = git_output(root, ["rev-parse", "--show-prefix"])?
-    let inner = if below.ends_with("/\n") { below[0..below.len() - 2].clone() } else { "" }
+    let inner = match known_prefix {
+        .Some(p) => p.clone()
+        .None => {
+            let below = git_output(root, ["rev-parse", "--show-prefix"])?
+            if below.ends_with("/\n") { below[0..below.len() - 2].clone() } else { "" }
+        }
+    }
     let tree = "$dir/tree"
     let full = std.sys.Fs.resolve(if root.is_empty() { "." } else { root.clone() })?
     let base = fallow.project.workspace(full)
@@ -101,6 +106,10 @@ pub struct Base {
     pub near_clone_groups: Option<Vec<fallow.dupes.NearGroup>>
     /// Why the number of new findings is not certain, or `""`.
     pub note: str
+    /// Plain-data snapshot captured while the temporary base checkout existed.
+    pub snapshot: Option<fallow.audit.snapshot.Snapshot> = .None
+    /// Reason the base snapshot could not be captured when requested.
+    pub incomplete: Option<str> = .None
 }
 
 /// The findings of `current` that the base version can also have. A mistake in the base version hides them there, so the
@@ -149,12 +158,26 @@ priv fn has_word(text: str, word: str) -> bool {
     }
 }
 
-priv fn inspect_base(root: str, c: fallow.config.Config, analyses: Vec<str>, current: Vec<fallow.finding.Finding>) -> Base needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
+priv fn capture_base_snapshot(root: str, input: fallow.analysis.Input, capture: Option<fallow.audit.snapshot.Scope>) -> Option<fallow.audit.snapshot.Snapshot> needs { std.sys.Fs } {
+    let .Some(scope) = capture else { return .None }
+    let (base_cfg, _, cfg_err) = fallow.audit.snapshot.load_config(root, scope.config_rel)
+    let snap = fallow.audit.snapshot.take(root, input, base_cfg, scope)
+    if cfg_err is .Some(err) { snap.incomplete.push(err) }
+    .Some(snap)
+}
+
+priv fn manifest_base(root: str, message: str, current: Vec<fallow.finding.Finding>, has_capture: bool) -> Base needs { std.sys.Fs } {
+    let known = undecided(root, .None, current)
+    let clean = message.replace("$root/", "")
+    let incomplete: Option<str> = if has_capture { .Some(clean.clone()) } else { .None }
+    Base { note: note(clean, known.len()), known, near_clone_groups: .None, snapshot: .None, incomplete }
+}
+
+priv fn inspect_base(root: str, c: fallow.config.Config, analyses: Vec<str>, current: Vec<fallow.finding.Finding>, capture: Option<fallow.audit.snapshot.Scope>) -> Base needs { std.sys.Fs, std.tasks.Tasks } fails { fallow.project.Problem } {
     let input = try { fallow.analysis.open(root, c, analyses, false, [], [], false)? } catch {
         fallow.project.Problem { message, manifest } => {
             if !manifest { fail fallow.project.Problem { message } }
-            let known = undecided(root, .None, current)
-            return Base { note: note(message.replace("$root/", ""), known.len()), known, near_clone_groups: .None }
+            return manifest_base(root, message, current, capture.is_some())
         }
     }
     let report = fallow.analysis.evaluate(input, c, analyses.clone(), false, [], [])
@@ -162,6 +185,7 @@ priv fn inspect_base(root: str, c: fallow.config.Config, analyses: Vec<str>, cur
     let causes = fallow.partial.messages(input.sources, input.facts)
     for u in input.project.unread { causes.push(u.failure()) }
     let near = report.near_clone_groups.clone()
+    let snapshot = capture_base_snapshot(root, input, capture)
     let more: Vec<str> = []
     let left: Map<str, u64> = Map.new()
     for id in known { left.insert(id.clone(), (left.get_cloned(id) ?? 0) + 1) }
@@ -171,7 +195,7 @@ priv fn inspect_base(root: str, c: fallow.config.Config, analyses: Vec<str>, cur
     }
     let text = if causes.is_empty() { "" } else { note(causes[0].replace("; the results can be wrong", ""), more.len()) }
     for id in more { known.push(id.clone()) }
-    Base { known, near_clone_groups: near, note: text }
+    Base { known, near_clone_groups: near, note: text, snapshot, incomplete: .None }
 }
 
 priv fn note(cause: str, n: u64) -> str {
@@ -180,8 +204,9 @@ priv fn note(cause: str, n: u64) -> str {
 }
 
 /// The project at the merge base of HEAD and `base`, or `.None` when that version has no project.
-pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<str>, current: Vec<fallow.finding.Finding>) -> Option<Base> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
-    let commit = merge_base(root, base)?
+/// When `resolved_commit` is non-empty, skips re-running `merge_base`.
+pub fn base_report(root: str, base: str, resolved_commit: str, known_prefix: Option<str>, c: fallow.config.Config, analyses: Vec<str>, current: Vec<fallow.finding.Finding>, capture: Option<fallow.audit.snapshot.Scope>) -> Option<Base> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let commit = if resolved_commit.is_empty() { merge_base(root, base)? } else { resolved_commit.clone() }
     let temp = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let dir = fallow.project.join(temp, "blood-fallow-${std.sys.Process.pid()}")
     let tree = "$dir/tree"
@@ -195,8 +220,8 @@ pub fn base_report(root: str, base: str, c: fallow.config.Config, analyses: Vec<
         std.sys.write_text("$dir/workspace.blood", "Workspace { members: [] }\n")?
         // Git runs in `root`, so a relative TMPDIR would give another folder.
         let place = std.sys.Fs.resolve(dir)?
-        let base_root = extract(root, commit, place)?
-        let r: Option<Base> = if std.sys.Fs.exists(base_root)? && has_project(base_root)? { .Some(inspect_base(base_root, c, analyses, current)?) } else { .None }
+        let base_root = extract(root, commit, place, known_prefix)?
+        let r: Option<Base> = if std.sys.Fs.exists(base_root)? && has_project(base_root)? { .Some(inspect_base(base_root, c, analyses, current, capture)?) } else { .None }
         std.sys.Fs.remove_tree(dir)?
         r
     } catch {
