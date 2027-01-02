@@ -17,7 +17,12 @@ import { pathToFileURL } from "node:url";
 import { ALL_CASES, selectCases } from "./skill-eval/cases.mjs";
 import { createFixtureWorkspace, snapshotWorkspaceFiles } from "./skill-eval/fixtures.mjs";
 import { startMcpClient } from "./skill-eval/mcp-client.mjs";
-import { createBloodFallowShim, parseCommandLine, readTrace } from "./skill-eval/shim.mjs";
+import {
+  createBloodFallowShim,
+  extractValueFlags,
+  parseCommandLine,
+  readTrace,
+} from "./skill-eval/shim.mjs";
 
 const VALID_FORMATS = new Set(["human", "json"]);
 
@@ -72,9 +77,10 @@ const makeShimmedCliRunner = (shim, workspaceDir) => (args) => {
 const makeDirectCliRunner = (binPath, workspaceDir, tracePath, manifest, env) => {
   const knownCommands = new Set(Array.isArray(manifest?.commands) ? manifest.commands : []);
   const subcommands = manifest?.subcommands ?? {};
+  const valueFlags = extractValueFlags(manifest);
   return (args, { cwd = workspaceDir, extraEnv = {} } = {}) => {
     const started = Date.now();
-    const parsed = parseCommandLine(args, knownCommands, subcommands);
+    const parsed = parseCommandLine(args, knownCommands, subcommands, valueFlags);
     const result = spawnSync(resolve(binPath), args, {
       cwd,
       encoding: "utf8",

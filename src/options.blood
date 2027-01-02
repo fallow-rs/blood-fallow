@@ -32,8 +32,7 @@ pub fn OptionRow.command_list(r: OptionRow) -> Vec<str> {
     [c.clone() for c in r.commands.split(", ")]
 }
 
-/// All CLI commands with usage, summary, and coding-agent policy.
-pub fn commands() -> Vec<Command> {
+priv fn analysis_commands() -> Vec<Command> {
     [
         Command { name: "dead-code", usage: "blood-fallow dead-code [OPTIONS]", summary: "Find unused code, unused files, and dependency hygiene issues.", agent_use: "run" }
         Command { name: "architecture", usage: "blood-fallow architecture [OPTIONS]", summary: "Find namespace cycles and boundary rule violations.", agent_use: "run" }
@@ -44,9 +43,19 @@ pub fn commands() -> Vec<Command> {
         Command { name: "security", usage: "blood-fallow security [OPTIONS]", summary: "Find security candidates that require human review.", agent_use: "run" }
         Command { name: "watch", usage: "blood-fallow watch [OPTIONS]", summary: "Repeat analyses when project files change.", agent_use: "never" }
         Command { name: "report", usage: "blood-fallow report --from FILE [OPTIONS]", summary: "Render a saved JSON report in another format without reading the project.", agent_use: "run" }
+    ]
+}
+
+priv fn lookup_commands() -> Vec<Command> {
+    [
         Command { name: "trace", usage: "blood-fallow trace SYMBOL | --path FROM TO | --dependency NAME", summary: "Trace callers, callees, namespace paths, or dependency uses.", agent_use: "run" }
         Command { name: "inspect", usage: "blood-fallow inspect --file PATH | --symbol SYMBOL", summary: "Show definitions, references, complexity, and findings for one file or symbol.", agent_use: "run" }
         Command { name: "guard", usage: "blood-fallow guard FILE...", summary: "Show boundary rules and active violations for source files.", agent_use: "run" }
+    ]
+}
+
+priv fn tooling_commands() -> Vec<Command> {
+    [
         Command { name: "fix", usage: "blood-fallow fix [--dry-run | --plan FILE]", summary: "Remove auto-fixable dead definitions, dependencies, and stale suppressions.", agent_use: "preview-first" }
         Command { name: "mutation", usage: "blood-fallow mutation [--plan] [PATH...]", summary: "Plan or run mutation tests against the test suite.", agent_use: "plan-first" }
         Command { name: "flags", usage: "blood-fallow flags [OPTIONS]", summary: "List environment variables, fixed switches, and flag checks with reachability.", agent_use: "run" }
@@ -62,6 +71,15 @@ pub fn commands() -> Vec<Command> {
     ]
 }
 
+/// All CLI commands with usage, summary, and coding-agent policy.
+pub fn commands() -> Vec<Command> {
+    let out: Vec<Command> = []
+    for c in analysis_commands() { out.push(c.clone()) }
+    for c in lookup_commands() { out.push(c.clone()) }
+    for c in tooling_commands() { out.push(c.clone()) }
+    out
+}
+
 /// Subcommands with their own usage, summary, and coding-agent policy.
 pub fn subcommands() -> Vec<Command> {
     [
@@ -71,9 +89,41 @@ pub fn subcommands() -> Vec<Command> {
     ]
 }
 
+priv fn add_subcommand(mut parents: Vec<str>, mut children: Vec<Vec<str>>, parent: str, child: str) {
+    let idx = parents.len()
+    for i in 0..parents.len() {
+        if parents[i] == parent {
+            idx = i
+            break
+        }
+    }
+    if idx == parents.len() {
+        parents.push(parent.clone())
+        children.push([child.clone()])
+    } else if !children[idx].contains(child) {
+        children[idx].push(child.clone())
+    }
+}
+
 /// Subcommand hierarchy as JSON for the schema manifest.
 pub fn subcommands_json() -> str {
-    "{\"mutation\":[\"tasks\",\"inspect\",\"verify-tests\"],\"setup\":[\"agent\",\"hooks\"],\"setup agent\":[\"install\",\"status\",\"uninstall\"],\"setup hooks\":[\"install\",\"status\",\"uninstall\",\"run\"]}"
+    let parents: Vec<str> = []
+    let children: Vec<Vec<str>> = []
+    for c in subcommands() {
+        let parts = c.name.split(" ")
+        if parts.len() < 2 { continue }
+        let child = parts[parts.len() - 1].clone()
+        let parent = std.text.join(parts.slice(0, parts.len() - 1), " ")
+        add_subcommand(mut parents, mut children, parent, child)
+    }
+    for child in ["agent", "hooks"] { add_subcommand(mut parents, mut children, "setup", child) }
+    for child in ["install", "status", "uninstall"] { add_subcommand(mut parents, mut children, "setup agent", child) }
+    for child in ["install", "status", "uninstall", "run"] { add_subcommand(mut parents, mut children, "setup hooks", child) }
+    let entries: Vec<str> = []
+    for i in 0..parents.len() {
+        entries.push("${std.json.encode(parents[i])}:${std.json.encode(children[i])}")
+    }
+    "{${std.text.join(entries, ",")}}"
 }
 
 /// `combined` is a run without a command. A lookup with a target option has a name with that option.
@@ -153,6 +203,20 @@ priv fn mutation_rows() -> Vec<OptionRow> {
     out
 }
 
+priv fn lookup_rows() -> Vec<OptionRow> {
+    [
+        row("--file", [], "PATH", "inspect", "Inspect one source file.")
+        row("--symbol", [], "SYMBOL", "inspect", "Inspect one symbol.")
+        row("--path", [], "FROM TO", "trace, trace --path", "Find the shortest directed path between two namespaces.")
+        row("--dependency", [], "NAME", "trace, trace --dependency", "List declarations and uses of a package.")
+        row("--trace", [], "ID", "duplication, duplication --trace", "Show all locations of a clone group.")
+    ]
+}
+
+priv fn audit_rows() -> Vec<OptionRow> {
+    []
+}
+
 priv fn command_options() -> Vec<OptionRow> {
     let dupes = "combined, duplication, duplication --trace, health, audit, watch, inspect, fix"
     let health_limits = "combined, health, audit, watch, inspect, fix"
@@ -181,14 +245,11 @@ priv fn command_options() -> Vec<OptionRow> {
         row("--since", [], "WINDOW", "health", "Git history window for hotspots (default: 12m).")
         row("--min-commits", [], "N", "health", "Minimum commits for a hotspot (default: 3).")
         row("--candidates", [], "", "security", "Include lower-confidence security candidate rules.")
-        row("--file", [], "PATH", "inspect", "Inspect one source file.")
-        row("--symbol", [], "SYMBOL", "inspect", "Inspect one symbol.")
-        row("--path", [], "FROM TO", "trace, trace --path", "Find the shortest directed path between two namespaces.")
-        row("--dependency", [], "NAME", "trace, trace --dependency", "List declarations and uses of a package.")
-        row("--trace", [], "ID", "duplication, duplication --trace", "Show all locations of a clone group.")
-        row("--dry-run", [], "", "fix, setup", "Preview autofix edits or setup agent changes without modifying files.")
-        row("--plan", [], "[FILE]", "fix, mutation", "Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan).")
     ]
+    for r in lookup_rows() { out.push(r.clone()) }
+    for r in audit_rows() { out.push(r.clone()) }
+    out.push(row("--dry-run", [], "", "fix, setup", "Preview autofix edits or setup agent changes without modifying files."))
+    out.push(row("--plan", [], "[FILE]", "fix, mutation", "Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan)."))
     for r in mutation_rows() { out.push(r.clone()) }
     for r in [
         row("--guide", [], "", "init", "Add or update the coding agent guide in AGENTS.md.")

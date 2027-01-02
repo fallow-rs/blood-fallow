@@ -1,0 +1,42 @@
+/// JSON Schema `$defs` for read-only lookup envelopes.
+namespace fallow.schema.lookup
+
+/// Top-level document kinds owned by lookup commands.
+pub fn kinds() -> Vec<str> {
+    ["trace", "inspect-target", "guard"]
+}
+
+/// Returns the `$defs` fragment for lookup envelopes.
+pub fn defs() -> str {
+    """
+    "definition":{"type":"object","required":["symbol","kind","path","line","end_line"],"properties":{
+      "symbol":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},
+      "line":{"$$ref":"#/$$defs/count"},"end_line":{"$$ref":"#/$$defs/count"}
+    }},
+    "definitions":{"type":"array","items":{"$$ref":"#/$$defs/definition"}},
+    "trace":{"required":["kind","exit_code"],"properties":{"kind":{"const":"trace"},"exit_code":{"const":0},
+      "definition":{"$$ref":"#/$$defs/definition"},"callers":{"$$ref":"#/$$defs/definitions"},"callees":{"$$ref":"#/$$defs/definitions"},
+      "status":{"enum":["live","dead","test-only"]},"reason":{"type":"string"},
+      "from":{"type":"string"},"to":{"type":"string"},"reachable":{"type":"boolean"},"hops":{"$$ref":"#/$$defs/count"},
+      "path":{"type":"array","items":{"type":"object","required":["from","to"],"additionalProperties":{"type":"string"}}},
+      "dependency":{"type":"string"},"declarations":{"$$ref":"#/$$defs/strings"},"warning":{"type":"string"},
+      "sites":{"type":"array","items":{"type":"object","required":["package","path","line","symbol","in_test"]}},
+      "fingerprint":{"type":"string"},"locations":{"type":"array","items":{"$$ref":"#/$$defs/location"}}
+    },"oneOf":[
+      {"required":["definition","status","reason","callers","callees"]},
+      {"required":["from","to","reachable","hops","path","reason"]},
+      {"required":["dependency","declarations","sites"]},{"required":["fingerprint","locations"]}
+    ]},
+    "inspect-target":{"required":["kind","exit_code","file","definitions","references","complexity","findings"],"properties":{
+      "kind":{"const":"inspect-target"},"exit_code":{"const":0},"file":{"type":"string"},"definitions":{"$$ref":"#/$$defs/definitions"},
+      "references":{"type":"array","items":{"type":"object","required":["from","to","path","line"]}},
+      "complexity":{"type":"array","items":{"type":"object","required":["name","line","end_line","cyclomatic","cognitive"]}},
+      "findings":{"$$ref":"#/$$defs/findings"}
+    }},
+    "guard":{"required":["kind","exit_code","files"],"properties":{"kind":{"const":"guard"},"exit_code":{"const":0},
+      "files":{"type":"array","items":{"type":"object","required":["path","rules","violations"],
+        "properties":{"path":{"type":"string"},"rules":{"type":"array","items":{"type":"object","required":["from","deny"]}},
+          "violations":{"$$ref":"#/$$defs/findings"}}}}
+    }}
+    """
+}

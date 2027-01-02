@@ -60,74 +60,6 @@ pub fn Query.checks(q: Query) -> Vec<str> {
     }
 }
 
-priv fn envelope(kind: str, fields: str) -> str {
-    "{${fallow.report.HEADER},\"kind\":\"$kind\",\"exit_code\":0,$fields}\n"
-}
-
-priv fn file_id(input: fallow.analysis.Input, path: str) -> u64 needs { std.sys.Fs } fails { fallow.project.Problem } {
-    let full = if path.starts_with("/") { path.clone() } else { fallow.project.join(input.project.root, path) }
-    let root = std.sys.Fs.resolve(input.project.root) ?? { fail problem("cannot resolve `${input.project.root}`") }
-    let file = std.sys.Fs.resolve(full) ?? { fail problem("unknown source file `$path`") }
-    let relative = std.path.relative(root, file)
-    for i in 0..input.sources.len() {
-        if input.sources[i].path == relative { return i }
-    }
-    for u in input.project.unread { if u.path == relative { fail problem(u.failure()) } }
-    fail problem("unknown source file `$path`")
-}
-
-/// Operations inside a block share the references and reachability of that block.
-priv fn candidates(input: fallow.analysis.Input, name: str, file: Option<u64>) -> Vec<u64> {
-    let g: view fallow.graph.Graph = input.graph
-    let exact: Vec<u64> = []
-    let suffix: Vec<u64> = []
-    let tail = ".$name"
-    for i in 0..g.defs.len() {
-        let d = g.defs[i]
-        if file is .Some(f) && d.file != f { continue }
-        if fallow.graph.is_named(d.kind) {
-            if d.path == name { exact.push(i) } else if d.path.ends_with(tail) { suffix.push(i) }
-        }
-        if !(d.kind is .Impl | .Trait | .Layer | .Service) || !name.starts_with("${d.path}.") { continue }
-        if input.facts[d.file].functions.any({ op => op.name == name && op.line >= d.line && op.end_line <= d.end_line }) {
-            exact.push(i)
-        }
-    }
-    if exact.is_empty() { suffix } else { exact }
-}
-
-priv fn symbol_id(input: fallow.analysis.Input, raw: str) -> u64 needs { std.sys.Fs } fails { fallow.project.Problem } {
-    let file: Option<u64> = .None
-    let name = raw.clone()
-    // A file name can have a colon, but a symbol cannot.
-    let parts = raw.split(":")
-    if parts.len() > 1 {
-        let at = raw.len() - parts[parts.len() - 1].len() - 1
-        file = .Some(file_id(input, raw[0..at])?)
-        name = raw[at + 1..raw.len()].clone()
-    }
-    let ids = candidates(input, name, file)
-    if ids.is_empty() { fail problem("unknown symbol `$raw`") }
-    if ids.len() > 1 {
-        let choices = [describe(definition(input, id)) for id in ids]
-        fail problem("ambiguous symbol `$raw` matches ${std.text.join(choices, ", ")}. Use `FILE:SYMBOL`.")
-    }
-    ids[0]
-}
-
-@derive(std.Json)
-struct Definition { symbol: str, kind: str, path: str, line: u64, end_line: u64 }
-
-priv fn definition(input: fallow.analysis.Input, id: u64) -> Definition {
-    let d = input.graph.defs[id]
-    Definition {
-        symbol: d.path.clone(), kind: d.kind.label(), path: input.sources[d.file].path.clone()
-        line: d.line, end_line: d.end_line
-    }
-}
-
-priv fn describe(d: Definition) -> str { "${d.symbol} (${fallow.text.line(d.path)}:${d.line})" }
-
 /// A breadth-first search gives a shortest route, also when the graph has cycles.
 priv fn shortest(edges: Vec<Vec<u64>>, starts: Vec<u64>, goal: u64) -> Vec<u64> {
     let previous = Vec.filled<u64>(edges.len(), std.u64.MAX)
@@ -178,8 +110,8 @@ priv fn reachability(input: fallow.analysis.Input, c: fallow.config.Config, id: 
 
 priv fn trace(input: fallow.analysis.Input, c: fallow.config.Config, name: str, json: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
     let g: view fallow.graph.Graph = input.graph
-    let id = symbol_id(input, name)?
-    let target = definition(input, id)
+    let id = fallow.lookup.base.symbol_id(input, name)?
+    let target = fallow.lookup.base.definition(input, id)
     let (status, reason) = reachability(input, c, id)
     if name.starts_with("${target.symbol}.") || name.contains(":${target.symbol}.") {
         reason = "The enclosing ${target.kind} determines reachability for `$name`. $reason"
@@ -192,16 +124,16 @@ priv fn trace(input: fallow.analysis.Input, c: fallow.config.Config, name: str, 
         if b == id { let _ = incoming.insert(a) }
         if a == id { let _ = outgoing.insert(b) }
     }
-    let callers = [definition(input, i) for i in incoming.items_view()]
-    let callees = [definition(input, i) for i in outgoing.items_view()]
+    let callers = [fallow.lookup.base.definition(input, i) for i in incoming.items_view()]
+    let callees = [fallow.lookup.base.definition(input, i) for i in outgoing.items_view()]
     if json {
         let info = "\"definition\":${std.json.encode(target)},\"status\":\"$status\",\"reason\":${std.json.encode(reason)}"
-        return envelope("trace", "$info,\"callers\":${std.json.encode(callers)},\"callees\":${std.json.encode(callees)}")
+        return fallow.lookup.base.envelope("trace", "$info,\"callers\":${std.json.encode(callers)},\"callees\":${std.json.encode(callees)}")
     }
-    let out = "${describe(target)}  $status\n$reason\nCallers (${callers.len()})\n"
-    for d in callers { out.push("  ${describe(d)}\n") }
+    let out = "${fallow.lookup.base.describe(target)}  $status\n$reason\nCallers (${callers.len()})\n"
+    for d in callers { out.push("  ${fallow.lookup.base.describe(d)}\n") }
     out.push("Callees (${callees.len()})\n")
-    for d in callees { out.push("  ${describe(d)}\n") }
+    for d in callees { out.push("  ${fallow.lookup.base.describe(d)}\n") }
     out
 }
 
@@ -231,7 +163,7 @@ priv fn path(input: fallow.analysis.Input, from: str, to: str, json: bool) -> st
     let hops: Vec<Hop> = []
     for i in 1..names.len() { hops.push(Hop { from: names[i - 1].clone(), to: names[i].clone() }) }
     let ends = "\"from\":${std.json.encode(from)},\"to\":${std.json.encode(to)},\"reachable\":$reachable"
-    envelope("trace", "$ends,\"hops\":${hops.len()},\"path\":${std.json.encode(hops)},\"reason\":${std.json.encode(reason)}")
+    fallow.lookup.base.envelope("trace", "$ends,\"hops\":${hops.len()},\"path\":${std.json.encode(hops)},\"reason\":${std.json.encode(reason)}")
 }
 
 priv fn clone_group(findings: Vec<fallow.finding.Finding>, key: str, json: bool) -> str fails { fallow.project.Problem } {
@@ -240,7 +172,7 @@ priv fn clone_group(findings: Vec<fallow.finding.Finding>, key: str, json: bool)
         if f.rule != "code-duplication" || "dup:${f.id}" != key { continue }
         let locations: Vec<fallow.finding.Place> = [f.place.clone()]
         for p in f.related { locations.push(p.clone()) }
-        if json { return envelope("trace", "\"fingerprint\":\"$key\",\"locations\":${std.json.encode(locations)}") }
+        if json { return fallow.lookup.base.envelope("trace", "\"fingerprint\":\"$key\",\"locations\":${std.json.encode(locations)}") }
         let out = "$key  ${fallow.text.line(f.message)}\n"
         for p in locations { out.push("  ${fallow.text.line(p.path)}:${p.line}-${p.end_line}\n") }
         return out
@@ -303,7 +235,7 @@ priv fn dependency(input: fallow.analysis.Input, name: str, json: bool) -> str f
     if json {
         let info = "\"dependency\":${std.json.encode(name)},\"declarations\":${std.json.encode(declarations)}"
         let note = if warning.is_empty() { "" } else { ",\"warning\":${std.json.encode(warning)}" }
-        return envelope("trace", "$info,\"sites\":${std.json.encode(sites)}$note")
+        return fallow.lookup.base.envelope("trace", "$info,\"sites\":${std.json.encode(sites)}$note")
     }
     let out = "Dependency ${fallow.text.line(name)}\n"
     for d in declarations { out.push("  Declared in ${fallow.text.line(d)}\n") }
@@ -373,7 +305,7 @@ priv fn inspect(input: fallow.analysis.Input, findings: Vec<fallow.finding.Findi
     let g: view fallow.graph.Graph = input.graph
     let path = input.sources[file].path
     let selected = [if symbol is .Some(id) { i == id } else { g.defs[i].file == file } for i in 0..g.defs.len()]
-    let defs = [definition(input, i) for i in 0..g.defs.len() if selected[i]]
+    let defs = [fallow.lookup.base.definition(input, i) for i in 0..g.defs.len() if selected[i]]
     let refs: Vec<Reference> = []
     visit_references(input, selected) { a, b, line =>
         refs.push(Reference {
@@ -392,10 +324,10 @@ priv fn inspect(input: fallow.analysis.Input, findings: Vec<fallow.finding.Findi
     let active = [f.clone() for f in findings if applies_to(f, path, symbol, g)]
     if json {
         let info = "\"file\":${std.json.encode(path)},\"definitions\":${std.json.encode(defs)},\"references\":${std.json.encode(refs)}"
-        return envelope("inspect-target", "$info,\"complexity\":${std.json.encode(metrics)},\"findings\":${fallow.report.findings_json(active, .None)}")
+        return fallow.lookup.base.envelope("inspect-target", "$info,\"complexity\":${std.json.encode(metrics)},\"findings\":${fallow.report.findings_json(active, .None)}")
     }
     let out = "${fallow.text.line(path)}\nDefinitions (${defs.len()})\n"
-    for d in defs { out.push("  ${d.kind} ${describe(d)}\n") }
+    for d in defs { out.push("  ${d.kind} ${fallow.lookup.base.describe(d)}\n") }
     out.push("References (${refs.len()})\n")
     for r in refs { out.push("  ${fallow.text.line(r.path)}:${r.line}  ${r.from} -> ${r.to}\n") }
     out.push("Complexity (${metrics.len()})\n")
@@ -414,7 +346,7 @@ priv fn guard(input: fallow.analysis.Input, c: fallow.config.Config, findings: V
     let files: Vec<str> = []
     let out = ""
     for raw in paths {
-        let id = file_id(input, raw)?
+        let id = fallow.lookup.base.file_id(input, raw)?
         let s: view fallow.facts.Source = input.sources[id]
         let rules = [r.clone() for r in c.boundaries if !s.in_test && applies(r, input.facts[id])]
         let violations = [f.clone() for f in findings if f.rule == "boundary-violation" && f.place.path == s.path]
@@ -430,7 +362,7 @@ priv fn guard(input: fallow.analysis.Input, c: fallow.config.Config, findings: V
         }
         show_findings(mut out, violations)
     }
-    if json { envelope("guard", "\"files\":[${std.text.join(files, ",")}]") } else { out }
+    if json { fallow.lookup.base.envelope("guard", "\"files\":[${std.text.join(files, ",")}]") } else { out }
 }
 
 pub fn render(q: Query, input: fallow.analysis.Input, c: fallow.config.Config, findings: Vec<fallow.finding.Finding>, format: fallow.report.Format) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
@@ -441,9 +373,9 @@ pub fn render(q: Query, input: fallow.analysis.Input, c: fallow.config.Config, f
         .Path(from, to) => path(input, from, to, json)?
         .Dependency(name) => dependency(input, name, json)?
         .Clone(key) => clone_group(findings, key, json)?
-        .File(file) => inspect(input, findings, file_id(input, file)?, .None, json)
+        .File(file) => inspect(input, findings, fallow.lookup.base.file_id(input, file)?, .None, json)
         .Symbol(name) => {
-            let id = symbol_id(input, name)?
+            let id = fallow.lookup.base.symbol_id(input, name)?
             inspect(input, findings, input.graph.defs[id].file, .Some(id), json)
         }
         .Guard(paths) => guard(input, c, findings, paths, json)?

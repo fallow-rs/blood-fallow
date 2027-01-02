@@ -17,7 +17,7 @@ still runs the applicable quality gates.
      stating explicitly any gate whose tool is unavailable on the host);
    - when Blood source changed and `blood` is installed, build the release
      binary (`blood build --release -o ./blood-fallow`) and run
-     `BLOOD_FALLOW=./blood-fallow node --test tests/report.test.mjs`;
+     `BLOOD_FALLOW=./blood-fallow node --test tests/*.test.mjs`;
    - when workflows changed, run `zizmor` and `actionlint`;
    - when shell scripts changed, run `shellcheck action/*.sh ci/*.sh tests/integrations.sh`
      and `bash tests/integrations.sh`;

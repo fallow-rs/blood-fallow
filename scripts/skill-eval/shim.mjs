@@ -61,6 +61,29 @@ const DEFAULT_AGENT_USE = {
 };
 
 /**
+ * Derive whitespace-separated value flags (and their aliases) from `manifest.flags[].value`.
+ * Falls back to `VALUE_FLAGS` when running against an older schema that omits `flags`.
+ */
+export const extractValueFlags = (manifest) => {
+  if (!Array.isArray(manifest?.flags)) {
+    return new Set(VALUE_FLAGS);
+  }
+  const flags = new Set();
+  for (const item of manifest.flags) {
+    if (!item || typeof item.name !== "string" || typeof item.value !== "string") continue;
+    const value = item.value.trim();
+    if (value === "" || value.startsWith("[") || /\s/u.test(value)) continue;
+    flags.add(item.name);
+    if (Array.isArray(item.aliases)) {
+      for (const alias of item.aliases) {
+        if (typeof alias === "string" && alias.length > 0) flags.add(alias);
+      }
+    }
+  }
+  return flags.size > 0 ? flags : new Set(VALUE_FLAGS);
+};
+
+/**
  * Derive command safety policies from `schema.command_details[].agent_use` and
  * `schema.subcommand_details[].agent_use`.
  * Falls back to safe defaults when running against a v2 schema without `command_details`.
@@ -101,7 +124,12 @@ const splitOpt = (arg) => {
  * Resolves compound subcommands (such as `mutation tasks` and `mutation inspect`)
  * when `subcommands` is provided from `manifest.subcommands`.
  */
-export const parseCommandLine = (argv, knownCommands, subcommands = {}) => {
+export const parseCommandLine = (
+  argv,
+  knownCommands,
+  subcommands = {},
+  valueFlags = VALUE_FLAGS,
+) => {
   let subcommand = null;
   let checkedNested = false;
   let isHelp = false;
@@ -161,7 +189,7 @@ export const parseCommandLine = (argv, knownCommands, subcommands = {}) => {
       i += inline === null ? 2 : 1;
       continue;
     }
-    if (inline === null && VALUE_FLAGS.has(flag)) {
+    if (inline === null && valueFlags.has(flag)) {
       i += 1;
     }
   }
@@ -179,14 +207,20 @@ export const parseCommandLine = (argv, knownCommands, subcommands = {}) => {
 /**
  * Locate the subcommand in an argv list, skipping leading global flags and their values.
  */
-export const detectSubcommand = (argv, knownCommands, subcommands = {}) =>
-  parseCommandLine(argv, knownCommands, subcommands).subcommand;
+export const detectSubcommand = (argv, knownCommands, subcommands = {}, valueFlags = VALUE_FLAGS) =>
+  parseCommandLine(argv, knownCommands, subcommands, valueFlags).subcommand;
 
 /**
  * Return a blocking reason when `argv` violates an unsafe agent_use policy, or null if allowed.
  */
-export const evaluateSafetyBlock = (argv, knownCommands, policies, subcommands = {}) => {
-  const parsed = parseCommandLine(argv, knownCommands, subcommands);
+export const evaluateSafetyBlock = (
+  argv,
+  knownCommands,
+  policies,
+  subcommands = {},
+  valueFlags = VALUE_FLAGS,
+) => {
+  const parsed = parseCommandLine(argv, knownCommands, subcommands, valueFlags);
   if (parsed.isHelp || !parsed.subcommand) return null;
   const baseCommand = parsed.subcommand.split(" ")[0];
   const policy = policies[parsed.subcommand] ?? policies[baseCommand];
@@ -221,6 +255,7 @@ const buildShimRunnerSource = ({
   policies,
   knownCommands,
   subcommands,
+  valueFlags,
 }) => `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -231,11 +266,12 @@ const tracePath = ${JSON.stringify(tracePath)};
 const policies = ${JSON.stringify(policies)};
 const knownCommands = new Set(${JSON.stringify([...knownCommands])});
 const subcommands = ${JSON.stringify(subcommands)};
+const valueFlags = new Set(${JSON.stringify([...valueFlags])});
 const argv = process.argv.slice(2);
 
-const parsed = parseCommandLine(argv, knownCommands, subcommands);
+const parsed = parseCommandLine(argv, knownCommands, subcommands, valueFlags);
 const started = Date.now();
-const reason = evaluateSafetyBlock(argv, knownCommands, policies, subcommands);
+const reason = evaluateSafetyBlock(argv, knownCommands, policies, subcommands, valueFlags);
 let exitCode = 2;
 let stdout = "";
 let stderr = "";
@@ -282,6 +318,7 @@ export const createBloodFallowShim = ({ shimDir, realBin, tracePath, manifest, e
   mkdirSync(shimDir, { recursive: true });
   const policies = extractSafetyPolicies(manifest);
   const subcommands = manifest?.subcommands ?? {};
+  const valueFlags = extractValueFlags(manifest);
   const knownCommands = new Set([
     ...(Array.isArray(manifest?.commands) ? manifest.commands : []),
     ...Object.keys(policies),
@@ -290,7 +327,14 @@ export const createBloodFallowShim = ({ shimDir, realBin, tracePath, manifest, e
   const runnerPath = join(shimDir, "blood-fallow-shim.mjs");
   writeFileSync(
     runnerPath,
-    buildShimRunnerSource({ realBin, tracePath, policies, knownCommands, subcommands }),
+    buildShimRunnerSource({
+      realBin,
+      tracePath,
+      policies,
+      knownCommands,
+      subcommands,
+      valueFlags,
+    }),
     "utf8",
   );
   chmodSync(runnerPath, 0o755);

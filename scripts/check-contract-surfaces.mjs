@@ -125,7 +125,11 @@ const parseHelpFlags = (text) => {
       section = "commands";
       continue;
     }
-    if (/^(?:options|health options|security options|mutation options\b.*):$/u.test(trimmed)) {
+    if (
+      /^(?:options|(?:health|security|lookup|audit|project) options|mutation options\b.*):$/u.test(
+        trimmed,
+      )
+    ) {
       section = "options";
       continue;
     }

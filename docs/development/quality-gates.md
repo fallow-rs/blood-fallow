@@ -143,8 +143,8 @@ blood lint
 ## Blood and test conventions
 
 - Put unit tests in `src/*_tests.blood` beside the module under test.
-- Put release-binary report and CLI contract tests in `tests/report.test.mjs`
-  (`BLOOD_FALLOW=./blood-fallow node --test tests/report.test.mjs`).
+- Put release-binary report and CLI contract tests in `tests/*.test.mjs`
+  (`BLOOD_FALLOW=./blood-fallow node --test tests/*.test.mjs`).
 - Keep `src/cut_tests.blood` and `src/extreme_tests.blood` covering truncated,
   malformed, deeply nested, and repetitive inputs.
 - Never loosen a check or delete a test to make a gate pass.
