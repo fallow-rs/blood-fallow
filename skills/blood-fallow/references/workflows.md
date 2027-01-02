@@ -24,6 +24,24 @@ blood-fallow audit --base origin/main --format json --quiet
 
 Use `--only-analyses` to focus on specific checks (for example `--only-analyses dead-code,architecture`). On `audit`, `dead-code` pairs with `architecture` automatically.
 
+Arm the guardrail-weakening gate to detect added suppressions, weakened tests, lowered thresholds, or removed Blood CI checks:
+
+```bash
+blood-fallow audit --fail-on-weakening --base origin/main --format json --quiet
+```
+
+Render a review-ready branch brief (always exits `0` on valid runs, with optional `--mutation-report FILE`):
+
+```bash
+blood-fallow audit --brief --base origin/main --format json --quiet
+```
+
+Extract 3 to 5 ranked structural review decisions (always exits `0` on valid runs):
+
+```bash
+blood-fallow audit --decisions --max-decisions 4 --base origin/main --format json --quiet
+```
+
 ## 3. Safe Dead-Code Cleanup (`fix --dry-run` -> `fix --plan`)
 
 1. Inspect candidates first:
@@ -80,6 +98,49 @@ Inspect one file in detail (definitions, references, complexity, and findings):
 
 ```bash
 blood-fallow inspect --file src/complex.blood --format json --quiet
+```
+
+Use `--format compact` for a plain-text summary within 1,024 UTF-8 bytes:
+
+```bash
+blood-fallow inspect --file src/complex.blood --format compact --quiet
+```
+
+## 5a. Transitive Impact and Batch Graph Queries
+
+Find files transitively affected by changes to a file, with affected packages and coordination gaps:
+
+```bash
+blood-fallow inspect --impact-closure src/core.blood --format json --quiet
+```
+
+Trace multi-hop callers and callees or find direct consumers, affected files, and targeted tests for one symbol:
+
+```bash
+blood-fallow trace sample.live_helper --depth 2 --format json --quiet
+blood-fallow trace --symbol-impact sample.live_helper --format json --quiet
+```
+
+Run 1 to 32 read-only `graph.*` or `facts.*` queries against one shared graph build (omit spaces inside the JSON argument in documentation and shell scripts):
+
+```bash
+blood-fallow inspect --query '[{"op":"graph.modules"},{"op":"facts.complexity","params":{"minCyclomatic":10}}]' --format json --quiet
+```
+
+## 5b. Project Introspection
+
+Inspect project packages, file counts, entry points, configured boundary rules, and `fallow-ignore` suppressions:
+
+```bash
+blood-fallow project info --files --entry-points --boundaries --format json --quiet
+blood-fallow project boundaries --format json --quiet
+blood-fallow project suppressions --format json --quiet
+```
+
+Filter suppressions to specific files or to files changed since a Git ref:
+
+```bash
+blood-fallow project suppressions --file src/main.blood --changed-since origin/main --format json --quiet
 ```
 
 ## 6. Security Review

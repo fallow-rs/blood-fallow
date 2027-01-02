@@ -68,7 +68,13 @@ test "a session initializes, publishes the CLI findings and shuts down" {
         assert get(m[0], "result.capabilities.hoverProvider").as_bool() == .Some(true)
         let cmds = get(m[0], "result.capabilities.executeCommandProvider.commands")
         let names = [text(cmds, "$i") for i in 0..cmds.len()]
-        assert names.contains("blood-fallow.analyze") && names.contains("blood-fallow.check") && names.contains("blood-fallow.flags") && names.contains("blood-fallow.mutation_tasks") && names.contains("blood-fallow.mutation_inspect") && names.contains("blood-fallow.fix_preview") && !names.contains("blood-fallow.fix_apply")
+        let expected_cmds: Vec<str> = [
+            "blood-fallow.analyze", "blood-fallow.audit", "blood-fallow.inspect", "blood-fallow.trace"
+            "blood-fallow.guard", "blood-fallow.explain", "blood-fallow.security", "blood-fallow.mutation"
+            "blood-fallow.project", "blood-fallow.fix_preview", "blood-fallow.doctor"
+            "blood-fallow.check", "blood-fallow.flags", "blood-fallow.mutation_tasks", "blood-fallow.mutation_inspect"
+        ]
+        assert names == expected_cmds && !names.contains("blood-fallow.fix_apply")
         assert text(m[1], "method") == "textDocument/publishDiagnostics"
         assert text(m[1], "params.uri") == "file:///p/a%20b.blood"
         let finding = get(cli(["--report-only"])?, "findings.0")
@@ -97,6 +103,8 @@ test "commands and hover give the CLI answers" {
         input.push(call(12, run, "{\"command\":\"blood-fallow.trace\",\"arguments\":[{\"from,to\":\"a\"}]}"))
         input.push(call(13, run, "{\"command\":\"blood-fallow.check\",\"arguments\":[null,{\"analysis\":\"health\"}]}"))
         input.push(call(14, run, "{\"command\":\"blood-fallow.fix_apply\",\"arguments\":[{\"plan_id\":\"sha256:abc\"}]}"))
+        input.push(call(15, run, "{\"command\":\"blood-fallow.project\",\"arguments\":[{\"kind\":\"info\"}]}"))
+        input.push(call(16, run, "{\"command\":\"blood-fallow.inspect\",\"arguments\":[{\"file\":\"a b.blood\",\"format\":\"compact\"}]}"))
         let m = session([], full(input), 0)?
         assert get(m[2], "result") == cli(["trace", "app.lost"])?
         assert get(m[3], "result") == cli(["inspect", "--file", "a b.blood"])?
@@ -106,6 +114,8 @@ test "commands and hover give the CLI answers" {
         assert get(m[7], "result").is_null()
         assert get(m[13], "error.code").as_i64() == .Some(-32602)
         assert get(m[14], "error.code").as_i64() == .Some(-32602)
+        assert get(m[15], "result") == cli(["project", "info"])?
+        assert text(m[16], "result").starts_with("blood-fallow a b.blood\n")
         assert get(m[11], "error.code").as_i64() == .Some(-32602) && get(m[12], "error.code").as_i64() == .Some(-32602)
         assert get(m[8], "id").as_u64() == .Some(10) && get(m[8], "result").is_null()
         assert get(m[9], "error.code").as_i64() == .Some(-32803)

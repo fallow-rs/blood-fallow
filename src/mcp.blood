@@ -10,7 +10,12 @@ priv const BATCHES: str = "2025-03-26"
 /// MCP error code for an unknown resource URI.
 priv const RESOURCE_NOT_FOUND: i64 = -32002
 
-priv const INSTRUCTIONS: str = "Analyze Blood projects with read-only tools routed by kind (analyze, audit, inspect, trace, guard, explain, security, mutation, fix_preview, doctor). Run fix_preview first, review the preview and plan_id, then call fix_apply with that plan_id and matching rule filters. Run blood check and blood test after fix_apply. Read blood-fallow://tasks for the task matrix and safety rules."
+/// Default maximum response size in bytes for one MCP tool call.
+priv const DEFAULT_MAX_OUTPUT_BYTES: u64 = 1_000_000
+
+priv const OUTPUT_LIMIT_CODE: str = "BLOOD_FALLOW_MCP_OUTPUT_LIMIT"
+
+priv const INSTRUCTIONS: str = "Analyze Blood projects with read-only tools routed by kind (analyze, audit, inspect, trace, guard, explain, security, mutation, project, fix_preview, doctor). Run fix_preview first, review the preview and plan_id, then call fix_apply with that plan_id and matching rule filters. Run blood check and blood test after fix_apply. Read blood-fallow://tasks for the task matrix and blood-fallow://tools/{name} for per-tool guides."
 
 /// The version that the client asks for, or the newest one.
 priv fn version_for(params: std.json.Value) -> str {
@@ -52,6 +57,36 @@ priv fn read_resource(id: str, params: std.json.Value) -> str {
     fallow.rpc.result(id, "{\"contents\":[{\"uri\":${std.json.encode(item.uri)},\"mimeType\":${std.json.encode(item.mime_type)},\"text\":${std.json.encode(item.text)}}]}")
 }
 
+priv fn effective_output_limit(requested: Option<u64>) -> u64 {
+    let .Some(cap) = requested else { return DEFAULT_MAX_OUTPUT_BYTES }
+    if cap < DEFAULT_MAX_OUTPUT_BYTES { cap } else { DEFAULT_MAX_OUTPUT_BYTES }
+}
+
+priv fn output_limit_help(narrow: Vec<str>, limit_bytes: u64) -> str {
+    let narrow_tip = if narrow.is_empty() {
+        "Narrow the requested target or scope to request less output."
+    } else {
+        "Call again with the parameters in `narrow` to request less output."
+    }
+    let cap_tip = if limit_bytes < DEFAULT_MAX_OUTPUT_BYTES {
+        "`max_output_bytes` only lowers the server cap ($DEFAULT_MAX_OUTPUT_BYTES bytes); omit it or pass up to $DEFAULT_MAX_OUTPUT_BYTES bytes."
+    } else {
+        "`max_output_bytes` only lowers the server cap ($DEFAULT_MAX_OUTPUT_BYTES bytes), so raising it for this call cannot help."
+    }
+    "$narrow_tip $cap_tip"
+}
+
+priv fn output_limit_json(request: fallow.tools.Call, result_bytes: u64, limit_bytes: u64) -> str {
+    let narrow = fallow.tools.narrow_params_for_call(request)
+    let message = "blood-fallow tool output produced $result_bytes bytes, over the $limit_bytes-byte cap."
+    let help = output_limit_help(narrow, limit_bytes)
+    "{\"error\":true,\"exit_code\":2,\"truncated\":true,\"result_bytes\":$result_bytes,\"limit_bytes\":$limit_bytes,\"code\":${std.json.encode(OUTPUT_LIMIT_CODE)},\"message\":${std.json.encode(message)},\"help\":${std.json.encode(help)},\"narrow\":${std.json.encode(narrow)}}"
+}
+
+priv fn is_mutating_tool(name: str) -> bool {
+    fallow.tools.find(name) is .Some(t) && (t.effect is .Writes)
+}
+
 /// A failed command is a result with `isError`, so the client can correct its arguments.
 priv fn call(id: str, params: std.json.Value, run: fallow.tools.Call -> fallow.rpc.Reply) -> str {
     let .Some(name) = fallow.rpc.text_field(params, "name") else { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "`name` is missing") }
@@ -66,8 +101,15 @@ priv fn call(id: str, params: std.json.Value, run: fallow.tools.Call -> fallow.r
     let reply = run(request)
     let trimmed = reply.text.trim()
     if reply.ok {
-        let extra = if request.text { "" } else { ",\"structuredContent\":$trimmed" }
-        return fallow.rpc.result(id, content(trimmed, extra, false))
+        let out_text = if request.text { reply.text.clone() } else { trimmed.clone() }
+        if !is_mutating_tool(request.tool) {
+            let limit = effective_output_limit(request.max_output_bytes)
+            if out_text.len() > limit {
+                return fallow.rpc.result(id, content(output_limit_json(request, out_text.len(), limit), "", true))
+            }
+        }
+        let extra = if request.text { "" } else { ",\"structuredContent\":$out_text" }
+        return fallow.rpc.result(id, content(out_text, extra, false))
     }
     let body = if trimmed.starts_with("{") { trimmed.clone() } else { fallow.tools.args.error_json(trimmed) }
     fallow.rpc.result(id, content(body, "", true))

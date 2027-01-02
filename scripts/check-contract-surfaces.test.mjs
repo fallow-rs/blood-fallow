@@ -275,6 +275,44 @@ describe("check-contract-surfaces", () => {
     const probeRes = checkMcpRoutes({ manifest, aliasProbes: failedProbe });
     assert.equal(probeRes.passed, false);
     assert.ok(probeRes.errors.some((e) => e.includes("-32602")));
+
+    const okGuides = [
+      ...manifest.mcp_tools.map((t) => ({
+        uri: `blood-fallow://tools/${t.name}`,
+        error: null,
+        contents: [
+          {
+            uri: `blood-fallow://tools/${t.name}`,
+            mimeType: "application/json",
+            text: JSON.stringify({
+              tool: t.name,
+              sections: [{ topic: "kind", summary: "s", detail: "d" }],
+            }),
+          },
+        ],
+      })),
+      {
+        uri: "blood-fallow://tools/no-such-tool",
+        error: { code: -32002, message: "not found" },
+        contents: null,
+      },
+    ];
+    assert.equal(
+      checkMcpRoutes({ manifest, aliasProbes: okProbes, guideProbes: okGuides }).passed,
+      true,
+    );
+
+    const badGuides = structuredClone(okGuides);
+    badGuides[badGuides.length - 1].error = null;
+    const badGuideRes = checkMcpRoutes({ manifest, aliasProbes: okProbes, guideProbes: badGuides });
+    assert.equal(badGuideRes.passed, false);
+    assert.ok(badGuideRes.errors.some((e) => e.includes("-32002")));
+
+    const noQueryOps = structuredClone(manifest);
+    noQueryOps.query_ops = [];
+    const noQueryRes = checkMcpRoutes({ manifest: noQueryOps });
+    assert.equal(noQueryRes.passed, false);
+    assert.ok(noQueryRes.errors.some((e) => e.includes("query_ops")));
   });
 
   it("rejects unknown commands and flags in skill, README, and init --guide docs", () => {

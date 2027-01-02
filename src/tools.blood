@@ -5,7 +5,19 @@ namespace fallow.tools
 @derive(Copy, Eq)
 pub enum Effect { Reads, Writes }
 
-pub enum Kind { Text, Flag, Count, Choice(Vec<str>), Texts, Json }
+pub enum Kind {
+    Text
+    Flag
+    Count
+    CountRange(u64, Option<u64>)
+    Choice(Vec<str>)
+    Choices(Vec<str>)
+    Texts
+    RepeatTexts
+    FlagOrChoices(Vec<str>)
+    Json
+    JsonArray
+}
 
 /// `option` is the CLI option that takes the value. "" means that a route places it.
 pub struct Arg { pub key: str, pub kind: Kind, pub about: str, pub option: str = "" }
@@ -44,7 +56,14 @@ pub struct Tool {
     pub args: Vec<Arg>
 }
 
-pub struct Call { pub args: Vec<str>, pub approved: Option<str>, pub text: bool = false }
+pub struct Call {
+    pub args: Vec<str>
+    pub approved: Option<str>
+    pub text: bool = false
+    pub tool: str = ""
+    pub kind: str = ""
+    pub max_output_bytes: Option<u64> = .None
+}
 
 priv fn placed(key: str, kind: Kind, about: str) -> Arg {
     Arg { key: key.clone(), kind: kind.clone(), about: about.clone(), option: "" }
@@ -64,6 +83,10 @@ priv fn push_keys(mut dst: Vec<str>, src: Vec<str>) {
 
 priv fn report_only_arg() -> Arg {
     opt("report_only", .Flag, "--report-only", "Report findings and gate verdicts without failing.")
+}
+
+priv fn max_output_bytes_arg() -> Arg {
+    placed("max_output_bytes", .CountRange(1, .None), "Lower output byte cap.")
 }
 
 priv fn report_only_fills() -> Vec<Fill> { [Fill { key: "report_only", value: "true" }] }
@@ -125,10 +148,12 @@ priv fn analyze_routes() -> Vec<Route> {
     push_keys(mut combined_opt, complexity_keys())
     combined_opt.push("coverage")
     combined_opt.push("lean")
+    combined_opt.push("max_output_bytes")
 
     let dup_opt: Vec<str> = ["report_only", "only_rules", "skip_rules", "near"]
     push_keys(mut dup_opt, dup_keys())
     dup_opt.push("lean")
+    dup_opt.push("max_output_bytes")
 
     let health_opt: Vec<str> = ["report_only", "only_rules", "skip_rules", "type_aware"]
     push_keys(mut health_opt, dup_keys())
@@ -136,14 +161,15 @@ priv fn analyze_routes() -> Vec<Route> {
     health_opt.push("coverage")
     push_keys(mut health_opt, health_keys())
     health_opt.push("lean")
+    health_opt.push("max_output_bytes")
 
     [
         Route { kind: "combined", needs: [], optional: combined_opt, argv: [], fills: report_only_fills(), cli: "blood-fallow --report-only" }
-        Route { kind: "dead-code", needs: [], optional: ["report_only", "only_rules", "skip_rules", "type_aware", "lean"], argv: ["dead-code"], fills: report_only_fills(), cli: "blood-fallow dead-code --report-only" }
-        Route { kind: "architecture", needs: [], optional: ["report_only", "only_rules", "skip_rules", "lean"], argv: ["architecture"], fills: report_only_fills(), cli: "blood-fallow architecture --report-only" }
+        Route { kind: "dead-code", needs: [], optional: ["report_only", "only_rules", "skip_rules", "type_aware", "lean", "max_output_bytes"], argv: ["dead-code"], fills: report_only_fills(), cli: "blood-fallow dead-code --report-only" }
+        Route { kind: "architecture", needs: [], optional: ["report_only", "only_rules", "skip_rules", "lean", "max_output_bytes"], argv: ["architecture"], fills: report_only_fills(), cli: "blood-fallow architecture --report-only" }
         Route { kind: "duplication", needs: [], optional: dup_opt, argv: ["duplication"], fills: report_only_fills(), cli: "blood-fallow duplication --report-only" }
         Route { kind: "health", needs: [], optional: health_opt, argv: ["health"], fills: report_only_fills(), cli: "blood-fallow health --report-only" }
-        Route { kind: "flags", needs: [], optional: [], argv: ["flags"], fills: [], cli: "blood-fallow flags" }
+        Route { kind: "flags", needs: [], optional: ["max_output_bytes"], argv: ["flags"], fills: [], cli: "blood-fallow flags" }
     ]
 }
 
@@ -158,6 +184,7 @@ priv fn analyze_tool() -> Tool {
     args.push(opt("coverage", .Text, "--coverage", "LCOV coverage report path for CRAP scores."))
     push_all(mut args, health_section_args())
     args.push(opt("lean", .Flag, "--lean", "Share repeated actions in _meta.actions."))
+    args.push(max_output_bytes_arg())
     Tool {
         name: "analyze", title: "Analyze Blood project"
         about: "Finds dead code, broken boundaries, repeated code, complex functions, and feature flags."
@@ -165,7 +192,28 @@ priv fn analyze_tool() -> Tool {
     }
 }
 
+priv fn audit_routes() -> Vec<Route> {
+    let report_opt: Vec<str> = ["report_only", "base", "only_analyses", "skip_analyses", "near"]
+    push_keys(mut report_opt, dup_keys())
+    push_keys(mut report_opt, complexity_keys())
+    report_opt.push("lean")
+    report_opt.push("fail_on_weakening")
+    report_opt.push("max_output_bytes")
+
+    let brief_opt: Vec<str> = ["base", "mutation_report", "near"]
+    push_keys(mut brief_opt, dup_keys())
+    push_keys(mut brief_opt, complexity_keys())
+    brief_opt.push("max_output_bytes")
+
+    [
+        Route { kind: "report", needs: [], optional: report_opt, argv: ["audit"], fills: report_only_fills(), cli: "blood-fallow audit --report-only" }
+        Route { kind: "brief", needs: [], optional: brief_opt, argv: ["audit", "--brief"], fills: [], cli: "blood-fallow audit --brief" }
+        Route { kind: "decision-surface", needs: [], optional: ["base", "max_decisions", "max_output_bytes"], argv: ["audit", "--decisions"], fills: [], cli: "blood-fallow audit --decisions" }
+    ]
+}
+
 priv fn audit_tool() -> Tool {
+    let weakening_kinds = [k.clone() for k in fallow.audit.weakening.KINDS]
     let args: Vec<Arg> = [
         report_only_arg()
         opt("base", .Text, "--changed-since", "Git base ref (default: origin/main).")
@@ -175,48 +223,53 @@ priv fn audit_tool() -> Tool {
     push_all(mut args, complexity_args())
     args.push(opt("near", .Flag, "--near", "Show similar functions as advisory near matches."))
     args.push(opt("lean", .Flag, "--lean", "Share repeated actions in _meta.actions."))
-    let optional: Vec<str> = ["report_only", "base", "only_analyses", "skip_analyses", "near"]
-    push_keys(mut optional, dup_keys())
-    push_keys(mut optional, complexity_keys())
-    optional.push("lean")
+    args.push(opt("fail_on_weakening", .FlagOrChoices(weakening_kinds), "--fail-on-weakening", "Arm guardrail-weakening gate (true, false, or kind list)."))
+    args.push(opt("mutation_report", .Text, "--mutation-report", "Saved mutation report path for brief focus."))
+    args.push(opt("max_decisions", .CountRange(3, .Some(5)), "--max-decisions", "Maximum decisions (3 to 5, default 4)."))
+    args.push(max_output_bytes_arg())
     Tool {
         name: "audit", title: "Audit changes since base ref"
-        about: "Reports findings introduced since a Git base ref."
-        effect: .Reads, default_kind: "report"
-        routes: [Route { kind: "report", needs: [], optional, argv: ["audit"], fills: report_only_fills(), cli: "blood-fallow audit --report-only" }]
-        args
+        about: "Reports diff findings, review briefs, or structural review decisions since a Git base ref."
+        effect: .Reads, default_kind: "report", routes: audit_routes(), args
     }
 }
 
 priv fn inspect_tool() -> Tool {
     Tool {
-        name: "inspect", title: "Inspect file or symbol"
-        about: "Shows definitions, references, complexity, and findings of a file or symbol."
+        name: "inspect", title: "Inspect file, symbol, impact, or queries"
+        about: "Inspects a file or symbol, computes impact closure, or runs batch graph queries."
         effect: .Reads, default_kind: ""
         routes: [
-            Route { kind: "target", needs: ["target"], optional: [], argv: ["inspect"], fills: [], cli: "blood-fallow inspect --file {file} | blood-fallow inspect --symbol {symbol}" }
-            Route { kind: "file", needs: ["file"], optional: [], argv: ["inspect", "--file", "{file}"], fills: [], cli: "blood-fallow inspect --file {file}" }
-            Route { kind: "symbol", needs: ["symbol"], optional: ["file", "export_name"], argv: ["inspect", "--symbol", "{symbol}"], fills: [], cli: "blood-fallow inspect --symbol {symbol}" }
+            Route { kind: "target", needs: ["target"], optional: ["format", "max_output_bytes"], argv: ["inspect"], fills: [], cli: "blood-fallow inspect --file {file} | blood-fallow inspect --symbol {symbol}" }
+            Route { kind: "file", needs: ["file"], optional: ["format", "max_output_bytes"], argv: ["inspect", "--file", "{file}"], fills: [], cli: "blood-fallow inspect --file {file}" }
+            Route { kind: "symbol", needs: ["symbol"], optional: ["file", "export_name", "format", "max_output_bytes"], argv: ["inspect", "--symbol", "{symbol}"], fills: [], cli: "blood-fallow inspect --symbol {symbol}" }
+            Route { kind: "impact-closure", needs: ["file"], optional: ["max_output_bytes"], argv: ["inspect", "--impact-closure", "{file}"], fills: [], cli: "blood-fallow inspect --impact-closure {file}" }
+            Route { kind: "query", needs: ["queries"], optional: ["max_output_bytes"], argv: ["inspect", "--query", "{queries}"], fills: [], cli: "blood-fallow inspect --query {queries}" }
         ]
         args: [
             placed("target", .Json, "Target object {type, file?, symbol?, export_name?}.")
             placed("file", .Text, "Source file.")
             placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
             placed("export_name", .Text, "Exported symbol name paired with file.")
+            opt("format", .Choice(["json", "compact"]), "--format", "Output format: json or compact.")
+            placed("queries", .JsonArray, "1 to 32 {op, params} graph or fact queries.")
+            max_output_bytes_arg()
         ]
     }
 }
 
 priv fn trace_tool() -> Tool {
     Tool {
-        name: "trace", title: "Trace symbol, path, dependency, or clone"
-        about: "Traces symbol callers/callees, namespace paths, dependency uses, or clone groups."
+        name: "trace", title: "Trace symbol, chain, impact, path, or clone"
+        about: "Traces symbol callers/callees, symbol impact, namespace paths, dependencies, or clones."
         effect: .Reads, default_kind: ""
         routes: [
-            Route { kind: "symbol", needs: ["symbol"], optional: ["file", "export_name"], argv: ["trace", "{symbol}"], fills: [], cli: "blood-fallow trace {symbol}" }
-            Route { kind: "import-path", needs: ["from", "to"], optional: [], argv: ["trace", "--path", "{from}", "{to}"], fills: [], cli: "blood-fallow trace --path {from} {to}" }
-            Route { kind: "dependency", needs: ["package_name"], optional: [], argv: ["trace", "--dependency", "{package_name}"], fills: [], cli: "blood-fallow trace --dependency {package_name}" }
-            Route { kind: "clone", needs: ["fingerprint"], optional: [], argv: ["duplication", "--trace", "{fingerprint}"], fills: [], cli: "blood-fallow duplication --trace {fingerprint}" }
+            Route { kind: "symbol", needs: ["symbol"], optional: ["file", "export_name", "max_output_bytes"], argv: ["trace", "{symbol}"], fills: [], cli: "blood-fallow trace {symbol}" }
+            Route { kind: "import-path", needs: ["from", "to"], optional: ["max_output_bytes"], argv: ["trace", "--path", "{from}", "{to}"], fills: [], cli: "blood-fallow trace --path {from} {to}" }
+            Route { kind: "dependency", needs: ["package_name"], optional: ["max_output_bytes"], argv: ["trace", "--dependency", "{package_name}"], fills: [], cli: "blood-fallow trace --dependency {package_name}" }
+            Route { kind: "symbol-chain", needs: ["symbol"], optional: ["file", "export_name", "callers", "callees", "depth", "limit", "max_output_bytes"], argv: ["trace", "{symbol}"], fills: [Fill { key: "depth", value: "2" }], cli: "blood-fallow trace {symbol} --depth {depth}" }
+            Route { kind: "clone", needs: ["fingerprint"], optional: ["max_output_bytes"], argv: ["duplication", "--trace", "{fingerprint}"], fills: [], cli: "blood-fallow duplication --trace {fingerprint}" }
+            Route { kind: "symbol-impact", needs: ["symbol"], optional: ["file", "export_name", "max_output_bytes"], argv: ["trace", "--symbol-impact", "{symbol}"], fills: [], cli: "blood-fallow trace --symbol-impact {symbol}" }
         ]
         args: [
             placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
@@ -226,6 +279,11 @@ priv fn trace_tool() -> Tool {
             placed("to", .Text, "Last namespace of a path.")
             placed("package_name", .Text, "Package name, or std.")
             placed("fingerprint", .Text, "Clone group ID, as dup:ID.")
+            opt("callers", .Flag, "--callers", "Walk callers up from the symbol.")
+            opt("callees", .Flag, "--callees", "Walk callees down from the symbol.")
+            opt("depth", .CountRange(1, .None), "--depth", "Maximum chain depth (default 2).")
+            opt("limit", .CountRange(1, .None), "--limit", "Maximum resolved callee hops.")
+            max_output_bytes_arg()
         ]
     }
 }
@@ -235,8 +293,8 @@ priv fn guard_tool() -> Tool {
         name: "guard", title: "Check architecture boundaries for files"
         about: "Shows boundary rules and violations of source files. Use before editing."
         effect: .Reads, default_kind: ""
-        routes: [Route { kind: "", needs: ["files"], optional: [], argv: ["guard", "{files}"], fills: [], cli: "blood-fallow guard {files}" }]
-        args: [placed("files", .Texts, "Source files.")]
+        routes: [Route { kind: "", needs: ["files"], optional: ["max_output_bytes"], argv: ["guard", "{files}"], fills: [], cli: "blood-fallow guard {files}" }]
+        args: [placed("files", .Texts, "Source files."), max_output_bytes_arg()]
     }
 }
 
@@ -245,8 +303,8 @@ priv fn explain_tool() -> Tool {
         name: "explain", title: "Explain rules and fixes"
         about: "Explains rules and their fixes."
         effect: .Reads, default_kind: ""
-        routes: [Route { kind: "", needs: ["rules"], optional: [], argv: ["explain", "{rules}"], fills: [], cli: "blood-fallow explain {rules}" }]
-        args: [placed("rules", .Texts, "Rule names or rule groups.")]
+        routes: [Route { kind: "", needs: ["rules"], optional: ["max_output_bytes"], argv: ["explain", "{rules}"], fills: [], cli: "blood-fallow explain {rules}" }]
+        args: [placed("rules", .Texts, "Rule names or rule groups."), max_output_bytes_arg()]
     }
 }
 
@@ -256,11 +314,12 @@ priv fn security_tool() -> Tool {
         opt("candidates", .Flag, "--candidates", "Also run rules with lower confidence.")
     ]
     push_all(mut args, rule_filter_args())
+    args.push(max_output_bytes_arg())
     Tool {
         name: "security", title: "Find security candidates"
         about: "Finds security candidates. A person must verify each one."
         effect: .Reads, default_kind: ""
-        routes: [Route { kind: "", needs: [], optional: ["report_only", "candidates", "only_rules", "skip_rules"], argv: ["security"], fills: report_only_fills(), cli: "blood-fallow security --report-only" }]
+        routes: [Route { kind: "", needs: [], optional: ["report_only", "candidates", "only_rules", "skip_rules", "max_output_bytes"], argv: ["security"], fills: report_only_fills(), cli: "blood-fallow security --report-only" }]
         args
     }
 }
@@ -271,9 +330,9 @@ priv fn mutation_tool() -> Tool {
         about: "Plans mutation tests or reads saved mutation reports without running tests."
         effect: .Reads, default_kind: "plan"
         routes: [
-            Route { kind: "plan", needs: [], optional: ["paths", "base", "all", "skipped", "operators", "exclude_operators", "mutants"], argv: ["mutation", "--plan", "{paths}"], fills: [], cli: "blood-fallow mutation --plan | blood-fallow mutation --plan {paths}" }
-            Route { kind: "tasks", needs: [], optional: ["report"], argv: ["mutation", "tasks"], fills: [], cli: "blood-fallow mutation tasks" }
-            Route { kind: "inspect", needs: ["mutant_id"], optional: ["report"], argv: ["mutation", "inspect", "{mutant_id}"], fills: [], cli: "blood-fallow mutation inspect {mutant_id}" }
+            Route { kind: "plan", needs: [], optional: ["paths", "base", "all", "skipped", "operators", "exclude_operators", "mutants", "max_output_bytes"], argv: ["mutation", "--plan", "{paths}"], fills: [], cli: "blood-fallow mutation --plan | blood-fallow mutation --plan {paths}" }
+            Route { kind: "tasks", needs: [], optional: ["report", "max_output_bytes"], argv: ["mutation", "tasks"], fills: [], cli: "blood-fallow mutation tasks" }
+            Route { kind: "inspect", needs: ["mutant_id"], optional: ["report", "max_output_bytes"], argv: ["mutation", "inspect", "{mutant_id}"], fills: [], cli: "blood-fallow mutation inspect {mutant_id}" }
         ]
         args: [
             placed("paths", .Texts, "Files or folders to plan mutants for.")
@@ -285,17 +344,39 @@ priv fn mutation_tool() -> Tool {
             opt("mutants", .Text, "--mutants", "JSON file of authored mutants to plan.")
             opt("report", .Text, "--report", "Saved mutation JSON report path.")
             placed("mutant_id", .Text, "Full mutant_id or unique prefix (>= 6 chars).")
+            max_output_bytes_arg()
+        ]
+    }
+}
+
+priv fn project_tool() -> Tool {
+    Tool {
+        name: "project", title: "Inspect project structure and suppressions"
+        about: "Lists packages, files, entry points, boundary rules, or fallow-ignore suppressions."
+        effect: .Reads, default_kind: "info"
+        routes: [
+            Route { kind: "info", needs: [], optional: ["sections", "max_output_bytes"], argv: ["project", "info"], fills: [], cli: "blood-fallow project info" }
+            Route { kind: "boundaries", needs: [], optional: ["max_output_bytes"], argv: ["project", "boundaries"], fills: [], cli: "blood-fallow project boundaries" }
+            Route { kind: "suppressions", needs: [], optional: ["files", "changed_since", "max_output_bytes"], argv: ["project", "suppressions"], fills: [], cli: "blood-fallow project suppressions" }
+        ]
+        args: [
+            placed("sections", .Choices(["entry_points", "files", "boundaries"]), "Optional sections for project info.")
+            opt("files", .RepeatTexts, "--file", "Filter suppressions to these source files.")
+            opt("changed_since", .Text, "--changed-since", "Filter suppressions to files changed since this Git ref.")
+            max_output_bytes_arg()
         ]
     }
 }
 
 priv fn fix_preview_tool() -> Tool {
+    let args = rule_filter_args()
+    args.push(max_output_bytes_arg())
     Tool {
         name: "fix_preview", title: "Preview autofix edits"
         about: "Previews auto-fixable edits and returns a plan_id without modifying files."
         effect: .Reads, default_kind: ""
-        routes: [Route { kind: "", needs: [], optional: ["only_rules", "skip_rules"], argv: ["fix", "--dry-run"], fills: [], cli: "blood-fallow fix --dry-run" }]
-        args: rule_filter_args()
+        routes: [Route { kind: "", needs: [], optional: ["only_rules", "skip_rules", "max_output_bytes"], argv: ["fix", "--dry-run"], fills: [], cli: "blood-fallow fix --dry-run" }]
+        args
     }
 }
 
@@ -316,8 +397,8 @@ priv fn doctor_tool() -> Tool {
         name: "doctor", title: "Check project and toolchain setup"
         about: "Checks the project, configuration, hooks, CI, and Blood toolchain."
         effect: .Reads, default_kind: ""
-        routes: [Route { kind: "", needs: [], optional: [], argv: ["doctor"], fills: [], cli: "blood-fallow doctor" }]
-        args: []
+        routes: [Route { kind: "", needs: [], optional: ["max_output_bytes"], argv: ["doctor"], fills: [], cli: "blood-fallow doctor" }]
+        args: [max_output_bytes_arg()]
     }
 }
 
@@ -326,7 +407,7 @@ priv fn lookup_tools() -> Vec<Tool> {
 }
 
 priv fn extra_tools() -> Vec<Tool> {
-    [fix_preview_tool(), fix_apply_tool(), doctor_tool()]
+    [project_tool(), fix_preview_tool(), fix_apply_tool(), doctor_tool()]
 }
 
 /// All canonical MCP tools in deterministic catalog order.
@@ -347,6 +428,60 @@ pub fn aliases() -> Vec<Alias> {
         Alias { name: "mutation_tasks", tool: "mutation", kind: "tasks", keys: [] }
         Alias { name: "mutation_inspect", tool: "mutation", kind: "inspect", keys: [] }
     ]
+}
+
+/// Parameters that narrow output size for `(tool, kind)`, ordered most effective first.
+pub fn narrow_params(tool: str, kind: str) -> Vec<str> {
+    match tool {
+        "analyze" => match kind {
+            "combined" => ["only_analyses", "skip_analyses", "kind", "lean"]
+            "dead-code" | "architecture" => ["only_rules", "skip_rules", "lean"]
+            "duplication" => ["only_rules", "skip_rules", "skip_local", "lean"]
+            "health" => ["top", "score", "complexity", "file_scores", "hotspots", "targets", "only_rules", "lean"]
+            _ => []
+        }
+        "audit" => match kind {
+            "report" => ["only_analyses", "skip_analyses", "lean"]
+            "decision-surface" => ["max_decisions"]
+            _ => []
+        }
+        "inspect" => match kind {
+            "target" | "file" | "symbol" => ["format"]
+            "query" => ["queries"]
+            _ => []
+        }
+        "trace" => if kind == "symbol-chain" { ["limit", "depth", "callers", "callees"] } else { [] }
+        "security" | "fix_preview" => ["only_rules", "skip_rules"]
+        "mutation" => if kind == "plan" { ["paths", "operators", "exclude_operators"] } else { [] }
+        "project" => match kind {
+            "info" => ["sections"]
+            "suppressions" => ["files", "changed_since"]
+            _ => []
+        }
+        _ => []
+    }
+}
+
+priv fn has_project_section(args: Vec<str>) -> bool {
+    args.contains("--files") || args.contains("--entry-points") || args.contains("--boundaries")
+}
+
+priv fn is_callers_only(args: Vec<str>) -> bool {
+    args.contains("--callers") && !args.contains("--callees")
+}
+
+priv fn omit_narrow_param(call: Call, p: str) -> bool {
+    match call.tool {
+        "inspect" => call.text && p == "format"
+        "trace" => call.kind == "symbol-chain" && p == "limit" && is_callers_only(call.args)
+        "project" => call.kind == "info" && p == "sections" && !has_project_section(call.args)
+        _ => false
+    }
+}
+
+/// Narrowing parameters for one resolved `Call`, omitting options that cannot shrink its output.
+pub fn narrow_params_for_call(call: Call) -> Vec<str> {
+    [p.clone() for p in narrow_params(call.tool, call.kind) if !omit_narrow_param(call, p)]
 }
 
 /// Read-only canonical tools only.
@@ -403,21 +538,52 @@ priv fn default_bool_for(t: Tool, key: str) -> Option<bool> {
     .None
 }
 
+priv fn default_u64_for(t: Tool, key: str) -> Option<u64> {
+    for r in t.routes {
+        for f in r.fills {
+            if f.key == key {
+                if (try std.text.parse_u64(f.value)).ok() is .Some(n) { return .Some(n) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn range_schema(t: Tool, key: str, min: u64, max: Option<u64>, desc: str) -> str {
+    let out = "{\"type\":\"integer\",\"minimum\":$min"
+    if max is .Some(hi) { out.push(",\"maximum\":$hi") }
+    if default_u64_for(t, key) is .Some(val) { out.push(",\"default\":$val") }
+    out.push(",\"description\":$desc}")
+    out
+}
+
+priv fn flag_schema(t: Tool, key: str, desc: str) -> str {
+    if default_bool_for(t, key) is .Some(val) {
+        "{\"type\":\"boolean\",\"default\":$val,\"description\":$desc}"
+    } else {
+        "{\"type\":\"boolean\",\"description\":$desc}"
+    }
+}
+
+priv fn collection_schema(kind: Kind, desc: str) -> str {
+    match kind {
+        .Choices(values) => "{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\",\"enum\":${std.json.encode(values)}},\"description\":$desc}"
+        .Texts | .RepeatTexts => "{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\"},\"description\":$desc}"
+        .FlagOrChoices(values) => "{\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\",\"enum\":${std.json.encode(values)}}}],\"description\":$desc}"
+        .Json => "{\"type\":\"object\",\"description\":$desc}"
+        _ => "{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\"},\"description\":$desc}"
+    }
+}
+
 priv fn property_schema(t: Tool, a: Arg) -> str {
     let desc = std.json.encode(a.about)
     let body = match a.kind {
         .Text => "{\"type\":\"string\",\"description\":$desc}"
-        .Flag => {
-            if default_bool_for(t, a.key) is .Some(val) {
-                "{\"type\":\"boolean\",\"default\":$val,\"description\":$desc}"
-            } else {
-                "{\"type\":\"boolean\",\"description\":$desc}"
-            }
-        }
+        .Flag => flag_schema(t, a.key, desc)
         .Count => "{\"type\":\"integer\",\"minimum\":0,\"description\":$desc}"
+        .CountRange(min, max) => range_schema(t, a.key, min, max, desc)
         .Choice(values) => "{\"type\":\"string\",\"enum\":${std.json.encode(values)},\"description\":$desc}"
-        .Texts => "{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\"},\"description\":$desc}"
-        .Json => "{\"type\":\"object\",\"description\":$desc}"
+        _ => collection_schema(a.kind, desc)
     }
     "${std.json.encode(a.key)}:$body"
 }

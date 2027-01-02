@@ -155,6 +155,17 @@ export const startMcpClient = ({
     return entry;
   };
 
+  const listResourceTemplates = async () => {
+    const resp = await request("resources/templates/list", {});
+    const entry = {
+      type: "mcp_resource_templates_list",
+      protocolError: resp.error ?? null,
+      resourceTemplates: resp.result?.resourceTemplates ?? [],
+    };
+    appendFileSync(tracePath, `${JSON.stringify(entry)}\n`, "utf8");
+    return entry;
+  };
+
   const readResource = async (uri) => {
     const resp = await request("resources/read", { uri });
     const entry = {
@@ -185,5 +196,13 @@ export const startMcpClient = ({
       child.stdin.end();
     });
 
-  return { initialize, listTools, callTool, listResources, readResource, close };
+  return {
+    initialize,
+    listTools,
+    callTool,
+    listResources,
+    listResourceTemplates,
+    readResource,
+    close,
+  };
 };

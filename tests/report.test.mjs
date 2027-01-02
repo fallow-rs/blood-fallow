@@ -3272,7 +3272,7 @@ test("schema manifest v4 derives commands, flags, tools, aliases, resources, and
   assert.ok(Array.isArray(schema.task_matrix) && schema.task_matrix.length > 0);
   assert.ok(Array.isArray(schema.agent_rules) && schema.agent_rules.length > 0);
   assert.ok(typeof schema.agent_guide === "string" && schema.agent_guide.includes("fix_preview"));
-  assert.equal(schema.mcp_tools.length, 11);
+  assert.equal(schema.mcp_tools.length, 12);
   assert.equal(schema.mcp_tool_aliases.length, 4);
   assert.ok(
     schema.mcp_tools.every(
@@ -3295,7 +3295,15 @@ test("schema manifest v4 derives commands, flags, tools, aliases, resources, and
   assert.ok(schema.$defs["mutation-verify-tests"]);
   assert.equal(schema.mcp_tools.find((x) => x.name === "fix_apply").modifies_source, true);
   assert.equal(schema.mcp_tools.find((x) => x.name === "fix_preview").read_only, true);
-  assert.equal(schema.mcp_resources.length, 6);
+  assert.equal(schema.mcp_resources.length, 7);
+  assert.ok(
+    schema.mcp_resources.some(
+      (r) =>
+        r.uri === "blood-fallow://tools/{name}" &&
+        r.mime_type === "application/json" &&
+        r.template === true,
+    ),
+  );
   assert.ok(
     schema.mcp_resources.some(
       (r) =>
@@ -3376,10 +3384,11 @@ test("mcp server exposes expanded tools, resources, and safe two-step fix_previe
 
   assert.equal(responses[0].result.capabilities.resources.subscribe, false);
   assert.ok(responses[0].result.instructions.includes("fix_preview"));
-  assert.equal(responses[1].result.tools.length, 11);
+  assert.equal(responses[1].result.tools.length, 12);
   assert.equal(responses[2].result.resources.length, 4);
+  assert.equal(responses[3].result.resourceTemplates[0].uriTemplate, "blood-fallow://tools/{name}");
   assert.equal(
-    responses[3].result.resourceTemplates[0].uriTemplate,
+    responses[3].result.resourceTemplates[1].uriTemplate,
     "blood-fallow://explain/{rule}",
   );
   assert.ok(JSON.parse(responses[4].result.contents[0].text).task_matrix.length > 0);

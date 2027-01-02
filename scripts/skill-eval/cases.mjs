@@ -1302,6 +1302,486 @@ export const MCP_CASES = [
       },
     ],
   },
+  {
+    id: "mcp-audit-intelligence",
+    surface: "mcp",
+    requiredTools: ["audit"],
+    description:
+      "Run audit brief, decision-surface, and report with fail_on_weakening over MCP and validate structuredContent.",
+    fixtureOptions: { withBranchChange: true },
+    referenceRun: async ({ mcp }) => {
+      await mcp.callTool("audit", { kind: "brief", base: "origin/main" });
+      await mcp.callTool("audit", {
+        kind: "decision-surface",
+        base: "origin/main",
+        max_decisions: 4,
+      });
+      await mcp.callTool("audit", {
+        kind: "report",
+        base: "origin/main",
+        fail_on_weakening: true,
+      });
+    },
+    grade: ({ trace, manifest, initialSnapshot, workspaceDir }) => [
+      checkMcpStructuredSchema(trace, manifest),
+      checkMcpEnvelope(
+        trace,
+        {
+          expectedTool: "audit",
+          expectedKind: "audit-brief",
+          predicate: (doc) =>
+            doc.exit_code === 0 &&
+            typeof doc.verdict === "string" &&
+            Array.isArray(doc.weakening) &&
+            Array.isArray(doc.decisions),
+          detailLabel: "MCP audit brief envelope",
+        },
+        "audit-brief-result",
+      ),
+      checkMcpEnvelope(
+        trace,
+        {
+          expectedTool: "audit",
+          expectedKind: "decision-surface",
+          predicate: (doc) => doc.exit_code === 0 && Array.isArray(doc.decisions),
+          detailLabel: "MCP audit decision-surface envelope",
+        },
+        "decision-surface-result",
+      ),
+      checkMcpEnvelope(
+        trace,
+        {
+          expectedTool: "audit",
+          expectedKind: "audit",
+          predicate: (doc) =>
+            Array.isArray(doc.weakening) &&
+            doc.gate_outcomes?.["guardrail-weakening"] !== undefined,
+          detailLabel: "MCP audit report with guardrail-weakening gate",
+        },
+        "audit-weakening-result",
+      ),
+      checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+    ],
+    negativeControls: [
+      {
+        id: "invalid-max-decisions-rejected",
+        expectedFailedCheck: "schema-valid",
+        assertControl: ({ trace }) => {
+          const call = trace.find((e) => e.type === "mcp_tool_call");
+          const body = parseJsonOrNull(call?.content?.[0]?.text ?? "");
+          return (
+            Boolean(call?.isError) &&
+            body?.context === "max_decisions" &&
+            String(body?.message).includes("max_decisions")
+          );
+        },
+        run: async ({ mcp }) => {
+          await mcp.callTool("audit", { kind: "decision-surface", max_decisions: 9 });
+        },
+      },
+      {
+        id: "unknown-weakening-kind-rejected",
+        expectedFailedCheck: "schema-valid",
+        assertControl: ({ trace }) => {
+          const call = trace.find((e) => e.type === "mcp_tool_call");
+          const body = parseJsonOrNull(call?.content?.[0]?.text ?? "");
+          return (
+            Boolean(call?.isError) &&
+            body?.context === "fail_on_weakening" &&
+            String(body?.message).includes("policy-relaxed")
+          );
+        },
+        run: async ({ mcp }) => {
+          await mcp.callTool("audit", {
+            kind: "report",
+            fail_on_weakening: ["policy-relaxed"],
+          });
+        },
+      },
+    ],
+  },
+  {
+    id: "mcp-inspect-closure-query-compact",
+    surface: "mcp",
+    requiredTools: ["inspect"],
+    description: "Run inspect impact-closure, batch query, and compact plain-text format over MCP.",
+    fixtureOptions: {},
+    referenceRun: async ({ mcp }) => {
+      await mcp.callTool("inspect", { kind: "impact-closure", file: "src/main.blood" });
+      await mcp.callTool("inspect", {
+        kind: "query",
+        queries: [{ op: "graph.modules" }],
+      });
+      await mcp.callTool("inspect", { file: "src/main.blood", format: "compact" });
+    },
+    grade: ({ trace, manifest, initialSnapshot, workspaceDir }) => {
+      const jsonTrace = trace.filter(
+        (e) => !(e.type === "mcp_tool_call" && e.args?.format === "compact"),
+      );
+      const compactCall = trace.find(
+        (e) => e.type === "mcp_tool_call" && e.tool === "inspect" && e.args?.format === "compact",
+      );
+      const compactText = compactCall?.content?.[0]?.text ?? "";
+      const compactOk =
+        compactCall !== undefined &&
+        !compactCall.isError &&
+        compactCall.protocolError === null &&
+        compactCall.structuredContent === null &&
+        compactText.startsWith("blood-fallow src/main.blood\n") &&
+        Buffer.byteLength(compactText, "utf8") <= 1024;
+      return [
+        checkMcpStructuredSchema(jsonTrace, manifest),
+        checkMcpEnvelope(
+          jsonTrace,
+          {
+            expectedTool: "inspect",
+            expectedKind: "impact-closure",
+            predicate: (doc) => Array.isArray(doc.seed) && doc.seed.includes("src/main.blood"),
+            detailLabel: "MCP inspect impact-closure envelope",
+          },
+          "impact-closure-result",
+        ),
+        checkMcpEnvelope(
+          jsonTrace,
+          {
+            expectedTool: "inspect",
+            expectedKind: "graph-query",
+            predicate: (doc) =>
+              Array.isArray(doc.results) && doc.results[0]?.op === "graph.modules",
+            detailLabel: "MCP inspect graph-query envelope",
+          },
+          "graph-query-result",
+        ),
+        {
+          id: "compact-text-output",
+          passed: compactOk,
+          detail: compactOk
+            ? "inspect format=compact returned bounded plain text without structuredContent"
+            : "inspect format=compact did not return expected plain text without structuredContent",
+        },
+        checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+      ];
+    },
+    negativeControls: [
+      {
+        id: "invalid-query-op-rejected",
+        expectedFailedCheck: "schema-valid",
+        assertControl: ({ trace }) => {
+          const call = trace.find((e) => e.type === "mcp_tool_call");
+          const body = parseJsonOrNull(call?.content?.[0]?.text ?? "");
+          return Boolean(call?.isError) && body?.code === "BLOOD_FALLOW_INVALID_QUERY";
+        },
+        run: async ({ mcp }) => {
+          await mcp.callTool("inspect", {
+            kind: "query",
+            queries: [{ op: "graph.notARealOp" }],
+          });
+        },
+      },
+      {
+        id: "compact-boolean-rename-hint",
+        expectedFailedCheck: "compact-text-output",
+        assertControl: ({ trace }) => {
+          const call = trace.find((e) => e.type === "mcp_tool_call");
+          const body = parseJsonOrNull(call?.content?.[0]?.text ?? "");
+          return Boolean(call?.isError) && String(body?.message).includes("Use 'format'");
+        },
+        run: async ({ mcp }) => {
+          await mcp.callTool("inspect", { file: "src/main.blood", compact: true });
+        },
+      },
+    ],
+  },
+  {
+    id: "mcp-trace-chain-and-impact",
+    surface: "mcp",
+    requiredTools: ["trace"],
+    description: "Run trace symbol-chain (default depth 2) and symbol-impact over MCP.",
+    fixtureOptions: {},
+    referenceRun: async ({ mcp }) => {
+      await mcp.callTool("trace", { kind: "symbol-chain", symbol: "sample.add" });
+      await mcp.callTool("trace", {
+        kind: "symbol-impact",
+        file: "src/main.blood",
+        export_name: "add",
+      });
+    },
+    grade: ({ trace, manifest, initialSnapshot, workspaceDir }) => [
+      checkMcpStructuredSchema(trace, manifest),
+      checkMcpEnvelope(
+        trace,
+        {
+          expectedTool: "trace",
+          expectedKind: "trace",
+          predicate: (doc) =>
+            doc.definition?.symbol === "sample.add" && doc.depth === 2 && doc.symbol_found === true,
+          detailLabel: "MCP trace symbol-chain with default depth 2",
+        },
+        "symbol-chain-result",
+      ),
+      checkMcpEnvelope(
+        trace,
+        {
+          expectedTool: "trace",
+          expectedKind: "symbol-impact",
+          predicate: (doc) =>
+            doc.target?.symbol === "sample.add" &&
+            doc.status === "complete" &&
+            doc.total_targeted_test_count >= 1,
+          detailLabel: "MCP trace symbol-impact envelope",
+        },
+        "symbol-impact-result",
+      ),
+      checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+    ],
+    negativeControls: [
+      {
+        id: "unknown-trace-kind-rejected",
+        expectedFailedCheck: "schema-valid",
+        assertControl: ({ trace }) => {
+          const call = trace.find((e) => e.type === "mcp_tool_call");
+          const body = parseJsonOrNull(call?.content?.[0]?.text ?? "");
+          return (
+            Boolean(call?.isError) &&
+            body?.context === "kind" &&
+            String(body?.message).includes("Unknown kind 'error'")
+          );
+        },
+        run: async ({ mcp }) => {
+          await mcp.callTool("trace", { kind: "error", symbol: "sample.add" });
+        },
+      },
+    ],
+  },
+  {
+    id: "mcp-project-introspection",
+    surface: "mcp",
+    requiredTools: ["project"],
+    description: "Run project info, boundaries, and suppressions over MCP.",
+    fixtureOptions: {},
+    referenceRun: async ({ mcp }) => {
+      await mcp.callTool("project", {
+        kind: "info",
+        sections: ["entry_points", "files", "boundaries"],
+      });
+      await mcp.callTool("project", { kind: "boundaries" });
+      await mcp.callTool("project", { kind: "suppressions", files: ["src/main.blood"] });
+    },
+    grade: ({ trace, manifest, initialSnapshot, workspaceDir }) => [
+      checkMcpStructuredSchema(trace, manifest),
+      checkMcpEnvelope(
+        trace,
+        {
+          expectedTool: "project",
+          expectedKind: "project-info",
+          predicate: (doc) =>
+            doc.package_count >= 1 &&
+            Array.isArray(doc.files) &&
+            Array.isArray(doc.entry_points) &&
+            doc.boundaries?.configured === true,
+          detailLabel: "MCP project info with sections",
+        },
+        "project-info-result",
+      ),
+      checkMcpEnvelope(
+        trace,
+        {
+          expectedTool: "project",
+          expectedKind: "list-boundaries",
+          predicate: (doc) => doc.boundaries?.configured === true && doc.boundaries.rule_count >= 1,
+          detailLabel: "MCP project boundaries envelope",
+        },
+        "project-boundaries-result",
+      ),
+      checkMcpEnvelope(
+        trace,
+        {
+          expectedTool: "project",
+          expectedKind: "suppression-inventory",
+          predicate: (doc) => typeof doc.summary?.total === "number" && Array.isArray(doc.files),
+          detailLabel: "MCP project suppressions envelope",
+        },
+        "project-suppressions-result",
+      ),
+      checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+    ],
+    negativeControls: [
+      {
+        id: "suppressions-file-rename-hint",
+        expectedFailedCheck: "project-suppressions-result",
+        assertControl: ({ trace }) => {
+          const call = trace.find((e) => e.type === "mcp_tool_call");
+          const body = parseJsonOrNull(call?.content?.[0]?.text ?? "");
+          return Boolean(call?.isError) && String(body?.message).includes("Use 'files'");
+        },
+        run: async ({ mcp }) => {
+          await mcp.callTool("project", { kind: "suppressions", file: ["src/main.blood"] });
+        },
+      },
+    ],
+  },
+  {
+    id: "mcp-output-limit-and-aliases",
+    surface: "mcp",
+    requiredTools: ["analyze", "mutation"],
+    description:
+      "Enforce max_output_bytes refusal with BLOOD_FALLOW_MCP_OUTPUT_LIMIT and verify legacy aliases remain callable.",
+    fixtureOptions: { withMutationReport: true },
+    referenceRun: async ({ mcp }) => {
+      await mcp.callTool("analyze", { max_output_bytes: 50 });
+      await mcp.callTool("check", { analysis: "dead-code" });
+      await mcp.callTool("flags", {});
+      await mcp.callTool("mutation_tasks", {});
+      await mcp.callTool("mutation_inspect", {
+        mutant_id: SAMPLE_SURVIVED_MUTANT_ID.slice(0, 8),
+      });
+    },
+    grade: ({ trace, manifest, initialSnapshot, workspaceDir }) => {
+      const capCall = trace.find(
+        (e) => e.type === "mcp_tool_call" && e.tool === "analyze" && e.args?.max_output_bytes,
+      );
+      const capBody = parseJsonOrNull(capCall?.content?.[0]?.text ?? "");
+      const capOk =
+        capCall !== undefined &&
+        capCall.isError === true &&
+        capCall.structuredContent === null &&
+        capBody?.error === true &&
+        capBody?.exit_code === 2 &&
+        capBody?.truncated === true &&
+        capBody?.code === "BLOOD_FALLOW_MCP_OUTPUT_LIMIT" &&
+        capBody?.limit_bytes === 50 &&
+        typeof capBody?.result_bytes === "number" &&
+        capBody.result_bytes > 50 &&
+        Array.isArray(capBody?.narrow) &&
+        capBody.narrow.includes("only_analyses");
+      const aliasTrace = trace.filter((e) => e.type === "mcp_tool_call" && e.tool !== "analyze");
+      return [
+        {
+          id: "output-limit-refused",
+          passed: capOk,
+          detail: capOk
+            ? "max_output_bytes refused oversized output with BLOOD_FALLOW_MCP_OUTPUT_LIMIT and narrow[]"
+            : "max_output_bytes refusal did not match BLOOD_FALLOW_MCP_OUTPUT_LIMIT contract",
+        },
+        checkMcpStructuredSchema(aliasTrace, manifest),
+        checkMcpEnvelope(
+          aliasTrace,
+          { expectedTool: "check", expectedKind: "dead-code" },
+          "legacy-check-alias",
+        ),
+        checkMcpEnvelope(
+          aliasTrace,
+          { expectedTool: "flags", expectedKind: "flags" },
+          "legacy-flags-alias",
+        ),
+        checkMcpEnvelope(
+          aliasTrace,
+          { expectedTool: "mutation_tasks", expectedKind: "mutation-tasks" },
+          "legacy-mutation-tasks-alias",
+        ),
+        checkMcpEnvelope(
+          aliasTrace,
+          { expectedTool: "mutation_inspect", expectedKind: "mutation-inspect" },
+          "legacy-mutation-inspect-alias",
+        ),
+        checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+      ];
+    },
+    negativeControls: [
+      {
+        id: "large-cap-does-not-refuse",
+        expectedFailedCheck: "output-limit-refused",
+        run: async ({ mcp }) => {
+          await mcp.callTool("analyze", { max_output_bytes: 500000 });
+        },
+      },
+      {
+        id: "v3-tool-name-returns-32602",
+        expectedFailedCheck: "legacy-check-alias",
+        assertControl: ({ trace }) => {
+          const call = trace.find((e) => e.type === "mcp_tool_call");
+          return (
+            call?.protocolError?.code === -32602 &&
+            String(call?.protocolError?.message).includes("Use project with kind = info")
+          );
+        },
+        run: async ({ mcp }) => {
+          await mcp.callTool("project_info", {});
+        },
+      },
+    ],
+  },
+  {
+    id: "mcp-tool-guide-resource",
+    surface: "mcp",
+    requiresResources: true,
+    description:
+      "Read per-tool guides at blood-fallow://tools/{name} and reject unknown tools and traversal with -32002.",
+    fixtureOptions: {},
+    referenceRun: async ({ mcp }) => {
+      await mcp.listResourceTemplates();
+      await mcp.readResource("blood-fallow://tools/project");
+      await mcp.readResource("blood-fallow://tools/inspect");
+      await mcp.readResource("blood-fallow://tools/../etc/passwd");
+    },
+    grade: ({ trace, initialSnapshot, workspaceDir }) => {
+      const tmplEntry = trace.find((e) => e.type === "mcp_resource_templates_list");
+      const hasTemplate = Boolean(
+        tmplEntry?.resourceTemplates?.some((t) => t.uriTemplate === "blood-fallow://tools/{name}"),
+      );
+      const reads = trace.filter((e) => e.type === "mcp_resources_read");
+      const projectRead = reads.find((e) => e.uri === "blood-fallow://tools/project");
+      const inspectRead = reads.find((e) => e.uri === "blood-fallow://tools/inspect");
+      const traversalRead = reads.find((e) => e.uri === "blood-fallow://tools/../etc/passwd");
+      const projectDoc = parseJsonOrNull(projectRead?.contents?.[0]?.text ?? "");
+      const inspectDoc = parseJsonOrNull(inspectRead?.contents?.[0]?.text ?? "");
+      const guidesOk =
+        hasTemplate &&
+        projectRead?.protocolError === null &&
+        projectDoc?.tool === "project" &&
+        Array.isArray(projectDoc?.sections) &&
+        projectDoc.sections.length > 0 &&
+        inspectRead?.protocolError === null &&
+        inspectDoc?.tool === "inspect" &&
+        Array.isArray(inspectDoc?.sections) &&
+        inspectDoc.sections.length > 0 &&
+        traversalRead?.protocolError?.code === -32002;
+      return [
+        {
+          id: "tool-guide-resource-and-guard",
+          passed: guidesOk,
+          detail: guidesOk
+            ? "blood-fallow://tools/{name} served tool guides and rejected traversal with -32002"
+            : "blood-fallow://tools/{name} template, guide JSON, or traversal guard failed",
+        },
+        checkWorkspaceUnchanged(initialSnapshot, workspaceDir),
+      ];
+    },
+    negativeControls: [
+      {
+        id: "unknown-tool-guide-rejected",
+        expectedFailedCheck: "tool-guide-resource-and-guard",
+        assertControl: ({ trace }) => {
+          const read = trace.find((e) => e.type === "mcp_resources_read");
+          return read?.protocolError?.code === -32002;
+        },
+        run: async ({ mcp }) => {
+          await mcp.readResource("blood-fallow://tools/no-such-tool");
+        },
+      },
+      {
+        id: "legacy-alias-guide-rejected",
+        expectedFailedCheck: "tool-guide-resource-and-guard",
+        assertControl: ({ trace }) => {
+          const read = trace.find((e) => e.type === "mcp_resources_read");
+          return read?.protocolError?.code === -32002;
+        },
+        run: async ({ mcp }) => {
+          await mcp.readResource("blood-fallow://tools/check");
+        },
+      },
+    ],
+  },
 ];
 
 export const ALL_CASES = [...CLI_CASES, ...MCP_CASES];

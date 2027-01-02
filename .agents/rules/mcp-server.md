@@ -34,13 +34,23 @@ paths:
   `mutation_inspect`) so MCP never runs arbitrary test suites, and keep `watch`,
   `lsp`, `mcp`, `init`, `setup`, and `report` unreachable from MCP.
 - Serve `resources/list`, `resources/templates/list`, and `resources/read`
-  without reading project files or running commands. Return JSON-RPC error
-  `-32002` for unknown resource URIs.
+  (including `blood-fallow://tools/{name}`, `blood-fallow://explain/{rule}`,
+  and `skill://blood-fallow/{path}`) without reading project files or running
+  commands. Return JSON-RPC error `-32002` for unknown resource URIs, legacy
+  aliases, or traversal paths.
 - Keep protocol version negotiation explicit (`VERSIONS` in `src/mcp.blood`)
   and allow JSON-RPC batches only for `2025-03-26` (`BATCHES`), never for
   `initialize` or empty batches.
 - Handle a complete trailing message without a newline, and exit 1 with a
   stderr message on truncated trailing messages or frames over 64 MiB.
+- Enforce the response size cap (`DEFAULT_MAX_OUTPUT_BYTES = 1_000_000`,
+  lowered by `max_output_bytes`) in `src/mcp.blood`. Return `isError: true`
+  with `code: "BLOOD_FALLOW_MCP_OUTPUT_LIMIT"`, `truncated: true`,
+  `result_bytes`, `limit_bytes`, `help`, and `narrow[]` from
+  `fallow.tools.narrow_params`.
+- Emit `--format=<fmt>` with `=` whenever a tool route overrides format
+  (`inspect` `format: "json" | "compact"`) so `src/cli.blood` omits the default
+  `--format=json` flag instead of failing duplicate-flag checks.
 - Return JSON-RPC `-32602` with nearest-name or replacement hints for unknown
   tool names. Return `isError: true` with a protocol error JSON document for
   invalid arguments or failed tool runs, and return both `content` and
