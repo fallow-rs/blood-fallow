@@ -71,6 +71,9 @@ test "cache keys are deterministic and sensitive to every input component" {
     let diff_scope = sample_run_input()
     diff_scope.scope_mode = "all"
     assert run_key(diff_scope) != rk
+    let diff_km = sample_run_input()
+    diff_km.kill_matrix = true
+    assert run_key(diff_km) != rk
 }
 
 test "fact writer encodes exact JSONL lines and reloads cleanly alongside corrupt trailing lines" {

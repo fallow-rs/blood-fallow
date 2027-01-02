@@ -7,6 +7,7 @@ pub struct Options {
     pub plan: bool = false
     pub skipped: bool = false
     pub no_cache: bool = false
+    pub kill_matrix: bool = false
     pub report: str = ""
     pub mutants: str = ""
     pub compare: str = ""
@@ -75,6 +76,12 @@ struct CacheCounts { hit: u64, partial: u64, miss: u64 }
 @derive(std.Json)
 struct Summary { counts: Counts, cache: CacheCounts, score: Option<f64>, coverage: Option<f64> }
 
+@derive(std.Json)
+struct KillMatrixEntry { name: str, kills: u64, unique_kills: u64 }
+
+@derive(std.Json)
+struct KillMatrix { tests: Vec<KillMatrixEntry> }
+
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
 
 /// Reads `90s`, `10m` or `1h` as seconds.
@@ -91,7 +98,7 @@ pub enum FlagKind {
 pub fn flag_kind(flag: str, for_mutation: bool) -> Option<FlagKind> {
     match flag {
         "--plan" if for_mutation => .Some(.Bool)
-        "--skipped" | "--no-cache" => .Some(.Bool)
+        "--skipped" | "--no-cache" | "--kill-matrix" => .Some(.Bool)
         "--max-mutants" | "--mutant-time-cap" | "--workers" | "--report" | "--operators" | "--exclude-operators" | "--mutants" | "--min-score" | "--min-coverage" | "--compare" => .Some(.Value)
         _ => .None
     }
@@ -127,6 +134,7 @@ pub fn Options.ask(mut o: Options, flag: str) {
     match flag {
         "--plan" => o.plan = true
         "--no-cache" => o.no_cache = true
+        "--kill-matrix" => o.kill_matrix = true
         _ => o.skipped = true
     }
 }
@@ -181,6 +189,7 @@ pub fn Options.set(mut o: Options, flag: str, value: str) fails { fallow.project
 priv fn check(o: Options, r: Request) fails { fallow.project.Problem } {
     if o.skipped && !o.plan { fail problem("`--skipped` needs `--plan`") }
     if o.no_cache && o.plan { fail problem("`--no-cache` cannot be combined with `--plan`") }
+    if o.kill_matrix && o.plan { fail problem("`--kill-matrix` cannot be combined with `--plan`") }
     if o.min_score.is_some() && o.plan { fail problem("`--min-score` cannot be combined with `--plan`") }
     if o.min_coverage.is_some() && o.plan { fail problem("`--min-coverage` cannot be combined with `--plan`") }
     if !o.compare.is_empty() && o.plan { fail problem("`--compare` cannot be combined with `--plan`") }
@@ -347,7 +356,7 @@ priv fn push_authored_plan(mut out: str, sources: Map<str, str>, e: fallow.mutat
     }
 }
 
-priv fn push_authored_run(mut out: str, sources: Map<str, str>, e: fallow.mutation.authored.Entry, outcome: Option<fallow.mutation.run.Outcome>) {
+priv fn push_authored_run(mut out: str, sources: Map<str, str>, e: fallow.mutation.authored.Entry, outcome: Option<fallow.mutation.run.Outcome>, include_killers: bool) {
     out.push("{\"id\":${std.json.encode(e.id)},\"mutant_id\":${std.json.encode(e.mutant_id)},\"file\":${std.json.encode(e.source)}")
     match e.resolution {
         .Applied(m) => {
@@ -359,7 +368,8 @@ priv fn push_authored_run(mut out: str, sources: Map<str, str>, e: fallow.mutati
             let detail = if r.detail.is_empty() { "" } else { ",\"$key\":${std.json.encode(r.detail)}" }
             let cache_field = if r.cache.is_empty() { "" } else { ",\"cache\":${std.json.encode(r.cache)}" }
             let covering = if r.status == "survived" || r.status == "no_coverage" { ",\"covering_tests\":${std.json.encode(r.covering_tests)}" } else { "" }
-            out.push(",\"status\":${std.json.encode(r.status)},\"tests\":${r.tests}$cache_field$detail$covering}")
+            let killers = if include_killers { ",\"killing_tests\":${std.json.encode(r.killers)}" } else { "" }
+            out.push(",\"status\":${std.json.encode(r.status)},\"tests\":${r.tests}$cache_field$detail$covering$killers}")
         }
         .NotApplied(reason) => {
             out.push(",\"operator\":\"authored\",\"find\":${std.json.encode(e.find)},\"replace\":${std.json.encode(e.replace)}")
@@ -534,8 +544,40 @@ priv fn file_digests(p: Plan) -> Map<str, str> {
     out
 }
 
-priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary, authored_pending: u64, files: Map<str, str>, run_k: str, cmp: Option<fallow.mutation.gate.Compare>, gates: fallow.mutation.gate.Outcomes) -> str {
+priv fn build_kill_matrix(reaching: [str], results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, authored_len: u64) -> KillMatrix {
+    let kills: Map<str, u64> = Map.new()
+    let unique: Map<str, u64> = Map.new()
+    for name in reaching {
+        if !kills.contains(name) { kills.insert(name.clone(), 0) }
+    }
+    for r in results {
+        let is_unique = r.killers.len() == 1
+        for name in r.killers {
+            kills.insert(name.clone(), (kills.get_cloned(name) ?? 0) + 1)
+            if is_unique { unique.insert(name.clone(), (unique.get_cloned(name) ?? 0) + 1) }
+        }
+    }
+    for idx in 0..authored_len {
+        if authored_outcomes.get_view(idx) is .Some(r) {
+            let is_unique = r.killers.len() == 1
+            for name in r.killers {
+                kills.insert(name.clone(), (kills.get_cloned(name) ?? 0) + 1)
+                if is_unique { unique.insert(name.clone(), (unique.get_cloned(name) ?? 0) + 1) }
+            }
+        }
+    }
+    let names: Vec<str> = [n.clone() for n in kills.keys()]
+    names.sort_by { a, b => a.cmp(b) }
+    let tests: Vec<KillMatrixEntry> = []
+    for name in names {
+        tests.push(KillMatrixEntry { name: name.clone(), kills: kills.get_cloned(name) ?? 0, unique_kills: unique.get_cloned(name) ?? 0 })
+    }
+    KillMatrix { tests }
+}
+
+priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary, authored_pending: u64, files: Map<str, str>, run_k: str, cmp: Option<fallow.mutation.gate.Compare>, km: Option<KillMatrix>, gates: fallow.mutation.gate.Outcomes) -> str {
     let completion = if s.counts.pending == 0 && authored_pending == 0 { "complete" } else { "partial" }
+    let include_killers = km.is_some()
     let out = envelope(p, "mutation", gates.exit_code)
     out.push("\"completion\":\"$completion\",\"run_key\":${std.json.encode(run_k)},\"files\":${std.json.encode(files)},\"summary\":${std.json.encode(s)},\"mutants\":[")
     for i in 0..results.len() {
@@ -545,23 +587,25 @@ priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_ou
         let detail = if r.detail.is_empty() { "" } else { ",\"$key\":${std.json.encode(r.detail)}" }
         let cache_field = if r.cache.is_empty() { "" } else { ",\"cache\":${std.json.encode(r.cache)}" }
         let covering = if r.status == "survived" || r.status == "no_coverage" { ",\"covering_tests\":${std.json.encode(r.covering_tests)}" } else { "" }
-        push_mutant(mut out, p.sources, p.mutants[i], ",\"status\":\"${r.status}\",\"tests\":${r.tests}$cache_field$detail$covering")
+        let killers = if include_killers { ",\"killing_tests\":${std.json.encode(r.killers)}" } else { "" }
+        push_mutant(mut out, p.sources, p.mutants[i], ",\"status\":\"${r.status}\",\"tests\":${r.tests}$cache_field$detail$covering$killers")
     }
     out.push("]")
     if p.has_authored {
         out.push(",\"authored\":[")
         for i in 0..p.authored.len() {
             if i > 0 { out.push(",") }
-            push_authored_run(mut out, p.sources, p.authored[i], authored_outcomes.get_cloned(i))
+            push_authored_run(mut out, p.sources, p.authored[i], authored_outcomes.get_cloned(i), include_killers)
         }
         out.push("]")
     }
     if cmp is .Some(c) { out.push(",\"compare\":${std.json.encode(c)}") }
+    if km is .Some(matrix) { out.push(",\"kill_matrix\":${std.json.encode(matrix)}") }
     out.push(",\"gate_outcomes\":${fallow.mutation.gate.outcomes_json(gates)}}\n")
     out
 }
 
-priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary, cmp: Option<fallow.mutation.gate.Compare>, gates: fallow.mutation.gate.Outcomes) -> str {
+priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary, authored_pending: u64, cmp: Option<fallow.mutation.gate.Compare>, km: Option<KillMatrix>, gates: fallow.mutation.gate.Outcomes) -> str {
     let out = "blood-fallow mutation\n${title(p)}\n"
     if p.has_authored {
         let (a_killed, a_timeout, a_survived, a_no_cov, a_compile, a_err, a_pending, a_not_applied) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -628,6 +672,19 @@ priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_o
         if c.pending > 0 { out.push(", ${c.pending} not tested") }
         if s.score is .Some(score) { out.push("\nmutation score: ${fallow.health.decimal(fallow.health.number.round(score * 1000.0, 0).to_u64())}%") }
         out.push("\n")
+    }
+    if km is .Some(matrix) {
+        let is_partial = s.counts.pending > 0 || authored_pending > 0
+        if matrix.tests.is_empty() {
+            out.push("\nkill matrix: no reaching tests\n")
+        } else {
+            let header = if is_partial { "kill matrix (partial; redundancy candidates require a complete run)" } else { "kill matrix" }
+            out.push("\n$header\n")
+            for t in matrix.tests {
+                let note = if !is_partial && t.unique_kills == 0 { " (redundancy candidate)" } else { "" }
+                out.push("  ${fallow.text.line(t.name)}: ${plural(t.kills, "kill")}, ${t.unique_kills} unique$note\n")
+            }
+        }
     }
     out.push(fallow.mutation.gate.human_summary(gates, cmp))
     out
@@ -704,13 +761,14 @@ priv fn compute_run_key(env_k: str, tree_k: str, p: Plan, o: Options, time_cap: 
         scope_commit: p.scope.commit.clone(), scope_paths: p.scope.paths.clone()
         operators: p.enabled_operators.clone(), max_mutants: o.max_mutants, time_cap
         authored_digest: p.authored_digest.clone(), plan_digest: p_digest.clone()
+        kill_matrix: o.kill_matrix
     })
 }
 
-priv fn cached_outcome(status: str, tests: u64, killed_by: str, reason: str, covering_tests: Vec<str>) -> fallow.mutation.run.Outcome {
+priv fn cached_outcome(status: str, tests: u64, killed_by: str, reason: str, covering_tests: Vec<str>, killing_tests: Vec<str>) -> fallow.mutation.run.Outcome {
     let detail = match status { "killed" | "timeout" => killed_by.clone(), _ => reason.clone() }
     let cache = if status == "pending" { "" } else { "hit" }
-    fallow.mutation.run.Outcome { status: status.clone(), detail, tests, covering_tests: covering_tests.clone(), cache }
+    fallow.mutation.run.Outcome { status: status.clone(), detail, tests, covering_tests: covering_tests.clone(), cache, killers: killing_tests.clone() }
 }
 
 struct FastEnv {
@@ -722,8 +780,8 @@ struct FastEnv {
 }
 
 /// Attempts the unchanged-tree fast path from `last.json` without creating a lab or running `blood test`.
-/// Returns `(automated_outcomes, authored_outcomes, run_key)` on a complete-run match.
-priv fn try_fast_path(o: Options, r: Request, p: Plan, env: FastEnv) -> Option<(Vec<fallow.mutation.run.Outcome>, Map<u64, fallow.mutation.run.Outcome>, str)> needs { std.sys.Fs, std.sys.Stdio } {
+/// Returns `(automated_outcomes, authored_outcomes, kill_matrix, run_key)` on a complete-run match.
+priv fn try_fast_path(o: Options, r: Request, p: Plan, env: FastEnv) -> Option<(Vec<fallow.mutation.run.Outcome>, Map<u64, fallow.mutation.run.Outcome>, Option<KillMatrix>, str)> needs { std.sys.Fs, std.sys.Stdio } {
     if o.no_cache || compares_last_cache(r.root, o.compare) { return .None }
     let env_meta = fallow.mutation.cache.load_env(r.root, env.blood_ver, env.blood_ver_json) ?? { return .None }
     let env_k = fallow.mutation.cache.env_key(env.blood_ver, env_meta.compiler_hash, env_meta.target)
@@ -732,6 +790,7 @@ priv fn try_fast_path(o: Options, r: Request, p: Plan, env: FastEnv) -> Option<(
     let cached = fallow.mutation.cache.load_matching_last(r.root, rk) ?? { return .None }
     if cached.scope.mode != p.scope.mode || cached.scope.functions != p.functions { return .None }
     if cached.mutants.len() != p.mutants.len() || cached.authored.len() != p.authored.len() { return .None }
+    if o.kill_matrix && cached.kill_matrix.is_none() { return .None }
     for i in 0..p.mutants.len() {
         if cached.mutants[i].mutant_id != p.mutants[i].id { return .None }
     }
@@ -740,16 +799,24 @@ priv fn try_fast_path(o: Options, r: Request, p: Plan, env: FastEnv) -> Option<(
     }
     let results: Vec<fallow.mutation.run.Outcome> = []
     for m in cached.mutants {
-        results.push(cached_outcome(m.status, m.tests, m.killed_by, m.reason, m.covering_tests))
+        results.push(cached_outcome(m.status, m.tests, m.killed_by, m.reason, m.covering_tests, m.killing_tests))
     }
     let authored_outcomes: Map<u64, fallow.mutation.run.Outcome> = Map.new()
     for i in 0..p.authored.len() {
         if p.authored[i].resolution is .Applied(_) {
             let a = cached.authored[i]
-            authored_outcomes.insert(i, cached_outcome(a.status, a.tests, a.killed_by, a.reason, a.covering_tests))
+            authored_outcomes.insert(i, cached_outcome(a.status, a.tests, a.killed_by, a.reason, a.covering_tests, a.killing_tests))
         }
     }
-    .Some((results, authored_outcomes, rk))
+    let km: Option<KillMatrix> = if o.kill_matrix {
+        match cached.kill_matrix {
+            .Some(ckm) => .Some(KillMatrix { tests: [KillMatrixEntry { name: t.name.clone(), kills: t.kills, unique_kills: t.unique_kills } for t in ckm.tests] })
+            .None => return .None
+        }
+    } else {
+        .None
+    }
+    .Some((results, authored_outcomes, km, rk))
 }
 
 /// Runs the tests of the mutants.
@@ -780,18 +847,19 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
     if baseline is .Some(b) { fallow.mutation.gate.check_overlap(b, [m.id.clone() for m in run_list])? }
 
     let fast_env = FastEnv { base: base.clone(), plan_digest: p_digest.clone(), blood_ver: blood_ver.clone(), blood_ver_json: blood_ver_json.clone(), time_cap }
-    let (results, authored_outcomes, rk, fast_hit) = if try_fast_path(o, r, p, fast_env) is .Some((fast_res, fast_auth, fast_rk)) {
-        (fast_res, fast_auth, fast_rk, true)
+    let (results, authored_outcomes, km, rk, fast_hit) = if try_fast_path(o, r, p, fast_env) is .Some((fast_res, fast_auth, fast_km, fast_rk)) {
+        (fast_res, fast_auth, fast_km, fast_rk, true)
     } else {
-        let (all_results, computed_rk) = if run_list.is_empty() {
+        let (all_results, reaching_tests, computed_rk) = if run_list.is_empty() {
             let tree_k = if (try fallow.mutation.lab.tree_digests(base)).ok() is .Some(td) { td.tree_key } else { "" }
             let env_k = fallow.mutation.cache.env_key(blood_ver, "", "")
             let empty: Vec<fallow.mutation.run.Outcome> = []
-            (empty, compute_run_key(env_k, tree_k, p, o, time_cap, p_digest))
+            let empty_reach: Vec<str> = []
+            (empty, empty_reach, compute_run_key(env_k, tree_k, p, o, time_cap, p_digest))
         } else {
             let run_opts = fallow.mutation.run.RunOptions {
                 limit: o.max_mutants, cap: time_cap, workers: effective_workers(o, c)
-                quiet: r.quiet, no_cache: o.no_cache, blood_ver: blood_ver.clone()
+                quiet: r.quiet, no_cache: o.no_cache, blood_ver: blood_ver.clone(), kill_matrix: o.kill_matrix
             }
             let ran = fallow.mutation.run.run(r.root, run_list, p.sources, run_opts, signals)?
             if !o.no_cache {
@@ -800,12 +868,13 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
                     compiler_hash: ran.compiler_hash, target: ran.target
                 })
             }
-            (ran.outcomes, compute_run_key(ran.env_key, ran.tree_key, p, o, time_cap, p_digest))
+            (ran.outcomes, ran.reaching_tests, compute_run_key(ran.env_key, ran.tree_key, p, o, time_cap, p_digest))
         }
         let a_map: Map<u64, fallow.mutation.run.Outcome> = Map.new()
         for k in 0..authored_count { a_map.insert(applied_positions[k], all_results[k].clone()) }
         let auto_res: Vec<fallow.mutation.run.Outcome> = [all_results[i].clone() for i in authored_count..all_results.len()]
-        (auto_res, a_map, computed_rk, false)
+        let built_km: Option<KillMatrix> = if o.kill_matrix { .Some(build_kill_matrix(reaching_tests, auto_res, a_map, p.authored.len())) } else { .None }
+        (auto_res, a_map, built_km, computed_rk, false)
     }
 
     let authored_survived: u64 = 0
@@ -844,11 +913,11 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
         survived: s.counts.survived, authored_survived, score: s.score, coverage: s.coverage, regressions: reg_count
     })
     let skip_save = o.no_cache || fast_hit || compares_last_cache(r.root, o.compare)
-    let json = if r.json || !skip_save { run_json(p, results, authored_outcomes, s, authored_pending, file_digests(p), rk, cmp, gates) } else { "" }
+    let json = if r.json || !skip_save { run_json(p, results, authored_outcomes, s, authored_pending, file_digests(p), rk, cmp, km, gates) } else { "" }
     if !skip_save {
         fallow.mutation.cache.save_last(r.root, json)
     } else if !o.no_cache && !fast_hit && !r.quiet {
         fallow.text.say("blood-fallow: skipped saving ${fallow.mutation.cache.LAST_REL} because `--compare` reads it; pass `--no-cache` to silence this notice")
     }
-    (if r.json { json } else { run_human(p, results, authored_outcomes, s, cmp, gates) }, gates.exit_code)
+    (if r.json { json } else { run_human(p, results, authored_outcomes, s, authored_pending, cmp, km, gates) }, gates.exit_code)
 }

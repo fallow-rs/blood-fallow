@@ -310,7 +310,8 @@ priv fn plan_defs() -> str {
         "status":{"enum":["killed","timeout","survived","no_coverage","compile_error","runtime_error","pending"]},
         "tests":{"$$ref":"#/$$defs/count"},
         "cache":{"enum":["hit","partial","miss"]},
-        "covering_tests":{"$$ref":"#/$$defs/strings"}},
+        "covering_tests":{"$$ref":"#/$$defs/strings"},
+        "killing_tests":{"$$ref":"#/$$defs/strings"}},
       "additionalProperties":{"type":"string"}},
     "authored_mutant":{"type":"object","required":["id","mutant_id","file","operator","find","replace"],"additionalProperties":false,
       "properties":{
@@ -335,7 +336,8 @@ priv fn plan_defs() -> str {
         "cache":{"enum":["hit","partial","miss"]},
         "killed_by":{"type":"string"},
         "reason":{"type":"string"},
-        "covering_tests":{"$$ref":"#/$$defs/strings"}
+        "covering_tests":{"$$ref":"#/$$defs/strings"},
+        "killing_tests":{"$$ref":"#/$$defs/strings"}
       },
       "if":{"required":["status"],"properties":{"status":{"const":"not_applied"}}},
       "then":{"required":["reason"],"properties":{"reason":{"enum":["hash-mismatch","find-missing","find-ambiguous","outside-function"]}}},
@@ -387,6 +389,20 @@ priv fn run_defs() -> str {
         "new":{"$$ref":"#/$$defs/count"},
         "missing":{"$$ref":"#/$$defs/count"}
       }},
+    "kill_matrix_test":{"type":"object",
+      "required":["name","kills","unique_kills"],
+      "additionalProperties":false,
+      "properties":{
+        "name":{"type":"string"},
+        "kills":{"$$ref":"#/$$defs/count"},
+        "unique_kills":{"$$ref":"#/$$defs/count"}
+      }},
+    "kill_matrix":{"type":"object",
+      "required":["tests"],
+      "additionalProperties":false,
+      "properties":{
+        "tests":{"type":"array","items":{"$$ref":"#/$$defs/kill_matrix_test"}}
+      }},
     "mutation":{"required":["kind","exit_code","scope","completion","run_key","files","summary","mutants","gate_outcomes"],"properties":{
       "kind":{"const":"mutation"},"exit_code":{"enum":[0,1]},"scope":{"$$ref":"#/$$defs/mutation_scope"},
       "completion":{"enum":["complete","partial"]},
@@ -409,6 +425,7 @@ priv fn run_defs() -> str {
         {"if":{"properties":{"status":{"enum":["pending","not_applied"]}}},"else":{"required":["cache"]}}
       ]}},
       "compare":{"$$ref":"#/$$defs/mutation_compare"},
+      "kill_matrix":{"$$ref":"#/$$defs/kill_matrix"},
       "gate_outcomes":{"type":"object","required":["mutation-survivors"],"additionalProperties":{"anyOf":[{"$$ref":"#/$$defs/gate"},{"$$ref":"#/$$defs/threshold_gate"}]}}
     }}
     """
@@ -488,6 +505,7 @@ priv fn saved_defs() -> str {
       "author":{"type":"string"},
       "tests":{"$$ref":"#/$$defs/count"},
       "covering_tests":{"$$ref":"#/$$defs/strings"},
+      "killing_tests":{"$$ref":"#/$$defs/strings"},
       "context":{"$$ref":"#/$$defs/mutation_context"}
     },
     "if":{"properties":{"state":{"const":"stale"}}},

@@ -1,22 +1,26 @@
-/// Additional default-tier mutation operators: arithmetic, logical, unary, range boundary, and return value.
+/// Additional default-tier and opt-in mutation operators.
 namespace fallow.mutation.ops
 
 @derive(Copy, Eq)
 pub enum ReturnKind { None, Bool, Int, Float, Str, Option, Vec, Map, Set }
 
-/// Per-function traversal state keeping chain, unary-run, and closure tracking linear in token count.
+/// Per-function traversal state keeping chain, unary-run, match, and closure tracking linear in token count.
 pub struct State {
     logical_block: u64 = 0
     logical_until: u64 = 0
     logical_binds: bool = false
     unary_until: u64 = 0
     owners: Vec<fallow.sign.Sign> = [.Other]
+    block_owners: Vec<fallow.sign.Sign> = [.Other]
     closures: Vec<bool> = [false]
     matches: Vec<bool> = [false]
     closure_depth: u64 = 0
+    pattern_stack: Vec<(u64, u64)> = []
+    is_pattern_until: u64 = 0
+    std_preds: Map<u64, str> = Map.new()
 }
 
-pub fn init_state() -> State { State {} }
+pub fn init_state(std_preds: Map<u64, str>) -> State { State { std_preds: std_preds.clone() } }
 
 priv fn word(s: fallow.mutation.Site, i: u64) -> view str from { s } { fallow.mutation.word(s, i) }
 
@@ -117,6 +121,16 @@ priv fn is_one_lit(s: fallow.mutation.Site, i: u64) -> bool {
     i < s.body.close && s.tokens[i].kind is .Number && is_one_text(word(s, i))
 }
 
+/// Finds the call target word token index directly before opening `(` at `b`, skipping `<...>` type arguments.
+priv fn call_name_before_paren(s: fallow.mutation.Site, b: u64) -> u64 {
+    let name = b - 1
+    if word(s, name) == ">" {
+        while name > s.body.open && word(s, name) != "<" { name -= 1 }
+        name -= 1
+    }
+    name
+}
+
 /// Whether the token is inside an argument list of `reserve` or `with_capacity`.
 priv fn in_capacity_hint(s: fallow.mutation.Site, blocks: Vec<u64>) -> bool {
     let k = blocks.len()
@@ -126,12 +140,7 @@ priv fn in_capacity_hint(s: fallow.mutation.Site, blocks: Vec<u64>) -> bool {
         let bw = word(s, b)
         if bw == "{" { return false }
         if bw != "(" { continue }
-        let name = b - 1
-        if word(s, name) == ">" {
-            while name > s.body.open && word(s, name) != "<" { name -= 1 }
-            name -= 1
-        }
-        if fallow.mutation.reserves(s, name) { return true }
+        if fallow.mutation.reserves(s, call_name_before_paren(s, b)) { return true }
     }
     false
 }
@@ -436,6 +445,7 @@ pub fn push_bracket(s: fallow.mutation.Site, i: u64, mut state: State) {
     let is_match = is_brace && (owner is .Match | .Catch)
     let is_closure = is_brace && !is_match && has_closure_arrow(s, i)
     state.owners.push(.Other)
+    state.block_owners.push(if is_brace { owner } else { .Other })
     state.matches.push(is_match)
     state.closures.push(is_closure)
     if is_closure { state.closure_depth += 1 }
@@ -444,6 +454,7 @@ pub fn push_bracket(s: fallow.mutation.Site, i: u64, mut state: State) {
 /// Restores closure and match block tracking when leaving a closing bracket.
 pub fn pop_bracket(mut state: State) {
     if state.owners.len() > 1 { let _ = state.owners.pop() ?? .Other }
+    if state.block_owners.len() > 1 { let _ = state.block_owners.pop() ?? .Other }
     if state.matches.len() > 1 { let _ = state.matches.pop() ?? false }
     if state.closures.len() > 1 {
         if state.closures.pop() ?? false && state.closure_depth > 0 { state.closure_depth -= 1 }
@@ -536,25 +547,42 @@ priv fn return_stmt(mut s: fallow.mutation.Site, i: u64, kind: ReturnKind, state
     emit_return_expr(mut s, kind, from, to)
 }
 
-/// Visits one token for the additional default-tier operators.
+/// Visits one token for the additional default-tier and opt-in operators.
 pub fn visit_token(mut s: fallow.mutation.Site, i: u64, blocks: Vec<u64>, in_attr: bool, kind: ReturnKind, mut state: State) {
     let t = s.tokens[i]
     let top = state.owners.len() - 1
+    let owner_before = state.owners[top]
     if t.kind is .Word && word(s, i - 1) != "." && is_block_owner(t.sign) {
         state.owners[top] = t.sign
     } else if t.sign == .Semicolon || t.sign == .Case {
         state.owners[top] = .Other
     }
     if in_attr { return }
+    if t.sign == .Brace && (owner_before is .Match | .Catch) {
+        visit_match_block(mut s, i, owner_before == .Match, mut state)
+    }
+    if t.kind is .Text {
+        string_literal(mut s, i, blocks, mut state)
+        return
+    }
     if t.kind is .Punct {
         arithmetic(mut s, i, blocks, state)
         logical(mut s, i, blocks[blocks.len() - 1], mut state)
         unary(mut s, i, mut state)
         range_boundary(mut s, i)
+        if t.sign == .Fallback { coalesce_fallback(mut s, i, blocks) }
         return
     }
-    if t.kind is .Word && t.sign == .Return {
-        return_stmt(mut s, i, kind, state)
+    if t.kind is .Word {
+        if t.sign == .Return { return_stmt(mut s, i, kind, state) }
+        if t.sign is .Return | .Break | .Continue { block_control_stmt(mut s, i, blocks, state) }
+        if t.sign == .Is && word(s, i - 1) != "." {
+            if s.enabled.contains("string-literal") {
+                state.is_pattern_until = std.num.max(state.is_pattern_until, is_pattern_end(s, i + 1))
+            }
+            predicate_is(mut s, i, blocks, state)
+        }
+        predicate_call(mut s, i, blocks, state)
     }
 }
 
@@ -569,10 +597,12 @@ priv fn is_stmt_assignment(s: fallow.mutation.Site, from: u64, to: u64) -> bool 
     false
 }
 
-/// Emits `return-value` for a plain tail expression of a function body with a supported declared return type.
+/// Emits `return-value` for a plain tail expression and `block-statement` for a void function body.
 pub fn visit_tail(mut s: fallow.mutation.Site, kind: ReturnKind) {
-    if kind is .None { return }
     let start = s.body.open + 1
+    let count: u64 = 0
+    let first_start = start
+    let first_end = start
     let last_start = start
     let last_end = start
     while start < s.body.close {
@@ -582,15 +612,758 @@ pub fn visit_tail(mut s: fallow.mutation.Site, kind: ReturnKind) {
         }
         let end = fallow.mutation.statement_end(s, start)
         if end <= start { break }
+        if count == 0 {
+            first_start = start
+            first_end = end
+        }
+        count += 1
         last_start = start
         last_end = end
         start = if end < s.body.close && word(s, end) == ";" { end + 1 } else { end }
     }
-    if last_start >= last_end { return }
+    if count > 0 && !s.body.returns && s.enabled.contains("block-statement") {
+        empty_void_body(mut s, count, first_start, first_end)
+    }
+    if kind is .None || last_start >= last_end { return }
     if last_end < s.body.close && word(s, last_end) == ";" { return }
     let first = word(s, last_start)
     let first_sign = s.tokens[last_start].sign
     if first == "{" || first == "@" || fallow.sign.is_keyword(first_sign) || fallow.syntax.starts_item(s.source, s.tokens, last_start) { return }
     if is_stmt_assignment(s, last_start, last_end) { return }
     emit_return_expr(mut s, kind, last_start, last_end)
+}
+
+// --- Opt-in operators ---
+
+priv fn strip_generics(name: str) -> str {
+    let at = name.find("<") ?? { return name.clone() }
+    name[0..at].clone()
+}
+
+priv fn shape_return_type(shape: str) -> str {
+    let at = shape.find("|") ?? shape.len()
+    shape[0..at].clone()
+}
+
+priv fn generic_args(ty: str) -> Vec<str> {
+    let open = ty.find("<") ?? { return [] }
+    if !ty.ends_with(">") || open + 1 >= ty.len() - 1 { return [] }
+    let inner = ty[open + 1..ty.len() - 1]
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let start: u64 = 0
+    for k in 0..inner.len() {
+        let c = inner.byte(k)
+        if c == '<' || c == '(' || c == '[' { depth += 1 }
+        else if (c == '>' || c == ')' || c == ']') && depth > 0 { depth -= 1 }
+        else if c == ',' && depth == 0 {
+            out.push(inner[start..k].clone())
+            start = k + 1
+        }
+    }
+    out.push(inner[start..inner.len()].clone())
+    out
+}
+
+priv fn substitute_generics(ret: str, args: Vec<str>) -> str {
+    if args.is_empty() || !ret.contains("'") { return ret.clone() }
+    let out = ret.clone()
+    if args.len() >= 1 { out = out.replace("'0", args[0]) }
+    if args.len() >= 2 { out = out.replace("'1", args[1]) }
+    out
+}
+
+priv fn is_option_type(ty: str) -> bool {
+    ty == "Option" || ty.starts_with("Option<") || ty == "std.option.Option" || ty.starts_with("std.option.Option<")
+}
+
+priv fn is_result_type(ty: str) -> bool {
+    ty == "Result" || ty.starts_with("Result<") || ty == "std.result.Result" || ty.starts_with("std.result.Result<")
+}
+
+priv fn is_str_or_bytes_type(ty: str) -> bool {
+    ty == "str" || ty == "std.text.Str" || ty == "Bytes" || ty == "std.bytes.Bytes"
+}
+
+priv fn is_vec_or_slice_type(ty: str) -> bool {
+    ty == "Vec" || ty.starts_with("Vec<") || ty == "std.vec.Vec" || ty.starts_with("std.vec.Vec<") || ty.starts_with("[")
+}
+
+priv fn std_prefix_for(ty: str) -> str {
+    if ty == "str" || ty == "std.text.Str" { return "std.text" }
+    if ty == "Bytes" || ty == "std.bytes.Bytes" { return "std.bytes" }
+    if ty == "Vec" || ty.starts_with("Vec<") || ty == "std.vec.Vec" || ty.starts_with("std.vec.Vec<") { return "Vec" }
+    if ty == "Map" || ty.starts_with("Map<") || ty == "std.map.Map" || ty.starts_with("std.map.Map<") { return "Map" }
+    if ty == "Set" || ty.starts_with("Set<") || ty == "std.set.Set" || ty.starts_with("std.set.Set<") { return "Set" }
+    if is_option_type(ty) { return "Option" }
+    if is_result_type(ty) { return "Result" }
+    if ty.starts_with("[") { return "std.slice" }
+    ""
+}
+
+priv fn unwrap_elem_type(ty: str) -> str {
+    if ty.starts_with("Vec<") || ty.starts_with("std.vec.Vec<") {
+        let args = generic_args(ty)
+        return if args.is_empty() { "" } else { args[0].clone() }
+    }
+    if ty.starts_with("[") && ty.ends_with("]") && ty.len() > 2 {
+        let inner = ty[1..ty.len() - 1]
+        let semi = inner.find(";") ?? inner.len()
+        return inner[0..semi].clone()
+    }
+    ""
+}
+
+priv fn step_std_type(cur: str, step: str) -> str {
+    if step == "^" { return "Result<?,?>" }
+    if step == "]" { return if cur.is_empty() { "[?]" } else { "[$cur]" } }
+    if cur.is_empty() { return "" }
+    if step == "-" {
+        if cur == "str" || cur == "std.text.Str" { return "str" }
+        if cur == "Bytes" || cur == "std.bytes.Bytes" { return "[u8]" }
+        if is_vec_or_slice_type(cur) { return "[?]" }
+        return ""
+    }
+    if step == "?" || step == "~" {
+        if (try cur.find("^")).ok() is .Some(at) { return cur[0..at].clone() }
+        if is_option_type(cur) || is_result_type(cur) {
+            let args = generic_args(cur)
+            return if args.is_empty() { "" } else { args[0].clone() }
+        }
+        return ""
+    }
+    if step == "[" || step == "*" { return unwrap_elem_type(cur) }
+    if step.starts_with("(") {
+        let m = strip_generics(step[1..step.len()].clone())
+        let prefix = std_prefix_for(cur)
+        if prefix.is_empty() { return "" }
+        let shape = fallow.standard.shape("$prefix.$m")
+        if shape.is_empty() { return "" }
+        return substitute_generics(shape_return_type(shape), generic_args(cur))
+    }
+    if step.starts_with(")") {
+        let shape = fallow.standard.shape(strip_generics(step[1..step.len()].clone()))
+        return if shape.is_empty() { "" } else { shape_return_type(shape) }
+    }
+    ""
+}
+
+priv fn resolve_std_type(desc: str) -> str {
+    if desc.is_empty() { return "" }
+    let parts = [p.clone() for p in desc.split("|")]
+    if parts.is_empty() { return "" }
+    let first = parts[0]
+    if first.starts_with("@") {
+        return if parts.len() == 1 { first.clone() } else { "" }
+    }
+    let cur = if first.starts_with(":") {
+        first[1..first.len()].clone()
+    } else if first.starts_with("=") {
+        let shape = fallow.standard.shape(strip_generics(first[1..first.len()].clone()))
+        if shape.is_empty() { "" } else { shape_return_type(shape) }
+    } else {
+        ""
+    }
+    for k in 1..parts.len() { cur = step_std_type(cur, parts[k]) }
+    cur
+}
+
+priv fn predicate_matches_type(method: str, ty: str) -> bool {
+    if ty.is_empty() { return false }
+    match method {
+        "is_some" | "is_none" => is_option_type(ty) || ty == "@Option" || ty == "@std.option.Option"
+        "is_ok" | "is_err" => is_result_type(ty) || ty == "@Result" || ty == "@std.result.Result"
+        "starts_with" | "ends_with" => is_str_or_bytes_type(ty) || ty == "@std.text" || ty == "@std.bytes"
+        "any" | "all" => is_vec_or_slice_type(ty) || ty == "@Vec" || ty == "@std.slice"
+        "min" | "max" => ty == "@std.num"
+        _ => false
+    }
+}
+
+/// Precomputes confirmed `std` receivers for candidate `predicate-pair` calls and excludes
+/// `is .None`/`.Some`/`.Ok`/`.Err` checks whose subject is positively known to be another type.
+pub fn std_predicates(source: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, left: view std.sync.Atomic<i64>) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    let code = fallow.scope.code(source, tokens, item, left)
+    let found = fallow.scope.locals(code, item)
+    let locals = fallow.receiver.Locals.new(code, item, move found)
+    for i in item.start + 1..item.end {
+        if tokens[i].inner || !(tokens[i].kind is .Word) { continue }
+        if tokens[i].sign == .Is && tokens[i - 1].sign != .Dot {
+            let ty = resolve_std_type(locals.before(code, i))
+            if !ty.is_empty() && !ty.starts_with("@") && !ty.contains("'") && !ty.contains("?") {
+                out.insert(i, ty)
+            }
+            continue
+        }
+        if tokens[i - 1].sign != .Dot { continue }
+        let w = fallow.syntax.word_at(source, tokens, i)
+        if !(w is "is_some" | "is_none" | "is_ok" | "is_err" | "starts_with" | "ends_with" | "any" | "all" | "min" | "max") { continue }
+        let ty = resolve_std_type(locals.before(code, i - 1))
+        if predicate_matches_type(w, ty) { out.insert(i, ty) }
+    }
+    out
+}
+
+priv fn is_empty_string_lit(text: str) -> bool {
+    if text == "\"\"" || text == "r\"\"" { return true }
+    if text.starts_with("\"\"\"") && text.ends_with("\"\"\"") { return text.len() <= 6 }
+    if text.starts_with("r#") {
+        let q = text.find("\"") ?? { return false }
+        let hashes = q - 1
+        return q + 1 == text.len() - hashes - 1
+    }
+    false
+}
+
+priv fn in_match_pattern(i: u64, mut state: State) -> bool {
+    while !state.pattern_stack.is_empty() {
+        let top = state.pattern_stack[state.pattern_stack.len() - 1]
+        if top.1 <= i {
+            let _ = state.pattern_stack.pop() ?? (0, 0)
+            continue
+        }
+        return i >= top.0
+    }
+    false
+}
+
+/// Token index after the pattern that starts right after `is` at `from`.
+priv fn is_pattern_end(s: fallow.mutation.Site, from: u64) -> u64 {
+    let k = from
+    while k < s.body.close {
+        if s.tokens[k].inner {
+            k += 1
+            continue
+        }
+        if k > from && s.tokens[k].nl && fallow.mutation.is_closed(s, k) && !fallow.mutation.goes_on(s, k) { break }
+        let sign = s.tokens[k].sign
+        if sign is .And | .Or | .Comma | .Semicolon | .ParenEnd | .SquareEnd | .BraceEnd | .Case | .Equal | .Fallback { break }
+        if sign is .If | .While | .Else | .Return | .Break | .Continue | .Let | .Match | .For | .Loop { break }
+        let w = word(s, k)
+        if w == "==" || w == "!=" || w == "<" || w == "<=" || w == ">" || w == ">=" { break }
+        if sign == .Brace {
+            if k > from && s.tokens[k - 1].kind is .Word && fallow.syntax.is_upper_at(s.source, s.tokens, k - 1) {
+                k = fallow.syntax.skip_brackets(s.tokens, k)
+                continue
+            }
+            break
+        }
+        if sign is .Paren | .Square {
+            k = fallow.syntax.skip_brackets(s.tokens, k)
+            continue
+        }
+        k += 1
+    }
+    std.num.min(k, s.body.close)
+}
+
+priv fn arg_index_in(s: fallow.mutation.Site, open: u64, at: u64) -> u64 {
+    let n: u64 = 0
+    let k = open + 1
+    while k < at {
+        if !s.tokens[k].inner && s.tokens[k].sign == .Comma { n += 1 }
+        k = fallow.mutation.after(s, k)
+    }
+    n
+}
+
+priv fn is_std_test_assert_eq(s: fallow.mutation.Site, name: u64) -> bool {
+    if word(s, name) != "assert_eq" || name < s.body.open + 4 { return false }
+    word(s, name - 1) == "." && word(s, name - 2) == "test" && word(s, name - 3) == "." && word(s, name - 4) == "std"
+}
+
+priv fn in_debug_string_call(s: fallow.mutation.Site, i: u64, blocks: Vec<u64>) -> bool {
+    let k = blocks.len()
+    while k > 0 {
+        k -= 1
+        let b = blocks[k]
+        let bw = word(s, b)
+        if bw == "{" { return false }
+        if bw != "(" { continue }
+        let name = call_name_before_paren(s, b)
+        let fn_name = word(s, name)
+        if fn_name == "dbg" || fn_name == "eprintln" || fn_name.starts_with("write_err") || fn_name == "fail_msg" {
+            return true
+        }
+        if is_std_test_assert_eq(s, name) && arg_index_in(s, b, i) == 2 { return true }
+    }
+    false
+}
+
+priv fn string_literal(mut s: fallow.mutation.Site, i: u64, blocks: Vec<u64>, mut state: State) {
+    if !s.enabled.contains("string-literal") { return }
+    let t = s.tokens[i]
+    if t.lo >= t.hi { return }
+    let first_byte = s.source.byte(t.lo)
+    if first_byte == 'b' || first_byte == 'c' { return }
+    // Skip tagged string literals such as `html"..."` or `re"..."`.
+    if i > s.body.open && s.tokens[i - 1].hi == t.lo && s.tokens[i - 1].kind is .Word && !s.tokens[i - 1].inner { return }
+    // Skip interpolated strings (`$name` / `${expr}` emit inner tokens right after `.Text`).
+    if i + 1 < s.tokens.len() && s.tokens[i + 1].inner { return }
+    if i < state.is_pattern_until || in_match_pattern(i, mut state) { return }
+    let text = s.source[t.lo..t.hi]
+    let replacement = if is_empty_string_lit(text) { "\"fallow\"" } else { "\"\"" }
+    let reason = if in_debug_string_call(s, i, blocks) { "debug-output" } else { "" }
+    fallow.mutation.add(mut s, "string-literal", t.lo, t.hi, t.line, replacement, reason)
+}
+
+/// Returns `true` when the expression ending at `expr_end` is the sole condition of an `if` or `while`.
+priv fn is_whole_condition(s: fallow.mutation.Site, at: u64, expr_end: u64, blocks: Vec<u64>) -> bool {
+    if !s.enabled.contains("negate-condition") { return false }
+    let block = blocks[blocks.len() - 1]
+    if word(s, block) != "{" { return false }
+    let k = at
+    while k > block + 1 {
+        let p = k - 1
+        if s.tokens[p].inner {
+            k = p
+            continue
+        }
+        let ps = s.tokens[p].sign
+        if ps is .If | .While && word(s, p - 1) != "." {
+            let cstart = p + 1
+            let cend = fallow.mutation.condition_end(s, cstart)
+            return expr_end == cend && !fallow.mutation.binds(s, cstart, cend)
+        }
+        if ps is .ParenEnd | .SquareEnd | .BraceEnd {
+            let span = s.tokens[p].span
+            if span > 0 && p >= span && p - span > block {
+                k = p - span
+                continue
+            }
+            return false
+        }
+        if ps is .And | .Or | .Not | .Semicolon | .Comma | .Equal | .Case | .Fallback { return false }
+        let pw = word(s, p)
+        if pw == "==" || pw == "!=" || pw == "<" || pw == "<=" || pw == ">" || pw == ">=" { return false }
+        if s.tokens[k].nl && fallow.mutation.is_closed(s, k) && !fallow.mutation.goes_on(s, k) { return false }
+        k = p
+    }
+    false
+}
+
+priv fn predicate_is(mut s: fallow.mutation.Site, i: u64, blocks: Vec<u64>, state: State) {
+    if !s.enabled.contains("predicate-pair") || word(s, i - 1) == "." { return }
+    if i + 2 >= s.body.close || s.tokens[i + 1].sign != .Dot { return }
+    let variant = word(s, i + 2)
+    if state.std_preds.get_view(i) is .Some(ty) {
+        let want_opt = variant == "None" || variant == "Some"
+        let want_res = variant == "Ok" || variant == "Err"
+        if (want_opt && !is_option_type(ty)) || (want_res && !is_result_type(ty)) { return }
+    }
+    let (end, replacement): (u64, str) = if variant == "None" {
+        if i + 3 < s.body.close && (s.tokens[i + 3].sign is .Paren | .Bar) { return }
+        (i + 3, ".Some(_)")
+    } else if variant == "Some" || variant == "Ok" || variant == "Err" {
+        if i + 5 >= s.body.close || s.tokens[i + 3].sign != .Paren || s.tokens[i + 4].sign != .Blank || s.tokens[i + 5].sign != .ParenEnd { return }
+        if i + 6 < s.body.close && s.tokens[i + 6].sign == .Bar { return }
+        let repl = match variant { "Some" => ".None", "Ok" => ".Err(_)", _ => ".Ok(_)" }
+        (i + 6, repl)
+    } else {
+        return
+    }
+    let lo = s.tokens[i + 1].lo
+    let hi = s.tokens[end - 1].hi
+    let reason = if is_whole_condition(s, i, end, blocks) { "duplicate" } else { "" }
+    fallow.mutation.add(mut s, "predicate-pair", lo, hi, s.tokens[i + 1].line, replacement, reason)
+}
+
+priv fn call_after_method(s: fallow.mutation.Site, i: u64, allow_trailing_brace: bool, empty_args_only: bool) -> Option<u64> {
+    let next = i + 1
+    if next < s.body.close && word(s, next) == "<" && !fallow.mutation.is_spaced(s, next) && fallow.mutation.angle_end(s, next) > next {
+        next = fallow.mutation.angle_end(s, next)
+    }
+    if next >= s.body.close { return .None }
+    if s.tokens[next].sign == .Paren {
+        let end = fallow.syntax.skip_brackets(s.tokens, next)
+        if empty_args_only && end != next + 2 { return .None }
+        return .Some(end)
+    }
+    if allow_trailing_brace && s.tokens[next].sign == .Brace && !s.tokens[next].nl {
+        return .Some(fallow.syntax.skip_brackets(s.tokens, next))
+    }
+    .None
+}
+
+priv fn predicate_call(mut s: fallow.mutation.Site, i: u64, blocks: Vec<u64>, state: State) {
+    if !s.enabled.contains("predicate-pair") { return }
+    let .Some(ty) = state.std_preds.get_cloned(i) else { return }
+    let w = word(s, i).to_owned()
+    let is_qualified = ty.starts_with("@")
+    let (replacement, complement, allow_brace, empty_args): (str, bool, bool, bool) = match w {
+        "is_some" => ("is_none", true, false, !is_qualified)
+        "is_none" => ("is_some", true, false, !is_qualified)
+        "is_ok" => ("is_err", true, false, !is_qualified)
+        "is_err" => ("is_ok", true, false, !is_qualified)
+        "starts_with" => ("ends_with", false, false, false)
+        "ends_with" => ("starts_with", false, false, false)
+        "any" => ("all", false, !is_qualified, false)
+        "all" => ("any", false, !is_qualified, false)
+        "min" => ("std.num.max", false, false, false)
+        "max" => ("std.num.min", false, false, false)
+        _ => return
+    }
+    let .Some(call_end) = call_after_method(s, i, allow_brace, empty_args) else { return }
+    let t = s.tokens[i]
+    let (lo, hi, line) = if ty == "@std.num" && i >= s.body.open + 4 {
+        (s.tokens[i - 4].lo, t.hi, s.tokens[i - 4].line)
+    } else {
+        (t.lo, t.hi, t.line)
+    }
+    let reason = if complement && is_whole_condition(s, i, call_end, blocks) { "duplicate" } else { "" }
+    fallow.mutation.add(mut s, "predicate-pair", lo, hi, line, replacement, reason)
+}
+
+/// Walks backward from `??` at `at` to find the start of `LHS`, returning `.None` if `LHS`
+/// does not start directly after `=`, `(`, `,`, `return`, or at a statement start.
+priv fn coalesce_lhs_start(s: fallow.mutation.Site, at: u64, block: u64) -> Option<u64> {
+    let k = at
+    while k > block + 1 {
+        let p = k - 1
+        if s.tokens[p].inner {
+            k = p
+            continue
+        }
+        let ps = s.tokens[p].sign
+        if ps is .Equal | .Paren | .Comma { return if k < at { .Some(k) } else { .None } }
+        if ps == .Return && word(s, p - 1) != "." { return if k < at { .Some(k) } else { .None } }
+        if ps is .Semicolon | .Brace { return if k < at { .Some(k) } else { .None } }
+        if k < at && s.tokens[k].nl && fallow.mutation.is_closed(s, k) && !fallow.mutation.goes_on(s, k) {
+            return .Some(k)
+        }
+        if ps is .ParenEnd | .SquareEnd | .BraceEnd {
+            let span = s.tokens[p].span
+            if span > 0 && p >= span && p - span > block {
+                k = p - span
+                continue
+            }
+            return .None
+        }
+        if ps is .Dot | .Question | .Try {
+            k = p
+            continue
+        }
+        if s.tokens[p].kind is .Word | .Number | .Text | .Char {
+            if s.tokens[p].kind is .Word && fallow.sign.is_keyword(ps) && !fallow.sign.is_name(ps) && word(s, p - 1) != "." {
+                return .None
+            }
+            k = p
+            continue
+        }
+        return .None
+    }
+    if k == block + 1 && k < at && (word(s, block) == "{" || word(s, block) == "(") { .Some(k) } else { .None }
+}
+
+priv fn is_unsuffixed_number(s: fallow.mutation.Site, idx: u64) -> bool {
+    if !(s.tokens[idx].kind is .Number) { return false }
+    let w = word(s, idx)
+    !(w.contains("u") || w.contains("i") || (w.contains("f") && !w.starts_with("0x")))
+}
+
+/// Whether `rhs_start..rhs_end` needs a surrounding type expectation in Blood (unsuffixed number,
+/// tuple containing an unsuffixed number, empty list `[]`, or dot-shorthand `.Variant`).
+priv fn is_untyped_rhs(s: fallow.mutation.Site, rhs_start: u64, rhs_end: u64) -> bool {
+    if rhs_start >= rhs_end { return true }
+    let first = s.tokens[rhs_start]
+    if first.sign == .Dot { return true }
+    if first.sign == .Square && rhs_start + 1 < rhs_end && s.tokens[rhs_start + 1].sign == .SquareEnd && rhs_start + 2 == rhs_end {
+        return true
+    }
+    if rhs_start + 1 == rhs_end && is_unsuffixed_number(s, rhs_start) { return true }
+    if first.sign == .Paren && fallow.syntax.skip_brackets(s.tokens, rhs_start) == rhs_end {
+        for k in rhs_start + 1..rhs_end - 1 {
+            if is_unsuffixed_number(s, k) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the `=` (directly or via an enclosing tuple `(`) before `lhs_start` belongs to a `let` binding
+/// without a `: Type` annotation.
+priv fn is_unannotated_let_rhs(s: fallow.mutation.Site, lhs_start: u64, blocks: Vec<u64>) -> bool {
+    let eq_at = if lhs_start > s.body.open + 2 && s.tokens[lhs_start - 1].sign == .Equal {
+        lhs_start - 1
+    } else {
+        let block = blocks[blocks.len() - 1]
+        if word(s, block) == "(" && block > s.body.open + 2 && s.tokens[block - 1].sign == .Equal { block - 1 } else { 0 }
+    }
+    if eq_at == 0 { return false }
+    let k = eq_at - 1
+    while k > s.body.open {
+        let sign = s.tokens[k].sign
+        if sign == .Colon { return false }
+        if sign == .Let && word(s, k - 1) != "." { return true }
+        if sign is .Semicolon | .Brace | .BraceEnd { return false }
+        if s.tokens[k + 1].nl && fallow.mutation.is_closed(s, k + 1) && !fallow.mutation.goes_on(s, k + 1) { return false }
+        k -= 1
+    }
+    false
+}
+
+priv fn coalesce_fallback(mut s: fallow.mutation.Site, i: u64, blocks: Vec<u64>) {
+    if !s.enabled.contains("coalesce-fallback") { return }
+    let rhs_start = i + 1
+    if rhs_start >= s.body.close || s.tokens[rhs_start].sign == .Brace { return }
+    if s.tokens[rhs_start].sign is .Return | .Break | .Continue | .Fail { return }
+    let .Some(lhs_start) = coalesce_lhs_start(s, i, blocks[blocks.len() - 1]) else { return }
+    if contains_move(s, lhs_start, i) { return }
+    let rhs_end = return_expr_end(s, rhs_start)
+    if rhs_end <= rhs_start { return }
+    if is_untyped_rhs(s, rhs_start, rhs_end) && is_unannotated_let_rhs(s, lhs_start, blocks) { return }
+    let lo = s.tokens[lhs_start].lo
+    let hi = fallow.mutation.text_end(s, rhs_start, rhs_end)
+    let rhs_lo = s.tokens[rhs_start].lo
+    let replacement = s.source[rhs_lo..hi].clone()
+    fallow.mutation.add(mut s, "coalesce-fallback", lo, hi, s.tokens[lhs_start].line, replacement, "")
+}
+
+@derive(Copy)
+struct MatchArm {
+    pat_start: u64
+    pat_end: u64
+    body_start: u64
+    body_end: u64
+    end: u64
+    wildcard: bool
+}
+
+priv fn body_signature(s: fallow.mutation.Site, from: u64, to: u64) -> str {
+    let lo = from
+    let hi = to
+    if lo < hi && word(s, lo) == "{" && fallow.syntax.skip_brackets(s.tokens, lo) == hi {
+        lo += 1
+        hi -= 1
+    }
+    while hi > lo && s.tokens[hi - 1].sign == .Semicolon { hi -= 1 }
+    let parts: Vec<str> = []
+    for k in lo..hi {
+        if !s.tokens[k].inner { parts.push(s.source[s.tokens[k].lo..s.tokens[k].hi].clone()) }
+    }
+    std.text.join(parts, "\0")
+}
+
+priv fn parse_match_arms(s: fallow.mutation.Site, open: u64, close: u64) -> Option<Vec<MatchArm>> {
+    let left = std.sync.Atomic.new(fallow.scope.FILE_STEPS)
+    let stub = fallow.syntax.Item {
+        kind: .Fn, visibility: .Priv, path: "", ns: ""
+        start: open, name_at: open, end: close + 1, line: 0, end_line: 0, external: false, bencher: false
+    }
+    let code = fallow.scope.code(s.source, s.tokens, stub, left)
+    let arms: Vec<MatchArm> = []
+    let at = open + 1
+    let to = fallow.scope.arrow(code, at, close)
+    while to < close {
+        let end = fallow.scope.arm_end(code, to, close) ?? { return .None }
+        let pat_end = at
+        while pat_end < to {
+            if s.tokens[pat_end].sign == .If && word(s, pat_end - 1) != "." { break }
+            pat_end = fallow.mutation.after(s, pat_end)
+        }
+        let body_start = to + 1
+        let body_end = if end > body_start && s.tokens[end - 1].sign == .Comma { end - 1 } else { end }
+        let wildcard = at == to - 1 && s.tokens[at].sign == .Blank
+        arms.push(MatchArm { pat_start: at, pat_end, body_start, body_end, end, wildcard })
+        at = end
+        to = fallow.scope.arrow(code, at, close)
+    }
+    .Some(arms)
+}
+
+/// Whether a match arm pattern in `from..to` binds any local variable name.
+priv fn pattern_binds_name(s: fallow.mutation.Site, from: u64, to: u64) -> bool {
+    for k in from..to {
+        if s.tokens[k].inner || !(s.tokens[k].kind is .Word) { continue }
+        let w = word(s, k)
+        if w == "_" || w == "true" || w == "false" || w == "mut" || w == "move" || w == "view" { continue }
+        let c = w.byte(0)
+        if !((c >= 'a' && c <= 'z') || c == '_') { continue }
+        if word(s, k - 1) == "." || word(s, k + 1) == "." { continue }
+        // In `Struct { field: pat }`, `field` followed by `:` is a field label, not a binding.
+        if k + 1 < to && s.tokens[k + 1].sign == .Colon { continue }
+        return true
+    }
+    false
+}
+
+priv fn visit_match_block(mut s: fallow.mutation.Site, open: u64, is_match: bool, mut state: State) {
+    let want_arms = is_match && s.enabled.contains("match-arm")
+    let want_strings = s.enabled.contains("string-literal")
+    if !want_arms && !want_strings { return }
+    let close = fallow.syntax.skip_brackets(s.tokens, open) - 1
+    if close <= open || close >= s.body.close { return }
+    let .Some(arms) = parse_match_arms(s, open, close) else { return }
+    if want_strings {
+        // Push in reverse order so `state.pattern_stack` pops arms strictly in source order (amortized O(1)).
+        let k = arms.len()
+        while k > 0 {
+            k -= 1
+            let arm = arms[k]
+            if arm.pat_start < arm.pat_end { state.pattern_stack.push((arm.pat_start, arm.pat_end)) }
+        }
+    }
+    if !want_arms { return }
+    let wild_idx = arms.len()
+    for idx in 0..arms.len() {
+        if arms[idx].wildcard {
+            wild_idx = idx
+            break
+        }
+    }
+    if wild_idx >= arms.len() { return }
+    let wild_sig = body_signature(s, arms[wild_idx].body_start, arms[wild_idx].body_end)
+    let sigs: Vec<str> = [body_signature(s, arms[idx].body_start, arms[idx].body_end) for idx in 0..wild_idx]
+    // An arm is equivalent only when it binds no name and every later arm up to `_` also shares `wild_sig`.
+    let tail_equal = Vec.filled<bool>(wild_idx, false)
+    let all_same = true
+    let k = wild_idx
+    while k > 0 {
+        k -= 1
+        all_same = all_same && sigs[k] == wild_sig
+        tail_equal[k] = all_same
+    }
+    for idx in 0..wild_idx {
+        let arm = arms[idx]
+        if arm.body_start >= arm.body_end { continue }
+        let equiv = tail_equal[idx] && !pattern_binds_name(s, arm.pat_start, arm.pat_end)
+        let reason = if equiv { "equal-branches" } else { "" }
+        let lo = s.tokens[arm.pat_start].lo
+        let hi = fallow.mutation.text_end(s, arm.pat_start, arm.end)
+        fallow.mutation.add(mut s, "match-arm", lo, hi, s.tokens[arm.pat_start].line, "", reason)
+    }
+}
+
+priv fn head_has_move_or_linear(s: fallow.mutation.Site) -> bool {
+    for k in s.body.head..s.body.open {
+        if !s.tokens[k].inner && (s.tokens[k].sign is .Move | .Linear) && word(s, k - 1) != "." { return true }
+    }
+    false
+}
+
+priv fn in_plain_loop(state: State) -> bool {
+    let k = state.block_owners.len()
+    while k > 0 {
+        k -= 1
+        if state.closures[k] { return false }
+        match state.block_owners[k] {
+            .Loop => return true
+            .While | .For => return false
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_diverging_else_or_fallback(s: fallow.mutation.Site, blocks: Vec<u64>) -> bool {
+    if blocks.len() < 2 { return false }
+    let block = blocks[blocks.len() - 1]
+    if block <= s.body.open + 1 { return false }
+    if s.tokens[block - 1].sign == .Fallback { return true }
+    if s.tokens[block - 1].sign != .Else { return false }
+    // `let pat = expr else { ... }` starts with `let` in the parent block.
+    let parent = blocks[blocks.len() - 2]
+    if word(s, parent) != "{" { return false }
+    let start = parent + 1
+    let end = fallow.mutation.statement_end(s, start)
+    while end <= block {
+        start = if word(s, end) == ";" { end + 1 } else { end }
+        end = fallow.mutation.statement_end(s, start)
+    }
+    s.tokens[start].sign == .Let
+}
+
+priv fn control_stmt_end(s: fallow.mutation.Site, i: u64) -> u64 {
+    let next = i + 1
+    if next >= s.body.close || s.tokens[next].nl || s.tokens[next].sign is .BraceEnd | .Semicolon | .Comma {
+        return next
+    }
+    return_expr_end(s, next)
+}
+
+/// Whether `block` is the tail of the enclosing statement chain up to `target_idx` in `blocks`,
+/// meaning control falls through directly to the end of `blocks[target_idx]` when the statement is removed.
+priv fn falls_through_to(s: fallow.mutation.Site, blocks: Vec<u64>, target_idx: u64) -> bool {
+    let k = blocks.len() - 1
+    while k > target_idx {
+        let child = blocks[k]
+        let parent = blocks[k - 1]
+        if word(s, parent) != "{" { return false }
+        let parent_close = fallow.syntax.skip_brackets(s.tokens, parent) - 1
+        let child_after = fallow.syntax.skip_brackets(s.tokens, child)
+        // Skip trailing `else { ... }` / `else if ...` chained onto an `if` branch.
+        let cur = child_after
+        while cur < parent_close && s.tokens[cur].sign == .Else {
+            cur += 1
+            if cur < parent_close && s.tokens[cur].sign == .If {
+                cur = fallow.mutation.condition_end(s, cur + 1)
+            }
+            if cur < parent_close && s.tokens[cur].sign == .Brace {
+                cur = fallow.syntax.skip_brackets(s.tokens, cur)
+            } else {
+                return false
+            }
+        }
+        while cur < parent_close && s.tokens[cur].sign == .Semicolon { cur += 1 }
+        if cur < parent_close { return false }
+        k -= 1
+    }
+    true
+}
+
+priv fn enclosing_loop_idx(state: State) -> Option<u64> {
+    let k = state.block_owners.len()
+    while k > 0 {
+        k -= 1
+        if state.closures[k] { return .None }
+        if state.block_owners[k] is .Loop | .While | .For { return .Some(k) }
+    }
+    .None
+}
+
+priv fn block_control_stmt(mut s: fallow.mutation.Site, i: u64, blocks: Vec<u64>, state: State) {
+    if !s.enabled.contains("block-statement") { return }
+    if word(s, i - 1) == "." || head_has_move_or_linear(s) { return }
+    let block = blocks[blocks.len() - 1]
+    let top = state.matches.len() - 1
+    if word(s, block) != "{" || state.matches[top] { return }
+    let first = i == block + 1 || word(s, i - 1) == ";" || (s.tokens[i].nl && fallow.mutation.is_closed(s, i))
+    if !first { return }
+    let sign = s.tokens[i].sign
+    if sign == .Break && in_plain_loop(state) { return }
+    let end = control_stmt_end(s, i)
+    let after_semi = if end < s.body.close && s.tokens[end].sign == .Semicolon { end + 1 } else { end }
+    let block_close = fallow.syntax.skip_brackets(s.tokens, block) - 1
+    let is_last = after_semi >= block_close
+    if is_last && is_diverging_else_or_fallback(s, blocks) { return }
+    if is_last && fallow.mutation.has_result_block(s, blocks, blocks.len() - 1) { return }
+    // A trailing `continue` that falls through to the end of its loop, or a bare trailing `return`
+    // that falls through to the end of a void function, is an equivalent no-op.
+    if is_last && sign == .Continue {
+        if enclosing_loop_idx(state) is .Some(loop_idx) && falls_through_to(s, blocks, loop_idx) { return }
+    }
+    if is_last && sign == .Return && !s.body.returns && end == i + 1 && state.closure_depth == 0 {
+        if falls_through_to(s, blocks, 0) { return }
+    }
+    let lo = s.tokens[i].lo
+    let hi = fallow.mutation.text_end(s, i, end)
+    fallow.mutation.add(mut s, "block-statement", lo, hi, s.tokens[i].line, "", "")
+}
+
+priv fn empty_void_body(mut s: fallow.mutation.Site, count: u64, first_start: u64, first_end: u64) {
+    if head_has_move_or_linear(s) { return }
+    let reason = ""
+    if count == 1 {
+        let stmt_lo = s.tokens[first_start].lo
+        let stmt_hi = fallow.mutation.text_end(s, first_start, first_end)
+        for m in s.out {
+            if m.lo == stmt_lo && m.hi == stmt_hi && (m.operator == "removed-call" || m.operator == "removed-assignment") {
+                reason = if m.skip_reason.is_empty() { "duplicate" } else { m.skip_reason.clone() }
+                break
+            }
+        }
+    }
+    let lo = s.tokens[s.body.open].lo
+    let hi = s.tokens[s.body.close].hi
+    fallow.mutation.add(mut s, "block-statement", lo, hi, s.tokens[s.body.open].line, "{}", reason)
 }

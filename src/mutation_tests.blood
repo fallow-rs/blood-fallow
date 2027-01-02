@@ -345,8 +345,11 @@ test "return values replace supported return types and skip unsafe sites" {
 
 test "operator selection parses groups, rejects unknown names, and scopes duplicates" {
     assert fallow.mutation.parse_operator_list("--operators", "default")?.len() == 11
-    assert fallow.mutation.parse_operator_list("--operators", "all")?.len() == 11
-    assert fallow.mutation.parse_operator_list("--operators", "opt-in")?.is_empty()
+    assert fallow.mutation.parse_operator_list("--operators", "opt-in")?.len() == 5
+    assert fallow.mutation.parse_operator_list("--operators", "all")?.len() == 16
+    assert fallow.mutation.parse_operator_list("--operators", "opt-in")? == [
+        "string-literal", "predicate-pair", "coalesce-fallback", "match-arm", "block-statement"
+    ]
     assert fallow.mutation.parse_operator_list("--operators", "arithmetic-operator, return-value")? == ["arithmetic-operator", "return-value"]
     let bad = try {
         let _ = fallow.mutation.parse_operator_list("--operators", "bogus")?
@@ -362,6 +365,184 @@ test "operator selection parses groups, rejects unknown names, and scopes duplic
     assert mutants_ops("if a == b { return }", ["negate-condition", "relational-operator"]) == ["negate-condition a == b -> !(a == b) [duplicate]", "relational-operator == -> !="]
     assert mutants_ops("while true { return }", ["negate-condition"]) == ["negate-condition true -> !(true)"]
     assert fallow.mutation.reason_text("identity-operand") == "the operand does not change the result"
+}
+
+test "string-literal mutates plain strings and skips interpolation, prefixes, patterns, attributes, and debug labels" {
+    assert mutants_ops("let x = \"hi\"\nlet y = \"\"\nlet z = r\"raw\"\nlet w = r#\"\"#", ["string-literal"]) == [
+        "string-literal \"hi\" -> \"\"", "string-literal \"\" -> \"fallow\""
+        "string-literal r\"raw\" -> \"\"", "string-literal r#\"\"# -> \"fallow\""
+    ]
+    // Skip interpolated, byte, C, tagged, attribute, match-pattern, and is-pattern strings.
+    assert mutants_ops("let a = \"$$x\"\nlet b = \"$${x + 1}\"\nlet c = b\"hi\"\nlet d = c\"hi\"\nlet e = html\"<b>\"", ["string-literal"]) == []
+    assert mutants_ops("@note(\"attr\")\nif s is \"a\" | \"b\" { return }\nif opt is .Some(\"k\") { return }", ["string-literal"]) == []
+    // Comma ends an `is` pattern so subsequent strings in a list are still mutated.
+    assert mutants_ops("let xs = [x is .None, \"q\" == \"r\"]", ["string-literal"]) == [
+        "string-literal \"q\" -> \"\"", "string-literal \"r\" -> \"\""
+    ]
+    assert mutants_ops("let r = match s {\n    \"pat\" => \"body\"\n    \"p2\" if s != \"guard\" => \"b2\"\n    _ => \"\"\n}", ["string-literal"]) == [
+        "string-literal \"body\" -> \"\"", "string-literal \"guard\" -> \"\"", "string-literal \"b2\" -> \"\"", "string-literal \"\" -> \"fallow\""
+    ]
+    // Debug output and test assertion labels get `debug-output`, while compared values stay active.
+    assert mutants_ops("dbg(\"d\")\neprintln(\"e\")\nwrite_err(\"w\")\nwrite_err_bytes(\"wb\")\nstd.r#test.fail_msg(\"f\")", ["string-literal"]) == [
+        "string-literal \"d\" -> \"\" [debug-output]", "string-literal \"e\" -> \"\" [debug-output]"
+        "string-literal \"w\" -> \"\" [debug-output]", "string-literal \"wb\" -> \"\" [debug-output]"
+        "string-literal \"f\" -> \"\" [debug-output]"
+    ]
+    assert mutants_ops("std.r#test.assert_eq(got, \"want\", \"label\")", ["string-literal"]) == [
+        "string-literal \"want\" -> \"\"", "string-literal \"label\" -> \"\" [debug-output]"
+    ]
+    // `return-value` skips as duplicate when `string-literal` is also enabled.
+    assert of_ops("pub fn f() -> str { return \"ok\" }\n", ["string-literal", "return-value"]) == [
+        "return-value \"ok\" -> \"\" [duplicate]", "string-literal \"ok\" -> \"\""
+    ]
+}
+
+test "predicate-pair swaps confirmed std predicates, patterns, and min/max while skipping unknown receivers" {
+    let src = """
+        pub fn f(opt: Option<u64>, res: Result<u64, str>, s: str, xs: Vec<u64>, a: u64, b: u64, u: User) -> bool {
+            let p1 = opt.is_some()
+            let p2 = opt.is_none()
+            let p3 = res.is_ok()
+            let p4 = res.is_err()
+            let p5 = s.starts_with("a")
+            let p6 = s.ends_with("z")
+            let p7 = xs.any({ x => x > 0 })
+            let p8 = xs.all { x => x > 0 }
+            let m1 = std.num.min(a, b)
+            let m2 = std.num.max(a, b)
+            let p9 = opt is .Some(_)
+            let p10 = opt is .None
+            let p11 = res is .Ok(_)
+            let p12 = res is .Err(_)
+            let ok = (try parse(s)).is_ok()
+            let ok2 = (try parse(s)).ok().is_some()
+            for line in s.lines() { let _ = line.starts_with("#") }
+            // Unknown user receiver and binding patterns must not emit.
+            let _ = u.is_some()
+            let _ = u.starts_with("a")
+            let _ = u.any({ x => x > 0 })
+            if opt is .Some(v) { return v > 0 }
+            if opt is .Some(_) | .None { return true }
+            p1 && p2 && p3 && p4 && p5 && p6 && p7 && p8 && p9 && p10 && p11 && p12 && ok && ok2 && m1 == m2
+        }
+        """
+    assert of_ops(src, ["predicate-pair"]) == [
+        "predicate-pair is_some -> is_none", "predicate-pair is_none -> is_some"
+        "predicate-pair is_ok -> is_err", "predicate-pair is_err -> is_ok"
+        "predicate-pair starts_with -> ends_with", "predicate-pair ends_with -> starts_with"
+        "predicate-pair any -> all", "predicate-pair all -> any"
+        "predicate-pair std.num.min -> std.num.max", "predicate-pair std.num.max -> std.num.min"
+        "predicate-pair .Some(_) -> .None", "predicate-pair .None -> .Some(_)"
+        "predicate-pair .Ok(_) -> .Err(_)", "predicate-pair .Err(_) -> .Ok(_)"
+        "predicate-pair is_ok -> is_err", "predicate-pair is_some -> is_none"
+        "predicate-pair starts_with -> ends_with"
+    ]
+    // Whole if/while condition complement pairs skip `duplicate` when `negate-condition` is enabled.
+    let cond = "pub fn g(opt: Option<u64>, s: str, xs: Vec<u64>) {\n    if opt.is_some() { return }\n    while opt is .None { return }\n    if s.starts_with(\"a\") { return }\n    if xs.any({ x => x > 0 }) { return }\n    if opt.is_some() && s.starts_with(\"a\") { return }\n}\n"
+    let with_neg = of_ops(cond, ["predicate-pair", "negate-condition"])
+    assert with_neg.contains("predicate-pair is_some -> is_none [duplicate]")
+    assert with_neg.contains("predicate-pair .None -> .Some(_) [duplicate]")
+    assert with_neg.contains("predicate-pair starts_with -> ends_with")
+    assert with_neg.contains("predicate-pair any -> all")
+    assert with_neg.contains("predicate-pair is_some -> is_none")
+    // Without `negate-condition`, none are marked duplicate.
+    assert !of_ops(cond, ["predicate-pair"]).any({ m => m.contains("[duplicate]") })
+}
+
+test "coalesce-fallback replaces LHS ?? RHS with RHS only in safe expression positions" {
+    assert of_ops("pub fn f(x: Option<u64>, y: Option<u64>, z: Option<str>) -> u64 {\n    let a: u64 = x ?? 0\n    let b: u64 = (x ?? 1) + 2\n    let c = g(x ?? 3, y ?? 4)\n    let s = z ?? \"hi\"\n    if a == 0 { return x ?? 5 }\n    x ?? 6\n}\n", ["coalesce-fallback"]) == [
+        "coalesce-fallback x ?? 0 -> 0"
+        "coalesce-fallback x ?? 1 -> 1"
+        "coalesce-fallback x ?? 3 -> 3"
+        "coalesce-fallback y ?? 4 -> 4"
+        "coalesce-fallback z ?? \"hi\" -> \"hi\""
+        "coalesce-fallback x ?? 5 -> 5"
+        "coalesce-fallback x ?? 6 -> 6"
+    ]
+    // Block RHS, diverging RHS, invalid LHS start, `move` in LHS, and untyped RHS on unannotated `let` are skipped.
+    assert of_ops("pub fn f(x: Option<u64>, y: Option<u64>, move m: Option<u64>) -> u64 {\n    let a = x ?? { return 0 }\n    let b = x ?? return 1\n    let c = 1 + x ?? 2\n    let d = move m ?? 3\n    let e = x ?? 0\n    let _ = (x ?? 0, y ?? 1)\n    let _ = x ?? (0, 0)\n    let _ = x ?? .Other\n    let _ = x ?? []\n    if x ?? false { return 0 }\n    a + b + c + d + e\n}\n", ["coalesce-fallback"]) == []
+}
+
+test "match-arm removes non-wildcard arms when an unconditional wildcard exists and skips equal branches" {
+    let src = """
+        pub fn f(x: str) -> u64 {
+            match x {
+                "a" => 1
+                "b" => 0
+                "c" => { 0 }
+                _ => 0
+            }
+        }
+        """
+    assert of_ops(src, ["match-arm"]) == [
+        "match-arm \"a\" => 1 -> "
+        "match-arm \"b\" => 0 ->  [equal-branches]"
+        "match-arm \"c\" => { 0 } ->  [equal-branches]"
+    ]
+    // Comma-separated single-line match removes the comma cleanly.
+    let inline_src = "namespace app\npub fn f(s: str) -> str { match s { \"a\" | \"b\" => \"one\", _ => \"other\" } }\n"
+    let (list, _) = fallow.mutation.plan("a.blood", inline_src, { _, _ => true }, fallow.mutation.select(["match-arm"], true, [])?)
+    assert list.len() == 1 && list[0].apply(inline_src) == "namespace app\npub fn f(s: str) -> str { match s {  _ => \"other\" } }\n"
+    // Without an unconditional `_ =>`, nothing is emitted (including guarded `_ if ... =>`).
+    assert of_ops("pub fn f(x: bool) -> u64 { match x { true => 1, false => 2 } }\n", ["match-arm"]) == []
+    assert of_ops("pub fn f(x: u64) -> u64 { match x { 1 => 1, _ if x > 2 => 2, _ => 3 } }\n", ["match-arm"]).len() == 2
+    assert of_ops("pub fn f(x: u64) -> u64 { match x { 1 => 1, _ if x > 2 => 2 } }\n", ["match-arm"]) == []
+    // An arm before a different intermediate arm or one that shadows a binding is NOT `equal-branches`.
+    assert of_ops("pub fn f(x: u64) -> u64 { match x { n if n <= 5 => 10, 3 => 20, _ => 10 } }\n", ["match-arm"]) == [
+        "match-arm n if n <= 5 => 10, -> ", "match-arm 3 => 20, -> "
+    ]
+    assert of_ops("pub fn f(opt: Option<u64>, x: u64) -> u64 { match opt { .Some(x) => x, _ => x } }\n", ["match-arm"]) == [
+        "match-arm .Some(x) => x, -> "
+    ]
+}
+
+test "block-statement empties void bodies and removes safe control statements" {
+    assert of_ops("pub fn f(mut x: u64) {\n    x += 1\n    g(x)\n}\n", ["block-statement"]) == [
+        "block-statement {\n    x += 1\n    g(x)\n} -> {}"
+    ]
+    // Functions with return types, empty bodies, or move/linear heads are skipped for body emptying.
+    assert of_ops("pub fn r() -> u64 { 1 }\npub fn e() {}\npub fn m(move x: u64) { use_it(x)\n use_it(x) }\npub fn l(linear x: H) { drop(x)\n drop(x) }\n", ["block-statement"]) == []
+    // Single-statement void body covered by removed-call / removed-assignment skips duplicate when enabled.
+    assert of_ops("pub fn f(mut x: u64) { x += 1 }\n", ["block-statement", "removed-assignment"]).contains("block-statement { x += 1 } -> {} [duplicate]")
+    assert of_ops("pub fn f(mut x: u64) { x += 1 }\n", ["block-statement"]) == ["block-statement { x += 1 } -> {}"]
+    assert of_ops("pub fn f(x: u64) { dbg(x) }\n", ["block-statement", "removed-call"]).contains("block-statement { dbg(x) } -> {} [debug-output]")
+    // Early return, while/for break, and non-trailing continue are removed; break in loop, let-else/??,
+    // and trailing no-op continue/return are skipped.
+    let ctrl = """
+        pub fn f(xs: Vec<u64>, opt: Option<u64>) -> u64 {
+            let .Some(v) = opt else { return 0 }
+            let w = opt ?? { return 1 }
+            if v == 0 { return 2 }
+            for x in xs {
+                if x == 1 { break }
+                if x == 2 { continue }
+                v += x
+                if x == 9 { continue }
+            }
+            loop {
+                if v == 3 { break }
+                if v == 4 { continue }
+                v += 1
+            }
+            v + w
+        }
+        """
+    assert of_ops(ctrl, ["block-statement"]) == [
+        "block-statement return 2 -> "
+        "block-statement break -> "
+        "block-statement continue -> "
+        "block-statement continue -> "
+    ]
+    // Trailing bare return in a void function's last `if` falls through to the same end and is skipped.
+    assert of_ops("pub fn f(a: bool) {\n    work()\n    if a { return }\n}\n", ["block-statement"]) == [
+        "block-statement {\n    work()\n    if a { return }\n} -> {}"
+    ]
+    // Final return of a returning function or branch is not removed.
+    assert of_ops("pub fn f(a: bool) -> u64 { if a { return 1 } else { return 2 } }\n", ["block-statement"]) == []
+    assert of_ops("pub fn f() -> u64 { return 1 }\n", ["block-statement"]) == []
+    // Damaged input with unclosed call does not trap during planning.
+    let (damaged, _) = fallow.mutation.plan("bad.blood", "namespace app\npub fn f(n: u64) { g( }", { _, _ => true }, fallow.mutation.all_operators())
+    assert damaged.len() <= 2
 }
 
 test "Git hunks and file lists give the changed lines" {

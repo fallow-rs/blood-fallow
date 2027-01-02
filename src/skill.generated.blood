@@ -82,6 +82,7 @@ blood-fallow fix --plan plan.json --format json --quiet
 
 # Plan-only mutation analysis and read-only saved report queries
 blood-fallow mutation --plan --base origin/main --format json --quiet
+blood-fallow mutation --plan --operators all --base origin/main --format json --quiet
 blood-fallow mutation tasks --format json --quiet
 blood-fallow mutation inspect <mutant-id> --format json --quiet
 ```
@@ -207,6 +208,7 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--max-mutants` | none | `N` | mutation | Test at most N mutants. |
 | `--mutant-time-cap` | none | `TIME` | mutation | Maximum time for one mutant (default: 3m). |
 | `--workers` | none | `N` | mutation, mutation verify-tests | Number of parallel worker benches for mutation runs (1 to 64; default: auto). |
+| `--kill-matrix` | none | none | mutation | Run all reaching tests without stopping at the first killer and report a test kill matrix. |
 | `--operators` | none | `LIST` | mutation | Run only these mutation operators or groups (default, opt-in, all). |
 | `--exclude-operators` | none | `LIST` | mutation | Exclude these mutation operators or groups. |
 | `--report` | none | `FILE` | mutation tasks, mutation inspect | Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json). |
@@ -284,6 +286,8 @@ Mutation runs always include `mutation-survivors` in `gate_outcomes`:
 - When `--compare FILE` is passed, `mutation` reports add `compare` (`compared`, `not_compared`, `regressions[]` with earlier `killed_by`, `improvements`, `new`, `missing`) and the `mutation-regressions` gate, which fails when any previously `killed` or `timeout` mutant becomes `survived` or `no_coverage`. Only matched mutants with a test verdict on both sides count in `compared`; `pending`, `compile_error`, and `runtime_error` pairs count in `not_compared`.
 
 When `--mutants FILE` is passed, `mutation-plan` and `mutation` reports also include `authored[]` outside `summary` and the automated mutation score, and `mutation` reports add the `mutation-authored-survivors` gate to `gate_outcomes`. `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants (including authored mutants with optional `authored_id`, `intent`, and `author`). `mutation verify-tests` emits `kind: "mutation-verify-tests"` with `base`, `commit`, `production_hunks`, `summary`, `tests[]`, `warnings[]`, and `gate_outcomes["tests-detect-change"]`.
+
+When `--kill-matrix` is passed on a mutation run, each mutant in `mutants[]` (and each applied entry in `authored[]`) adds sorted `killing_tests`, and the top-level report adds `kill_matrix: { "tests": [{ "name", "kills", "unique_kills" }] }` sorted by test name. `unique_kills` counts mutants killed only by that test (`killing_tests.length == 1`). `mutation inspect` also includes `killing_tests` when the saved report contains it.
 
 ## Error Document
 
@@ -576,6 +580,20 @@ blood-fallow mutation verify-tests --base origin/main --format json --quiet
 ```
 
 `mutation verify-tests` runs every changed test in isolated `head` and `base` benches (reverting only production hunks in `base`), classifies each test as `fail_to_pass`, `needs_new_code`, `passes_on_base`, `fails_on_head`, or `timeout`, and evaluates the `tests-detect-change` gate. Pass `--report-only` to inspect the verdicts with exit code `0`. To mutate a path literally named `verify-tests`, pass `./verify-tests`.
+
+9. Select opt-in mutation operators (`string-literal`, `predicate-pair`, `coalesce-fallback`, `match-arm`, `block-statement`) with `--operators opt-in`, `--operators all`, or individual names, or set `mutation.operators` in `blood-fallow.json`:
+
+```bash
+blood-fallow mutation --plan --operators opt-in --base origin/main --format json --quiet
+```
+
+10. To identify redundant tests that kill no mutants uniquely, ask a person for approval and run `--kill-matrix` (cannot be combined with `--plan`):
+
+```bash
+blood-fallow mutation --base origin/main --kill-matrix --format json --quiet
+```
+
+`--kill-matrix` runs all reaching tests for each mutant without stopping at the first killer, records sorted `killing_tests` on each mutant, and emits top-level `kill_matrix.tests[]` with `kills` and `unique_kills`. Tests with `unique_kills: 0` in a complete run (`completion: "complete"`) are redundancy candidates. Because every reaching test runs against each mutant, raise `--mutant-time-cap` when slow or hanging tests would otherwise exceed the per-mutant cap and mark a mutant `pending`.
 "#
 
 pub fn files() -> Vec<File> {
@@ -590,4 +608,4 @@ pub fn files() -> Vec<File> {
     ]
 }
 
-pub fn tree_hash() -> str { "34230467133118335880548ad48183aa2ba6bfc3c0cea43b14511d2e92ba82c7" }
+pub fn tree_hash() -> str { "876b3e577b658d5b8cf8d42ab9812a996b86d0a04f85f698bf8636c090ecd992" }

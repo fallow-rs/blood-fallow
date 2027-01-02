@@ -101,10 +101,10 @@ test "mutation refuses options that it cannot use" {
             ["--all", "--no-baseline"], ["--all", "--max-mutants", "0"], ["--all", "--mutant-time-cap", "5"], ["--plan=x", "--all"]
             ["--plan", "--all", "--mode", "x"], ["--plan", "--all", "--coverage", "x.json"], ["--plan", "--base=--output=x"], ["--all", "--dry-run"], ["--plan", "--all", "--lean"], ["--plan", "--all", "-f", "markdown"], ["--all", "--file", "a.blood"]
             ["--plan", "--all", "--operators", "unknown-op"], ["--plan", "--all", "--exclude-operators", "unknown-op"], ["--plan", "--all", "--operators", ","]
-            ["--plan", "--all", "--operators", "opt-in"], ["--plan", "--all", "--exclude-operators", "default"]
+            ["--plan", "--all", "--kill-matrix"], ["--plan", "--all", "--operators", "opt-in", "--exclude-operators", "opt-in"], ["--plan", "--all", "--exclude-operators", "default"]
         ]
         for args in cases { assert mutation_problem("/p", args)? != "" }
-        for flag in ["--skipped", "--max-mutants=1", "--mutant-time-cap=1m", "--operators=default", "--exclude-operators=unary-operator"] {
+        for flag in ["--skipped", "--max-mutants=1", "--mutant-time-cap=1m", "--operators=default", "--exclude-operators=unary-operator", "--kill-matrix"] {
             assert command(["health", "--root", "/p", flag.clone()]) == 2
         }
         // `--plan` still has a value for `fix`.
@@ -781,5 +781,135 @@ test "workspace member cache preserves run_key across runs and works with parall
         std.sys.write_text(base_file, j1.replace("\"status\":\"survived\"", "\"status\":\"killed\",\"killed_by\":\"app.old\""))?
         let (j_cmp, c_cmp) = mutation_run("$dir/app", ["--all", "--operators", "relational-operator", "--compare", base_file, "-f", "json"])?
         assert c_cmp == 1 && j_cmp.contains("\"mutation-regressions\":{\"status\":\"fail\"") && j_cmp.contains("\"cache\":\"hit\"")
+    }
+}
+
+@timeout(ms: 180000)
+test "kill-matrix records all killing tests, computes unique kills, ignores single-killer cache hits, and replays fast path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-kill-matrix")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        let code = "namespace app\npub fn main() {}\npub fn adult(age: u64) -> bool { age >= 18 }\npub fn check(x: u64) -> bool { x > 0 }\n"
+        let tests = """
+            namespace app
+            test "t a" { assert adult(18) && !adult(17) && check(1) && !check(0) }
+            test "t b" { assert check(1) && !check(0) }
+            test "t c" { let _ = adult(30)\n let _ = check(5) }
+
+            """
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", code), ("a_tests.blood", tests)])?
+
+        // First populate single-killer verdict cache via a regular run.
+        let (reg_json, reg_code) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--workers", "1", "-f", "json"])?
+        assert reg_code == 0 && !reg_json.contains("\"kill_matrix\"") && !reg_json.contains("\"killing_tests\"")
+
+        // Now run with --kill-matrix: single-killer cache facts must NOT short-circuit `check` to 1 killer.
+        let (km_json, km_code) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--kill-matrix", "--workers", "1", "-f", "json"])?
+        assert km_code == 0
+        let doc = std.json.Value.parse(km_json)?
+        let mutants = doc.get("mutants")?
+        assert mutants.len() == 2
+        // Mutant 0 (`age >= 18` -> `age > 18`): killed uniquely by `app.t a`.
+        assert mutants.at(0)?.get("killed_by")?.as_str() == .Some("app.t a")
+        assert mutants.at(0)?.get("killing_tests")?.len() == 1
+        assert mutants.at(0)?.get("killing_tests")?.at(0)?.as_str() == .Some("app.t a")
+        // Mutant 1 (`x > 0` -> `x >= 0`): killed by BOTH `app.t a` and `app.t b`.
+        assert mutants.at(1)?.get("killed_by")?.as_str() == .Some("app.t a")
+        assert mutants.at(1)?.get("killing_tests")?.len() == 2
+        assert mutants.at(1)?.get("killing_tests")?.at(0)?.as_str() == .Some("app.t a")
+        assert mutants.at(1)?.get("killing_tests")?.at(1)?.as_str() == .Some("app.t b")
+        // Top-level kill_matrix is sorted deterministically and includes reaching 0-kill tests.
+        let km_tests = doc.get("kill_matrix")?.get("tests")?
+        assert km_tests.len() == 3
+        assert km_tests.at(0)?.get("name")?.as_str() == .Some("app.t a")
+        assert km_tests.at(0)?.get("kills")?.as_u64() == .Some(2)
+        assert km_tests.at(0)?.get("unique_kills")?.as_u64() == .Some(1)
+        assert km_tests.at(1)?.get("name")?.as_str() == .Some("app.t b")
+        assert km_tests.at(1)?.get("kills")?.as_u64() == .Some(1)
+        assert km_tests.at(1)?.get("unique_kills")?.as_u64() == .Some(0)
+        assert km_tests.at(2)?.get("name")?.as_str() == .Some("app.t c")
+        assert km_tests.at(2)?.get("kills")?.as_u64() == .Some(0)
+        assert km_tests.at(2)?.get("unique_kills")?.as_u64() == .Some(0)
+
+        // Second --kill-matrix run on unchanged tree hits fast path and preserves run_key and kill_matrix.
+        let (km2_json, km2_code) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--kill-matrix", "--workers", "1", "-f", "json"])?
+        assert km2_code == 0
+        let doc2 = std.json.Value.parse(km2_json)?
+        assert doc2.get("run_key")?.as_str() == doc.get("run_key")?.as_str()
+        assert doc2.get("summary")?.get("cache")?.get("hit")?.as_u64() == .Some(2)
+        assert doc2.get("kill_matrix")?.get("tests")?.len() == 3
+        assert doc2.get("mutants")?.at(1)?.get("killing_tests")?.len() == 2
+
+        // Human output includes the kill matrix and flags redundancy candidates.
+        let (human, hcode) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--kill-matrix", "--workers", "1"])?
+        assert hcode == 0 && human.contains("kill matrix")
+        assert human.contains("app.t a: 2 kills, 1 unique")
+        assert human.contains("app.t b: 1 kill, 0 unique (redundancy candidate)")
+        assert human.contains("app.t c: 0 kills, 0 unique (redundancy candidate)")
+
+        // Partial run (--max-mutants 1) omits redundancy candidate labels and notes partial matrix.
+        let (partial_human, pcode) = mutation_run(dir, ["--all", "--operators", "relational-operator", "--kill-matrix", "--max-mutants", "1", "--no-cache", "--workers", "1"])?
+        assert pcode == 0 && partial_human.contains("kill matrix (partial;") && !partial_human.contains("(redundancy candidate)")
+
+        // Saved report inspect shows killing_tests.
+        let m1_id = mutants.at(1)?.get("mutant_id")?.as_str() ?? ""
+        let (insp_json, icode) = mutation_run(dir, ["inspect", m1_id, "-f", "json"])?
+        assert icode == 0 && std.json.Value.parse(insp_json)?.get("killing_tests")?.len() == 2
+    }
+}
+
+@timeout(ms: 180000)
+test "opt-in operators execute cleanly end-to-end against real Blood tests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("fallow-opt-in-live")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = "${temp.path()}/app"
+        let code = """
+            namespace app
+            pub fn main() {}
+            pub fn greet(name: Option<str>) -> str {
+                let who = name ?? "world"
+                if who.starts_with("A") {
+                    match who {
+                        "Alice" => "hi Alice"
+                        _ => "hi A"
+                    }
+                } else {
+                    who.clone()
+                }
+            }
+            pub fn bump(mut out: Vec<u64>, n: u64) {
+                if n == 0 { return }
+                out.push(n)
+                out.push(n)
+            }
+
+            """
+        let tests = """
+            namespace app
+            test "t greet" {
+                assert greet(.Some("Alice")) == "hi Alice"
+                assert greet(.Some("Amy")) == "hi A"
+                assert greet(.Some("Bob")) == "Bob"
+                assert greet(.None) == "world"
+            }
+            test "t bump" {
+                let xs: Vec<u64> = []
+                bump(mut xs, 0)
+                assert xs.is_empty()
+                bump(mut xs, 7)
+                assert xs.len() == 2
+            }
+
+            """
+        health_write(dir, [("package.blood", MUTATION_APP), ("a.blood", code), ("a_tests.blood", tests)])?
+        let (json, code_out) = mutation_run(dir, ["--all", "--operators", "opt-in", "--workers", "1", "-f", "json"])?
+        assert code_out == 0
+        let doc = std.json.Value.parse(json)?
+        let counts = doc.get("summary")?.get("counts")?
+        assert (counts.get("killed")?.as_u64() ?? 0) >= 6
+        assert counts.get("compile_error")?.as_u64() == .Some(0)
+        assert counts.get("survived")?.as_u64() == .Some(0)
     }
 }

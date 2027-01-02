@@ -149,3 +149,17 @@ blood-fallow mutation verify-tests --base origin/main --format json --quiet
 ```
 
 `mutation verify-tests` runs every changed test in isolated `head` and `base` benches (reverting only production hunks in `base`), classifies each test as `fail_to_pass`, `needs_new_code`, `passes_on_base`, `fails_on_head`, or `timeout`, and evaluates the `tests-detect-change` gate. Pass `--report-only` to inspect the verdicts with exit code `0`. To mutate a path literally named `verify-tests`, pass `./verify-tests`.
+
+9. Select opt-in mutation operators (`string-literal`, `predicate-pair`, `coalesce-fallback`, `match-arm`, `block-statement`) with `--operators opt-in`, `--operators all`, or individual names, or set `mutation.operators` in `blood-fallow.json`:
+
+```bash
+blood-fallow mutation --plan --operators opt-in --base origin/main --format json --quiet
+```
+
+10. To identify redundant tests that kill no mutants uniquely, ask a person for approval and run `--kill-matrix` (cannot be combined with `--plan`):
+
+```bash
+blood-fallow mutation --base origin/main --kill-matrix --format json --quiet
+```
+
+`--kill-matrix` runs all reaching tests for each mutant without stopping at the first killer, records sorted `killing_tests` on each mutant, and emits top-level `kill_matrix.tests[]` with `kills` and `unique_kills`. Tests with `unique_kills: 0` in a complete run (`completion: "complete"`) are redundancy candidates. Because every reaching test runs against each mutant, raise `--mutant-time-cap` when slow or hanging tests would otherwise exceed the per-mutant cap and mark a mutant `pending`.

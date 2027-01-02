@@ -53,6 +53,8 @@ Mutation runs always include `mutation-survivors` in `gate_outcomes`:
 
 When `--mutants FILE` is passed, `mutation-plan` and `mutation` reports also include `authored[]` outside `summary` and the automated mutation score, and `mutation` reports add the `mutation-authored-survivors` gate to `gate_outcomes`. `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants (including authored mutants with optional `authored_id`, `intent`, and `author`). `mutation verify-tests` emits `kind: "mutation-verify-tests"` with `base`, `commit`, `production_hunks`, `summary`, `tests[]`, `warnings[]`, and `gate_outcomes["tests-detect-change"]`.
 
+When `--kill-matrix` is passed on a mutation run, each mutant in `mutants[]` (and each applied entry in `authored[]`) adds sorted `killing_tests`, and the top-level report adds `kill_matrix: { "tests": [{ "name", "kills", "unique_kills" }] }` sorted by test name. `unique_kills` counts mutants killed only by that test (`killing_tests.length == 1`). `mutation inspect` also includes `killing_tests` when the saved report contains it.
+
 ## Error Document
 
 On invalid CLI arguments, invalid configuration, or execution errors, `--format json` emits an error document on stdout and exits `2`:

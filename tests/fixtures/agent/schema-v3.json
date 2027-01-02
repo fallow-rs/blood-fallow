@@ -246,6 +246,7 @@
     "--max-mutants",
     "--mutant-time-cap",
     "--workers",
+    "--kill-matrix",
     "--operators",
     "--exclude-operators",
     "--report",
@@ -1115,6 +1116,15 @@
       "description": "Number of parallel worker benches for mutation runs (1 to 64; default: auto)."
     },
     {
+      "name": "--kill-matrix",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "mutation"
+      ],
+      "description": "Run all reaching tests without stopping at the first killer and report a test kill matrix."
+    },
+    {
       "name": "--operators",
       "aliases": [],
       "value": "LIST",
@@ -1474,6 +1484,31 @@
       "name": "return-value",
       "tier": "default",
       "summary": "Replace a returned expression with the default value of the declared type."
+    },
+    {
+      "name": "string-literal",
+      "tier": "opt-in",
+      "summary": "Replace a non-empty string literal with \"\" or an empty string literal with \"fallow\"."
+    },
+    {
+      "name": "predicate-pair",
+      "tier": "opt-in",
+      "summary": "Swap paired std predicates, pattern checks, and min or max calls."
+    },
+    {
+      "name": "coalesce-fallback",
+      "tier": "opt-in",
+      "summary": "Replace a ?? coalesce expression with its right-hand fallback."
+    },
+    {
+      "name": "match-arm",
+      "tier": "opt-in",
+      "summary": "Remove a non-wildcard match arm when a wildcard _ arm exists."
+    },
+    {
+      "name": "block-statement",
+      "tier": "opt-in",
+      "summary": "Empty a void function body or remove a return, break, or continue statement."
     }
   ],
   "severity_levels": [
@@ -4063,7 +4098,12 @@
             "logical-operator",
             "unary-operator",
             "range-boundary",
-            "return-value"
+            "return-value",
+            "string-literal",
+            "predicate-pair",
+            "coalesce-fallback",
+            "match-arm",
+            "block-statement"
           ]
         },
         "span": {
@@ -4102,6 +4142,9 @@
           ]
         },
         "covering_tests": {
+          "$ref": "#/$defs/strings"
+        },
+        "killing_tests": {
           "$ref": "#/$defs/strings"
         }
       },
@@ -4209,6 +4252,9 @@
           "type": "string"
         },
         "covering_tests": {
+          "$ref": "#/$defs/strings"
+        },
+        "killing_tests": {
           "$ref": "#/$defs/strings"
         }
       },
@@ -4403,6 +4449,11 @@
             "unary-operator",
             "range-boundary",
             "return-value",
+            "string-literal",
+            "predicate-pair",
+            "coalesce-fallback",
+            "match-arm",
+            "block-statement",
             "authored"
           ]
         },
@@ -4458,6 +4509,41 @@
         },
         "missing": {
           "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "kill_matrix_test": {
+      "type": "object",
+      "required": [
+        "name",
+        "kills",
+        "unique_kills"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "kills": {
+          "$ref": "#/$defs/count"
+        },
+        "unique_kills": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "kill_matrix": {
+      "type": "object",
+      "required": [
+        "tests"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/kill_matrix_test"
+          }
         }
       }
     },
@@ -4620,6 +4706,9 @@
         "compare": {
           "$ref": "#/$defs/mutation_compare"
         },
+        "kill_matrix": {
+          "$ref": "#/$defs/kill_matrix"
+        },
         "gate_outcomes": {
           "type": "object",
           "required": [
@@ -4754,6 +4843,11 @@
             "unary-operator",
             "range-boundary",
             "return-value",
+            "string-literal",
+            "predicate-pair",
+            "coalesce-fallback",
+            "match-arm",
+            "block-statement",
             "authored"
           ]
         },
@@ -4948,6 +5042,11 @@
             "unary-operator",
             "range-boundary",
             "return-value",
+            "string-literal",
+            "predicate-pair",
+            "coalesce-fallback",
+            "match-arm",
+            "block-statement",
             "authored"
           ]
         },
@@ -4973,6 +5072,9 @@
           "$ref": "#/$defs/count"
         },
         "covering_tests": {
+          "$ref": "#/$defs/strings"
+        },
+        "killing_tests": {
           "$ref": "#/$defs/strings"
         },
         "context": {

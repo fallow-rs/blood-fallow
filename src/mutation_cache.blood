@@ -28,6 +28,7 @@ pub struct RunKeyInput {
     pub time_cap: u64
     pub authored_digest: str
     pub plan_digest: str
+    pub kill_matrix: bool = false
 }
 
 /// Cached Blood toolchain metadata stored in `env.json` so unchanged-tree runs skip lab setup.
@@ -55,6 +56,7 @@ pub struct CachedMutant {
     pub killed_by: str = ""
     pub reason: str = ""
     pub covering_tests: Vec<str> = []
+    pub killing_tests: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -66,6 +68,19 @@ pub struct CachedAuthored {
     pub killed_by: str = ""
     pub reason: str = ""
     pub covering_tests: Vec<str> = []
+    pub killing_tests: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CachedKillMatrixEntry {
+    pub name: str
+    pub kills: u64
+    pub unique_kills: u64
+}
+
+@derive(std.Json)
+pub struct CachedKillMatrix {
+    pub tests: Vec<CachedKillMatrixEntry>
 }
 
 @derive(std.Json)
@@ -76,6 +91,7 @@ pub struct CachedLast {
     pub scope: CachedScope
     pub mutants: Vec<CachedMutant>
     pub authored: Vec<CachedAuthored> = []
+    pub kill_matrix: Option<CachedKillMatrix> = .None
 }
 
 /// One cached killing test observation for a `(edit_key, mutant_id)` pair.
@@ -196,6 +212,7 @@ pub fn run_key(input: RunKeyInput) -> str {
         "${input.time_cap}"
         input.authored_digest.clone()
         input.plan_digest.clone()
+        if input.kill_matrix { "1" } else { "0" }
     ]
     hash_parts("fallow-mutation-run-v1", parts)
 }

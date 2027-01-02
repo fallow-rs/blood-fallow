@@ -106,6 +106,7 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--max-mutants` | none | `N` | mutation | Test at most N mutants. |
 | `--mutant-time-cap` | none | `TIME` | mutation | Maximum time for one mutant (default: 3m). |
 | `--workers` | none | `N` | mutation, mutation verify-tests | Number of parallel worker benches for mutation runs (1 to 64; default: auto). |
+| `--kill-matrix` | none | none | mutation | Run all reaching tests without stopping at the first killer and report a test kill matrix. |
 | `--operators` | none | `LIST` | mutation | Run only these mutation operators or groups (default, opt-in, all). |
 | `--exclude-operators` | none | `LIST` | mutation | Exclude these mutation operators or groups. |
 | `--report` | none | `FILE` | mutation tasks, mutation inspect | Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json). |

@@ -77,6 +77,7 @@ blood-fallow fix --plan plan.json --format json --quiet
 
 # Plan-only mutation analysis and read-only saved report queries
 blood-fallow mutation --plan --base origin/main --format json --quiet
+blood-fallow mutation --plan --operators all --base origin/main --format json --quiet
 blood-fallow mutation tasks --format json --quiet
 blood-fallow mutation inspect <mutant-id> --format json --quiet
 ```
