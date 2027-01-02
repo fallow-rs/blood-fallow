@@ -54,6 +54,7 @@ struct Options {
     plan_set: bool
     approved: Option<str> = .None
     mutation: fallow.mutation.view.Options = fallow.mutation.view.Options {}
+    project: fallow.cli.project.Options = fallow.cli.project.Options {}
     type_aware: bool = false
     candidates: bool = false
 }
@@ -61,6 +62,14 @@ struct Options {
 priv const LOOKUP_HELP: str = ""
 
 priv const AUDIT_HELP: str = ""
+
+priv const PROJECT_HELP: str = """
+    project options:
+          --files                 include the list of project source files in project info
+          --entry-points          include entry points in project info
+          --boundaries            include boundary rules and namespaces in project info
+          --file PATH             filter project suppressions to PATH (repeatable)
+    """
 
 priv const MUTATION_HELP: str = """
     mutation options (default scope: the functions changed since the base ref):
@@ -99,6 +108,9 @@ priv const HELP: str = """
       inspect --file PATH        definitions, references, complexity, and findings
       inspect --symbol SYMBOL    the same details for one definition
       guard FILE...     boundary rules and violations for each file
+      project info               project packages, file count, entry points, and optional listings
+      project boundaries         configured namespace boundary rules and project namespaces
+      project suppressions       fallow-ignore suppression comments with reasons and staleness
       report --from FILE         render a saved JSON report without a project
       watch             repeat the checks when project files change
       fix               remove dead definitions, dependencies, and stale suppressions
@@ -141,7 +153,7 @@ priv const HELP: str = """
           --skip-analyses LIST    skip these analyses (bare, audit and watch)
           --only-rules LIST       report only these rules or groups (standalone analyses and fix)
           --skip-rules LIST       exclude these rules or groups (standalone analyses and fix)
-          --changed-since REF     git base ref for audit, mutation, and mutation verify-tests (alias: --base, default: origin/main)
+          --changed-since REF     git base ref for audit, mutation, mutation verify-tests, and project suppressions (alias: --base, default: origin/main except project suppressions)
           --baseline FILE         leave out the findings in FILE (dead-code only in bare mode)
           --save-baseline FILE    write the current findings to FILE (dead-code only in bare mode, not for watch)
           --no-baseline           ignore baseline configured in blood-fallow.json (audit never reads a baseline)
@@ -194,7 +206,7 @@ priv const HELP: str = """
 
 priv fn help_text() -> str {
     let sections: Vec<str> = [HELP.clone(), MUTATION_HELP.clone()]
-    for extra in [LOOKUP_HELP, AUDIT_HELP] {
+    for extra in [LOOKUP_HELP, AUDIT_HELP, PROJECT_HELP] {
         if !extra.is_empty() { sections.push(extra.clone()) }
     }
     sections.push("exit codes: 0 pass, 1 an enforced gate failed, 2 invalid input or execution error")
@@ -289,12 +301,15 @@ priv fn set_once(flag: str, already: bool) fails { fallow.project.Problem } {
 }
 
 priv fn parse_lookup_flag(a: str, inline: Option<str>, args: Vec<str>, mut i: u64, mut o: Options) -> bool fails { fallow.project.Problem } {
+    if a == "--file" {
+        o.project.files.push(take_value(a, inline, args, mut i, false)?)
+        return true
+    }
     match a {
-        "--file" | "--symbol" | "--path" | "--dependency" | "--trace" => {
+        "--symbol" | "--path" | "--dependency" | "--trace" => {
             if o.query.is_some() { fail problem("select only one lookup target") }
             let value = take_value(a, inline, args, mut i, false)?
             o.query = .Some(match a {
-                "--file" => .File(value)
                 "--symbol" => .Symbol(value)
                 "--path" => .Path(value, take_value(a, .None, args, mut i, false)?)
                 "--dependency" => .Dependency(value)
@@ -351,6 +366,7 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
             continue
         }
         if parse_lookup_flag(a, inline, args, mut i, mut o)? { continue }
+        if fallow.cli.project.parse_flag(a, inline, mut o.project)? { continue }
         if parse_audit_flag(a, inline, args, mut i, mut o) { continue }
         match a {
             "--guide" | "--agents" | "--hooks" | "--status" | "--check" | "--remove" => forbid_value(a, inline)?
@@ -565,6 +581,10 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
         fail problem("`--no-baseline` cannot be combined with `--baseline`")
     }
     if o.command.is_empty() { o.command = "combined" }
+    if !o.project.files.is_empty() && o.command != "project" {
+        if o.query.is_some() || o.project.files.len() > 1 { fail problem("select only one lookup target") }
+        o.query = .Some(.File(o.project.files[0].clone()))
+    }
     o
 }
 
@@ -845,6 +865,9 @@ priv fn protect_inputs(o: Options) needs { std.sys.Fs, std.sys.Env } fails { fal
     if o.command == "mutation" && !o.mutation.compare.is_empty() {
         inputs.push(from_root(o.root, o.mutation.compare))
     }
+    if o.command == "project" {
+        for path in o.project.files { inputs.push(from_root(o.root, path)) }
+    }
     let baselines: Vec<str> = [o.baseline.clone()]
     if o.command != "report" {
         // The command itself reports an invalid configuration.
@@ -925,6 +948,7 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
         return fallow.onboard.run(o.command, o.operands, o.flags, setup_opts, o.root, o.config, o.format)?
     }
     if o.command == "mutation" { return mutation(o)? }
+    if o.command == "project" { return (fallow.cli.project.dispatch(o.operands, o.project, o.root, settings(o)?, o.changed_since, o.changed_since_set, o.format)?, 0) }
     if dispatch_lookup(o)? is .Some(res) { return res }
     if o.command == "explain" { return (explain(o.operands, o.format)?, 0) }
     if o.command == "fix" { return (fix(o)?, 0) }
@@ -959,6 +983,9 @@ priv fn run(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sy
 priv fn full_command(o: Options) -> str {
     if o.command == "mutation" {
         if fallow.mutation.view.subcommand(o.operands) is .Some(sub) { return "mutation $sub" }
+    }
+    if o.command == "project" {
+        if fallow.cli.project.subcommand(o.operands) is .Some(sub) { return "project $sub" }
     }
     match o.query {
         .Some(q) if q.command().starts_with(o.command) => q.command()

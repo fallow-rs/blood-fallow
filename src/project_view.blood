@@ -1,0 +1,237 @@
+/// Read-only project info and boundary views.
+namespace fallow.project.view
+
+/// Section toggles for `project info`.
+@derive(Copy)
+pub struct InfoOptions {
+    pub files: bool = false
+    pub entry_points: bool = false
+    pub boundaries: bool = false
+}
+
+@derive(std.Json)
+struct PackageInfo {
+    name: str
+    path: str
+    origin: str
+}
+
+@derive(std.Json)
+struct EntryPointInfo {
+    path: str
+    source: str
+    symbol: str
+}
+
+@derive(std.Json)
+struct BoundaryRuleInfo {
+    from: str
+    deny: Vec<str>
+    reason: str
+}
+
+@derive(std.Json)
+struct NamespaceInfo {
+    name: str
+    file_count: u64
+}
+
+@derive(std.Json)
+struct BoundariesInfo {
+    configured: bool
+    rule_count: u64
+    rules: Vec<BoundaryRuleInfo>
+    namespace_count: u64
+    namespaces: Vec<NamespaceInfo>
+}
+
+struct InfoData {
+    packages: Vec<PackageInfo>
+    files: Vec<str>
+    entry_points: Vec<EntryPointInfo>
+    boundaries: Option<BoundariesInfo>
+    unread: Vec<str>
+}
+
+priv fn plural(n: u64, word: str) -> str {
+    if n == 1 { "1 $word" } else { "$n ${word}s" }
+}
+
+priv fn package_origin(root: str, p: fallow.project.Package) -> str needs { std.sys.Fs } {
+    if !p.has_workspace() { return "path" }
+    if p.dir.is_empty() && fallow.project.is_workspace(fallow.project.join(root, "workspace.blood")) { "workspace" } else { "member" }
+}
+
+priv fn collect_packages(root: str, packages: Vec<fallow.project.Package>) -> Vec<PackageInfo> needs { std.sys.Fs } {
+    let out: Vec<PackageInfo> = []
+    for p in packages {
+        let path = if p.dir.is_empty() { "." } else { p.dir.clone() }
+        out.push(PackageInfo { name: p.name.clone(), path, origin: package_origin(root, p) })
+    }
+    out.sort_by { a, b => if a.path != b.path { a.path.cmp(b.path) } else { a.name.cmp(b.name) } }
+    out
+}
+
+priv fn collect_files(sources: Vec<fallow.facts.Source>) -> Vec<str> {
+    let out = [s.path.clone() for s in sources]
+    out.sort()
+    out
+}
+
+/// Sorted relative paths of unreadable files and folders (folders end with `/`).
+pub fn unread_paths(unread: Vec<fallow.project.Unread>) -> Vec<str> {
+    let out = [if u.folder { "${u.path}/" } else { u.path.clone() } for u in unread]
+    out.sort()
+    out
+}
+
+priv fn prod_source(packages: Vec<fallow.project.Package>, d: fallow.graph.Def) -> str {
+    if fallow.dead.is_entry(packages, d) || fallow.dead.is_program(d) || d.external {
+        "package-entry"
+    } else {
+        "public-api"
+    }
+}
+
+priv fn collect_entry_points(input: fallow.analysis.Input, c: fallow.config.Config) -> Vec<EntryPointInfo> {
+    let g: view fallow.graph.Graph = input.graph
+    let api = fallow.partial.api(g, input.project, input.sources, input.facts, c.internalPackages)
+    let (prod_roots, test_roots) = fallow.dead.roots(g, api, input.project.packages)
+    let seen: Set<u64> = Set.new()
+    let out: Vec<EntryPointInfo> = []
+    for id in prod_roots {
+        if !seen.insert(id) { continue }
+        let d = g.defs[id]
+        out.push(EntryPointInfo {
+            path: input.sources[d.file].path.clone()
+            source: prod_source(input.project.packages, d)
+            symbol: d.path.clone()
+        })
+    }
+    for id in test_roots {
+        if !seen.insert(id) { continue }
+        let d = g.defs[id]
+        out.push(EntryPointInfo {
+            path: input.sources[d.file].path.clone()
+            source: "test"
+            symbol: d.path.clone()
+        })
+    }
+    out.sort_by { a, b =>
+        if a.path != b.path { a.path.cmp(b.path) } else if a.source != b.source { a.source.cmp(b.source) } else { a.symbol.cmp(b.symbol) }
+    }
+    out
+}
+
+priv fn collect_namespaces(facts: Vec<fallow.facts.Facts>) -> Vec<NamespaceInfo> {
+    let counts: Map<str, u64> = Map.new()
+    for f in facts {
+        let seen: Set<str> = Set.new()
+        for ns in f.namespaces {
+            if ns.is_empty() || !seen.insert(ns.clone()) { continue }
+            counts.insert(ns.clone(), (counts.get_cloned(ns) ?? 0) + 1)
+        }
+    }
+    let out: Vec<NamespaceInfo> = []
+    for name in counts.keys_view() {
+        out.push(NamespaceInfo { name: name.clone(), file_count: counts.get_cloned(name) ?? 0 })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+priv fn collect_boundaries(input: fallow.analysis.Input, c: fallow.config.Config) -> BoundariesInfo {
+    let rules = [BoundaryRuleInfo { from: b.from.clone(), deny: b.deny.clone(), reason: b.reason.clone() } for b in c.boundaries]
+    let namespaces = collect_namespaces(input.facts)
+    BoundariesInfo {
+        configured: !rules.is_empty()
+        rule_count: rules.len()
+        rules
+        namespace_count: namespaces.len()
+        namespaces
+    }
+}
+
+priv fn render_boundaries_human(b: BoundariesInfo) -> str {
+    let out = if !b.configured {
+        "Boundaries: not configured\n"
+    } else {
+        "Boundaries: ${plural(b.rule_count, "rule")}, ${plural(b.namespace_count, "namespace")}\n"
+    }
+    if !b.rules.is_empty() {
+        out.push("\nRules (${b.rule_count})\n")
+        for r in b.rules {
+            let denied = fallow.text.line(std.text.join(r.deny, ", "))
+            let why = if r.reason.is_empty() { "" } else { " (${fallow.text.line(r.reason)})" }
+            out.push("  ${fallow.text.line(r.from)} -> deny $denied$why\n")
+        }
+    }
+    out.push("\nNamespaces (${b.namespace_count})\n")
+    for ns in b.namespaces {
+        out.push("  ${fallow.text.line(ns.name)}  ${plural(ns.file_count, "file")}\n")
+    }
+    out
+}
+
+priv fn render_info_json(data: InfoData, opts: InfoOptions) -> str {
+    let parts: Vec<str> = [
+        "\"package_count\":${data.packages.len()}"
+        "\"packages\":${std.json.encode(data.packages)}"
+        "\"file_count\":${data.files.len()}"
+    ]
+    if opts.files { parts.push("\"files\":${std.json.encode(data.files)}") }
+    parts.push("\"entry_point_count\":${data.entry_points.len()}")
+    if opts.entry_points { parts.push("\"entry_points\":${std.json.encode(data.entry_points)}") }
+    if data.boundaries is .Some(b) { parts.push("\"boundaries\":${std.json.encode(b)}") }
+    if !data.unread.is_empty() { parts.push("\"unread\":${std.json.encode(data.unread)}") }
+    fallow.lookup.base.envelope("project-info", std.text.join(parts, ","))
+}
+
+priv fn render_info_human(data: InfoData, opts: InfoOptions) -> str {
+    let out = "blood-fallow project info: ${plural(data.files.len(), "file")}, ${plural(data.packages.len(), "package")}, ${plural(data.entry_points.len(), "entry point")}\n"
+    out.push("\nPackages (${data.packages.len()})\n")
+    for p in data.packages {
+        out.push("  ${fallow.text.line(p.name)}  ${fallow.text.line(p.path)} (${p.origin})\n")
+    }
+    if opts.files {
+        out.push("\nFiles (${data.files.len()})\n")
+        for f in data.files { out.push("  ${fallow.text.line(f)}\n") }
+    }
+    if opts.entry_points {
+        out.push("\nEntry points (${data.entry_points.len()})\n")
+        for ep in data.entry_points {
+            out.push("  ${fallow.text.line(ep.path)}  ${ep.source}  ${fallow.text.line(ep.symbol)}\n")
+        }
+    }
+    if data.boundaries is .Some(b) {
+        out.push("\n${render_boundaries_human(b)}")
+    }
+    if !data.unread.is_empty() {
+        out.push("\nUnread (${data.unread.len()})\n")
+        for u in data.unread { out.push("  ${fallow.text.line(u)}\n") }
+    }
+    out
+}
+
+/// Renders `project info` in human or JSON format.
+pub fn info(input: fallow.analysis.Input, c: fallow.config.Config, opts: InfoOptions, json: bool) -> str needs { std.sys.Fs } {
+    let boundaries: Option<BoundariesInfo> = if opts.boundaries { .Some(collect_boundaries(input, c)) } else { .None }
+    let data = InfoData {
+        packages: collect_packages(input.project.root, input.project.packages)
+        files: collect_files(input.sources)
+        entry_points: collect_entry_points(input, c)
+        boundaries
+        unread: unread_paths(input.project.unread)
+    }
+    if json { render_info_json(data, opts) } else { render_info_human(data, opts) }
+}
+
+/// Renders `project boundaries` in human or JSON format.
+pub fn boundaries(input: fallow.analysis.Input, c: fallow.config.Config, json: bool) -> str {
+    let b = collect_boundaries(input, c)
+    if json {
+        fallow.lookup.base.envelope("list-boundaries", "\"boundaries\":${std.json.encode(b)}")
+    } else {
+        render_boundaries_human(b)
+    }
+}

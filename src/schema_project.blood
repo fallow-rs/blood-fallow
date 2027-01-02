@@ -1,0 +1,87 @@
+/// JSON Schema `$defs` for project introspection envelopes.
+namespace fallow.schema.project
+
+/// Top-level document kinds owned by `project` commands.
+pub fn kinds() -> Vec<str> {
+    ["project-info", "list-boundaries", "suppression-inventory"]
+}
+
+priv fn view_defs() -> str {
+    """
+    "project_package":{"type":"object","required":["name","path","origin"],"additionalProperties":false,"properties":{
+      "name":{"type":"string"},"path":{"type":"string"},
+      "origin":{"enum":["member","workspace","blood","path","git"]}
+    }},
+    "project_entry_point":{"type":"object","required":["path","source","symbol"],"additionalProperties":false,"properties":{
+      "path":{"type":"string"},"source":{"enum":["package-entry","test","public-api"]},"symbol":{"type":"string"}
+    }},
+    "project_boundary_rule":{"type":"object","required":["from","deny","reason"],"additionalProperties":false,"properties":{
+      "from":{"type":"string"},"deny":{"$$ref":"#/$$defs/strings"},"reason":{"type":"string"}
+    }},
+    "project_namespace":{"type":"object","required":["name","file_count"],"additionalProperties":false,"properties":{
+      "name":{"type":"string"},"file_count":{"$$ref":"#/$$defs/count"}
+    }},
+    "project_boundaries":{"type":"object","required":["configured","rule_count","rules","namespace_count","namespaces"],"additionalProperties":false,"properties":{
+      "configured":{"type":"boolean"},
+      "rule_count":{"$$ref":"#/$$defs/count"},
+      "rules":{"type":"array","items":{"$$ref":"#/$$defs/project_boundary_rule"}},
+      "namespace_count":{"$$ref":"#/$$defs/count"},
+      "namespaces":{"type":"array","items":{"$$ref":"#/$$defs/project_namespace"}}
+    }},
+    "project-info":{"required":["kind","exit_code","package_count","packages","file_count","entry_point_count"],"properties":{
+      "kind":{"const":"project-info"},"exit_code":{"const":0},
+      "package_count":{"$$ref":"#/$$defs/count"},
+      "packages":{"type":"array","items":{"$$ref":"#/$$defs/project_package"}},
+      "file_count":{"$$ref":"#/$$defs/count"},
+      "files":{"$$ref":"#/$$defs/strings"},
+      "entry_point_count":{"$$ref":"#/$$defs/count"},
+      "entry_points":{"type":"array","items":{"$$ref":"#/$$defs/project_entry_point"}},
+      "boundaries":{"$$ref":"#/$$defs/project_boundaries"},
+      "unread":{"$$ref":"#/$$defs/strings"}
+    }},
+    "list-boundaries":{"required":["kind","exit_code","boundaries"],"properties":{
+      "kind":{"const":"list-boundaries"},"exit_code":{"const":0},
+      "boundaries":{"$$ref":"#/$$defs/project_boundaries"}
+    }}
+    """
+}
+
+priv fn suppression_defs() -> str {
+    """
+    "suppression_kind_count":{"type":"object","required":["kind","count"],"additionalProperties":false,"properties":{
+      "kind":{"type":"string"},"count":{"$$ref":"#/$$defs/count"}
+    }},
+    "suppression_summary":{"type":"object","required":["total","files","without_reason","stale","by_kind"],"additionalProperties":false,"properties":{
+      "total":{"$$ref":"#/$$defs/count"},
+      "files":{"$$ref":"#/$$defs/count"},
+      "without_reason":{"$$ref":"#/$$defs/count"},
+      "stale":{"$$ref":"#/$$defs/count"},
+      "by_kind":{"type":"array","items":{"$$ref":"#/$$defs/suppression_kind_count"}}
+    }},
+    "suppression_entry":{"type":"object","required":["line","kind","level","origin","reason","reason_present","stale"],"additionalProperties":false,"properties":{
+      "line":{"$$ref":"#/$$defs/count"},
+      "kind":{"type":"string"},
+      "level":{"enum":["file","line"]},
+      "origin":{"const":"comment"},
+      "reason":{"type":["string","null"]},
+      "reason_present":{"type":"boolean"},
+      "stale":{"type":"boolean"},
+      "kind_known":{"const":false}
+    }},
+    "suppression_file":{"type":"object","required":["path","suppressions"],"additionalProperties":false,"properties":{
+      "path":{"type":"string"},
+      "suppressions":{"type":"array","items":{"$$ref":"#/$$defs/suppression_entry"}}
+    }},
+    "suppression-inventory":{"required":["kind","exit_code","summary","files"],"properties":{
+      "kind":{"const":"suppression-inventory"},"exit_code":{"const":0},
+      "summary":{"$$ref":"#/$$defs/suppression_summary"},
+      "files":{"type":"array","items":{"$$ref":"#/$$defs/suppression_file"}},
+      "unread":{"$$ref":"#/$$defs/strings"}
+    }}
+    """
+}
+
+/// Returns the `$defs` fragment for project introspection envelopes.
+pub fn defs() -> str {
+    "${view_defs()},\n${suppression_defs()}"
+}

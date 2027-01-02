@@ -19,7 +19,7 @@ pub fn is_main(d: fallow.graph.Def) -> bool {
     d.kind is .Fn && !(d.visibility is .Priv) && fallow.graph.last_name(d.path) == "main" && !is_companion(d)
 }
 
-priv fn is_program(d: fallow.graph.Def) -> bool {
+pub fn is_program(d: fallow.graph.Def) -> bool {
     if is_main(d) { return true }
     d.kind is .Fn && !(d.visibility is .Priv) && d.bencher && !is_companion(d) && fallow.graph.last_name(d.path).starts_with("bench_")
 }

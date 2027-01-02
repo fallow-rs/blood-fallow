@@ -54,6 +54,12 @@ priv fn lookup_commands() -> Vec<Command> {
     ]
 }
 
+priv fn project_commands() -> Vec<Command> {
+    [
+        Command { name: "project", usage: "blood-fallow project info | boundaries | suppressions [OPTIONS]", summary: "Inspect project packages, files, entry points, boundaries, and suppressions.", agent_use: "run" }
+    ]
+}
+
 priv fn tooling_commands() -> Vec<Command> {
     [
         Command { name: "fix", usage: "blood-fallow fix [--dry-run | --plan FILE]", summary: "Remove auto-fixable dead definitions, dependencies, and stale suppressions.", agent_use: "preview-first" }
@@ -76,6 +82,7 @@ pub fn commands() -> Vec<Command> {
     let out: Vec<Command> = []
     for c in analysis_commands() { out.push(c.clone()) }
     for c in lookup_commands() { out.push(c.clone()) }
+    for c in project_commands() { out.push(c.clone()) }
     for c in tooling_commands() { out.push(c.clone()) }
     out
 }
@@ -83,6 +90,9 @@ pub fn commands() -> Vec<Command> {
 /// Subcommands with their own usage, summary, and coding-agent policy.
 pub fn subcommands() -> Vec<Command> {
     [
+        Command { name: "project info", usage: "blood-fallow project info [--files] [--entry-points] [--boundaries]", summary: "Show project packages, file count, entry points, and optional listings.", agent_use: "run" }
+        Command { name: "project boundaries", usage: "blood-fallow project boundaries", summary: "Show configured namespace boundary rules and project namespaces.", agent_use: "run" }
+        Command { name: "project suppressions", usage: "blood-fallow project suppressions [--file PATH]... [--changed-since REF]", summary: "List fallow-ignore suppression comments with reasons and staleness.", agent_use: "run" }
         Command { name: "mutation tasks", usage: "blood-fallow mutation tasks [--report FILE]", summary: "List surviving and uncovered mutants from a saved mutation report with source context.", agent_use: "run" }
         Command { name: "mutation inspect", usage: "blood-fallow mutation inspect MUTANT_ID [--report FILE]", summary: "Show full details and source context for one mutant from a saved mutation report.", agent_use: "run" }
         Command { name: "mutation verify-tests", usage: "blood-fallow mutation verify-tests [--base REF]", summary: "Verify that changed tests detect production changes since a Git base ref.", agent_use: "ask-first" }
@@ -130,7 +140,7 @@ pub fn subcommands_json() -> str {
 priv fn core_options(single: str, runs: str, answers: str) -> Vec<OptionRow> {
     [
         row("--root", ["-r"], "DIR", "$answers, lsp, mcp, setup hooks run", "Project folder (default: current folder).")
-        row("--config", ["-c"], "FILE", "$runs, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation verify-tests, flags, doctor, lsp, mcp", "Path to a blood-fallow.json configuration file.")
+        row("--config", ["-c"], "FILE", "$runs, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation verify-tests, flags, doctor, lsp, mcp", "Path to a blood-fallow.json configuration file.")
         row("--quiet", ["-q"], "", "$answers, lsp, mcp", "Suppress progress output.")
         row("--format", ["-f"], "FORMAT", answers, "Output format.")
         row("--output-file", ["-o"], "PATH", answers, "Write the primary report to PATH instead of stdout.")
@@ -146,7 +156,7 @@ priv fn core_options(single: str, runs: str, answers: str) -> Vec<OptionRow> {
         row("--skip-analyses", [], "LIST", "combined, audit, watch", "Skip the listed analyses.")
         row("--only-rules", [], "LIST", "$single, fix", "Report or fix only the listed rules or rule groups.")
         row("--skip-rules", [], "LIST", "$single, fix", "Exclude the listed rules or rule groups.")
-        row("--changed-since", ["--base"], "REF", "audit, mutation, mutation verify-tests", "Git base ref for audit, mutation, and mutation verify-tests (default: origin/main).")
+        row("--changed-since", ["--base"], "REF", "audit, mutation, mutation verify-tests, project suppressions", "Git base ref for audit, mutation, mutation verify-tests (default: origin/main), and project suppressions (no default).")
         row("--save-baseline", [], "FILE", "combined, $single", "Write current findings to a baseline file.")
         // `audit` compares with the base version and reads no baseline.
         row("--baseline", [], "FILE", "combined, $single, watch, inspect, guard", "Omit findings present in the baseline file.")
@@ -205,11 +215,19 @@ priv fn mutation_rows() -> Vec<OptionRow> {
 
 priv fn lookup_rows() -> Vec<OptionRow> {
     [
-        row("--file", [], "PATH", "inspect", "Inspect one source file.")
+        row("--file", [], "PATH", "inspect, project suppressions", "Inspect one source file, or filter project suppressions to PATH (repeatable).")
         row("--symbol", [], "SYMBOL", "inspect", "Inspect one symbol.")
         row("--path", [], "FROM TO", "trace, trace --path", "Find the shortest directed path between two namespaces.")
         row("--dependency", [], "NAME", "trace, trace --dependency", "List declarations and uses of a package.")
         row("--trace", [], "ID", "duplication, duplication --trace", "Show all locations of a clone group.")
+    ]
+}
+
+priv fn project_rows() -> Vec<OptionRow> {
+    [
+        row("--files", [], "", "project info", "Include the sorted list of project source files in project info.")
+        row("--entry-points", [], "", "project info", "Include entry points in project info.")
+        row("--boundaries", [], "", "project info", "Include boundary rules and namespaces in project info.")
     ]
 }
 
@@ -247,6 +265,7 @@ priv fn command_options() -> Vec<OptionRow> {
         row("--candidates", [], "", "security", "Include lower-confidence security candidate rules.")
     ]
     for r in lookup_rows() { out.push(r.clone()) }
+    for r in project_rows() { out.push(r.clone()) }
     for r in audit_rows() { out.push(r.clone()) }
     out.push(row("--dry-run", [], "", "fix, setup", "Preview autofix edits or setup agent changes without modifying files."))
     out.push(row("--plan", [], "[FILE]", "fix, mutation", "Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan)."))
@@ -274,7 +293,8 @@ pub fn table() -> Vec<OptionRow> {
     let single = "dead-code, architecture, duplication, health, security"
     let runs = "combined, $single, audit, watch"
     let lookups = "trace, trace --path, trace --dependency, duplication --trace, inspect, guard"
-    let answers = "$runs, report, $lookups, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema"
+    let projects = "project, project info, project boundaries, project suppressions"
+    let answers = "$runs, report, $lookups, $projects, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema"
     let out = core_options(single, runs, answers)
     for r in command_options() { out.push(r.clone()) }
     out

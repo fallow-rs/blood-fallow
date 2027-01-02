@@ -1,0 +1,97 @@
+/// CLI parsing and dispatch for `project` subcommands (`info`, `boundaries`, `suppressions`).
+namespace fallow.cli.project
+
+/// Parsed CLI options specific to `project` subcommands.
+pub struct Options {
+    pub files: Vec<str> = []
+    pub show_files: bool = false
+    pub entry_points: bool = false
+    pub boundaries: bool = false
+}
+
+priv fn problem(message: str) -> fallow.project.Problem {
+    fallow.project.Problem { message: message.clone() }
+}
+
+priv fn forbid_value(flag: str, inline: Option<str>) fails { fallow.project.Problem } {
+    if inline.is_some() { fail problem("`$flag` does not take a value") }
+}
+
+/// Parses flags owned by `project` subcommands. Returns `true` if `flag` was handled.
+pub fn parse_flag(flag: str, inline: Option<str>, mut o: Options) -> bool fails { fallow.project.Problem } {
+    match flag {
+        "--files" => {
+            forbid_value(flag, inline)?
+            o.show_files = true
+            true
+        }
+        "--entry-points" => {
+            forbid_value(flag, inline)?
+            o.entry_points = true
+            true
+        }
+        "--boundaries" => {
+            forbid_value(flag, inline)?
+            o.boundaries = true
+            true
+        }
+        _ => false
+    }
+}
+
+/// Returns the recognized `project` subcommand name, if `operands[0]` matches one.
+pub fn subcommand(operands: Vec<str>) -> Option<str> {
+    if operands.is_empty() { return .None }
+    match operands[0] {
+        "info" | "boundaries" | "suppressions" => .Some(operands[0].clone())
+        _ => .None
+    }
+}
+
+priv fn warn_unread(paths: Vec<fallow.project.Unread>) needs { std.sys.Stdio } {
+    for u in paths { fallow.text.say("blood-fallow: ${fallow.text.line("${u.failure()}; the results can be wrong without this code")}") }
+}
+
+priv fn warn_partial(messages: Vec<str>) needs { std.sys.Stdio } {
+    for m in messages { fallow.text.say("blood-fallow: ${fallow.text.line(m)}") }
+}
+
+priv fn require_subcommand(operands: Vec<str>) -> str fails { fallow.project.Problem } {
+    if operands.is_empty() {
+        fail problem("`project` requires a subcommand; use `project info`, `project boundaries`, or `project suppressions`")
+    }
+    let sub = operands[0]
+    if sub != "info" && sub != "boundaries" && sub != "suppressions" {
+        fail problem("unknown `project` subcommand `$sub`; use `project info`, `project boundaries`, or `project suppressions`")
+    }
+    if operands.len() > 1 { fail problem("unexpected argument `${operands[1]}`") }
+    sub.clone()
+}
+
+/// Runs `project info`, `project boundaries`, or `project suppressions`.
+pub fn dispatch(operands: Vec<str>, o: Options, root: str, c: fallow.config.Config, changed_since: str, changed_since_set: bool, format: fallow.report.Format) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let sub = require_subcommand(operands)?
+    if !(format is .Human | .Json) { fail problem("`project $sub` supports only the formats human and json") }
+    let json = format is .Json
+    if sub == "suppressions" {
+        let checks: Vec<str> = [a.clone() for a in fallow.analysis.ANALYSES]
+        checks.push("security")
+        let input = fallow.analysis.prepare(root, c, checks, .Sources)?
+        warn_unread(input.project.unread)
+        warn_partial(fallow.partial.messages(input.sources, input.facts))
+        let base: Option<str> = if changed_since_set { .Some(changed_since.clone()) } else { .None }
+        return fallow.suppressions.inventory(input, c, o.files, root, base, json)?
+    }
+    let input = fallow.analysis.prepare(root, c, [], .Report)?
+    warn_unread(input.project.unread)
+    warn_partial(fallow.partial.messages(input.sources, input.facts))
+    if sub == "boundaries" {
+        return fallow.project.view.boundaries(input, c, json)
+    }
+    let info_opts = fallow.project.view.InfoOptions {
+        files: o.show_files
+        entry_points: o.entry_points
+        boundaries: o.boundaries
+    }
+    fallow.project.view.info(input, c, info_opts, json)
+}
