@@ -70,6 +70,9 @@ priv const MUTATION_HELP: str = """
           --exclude-operators LIST  exclude these mutation operators or groups
           --no-cache              do not save .blood-fallow/cache/mutation/last.json
           --report FILE           saved mutation JSON report for mutation tasks and mutation inspect
+          --min-score PCT         minimum mutation score percentage, from 0 to 100
+          --min-coverage PCT      minimum mutation coverage percentage, from 0 to 100
+          --compare FILE          compare results with a previous mutation JSON report and fail on regressions
           --mutants FILE          JSON file of authored mutants to plan or run
     """
 
@@ -773,7 +776,7 @@ priv fn fix(o: Options) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
     fallow.report.render_fix(plan, o.format, false)
 }
 
-/// Runs `mutation`. Its gate is the surviving mutants.
+/// Runs `mutation` with its configured survivor, score, coverage, and regression gates.
 priv fn mutation(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     if !(o.format is .Human | .Json) { fail problem("`mutation` supports only the formats human and json") }
     match fallow.mutation.view.action(o.mutation, o.operands)? {
@@ -806,6 +809,9 @@ priv fn protect_inputs(o: Options) needs { std.sys.Fs, std.sys.Env } fails { fal
     }
     if o.command == "mutation" && !o.mutation.mutants.is_empty() {
         inputs.push(from_root(o.root, o.mutation.mutants))
+    }
+    if o.command == "mutation" && !o.mutation.compare.is_empty() {
+        inputs.push(from_root(o.root, o.mutation.compare))
     }
     let baselines: Vec<str> = [o.baseline.clone()]
     if o.command != "report" {

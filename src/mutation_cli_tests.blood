@@ -515,3 +515,41 @@ test "false-timeout guard re-runs parallel timeouts alone and uses the serial ve
         assert !json.contains("\"status\":\"timeout\"")
     }
 }
+
+test "mutation gates flags validate bounds, plan conflicts, and mutation config precedence" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.tasks.Tasks.Deterministic, std.sys.Stdio.Capture } {
+        health_write("/p", [
+            ("package.blood", MUTATION_APP)
+            ("a.blood", MUTATION_CODE)
+            ("gen.blood", "namespace app.gen\npub fn g(x: u64) -> bool { x > 0 }\n")
+            ("skip.blood", "namespace app.skip\npub fn s(x: u64) -> bool { x > 0 }\n")
+            ("blood-fallow.json", "{\"ignore\":[\"skip.blood\"],\"mutation\":{\"minScore\":80,\"minCoverage\":90,\"operators\":[\"relational-operator\",\"numeric-literal\"],\"excludeOperators\":[\"numeric-literal\"],\"workers\":2,\"mutantTimeCap\":\"2m\",\"ignore\":[\"gen.blood\"]}}")
+        ])?
+        // Config mutation.ignore merges additively with top-level ignore, and config operators/excludeOperators apply.
+        let (planned, code) = mutation_run("/p", ["--plan", "--all", "-f", "json"])?
+        assert code == 0
+        assert planned.contains("\"file\":\"a.blood\"") && !planned.contains("\"file\":\"gen.blood\"") && !planned.contains("\"file\":\"skip.blood\"")
+        assert planned.contains("\"operator\":\"relational-operator\"") && !planned.contains("\"operator\":\"numeric-literal\"") && !planned.contains("\"operator\":\"return-value\"")
+        // CLI --operators replaces config selection (including config excludeOperators) when --exclude-operators is omitted.
+        let (cli_ops, _) = mutation_run("/p", ["--plan", "--all", "--operators", "numeric-literal", "-f", "json"])?
+        assert cli_ops.contains("\"operator\":\"numeric-literal\"") && !cli_ops.contains("\"operator\":\"relational-operator\"")
+        // Gate flags cannot be combined with --plan.
+        let bad_cases: Vec<Vec<str>> = [
+            ["--plan", "--all", "--min-score", "80"]
+            ["--plan", "--all", "--min-coverage", "90"]
+            ["--plan", "--all", "--compare", "prev.json"]
+            ["--all", "--min-score=-1"]
+            ["--all", "--min-score", "101"]
+            ["--all", "--min-coverage", "abc"]
+        ]
+        for bad in bad_cases {
+            assert mutation_problem("/p", bad)? != ""
+        }
+        // Gate flags are refused on non-mutation commands and on mutation tasks/inspect.
+        for flag in ["--min-score=80", "--min-coverage=90", "--compare=prev.json"] {
+            assert command(["health", "--root", "/p", flag.clone()]) == 2
+            assert command(["mutation", "tasks", "--root", "/p", flag.clone()]) == 2
+            assert command(["mutation", "inspect", "abcdef", "--root", "/p", flag.clone()]) == 2
+        }
+    }
+}

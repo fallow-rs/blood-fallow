@@ -210,6 +210,9 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--exclude-operators` | none | `LIST` | mutation | Exclude these mutation operators or groups. |
 | `--report` | none | `FILE` | mutation tasks, mutation inspect | Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json). |
 | `--no-cache` | none | none | mutation | Do not save .blood-fallow/cache/mutation/last.json. |
+| `--min-score` | none | `PCT` | mutation | Fail when mutation score percentage is below PCT (0 to 100). |
+| `--min-coverage` | none | `PCT` | mutation | Fail when mutation coverage percentage is below PCT (0 to 100). |
+| `--compare` | none | `FILE` | mutation | Fail on regressions compared with a previous mutation JSON report. |
 | `--mutants` | none | `FILE` | mutation | JSON file of authored mutants to plan or run. |
 | `--guide` | none | none | init | Add or update the coding agent guide in AGENTS.md. |
 | `--agents` | none | none | init | Create blood-fallow.json and install coding-agent integrations via setup agent. |
@@ -267,9 +270,19 @@ Pass `--report-only` to keep `status` and `observed` while setting `enforced: fa
 
 Pass `--lean` on analysis reports to deduplicate repeated finding `actions` into `_meta.actions`.
 
-## Saved Mutation Reports
+## Saved Mutation Reports and Mutation Gates
 
-`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant). When `--mutants FILE` is passed, `mutation-plan` and `mutation` reports also include `authored[]` outside `summary` and the automated mutation score, and `mutation` reports add the `mutation-authored-survivors` gate to `gate_outcomes`. `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants (including authored mutants with optional `authored_id`, `intent`, and `author`).
+`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant).
+
+Mutation runs always include `mutation-survivors` in `gate_outcomes`:
+
+- By default, `mutation-survivors` is enforced and fails when `survived > 0`.
+- When `--min-score` or `mutation.minScore` is set, `mutation-survivors` stays in `gate_outcomes` with `enforced: false`, and `mutation-score` (a percentage `threshold_gate` with `observed` in `0..=100` or `null`) fails when `score * 100 < threshold`.
+- When `--min-coverage` or `mutation.minCoverage` is set, `mutation-coverage` fails when `coverage * 100 < threshold`.
+- When `score` or `coverage` is `null` (no testable mutants), the threshold gate passes with `observed: null`.
+- When `--compare FILE` is passed, `mutation` reports add `compare` (`compared`, `not_compared`, `regressions[]` with earlier `killed_by`, `improvements`, `new`, `missing`) and the `mutation-regressions` gate, which fails when any previously `killed` or `timeout` mutant becomes `survived` or `no_coverage`. Only matched mutants with a test verdict on both sides count in `compared`; `pending`, `compile_error`, and `runtime_error` pairs count in `not_compared`.
+
+When `--mutants FILE` is passed, `mutation-plan` and `mutation` reports also include `authored[]` outside `summary` and the automated mutation score, and `mutation` reports add the `mutation-authored-survivors` gate to `gate_outcomes`. `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants (including authored mutants with optional `authored_id`, `intent`, and `author`).
 
 ## Error Document
 
@@ -546,6 +559,14 @@ blood-fallow mutation --plan --mutants mutants.json --format json --quiet
 ```
 
 With no path, no `--all`, and no `--changed-since`, `--mutants <file>` plans or runs only the authored mutants (`scope.mode: "authored"`). Combine it with paths, `--all`, or `--changed-since` to include both generated and authored mutants. Authored mutants appear in `authored[]` outside `summary`, and `mutation tasks` and `mutation inspect` read them from the saved report without `--mutants`.
+
+7. Enforce score, coverage, and regression gates on mutation runs (or configure defaults in `blood-fallow.json` under `"mutation"`):
+
+```bash
+blood-fallow mutation --base origin/main --min-score 80 --min-coverage 90 --compare baseline.json --format json --quiet
+```
+
+CLI flags override `blood-fallow.json` `mutation` keys (`minScore`, `minCoverage`, `operators`, `excludeOperators`, `workers`, `mutantTimeCap`), and `mutation.ignore` merges additively with top-level `ignore`. Setting `--min-score` or `mutation.minScore` keeps `mutation-survivors` in `gate_outcomes` with `enforced: false`.
 "#
 
 pub fn files() -> Vec<File> {
@@ -560,4 +581,4 @@ pub fn files() -> Vec<File> {
     ]
 }
 
-pub fn tree_hash() -> str { "8c43367122a3076e743911b0fab88d7d261b592113a9526f288e373e14ed95f9" }
+pub fn tree_hash() -> str { "524cebff3360dc6076ddd9d5af75525f4171bfac2d70467a689670ab5da56317" }

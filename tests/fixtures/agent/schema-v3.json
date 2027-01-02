@@ -250,6 +250,9 @@
     "--exclude-operators",
     "--report",
     "--no-cache",
+    "--min-score",
+    "--min-coverage",
+    "--compare",
     "--mutants",
     "--guide",
     "--agents",
@@ -1138,6 +1141,33 @@
         "mutation"
       ],
       "description": "Do not save .blood-fallow/cache/mutation/last.json."
+    },
+    {
+      "name": "--min-score",
+      "aliases": [],
+      "value": "PCT",
+      "commands": [
+        "mutation"
+      ],
+      "description": "Fail when mutation score percentage is below PCT (0 to 100)."
+    },
+    {
+      "name": "--min-coverage",
+      "aliases": [],
+      "value": "PCT",
+      "commands": [
+        "mutation"
+      ],
+      "description": "Fail when mutation coverage percentage is below PCT (0 to 100)."
+    },
+    {
+      "name": "--compare",
+      "aliases": [],
+      "value": "FILE",
+      "commands": [
+        "mutation"
+      ],
+      "description": "Fail on regressions compared with a previous mutation JSON report."
     },
     {
       "name": "--mutants",
@@ -3145,6 +3175,39 @@
         }
       }
     },
+    "threshold_gate": {
+      "type": "object",
+      "required": [
+        "status",
+        "enforced",
+        "observed",
+        "threshold"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "pass",
+            "fail"
+          ]
+        },
+        "enforced": {
+          "type": "boolean"
+        },
+        "observed": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "threshold": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    },
     "health": {
       "type": "object",
       "required": [
@@ -4267,6 +4330,104 @@
         }
       }
     },
+    "mutation_regression": {
+      "type": "object",
+      "required": [
+        "mutant_id",
+        "file",
+        "line",
+        "column",
+        "operator",
+        "function",
+        "previous_status",
+        "status",
+        "killed_by"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "mutant_id": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "$ref": "#/$defs/count"
+        },
+        "column": {
+          "$ref": "#/$defs/count"
+        },
+        "operator": {
+          "enum": [
+            "relational-operator",
+            "negate-condition",
+            "boolean-literal",
+            "numeric-literal",
+            "removed-call",
+            "removed-assignment",
+            "arithmetic-operator",
+            "logical-operator",
+            "unary-operator",
+            "range-boundary",
+            "return-value",
+            "authored"
+          ]
+        },
+        "function": {
+          "type": "string"
+        },
+        "previous_status": {
+          "enum": [
+            "killed",
+            "timeout"
+          ]
+        },
+        "status": {
+          "enum": [
+            "survived",
+            "no_coverage"
+          ]
+        },
+        "killed_by": {
+          "type": "string"
+        }
+      }
+    },
+    "mutation_compare": {
+      "type": "object",
+      "required": [
+        "compared",
+        "not_compared",
+        "regressions",
+        "improvements",
+        "new",
+        "missing"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "compared": {
+          "$ref": "#/$defs/count"
+        },
+        "not_compared": {
+          "$ref": "#/$defs/count"
+        },
+        "regressions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/mutation_regression"
+          }
+        },
+        "improvements": {
+          "$ref": "#/$defs/count"
+        },
+        "new": {
+          "$ref": "#/$defs/count"
+        },
+        "missing": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
     "mutation": {
       "required": [
         "kind",
@@ -4367,13 +4528,23 @@
             ]
           }
         },
+        "compare": {
+          "$ref": "#/$defs/mutation_compare"
+        },
         "gate_outcomes": {
           "type": "object",
           "required": [
             "mutation-survivors"
           ],
           "additionalProperties": {
-            "$ref": "#/$defs/gate"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/gate"
+              },
+              {
+                "$ref": "#/$defs/threshold_gate"
+              }
+            ]
           }
         }
       }

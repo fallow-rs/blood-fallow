@@ -109,6 +109,9 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--exclude-operators` | none | `LIST` | mutation | Exclude these mutation operators or groups. |
 | `--report` | none | `FILE` | mutation tasks, mutation inspect | Saved mutation JSON report to read (default: .blood-fallow/cache/mutation/last.json). |
 | `--no-cache` | none | none | mutation | Do not save .blood-fallow/cache/mutation/last.json. |
+| `--min-score` | none | `PCT` | mutation | Fail when mutation score percentage is below PCT (0 to 100). |
+| `--min-coverage` | none | `PCT` | mutation | Fail when mutation coverage percentage is below PCT (0 to 100). |
+| `--compare` | none | `FILE` | mutation | Fail on regressions compared with a previous mutation JSON report. |
 | `--mutants` | none | `FILE` | mutation | JSON file of authored mutants to plan or run. |
 | `--guide` | none | none | init | Add or update the coding agent guide in AGENTS.md. |
 | `--agents` | none | none | init | Create blood-fallow.json and install coding-agent integrations via setup agent. |

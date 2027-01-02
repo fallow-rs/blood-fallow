@@ -39,9 +39,19 @@ Pass `--report-only` to keep `status` and `observed` while setting `enforced: fa
 
 Pass `--lean` on analysis reports to deduplicate repeated finding `actions` into `_meta.actions`.
 
-## Saved Mutation Reports
+## Saved Mutation Reports and Mutation Gates
 
-`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant). When `--mutants FILE` is passed, `mutation-plan` and `mutation` reports also include `authored[]` outside `summary` and the automated mutation score, and `mutation` reports add the `mutation-authored-survivors` gate to `gate_outcomes`. `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants (including authored mutants with optional `authored_id`, `intent`, and `author`).
+`mutation` reports include `files` (32-hex BLAKE3 digests of mutated source files) and `covering_tests` (up to 5 nearest reaching test names on each `survived` mutant, and an empty list on each `no_coverage` mutant).
+
+Mutation runs always include `mutation-survivors` in `gate_outcomes`:
+
+- By default, `mutation-survivors` is enforced and fails when `survived > 0`.
+- When `--min-score` or `mutation.minScore` is set, `mutation-survivors` stays in `gate_outcomes` with `enforced: false`, and `mutation-score` (a percentage `threshold_gate` with `observed` in `0..=100` or `null`) fails when `score * 100 < threshold`.
+- When `--min-coverage` or `mutation.minCoverage` is set, `mutation-coverage` fails when `coverage * 100 < threshold`.
+- When `score` or `coverage` is `null` (no testable mutants), the threshold gate passes with `observed: null`.
+- When `--compare FILE` is passed, `mutation` reports add `compare` (`compared`, `not_compared`, `regressions[]` with earlier `killed_by`, `improvements`, `new`, `missing`) and the `mutation-regressions` gate, which fails when any previously `killed` or `timeout` mutant becomes `survived` or `no_coverage`. Only matched mutants with a test verdict on both sides count in `compared`; `pending`, `compile_error`, and `runtime_error` pairs count in `not_compared`.
+
+When `--mutants FILE` is passed, `mutation-plan` and `mutation` reports also include `authored[]` outside `summary` and the automated mutation score, and `mutation` reports add the `mutation-authored-survivors` gate to `gate_outcomes`. `mutation tasks` emits `kind: "mutation-tasks"` and `mutation inspect` emits `kind: "mutation-inspect"`, each with `state` (`fresh`, `relocated`, or `stale`) and 3 lines of source context for non-stale mutants (including authored mutants with optional `authored_id`, `intent`, and `author`).
 
 ## Error Document
 

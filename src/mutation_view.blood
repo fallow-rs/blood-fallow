@@ -9,13 +9,17 @@ pub struct Options {
     pub no_cache: bool = false
     pub report: str = ""
     pub mutants: str = ""
+    pub compare: str = ""
+    min_score: Option<f64> = .None
+    min_coverage: Option<f64> = .None
     max_mutants: u64 = std.u64.MAX
-    /// Seconds.
-    time_cap: u64 = 180
+    /// Seconds, when given on the command line.
+    time_cap: Option<u64> = .None
     workers: Option<u64> = .None
     operators: Vec<str> = []
     operators_set: bool = false
     exclude_operators: Vec<str> = []
+    exclude_operators_set: bool = false
 }
 
 /// The action selected for the `mutation` command.
@@ -68,18 +72,7 @@ struct Summary { counts: Counts, score: Option<f64>, coverage: Option<f64> }
 priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
 
 /// Reads `90s`, `10m` or `1h` as seconds.
-pub fn seconds(value: str) -> Option<u64> {
-    if value.len() < 2 || !value.is_char_boundary(value.len() - 1) { return .None }
-    let unit: u64 = match value[value.len() - 1..value.len()] {
-        "s" => 1
-        "m" => 60
-        "h" => 3600
-        _ => return .None
-    }
-    let .Some(n) = (try std.num.parse_u64(value[0..value.len() - 1])).ok() else { return .None }
-    // One day is more than a mutant can need, and it keeps the nanoseconds in range.
-    if n == 0 || n > 86_400 / unit { .None } else { .Some(n * unit) }
-}
+pub fn seconds(value: str) -> Option<u64> { fallow.mutation.gate.seconds(value) }
 
 /// How a mutation option reads its argument on the command line.
 @derive(Copy)
@@ -93,7 +86,7 @@ pub fn flag_kind(flag: str, for_mutation: bool) -> Option<FlagKind> {
     match flag {
         "--plan" if for_mutation => .Some(.Bool)
         "--skipped" | "--no-cache" => .Some(.Bool)
-        "--max-mutants" | "--mutant-time-cap" | "--workers" | "--report" | "--operators" | "--exclude-operators" | "--mutants" => .Some(.Value)
+        "--max-mutants" | "--mutant-time-cap" | "--workers" | "--report" | "--operators" | "--exclude-operators" | "--mutants" | "--min-score" | "--min-coverage" | "--compare" => .Some(.Value)
         _ => .None
     }
 }
@@ -141,14 +134,27 @@ pub fn Options.set(mut o: Options, flag: str, value: str) fails { fallow.project
     }
     if flag == "--exclude-operators" {
         o.exclude_operators = fallow.mutation.parse_operator_list(flag, value)?
+        o.exclude_operators_set = true
         return
     }
     if flag == "--mutants" {
         o.mutants = value.clone()
         return
     }
+    if flag == "--min-score" {
+        o.min_score = .Some(fallow.mutation.gate.parse_percent(flag, value)?)
+        return
+    }
+    if flag == "--min-coverage" {
+        o.min_coverage = .Some(fallow.mutation.gate.parse_percent(flag, value)?)
+        return
+    }
+    if flag == "--compare" {
+        o.compare = value.clone()
+        return
+    }
     if flag == "--mutant-time-cap" {
-        o.time_cap = seconds(value) ?? { fail problem("`$flag` needs a duration such as 90s, 10m or 1h (at most 24h), got `$value`") }
+        o.time_cap = .Some(seconds(value) ?? { fail problem("`$flag` needs a duration such as 90s, 10m or 1h (at most 24h), got `$value`") })
         return
     }
     if flag == "--workers" {
@@ -165,28 +171,68 @@ pub fn Options.set(mut o: Options, flag: str, value: str) fails { fallow.project
 priv fn check(o: Options, r: Request) fails { fallow.project.Problem } {
     if o.skipped && !o.plan { fail problem("`--skipped` needs `--plan`") }
     if o.no_cache && o.plan { fail problem("`--no-cache` cannot be combined with `--plan`") }
+    if o.min_score.is_some() && o.plan { fail problem("`--min-score` cannot be combined with `--plan`") }
+    if o.min_coverage.is_some() && o.plan { fail problem("`--min-coverage` cannot be combined with `--plan`") }
+    if !o.compare.is_empty() && o.plan { fail problem("`--compare` cannot be combined with `--plan`") }
     if r.all && r.base_set { fail problem("`--all` and `--changed-since` cannot be combined") }
     if !r.paths.is_empty() && (r.all || r.base_set) { fail problem("paths cannot be combined with `--all` or `--changed-since`") }
     let authored_only = !o.mutants.is_empty() && !r.all && !r.base_set && r.paths.is_empty()
-    if authored_only && (o.operators_set || !o.exclude_operators.is_empty()) {
+    if authored_only && (o.operators_set || o.exclude_operators_set) {
         fail problem("`--operators` and `--exclude-operators` have no effect in authored-only mode; pass a path, `--all`, or `--changed-since` to also run generated mutants")
     }
 }
 
+priv fn effective_operators(o: Options, c: fallow.config.Config) -> Set<str> fails { fallow.project.Problem } {
+    let (inc, inc_set): (Vec<str>, bool) = if o.operators_set {
+        (o.operators.clone(), true)
+    } else if !c.mutation.operators.is_empty() {
+        (fallow.mutation.expand_operators(c.mutation.operators, "blood-fallow.json: mutation.operators")?, true)
+    } else {
+        ([], false)
+    }
+    let exc: Vec<str> = if o.exclude_operators_set {
+        o.exclude_operators.clone()
+    } else if o.operators_set {
+        // Explicit CLI `--operators` replaces the config selection instead of inheriting `mutation.excludeOperators`.
+        []
+    } else if !c.mutation.excludeOperators.is_empty() {
+        fallow.mutation.expand_operators(c.mutation.excludeOperators, "blood-fallow.json: mutation.excludeOperators")?
+    } else {
+        []
+    }
+    fallow.mutation.select(inc, inc_set, exc)?
+}
+
+priv fn effective_time_cap(o: Options, c: fallow.config.Config) -> u64 {
+    if o.time_cap is .Some(sec) { return sec }
+    if !c.mutation.mutantTimeCap.is_empty() {
+        if seconds(c.mutation.mutantTimeCap) is .Some(sec) { return sec }
+    }
+    180
+}
+
+priv fn effective_workers(o: Options, c: fallow.config.Config) -> u64 needs { std.tasks.Tasks } {
+    if o.workers is .Some(n) { return n }
+    if c.mutation.workers > 0 { return c.mutation.workers }
+    default_workers()
+}
+
 priv fn plan(o: Options, r: Request, c: fallow.config.Config) -> Plan needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { fallow.project.Problem } {
-    let enabled = fallow.mutation.select(o.operators, o.operators_set, o.exclude_operators)?
+    let has_authored = !o.mutants.is_empty()
+    let authored_only = has_authored && !r.all && !r.base_set && r.paths.is_empty()
+    let enabled = if authored_only { fallow.mutation.default_operators() } else { effective_operators(o, c)? }
     let input = fallow.analysis.load(r.root, c)?
     // The copy for the tests needs each file of the project.
     for u in input.project.unread { fail problem("cannot list ${u.path}: ${u.reason}") }
     let full = std.sys.Fs.resolve(r.root) ?? { fail problem("cannot resolve `${r.root}`") }
     fallow.facts.check_workspace(full, true)?
     let loaded = [input.project.loads(s.path, s.package) for s in input.sources]
-    let known: Vec<str> = [s.path.clone() for s in input.sources if !s.in_test && !c.ignore.any({ g => fallow.project.glob(g, s.path) })]
-    let has_authored = !o.mutants.is_empty()
+    let ignored = c.ignore.clone()
+    for g in c.mutation.ignore { ignored.push(g.clone()) }
+    let known: Vec<str> = [s.path.clone() for s in input.sources if !s.in_test && !ignored.any({ g => fallow.project.glob(g, s.path) })]
     let authored_specs: Vec<fallow.mutation.authored.Spec> = if has_authored { fallow.mutation.authored.load(r.root, o.mutants, known)? } else { [] }
     let authored_files: Set<str> = Set.new()
     for spec in authored_specs { let _ = authored_files.insert(spec.source.clone()) }
-    let authored_only = has_authored && !r.all && !r.base_set && r.paths.is_empty()
     let scope = if authored_only { fallow.mutation.scope.authored() } else { fallow.mutation.scope.read(r.root, r.base, r.all, r.paths, known)? }
     let wanted: Set<str> = Set.new()
     for path in known { let _ = wanted.insert(path.clone()) }
@@ -457,9 +503,9 @@ priv fn file_digests(p: Plan) -> Map<str, str> {
     out
 }
 
-priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary, authored_survived: u64, authored_pending: u64, files: Map<str, str>, enforced: bool, code: u8) -> str {
+priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary, authored_pending: u64, files: Map<str, str>, cmp: Option<fallow.mutation.gate.Compare>, gates: fallow.mutation.gate.Outcomes) -> str {
     let completion = if s.counts.pending == 0 && authored_pending == 0 { "complete" } else { "partial" }
-    let out = envelope(p, "mutation", code)
+    let out = envelope(p, "mutation", gates.exit_code)
     out.push("\"completion\":\"$completion\",\"files\":${std.json.encode(files)},\"summary\":${std.json.encode(s)},\"mutants\":[")
     for i in 0..results.len() {
         let r = results[i]
@@ -478,14 +524,12 @@ priv fn run_json(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_ou
         }
         out.push("]")
     }
-    let n = s.counts.survived
-    let auto_gate = "\"mutation-survivors\":{\"status\":\"${if n == 0 { "pass" } else { "fail" }}\",\"enforced\":$enforced,\"observed\":$n,\"threshold\":0}"
-    let authored_gate = if p.has_authored { ",\"mutation-authored-survivors\":{\"status\":\"${if authored_survived == 0 { "pass" } else { "fail" }}\",\"enforced\":$enforced,\"observed\":$authored_survived,\"threshold\":0}" } else { "" }
-    out.push(",\"gate_outcomes\":{$auto_gate$authored_gate}}\n")
+    if cmp is .Some(c) { out.push(",\"compare\":${std.json.encode(c)}") }
+    out.push(",\"gate_outcomes\":${fallow.mutation.gate.outcomes_json(gates)}}\n")
     out
 }
 
-priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary) -> str {
+priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>, s: Summary, cmp: Option<fallow.mutation.gate.Compare>, gates: fallow.mutation.gate.Outcomes) -> str {
     let out = "blood-fallow mutation\n${title(p)}\n"
     if p.has_authored {
         let (a_killed, a_timeout, a_survived, a_no_cov, a_compile, a_err, a_pending, a_not_applied) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -553,6 +597,7 @@ priv fn run_human(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_o
         if s.score is .Some(score) { out.push("\nmutation score: ${fallow.health.decimal(fallow.health.number.round(score * 1000.0, 0).to_u64())}%") }
         out.push("\n")
     }
+    out.push(fallow.mutation.gate.human_summary(gates, cmp))
     out
 }
 
@@ -571,8 +616,43 @@ priv fn default_workers() -> u64 needs { std.tasks.Tasks } {
     if w < 1 { 1 } else if w > 4 { 4 } else { w }
 }
 
+priv fn compares_last_cache(root: str, compare_arg: str) -> bool needs { std.sys.Fs } {
+    if compare_arg.is_empty() { return false }
+    let cmp_path = if compare_arg.starts_with("/") { compare_arg.clone() } else { fallow.project.join(root, compare_arg) }
+    let last = fallow.mutation.cache.last_path(root)
+    match (try std.sys.Fs.resolve(cmp_path)).ok() {
+        .Some(a) => match (try std.sys.Fs.resolve(last)).ok() {
+            .Some(b) => a == b
+            .None => false
+        }
+        .None => false
+    }
+}
+
+priv fn current_entries(p: Plan, results: Vec<fallow.mutation.run.Outcome>, authored_outcomes: Map<u64, fallow.mutation.run.Outcome>) -> Vec<fallow.mutation.gate.CurrentEntry> {
+    let out: Vec<fallow.mutation.gate.CurrentEntry> = []
+    for i in 0..p.mutants.len() {
+        let m = p.mutants[i]
+        out.push(fallow.mutation.gate.CurrentEntry {
+            mutant_id: m.id.clone(), file: m.path.clone(), line: m.line, column: m.column
+            operator: m.operator.clone(), function: m.function.clone(), status: results[i].status.clone()
+        })
+    }
+    for i in 0..p.authored.len() {
+        if p.authored[i].resolution is .Applied(m) {
+            let status = if authored_outcomes.get_view(i) is .Some(res) { res.status.clone() } else { "pending" }
+            out.push(fallow.mutation.gate.CurrentEntry {
+                mutant_id: m.id.clone(), file: m.path.clone(), line: m.line, column: m.column
+                operator: "authored", function: m.function.clone(), status
+            })
+        }
+    }
+    out
+}
+
 /// Runs the tests of the mutants.
 priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let baseline: Option<fallow.mutation.gate.Baseline> = if o.compare.is_empty() { .None } else { .Some(fallow.mutation.gate.load_baseline(r.root, o.compare)?) }
     // The threads of the plan must also leave the signals to the watcher, so it comes first.
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) ?? { fail problem("cannot watch for signals") }
     defer std.sys.Signals.close(move signals) ?? {}
@@ -590,8 +670,8 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
         fallow.text.say("blood-fallow: none of the ${p.authored.len()} authored mutants in ${fallow.text.line(o.mutants)} applied; check authored[].reason")
     }
     for m in p.mutants { run_list.push(m.clone()) }
-    let workers = o.workers ?? default_workers()
-    let all_results: Vec<fallow.mutation.run.Outcome> = if run_list.is_empty() { [] } else { fallow.mutation.run.run(r.root, run_list, p.sources, o.max_mutants, o.time_cap, workers, r.quiet, signals)? }
+    if baseline is .Some(b) { fallow.mutation.gate.check_overlap(b, [m.id.clone() for m in run_list])? }
+    let all_results: Vec<fallow.mutation.run.Outcome> = if run_list.is_empty() { [] } else { fallow.mutation.run.run(r.root, run_list, p.sources, o.max_mutants, effective_time_cap(o, c), effective_workers(o, c), r.quiet, signals)? }
     let authored_outcomes: Map<u64, fallow.mutation.run.Outcome> = Map.new()
     let authored_survived: u64 = 0
     let authored_pending: u64 = 0
@@ -616,8 +696,23 @@ priv fn tested(o: Options, r: Request, c: fallow.config.Config) -> (str, u8) nee
             if all_results[k].status == "runtime_error" { fail problem("no authored mutant has a test result: ${all_results[k].detail}") }
         }
     }
-    let code: u8 = if r.enforced && (s.counts.survived > 0 || authored_survived > 0) { 1 } else { 0 }
-    let json = if r.json || !o.no_cache { run_json(p, results, authored_outcomes, s, authored_survived, authored_pending, file_digests(p), r.enforced, code) } else { "" }
-    if !o.no_cache { fallow.mutation.cache.save_last(r.root, json) }
-    (if r.json { json } else { run_human(p, results, authored_outcomes, s) }, code)
+    let cmp: Option<fallow.mutation.gate.Compare> = if baseline is .Some(b) { .Some(fallow.mutation.gate.compare(b, current_entries(p, results, authored_outcomes))?) } else { .None }
+    let reg_count: u64 = if cmp is .Some(comp) { comp.regressions.len() } else { 0 }
+    let policy = fallow.mutation.gate.Policy {
+        enforced: r.enforced
+        min_score: if o.min_score.is_some() { o.min_score } else { c.mutation.minScore }
+        min_coverage: if o.min_coverage.is_some() { o.min_coverage } else { c.mutation.minCoverage }
+        has_authored: p.has_authored, has_compare: cmp.is_some()
+    }
+    let gates = fallow.mutation.gate.evaluate(policy, fallow.mutation.gate.Inputs {
+        survived: s.counts.survived, authored_survived, score: s.score, coverage: s.coverage, regressions: reg_count
+    })
+    let skip_save = o.no_cache || compares_last_cache(r.root, o.compare)
+    let json = if r.json || !skip_save { run_json(p, results, authored_outcomes, s, authored_pending, file_digests(p), cmp, gates) } else { "" }
+    if !skip_save {
+        fallow.mutation.cache.save_last(r.root, json)
+    } else if !o.no_cache && !r.quiet {
+        fallow.text.say("blood-fallow: skipped saving ${fallow.mutation.cache.LAST_REL} because `--compare` reads it; pass `--no-cache` to silence this notice")
+    }
+    (if r.json { json } else { run_human(p, results, authored_outcomes, s, cmp, gates) }, gates.exit_code)
 }

@@ -1,0 +1,360 @@
+/// Score, coverage, and regression gates for `blood-fallow mutation`, plus `--compare` baseline evaluation.
+namespace fallow.mutation.gate
+
+/// Maximum size of a baseline mutation report read by `--compare FILE` (64 MiB).
+priv const MAX_BYTES: u64 = 67_108_864
+
+/// Duration parser shared by `--mutant-time-cap` and `blood-fallow.json` `mutation.mutantTimeCap`.
+/// Reads `90s`, `10m` or `1h` as seconds, up to 24 hours.
+pub fn seconds(value: str) -> Option<u64> {
+    if value.len() < 2 || !value.is_char_boundary(value.len() - 1) { return .None }
+    let unit: u64 = match value[value.len() - 1..value.len()] {
+        "s" => 1
+        "m" => 60
+        "h" => 3600
+        _ => return .None
+    }
+    let .Some(n) = (try std.num.parse_u64(value[0..value.len() - 1])).ok() else { return .None }
+    // One day is more than a mutant can need, and it keeps the nanoseconds in range.
+    if n == 0 || n > 86_400 / unit { .None } else { .Some(n * unit) }
+}
+
+/// Whether `n` is a finite percentage from 0 to 100.
+pub fn is_percent(n: f64) -> bool { std.f64.is_finite(n) && n >= 0.0 && n <= 100.0 }
+
+/// Normalizes `-0.0` to `0.0` so JSON thresholds never serialize as negative zero.
+pub fn normalize_percent(n: f64) -> f64 { if n == 0.0 { 0.0 } else { n } }
+
+/// Parses a CLI percentage flag value in `0..=100`.
+pub fn parse_percent(flag: str, value: str) -> f64 fails { fallow.project.Problem } {
+    if value.starts_with("-") { fail problem("`$flag` needs a number from 0 to 100, got `$value`") }
+    let .Some(n) = (try std.num.parse_f64(value)).ok() else { fail problem("`$flag` needs a number from 0 to 100, got `$value`") }
+    if !is_percent(n) { fail problem("`$flag` needs a number from 0 to 100, got `$value`") }
+    normalize_percent(n)
+}
+
+@derive(std.Json)
+struct SavedBaselineMutant {
+    mutant_id: str
+    status: str
+    killed_by: str = ""
+}
+
+@derive(std.Json)
+struct SavedBaselineAuthored {
+    mutant_id: str
+    status: str
+    killed_by: str = ""
+}
+
+@derive(std.Json)
+struct SavedBaselineReport {
+    protocol_version: u64
+    schema_version: u64
+    language: str
+    kind: str
+    mutants: Vec<SavedBaselineMutant>
+    authored: Vec<SavedBaselineAuthored> = []
+}
+
+/// One mutant outcome from a `--compare FILE` baseline report.
+pub struct BaselineEntry {
+    pub status: str
+    pub killed_by: str
+}
+
+/// Validated baseline outcomes loaded from `--compare FILE`.
+pub struct Baseline {
+    pub shown: str
+    pub entries: Map<str, BaselineEntry>
+}
+
+/// One mutant outcome from the current mutation run used for `--compare` matching.
+pub struct CurrentEntry {
+    pub mutant_id: str
+    pub file: str
+    pub line: u64
+    pub column: u64
+    pub operator: str
+    pub function: str
+    pub status: str
+}
+
+/// One mutant that regressed from `killed` or `timeout` to `survived` or `no_coverage`.
+@derive(std.Json)
+pub struct Regression {
+    pub mutant_id: str
+    pub file: str
+    pub line: u64
+    pub column: u64
+    pub operator: str
+    pub function: str
+    pub previous_status: str
+    pub status: str
+    pub killed_by: str
+}
+
+/// Comparison summary emitted as the `compare` object when `--compare FILE` is used.
+@derive(std.Json)
+pub struct Compare {
+    pub compared: u64
+    pub not_compared: u64
+    pub regressions: Vec<Regression>
+    pub improvements: u64
+    pub new: u64
+    pub missing: u64
+}
+
+/// Gate enforcement settings for one mutation run.
+@derive(Copy)
+pub struct Policy {
+    pub enforced: bool
+    pub min_score: Option<f64>
+    pub min_coverage: Option<f64>
+    pub has_authored: bool
+    pub has_compare: bool
+}
+
+/// Observed metrics fed into mutation gate evaluation.
+@derive(Copy)
+pub struct Inputs {
+    pub survived: u64
+    pub authored_survived: u64
+    pub score: Option<f64>
+    pub coverage: Option<f64>
+    pub regressions: u64
+}
+
+/// Count-based gate outcome with a zero threshold (`mutation-survivors`, `mutation-authored-survivors`, `mutation-regressions`).
+@derive(std.Json)
+pub struct CountGate {
+    pub status: str
+    pub enforced: bool
+    pub observed: u64
+    pub threshold: u64
+}
+
+/// Percentage threshold gate outcome (`mutation-score`, `mutation-coverage`).
+@derive(std.Json)
+pub struct ThresholdGate {
+    pub status: str
+    pub enforced: bool
+    pub observed: Option<f64>
+    pub threshold: f64
+}
+
+/// Evaluated gate outcomes and process exit code for a mutation run.
+pub struct Outcomes {
+    pub survivors: CountGate
+    pub authored_survivors: Option<CountGate>
+    pub score: Option<ThresholdGate>
+    pub coverage: Option<ThresholdGate>
+    pub regressions: Option<CountGate>
+    pub exit_code: u8
+}
+
+priv fn problem(message: str) -> fallow.project.Problem { fallow.project.Problem { message: message.clone() } }
+
+priv fn is_detected(status: str) -> bool { status == "killed" || status == "timeout" }
+
+priv fn is_open(status: str) -> bool { status == "survived" || status == "no_coverage" }
+
+priv fn is_valid_status(status: str) -> bool {
+    match status {
+        "killed" | "timeout" | "survived" | "no_coverage" | "compile_error" | "runtime_error" | "pending" => true
+        _ => false
+    }
+}
+
+priv fn read_baseline_text(root: str, file_arg: str) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let path = if file_arg.starts_with("/") { file_arg.clone() } else { fallow.project.join(root, file_arg) }
+    try {
+        let resolved = std.sys.Fs.resolve(path)?
+        let stat = std.sys.Fs.stat(resolved)?
+        if !(stat.kind is .File) { fail problem("$file_arg is not a regular file") }
+        if stat.len > MAX_BYTES { fail problem("$file_arg is larger than 64 MiB") }
+        let text = fallow.text.read(resolved)?
+        if text.len() > MAX_BYTES { fail problem("$file_arg is larger than 64 MiB") }
+        text
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot read $file_arg: ${kind.message()}")
+        std.Malformed { .. } => fail problem("$file_arg is not UTF-8 text")
+        fallow.project.Problem { message } => fail problem(message)
+    }
+}
+
+/// Loads and validates a saved protocol v1 `mutation` JSON report for `--compare FILE`.
+pub fn load_baseline(root: str, file_arg: str) -> Baseline needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let text = read_baseline_text(root, file_arg)?
+    let value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail problem("$file_arg is not valid JSON")
+    }
+    let kind = if value.get_view("kind") is .Some(v) { v.as_str() ?? "" } else { "" }
+    if kind == "mutation-plan" {
+        fail problem("$file_arg is a mutation plan (`mutation-plan`) and cannot be used with `--compare`; pass a `mutation` report")
+    }
+    if kind != "mutation" {
+        fail problem("$file_arg is not a blood-fallow mutation report (expected `kind: \"mutation\"`)")
+    }
+    let saved = try { std.json.decode<SavedBaselineReport>(text)? } catch {
+        std.json.Bad { .. } => fail problem("$file_arg is not a valid blood-fallow protocol v1 mutation report")
+    }
+    if saved.protocol_version != 1 || saved.schema_version != 1 || saved.language != "blood" {
+        fail problem("$file_arg is not a valid blood-fallow protocol v1 mutation report")
+    }
+    let entries: Map<str, BaselineEntry> = Map.new()
+    for m in saved.mutants {
+        if m.mutant_id.is_empty() { fail problem("$file_arg has a mutant with an empty `mutant_id`") }
+        if !is_valid_status(m.status) { fail problem("$file_arg has invalid status `${m.status}` for mutant `${m.mutant_id}`") }
+        if !entries.contains(m.mutant_id) {
+            entries.insert(m.mutant_id.clone(), BaselineEntry { status: m.status.clone(), killed_by: m.killed_by.clone() })
+        }
+    }
+    for a in saved.authored {
+        if a.status == "not_applied" { continue }
+        if a.mutant_id.is_empty() { fail problem("$file_arg has an authored mutant with an empty `mutant_id`") }
+        if !is_valid_status(a.status) { fail problem("$file_arg has invalid status `${a.status}` for authored mutant `${a.mutant_id}`") }
+        if !entries.contains(a.mutant_id) {
+            entries.insert(a.mutant_id.clone(), BaselineEntry { status: a.status.clone(), killed_by: a.killed_by.clone() })
+        }
+    }
+    Baseline { shown: file_arg.clone(), entries }
+}
+
+/// Fails with exit code 2 when the current run has mutants and shares zero `mutant_id`s with `baseline`.
+pub fn check_overlap(baseline: Baseline, current_ids: Vec<str>) fails { fallow.project.Problem } {
+    if current_ids.is_empty() { return }
+    for id in current_ids {
+        if baseline.entries.contains(id) { return }
+    }
+    fail problem("`${baseline.shown}` shares no `mutant_id` with this run; check that `--compare` points to a report for the same code")
+}
+
+priv fn has_verdict(status: str) -> bool { is_detected(status) || is_open(status) }
+
+/// Compares current mutant results against `baseline` by `mutant_id`.
+/// Counts only pairs where both reports have a test verdict (`killed`, `timeout`, `survived`, or `no_coverage`) in `compared`.
+pub fn compare(baseline: Baseline, current: Vec<CurrentEntry>) -> Compare fails { fallow.project.Problem } {
+    let ids = [c.mutant_id.clone() for c in current]
+    check_overlap(baseline, ids)?
+    let seen: Set<str> = Set.new()
+    let matched: u64 = 0
+    let compared: u64 = 0
+    let improvements: u64 = 0
+    let added: u64 = 0
+    let regressions: Vec<Regression> = []
+    for entry in current {
+        if !seen.insert(entry.mutant_id.clone()) { continue }
+        let .Some(prev) = baseline.entries.get_view(entry.mutant_id) else {
+            added += 1
+            continue
+        }
+        matched += 1
+        if !has_verdict(prev.status) || !has_verdict(entry.status) { continue }
+        compared += 1
+        if is_detected(prev.status) && is_open(entry.status) {
+            regressions.push(Regression {
+                mutant_id: entry.mutant_id.clone(), file: entry.file.clone(), line: entry.line, column: entry.column
+                operator: entry.operator.clone(), function: entry.function.clone()
+                previous_status: prev.status.clone(), status: entry.status.clone(), killed_by: prev.killed_by.clone()
+            })
+        } else if is_open(prev.status) && is_detected(entry.status) {
+            improvements += 1
+        }
+    }
+    let missing = if baseline.entries.len() > matched { baseline.entries.len() - matched } else { 0 }
+    Compare { compared, not_compared: matched - compared, regressions, improvements, new: added, missing }
+}
+
+priv fn count_gate(observed: u64, enforced: bool) -> CountGate {
+    CountGate { status: if observed == 0 { "pass" } else { "fail" }, enforced, observed, threshold: 0 }
+}
+
+priv fn threshold_gate(ratio: Option<f64>, threshold: f64, enforced: bool) -> ThresholdGate {
+    let limit = normalize_percent(threshold)
+    let .Some(r) = ratio else {
+        return ThresholdGate { status: "pass", enforced, observed: .None, threshold: limit }
+    }
+    // Ratios are rounded to 4 decimals, so rounding `r * 100.0` to 2 decimals avoids IEEE 754 drift (for example 0.57 * 100.0).
+    let pct = normalize_percent(fallow.health.number.round(r * 100.0, 2))
+    ThresholdGate { status: if pct < limit { "fail" } else { "pass" }, enforced, observed: .Some(pct), threshold: limit }
+}
+
+priv fn failed_count(g: Option<CountGate>) -> bool {
+    g is .Some(gate) && gate.enforced && gate.status == "fail"
+}
+
+priv fn failed_threshold(g: Option<ThresholdGate>) -> bool {
+    g is .Some(gate) && gate.enforced && gate.status == "fail"
+}
+
+/// Evaluates all applicable mutation gates and computes the resulting exit code (0 or 1).
+/// When `min_score` is set, `mutation-survivors` stays in `gate_outcomes` with `enforced: false`.
+pub fn evaluate(policy: Policy, inputs: Inputs) -> Outcomes {
+    let survivors_enforced = policy.enforced && policy.min_score.is_none()
+    let survivors = count_gate(inputs.survived, survivors_enforced)
+    let authored_survivors: Option<CountGate> = if policy.has_authored { .Some(count_gate(inputs.authored_survived, policy.enforced)) } else { .None }
+    let score: Option<ThresholdGate> = if policy.min_score is .Some(t) { .Some(threshold_gate(inputs.score, t, policy.enforced)) } else { .None }
+    let coverage: Option<ThresholdGate> = if policy.min_coverage is .Some(t) { .Some(threshold_gate(inputs.coverage, t, policy.enforced)) } else { .None }
+    let regressions: Option<CountGate> = if policy.has_compare { .Some(count_gate(inputs.regressions, policy.enforced)) } else { .None }
+    let failed = (survivors.enforced && survivors.status == "fail")
+        || failed_count(authored_survivors)
+        || failed_threshold(score)
+        || failed_threshold(coverage)
+        || failed_count(regressions)
+    Outcomes { survivors, authored_survivors, score, coverage, regressions, exit_code: if failed { 1 } else { 0 } }
+}
+
+/// Serializes `gate_outcomes` as a JSON object in deterministic key order.
+pub fn outcomes_json(o: Outcomes) -> str {
+    let parts: Vec<str> = ["\"mutation-survivors\":${std.json.encode(o.survivors)}"]
+    if o.authored_survivors is .Some(g) { parts.push("\"mutation-authored-survivors\":${std.json.encode(g)}") }
+    if o.score is .Some(g) { parts.push("\"mutation-score\":${std.json.encode(g)}") }
+    if o.coverage is .Some(g) { parts.push("\"mutation-coverage\":${std.json.encode(g)}") }
+    if o.regressions is .Some(g) { parts.push("\"mutation-regressions\":${std.json.encode(g)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+priv fn threshold_text(x: f64) -> str {
+    let raw = std.json.encode(normalize_percent(x))
+    if raw.ends_with(".0") { raw[0..raw.len() - 2].clone() } else { raw }
+}
+
+priv fn threshold_line(name: str, g: ThresholdGate) -> str {
+    let limit = threshold_text(g.threshold)
+    let detail = match g.observed {
+        .Some(v) => "${fallow.health.number.fixed(v, 2)}%, threshold $limit%"
+        .None => "no data, threshold $limit%"
+    }
+    let note = if g.enforced { "" } else { " [report-only]" }
+    "  $name: ${g.status} ($detail)$note\n"
+}
+
+/// Renders optional `--compare` details and active score/coverage/regression gate lines for human output.
+/// Returns `""` when no threshold gate or comparison is active so default v0.2.0 output stays unchanged.
+pub fn human_summary(o: Outcomes, cmp: Option<Compare>) -> str {
+    let out = ""
+    if cmp is .Some(c) {
+        let skipped = if c.not_compared > 0 { ", ${c.not_compared} not compared" } else { "" }
+        out.push("\ncompare: ${c.compared} compared$skipped, ${plural(c.regressions.len(), "regression")}, ${plural(c.improvements, "improvement")}, ${c.new} new, ${c.missing} missing\n")
+        if !c.regressions.is_empty() {
+            out.push("regressions (${c.regressions.len()}):\n")
+            for reg in c.regressions {
+                let prev = if reg.killed_by.is_empty() { reg.previous_status.clone() } else { "${reg.previous_status} by ${fallow.text.line(reg.killed_by)}" }
+                out.push("  ${fallow.text.line(reg.file)}:${reg.line}:${reg.column}  ${reg.operator} in ${fallow.text.line(reg.function)} (was $prev, now ${reg.status})\n")
+            }
+        }
+    }
+    if o.score.is_some() || o.coverage.is_some() || o.regressions.is_some() {
+        out.push("\ngates:\n")
+        if o.score is .Some(g) { out.push(threshold_line("mutation-score", g)) }
+        if o.coverage is .Some(g) { out.push(threshold_line("mutation-coverage", g)) }
+        if o.regressions is .Some(g) {
+            let note = if g.enforced { "" } else { " [report-only]" }
+            out.push("  mutation-regressions: ${g.status} (${plural(g.observed, "regression")})$note\n")
+        }
+    }
+    out
+}
