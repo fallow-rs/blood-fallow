@@ -123,54 +123,65 @@ priv fn audit_tool() -> Tool {
     }
 }
 
+priv fn trace_tool() -> Tool {
+    Tool {
+        name: "trace", title: "Trace symbol, path, dependency, or clone"
+        about: "Shows the callers, callees, and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group."
+        effect: .Reads
+        forms: [
+            Form { needs: ["symbol"], argv: ["trace", "{symbol}"] }
+            Form { needs: ["from", "to"], argv: ["trace", "--path", "{from}", "{to}"] }
+            Form { needs: ["dependency"], argv: ["trace", "--dependency", "{dependency}"] }
+            Form { needs: ["clone"], argv: ["duplication", "--trace", "{clone}"] }
+        ]
+        args: [
+            placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
+            placed("from", .Text, "First namespace of a path.")
+            placed("to", .Text, "Last namespace of a path.")
+            placed("dependency", .Text, "Package name, or std.")
+            placed("clone", .Text, "Clone group, as dup:ID.")
+        ]
+    }
+}
+
+priv fn inspect_tool() -> Tool {
+    Tool {
+        name: "inspect", title: "Inspect file or symbol"
+        about: "Shows the definitions, references, complexity, and findings of a file or a symbol."
+        effect: .Reads
+        forms: [
+            Form { needs: ["file"], argv: ["inspect", "--file", "{file}"] }
+            Form { needs: ["symbol"], argv: ["inspect", "--symbol", "{symbol}"] }
+        ]
+        args: [
+            placed("file", .Text, "Source file.")
+            placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
+        ]
+    }
+}
+
+priv fn guard_tool() -> Tool {
+    Tool {
+        name: "guard", title: "Check architecture boundaries for files"
+        about: "Shows the boundary rules and violations of source files. Use it before an edit."
+        effect: .Reads
+        forms: [Form { needs: ["files"], argv: ["guard", "{files}"] }]
+        args: [placed("files", .Texts, "Source files.")]
+    }
+}
+
+priv fn explain_tool() -> Tool {
+    Tool {
+        name: "explain", title: "Explain rules and fixes"
+        about: "Explains rules and their fixes."
+        effect: .Reads
+        forms: [Form { needs: ["rules"], argv: ["explain", "{rules}"] }]
+        args: [placed("rules", .Texts, "Rule names or rule groups.")]
+    }
+}
+
 priv fn lookup_tools() -> Vec<Tool> {
-    [
-        Tool {
-            name: "trace", title: "Trace symbol, path, dependency, or clone"
-            about: "Shows the callers, callees, and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group."
-            effect: .Reads
-            forms: [
-                Form { needs: ["symbol"], argv: ["trace", "{symbol}"] }
-                Form { needs: ["from", "to"], argv: ["trace", "--path", "{from}", "{to}"] }
-                Form { needs: ["dependency"], argv: ["trace", "--dependency", "{dependency}"] }
-                Form { needs: ["clone"], argv: ["duplication", "--trace", "{clone}"] }
-            ]
-            args: [
-                placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
-                placed("from", .Text, "First namespace of a path.")
-                placed("to", .Text, "Last namespace of a path.")
-                placed("dependency", .Text, "Package name, or std.")
-                placed("clone", .Text, "Clone group, as dup:ID.")
-            ]
-        }
-        Tool {
-            name: "inspect", title: "Inspect file or symbol"
-            about: "Shows the definitions, references, complexity, and findings of a file or a symbol."
-            effect: .Reads
-            forms: [
-                Form { needs: ["file"], argv: ["inspect", "--file", "{file}"] }
-                Form { needs: ["symbol"], argv: ["inspect", "--symbol", "{symbol}"] }
-            ]
-            args: [
-                placed("file", .Text, "Source file.")
-                placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
-            ]
-        }
-        Tool {
-            name: "guard", title: "Check architecture boundaries for files"
-            about: "Shows the boundary rules and violations of source files. Use it before an edit."
-            effect: .Reads
-            forms: [Form { needs: ["files"], argv: ["guard", "{files}"] }]
-            args: [placed("files", .Texts, "Source files.")]
-        }
-        Tool {
-            name: "explain", title: "Explain rules and fixes"
-            about: "Explains rules and their fixes."
-            effect: .Reads
-            forms: [Form { needs: ["rules"], argv: ["explain", "{rules}"] }]
-            args: [placed("rules", .Texts, "Rule names or rule groups.")]
-        }
-    ]
+    [trace_tool(), inspect_tool(), guard_tool(), explain_tool()]
 }
 
 priv fn mutation_plan_tool() -> Tool {
@@ -221,56 +232,71 @@ priv fn mutation_tools() -> Vec<Tool> {
     [mutation_plan_tool(), mutation_tasks_tool(), mutation_inspect_tool()]
 }
 
-priv fn extra_tools() -> Vec<Tool> {
-    let sec_args: Vec<Arg> = [opt("candidates", .Flag, "--candidates", "Also run rules with lower confidence.")]
-    push_all(mut sec_args, rule_filter_args())
-    let apply_args: Vec<Arg> = [placed("plan_id", .Text, "Exact plan_id returned by fix_preview.")]
-    push_all(mut apply_args, rule_filter_args())
-    let out: Vec<Tool> = [
-        Tool {
-            name: "security", title: "Find security candidates"
-            about: "Finds security candidates. A person must verify each one."
-            effect: .Reads
-            forms: [Form { needs: [], argv: ["security", "--report-only"] }]
-            args: sec_args
-        }
-        Tool {
-            name: "flags", title: "List feature flags and switches"
-            about: "Lists environment variables, fixed switches, and flag checks, with their reachability."
-            effect: .Reads
-            forms: [Form { needs: [], argv: ["flags"] }]
-            args: []
-        }
-    ]
-    for t in mutation_tools() { out.push(t.clone()) }
-    out.push(Tool {
+priv fn security_tool() -> Tool {
+    let args: Vec<Arg> = [opt("candidates", .Flag, "--candidates", "Also run rules with lower confidence.")]
+    push_all(mut args, rule_filter_args())
+    Tool {
+        name: "security", title: "Find security candidates"
+        about: "Finds security candidates. A person must verify each one."
+        effect: .Reads
+        forms: [Form { needs: [], argv: ["security", "--report-only"] }]
+        args
+    }
+}
+
+priv fn flags_tool() -> Tool {
+    Tool {
+        name: "flags", title: "List feature flags and switches"
+        about: "Lists environment variables, fixed switches, and flag checks, with their reachability."
+        effect: .Reads
+        forms: [Form { needs: [], argv: ["flags"] }]
+        args: []
+    }
+}
+
+priv fn fix_preview_tool() -> Tool {
+    Tool {
         name: "fix_preview", title: "Preview autofix edits"
         about: "Previews auto-fixable edits and returns a plan_id without modifying files."
         effect: .Reads
         forms: [Form { needs: [], argv: ["fix", "--dry-run"] }]
         args: rule_filter_args()
-    })
-    out.push(Tool {
+    }
+}
+
+priv fn fix_apply_tool() -> Tool {
+    let args: Vec<Arg> = [placed("plan_id", .Text, "Exact plan_id returned by fix_preview.")]
+    push_all(mut args, rule_filter_args())
+    Tool {
         name: "fix_apply", title: "Apply approved autofix plan"
         about: "Applies the exact autofix plan identified by plan_id from fix_preview."
         effect: .Writes
         forms: [Form { needs: ["plan_id"], argv: ["fix"] }]
-        args: apply_args
-    })
-    out.push(Tool {
+        args
+    }
+}
+
+priv fn doctor_tool() -> Tool {
+    Tool {
         name: "doctor", title: "Check project and toolchain setup"
         about: "Checks the project, configuration, hooks, CI, and Blood toolchain."
         effect: .Reads
         forms: [Form { needs: [], argv: ["doctor"] }]
         args: []
-    })
-    out
+    }
+}
+
+priv fn extra_tools() -> Vec<Tool> {
+    [fix_preview_tool(), fix_apply_tool(), doctor_tool()]
 }
 
 /// All registered tools in deterministic catalog order.
 pub fn all() -> Vec<Tool> {
     let out: Vec<Tool> = [analyze_tool(), audit_tool()]
     for t in lookup_tools() { out.push(t.clone()) }
+    out.push(security_tool())
+    out.push(flags_tool())
+    for t in mutation_tools() { out.push(t.clone()) }
     for t in extra_tools() { out.push(t.clone()) }
     out
 }

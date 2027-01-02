@@ -18,13 +18,13 @@ import {
 } from "node:fs";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 
 import { assertValidSchema, extractOutputSchema } from "../scripts/lib/json-schema-lite.mjs";
+import { binary, clean, git, member, problem, project } from "./support.mjs";
 
-const binary = resolve(process.env.BLOOD_FALLOW || "./blood-fallow");
 const formats = [
   "human",
   "json",
@@ -38,28 +38,6 @@ const formats = [
   "badge",
   "codeclimate",
 ];
-const clean = "namespace app\npub fn main() {}\n";
-const problem = clean + "priv fn lost() {}\n";
-
-function project(t) {
-  const cwd = mkdtempSync(join(tmpdir(), "blood-fallow-report-"));
-  t.after(() => rmSync(cwd, { force: true, recursive: true }));
-  const write = (file, value) => {
-    mkdirSync(dirname(join(cwd, file)), { recursive: true });
-    writeFileSync(join(cwd, file), value);
-  };
-  const read = (file) => readFileSync(join(cwd, file), "utf8");
-  write("package.blood", 'Package { name: "app", entry: "app.main" }');
-  write("main.blood", problem);
-  function spawned(status, args, options) {
-    const result = spawnSync(binary, args, { cwd, encoding: "utf8", timeout: 5000, ...options });
-    assert.ifError(result.error);
-    assert.equal(result.status, status, args.join(" ") + "\n" + result.stderr);
-    return result;
-  }
-  const run = (status, ...args) => spawned(status, args).stdout;
-  return { cwd, write, read, run, spawned };
-}
 
 for (const format of formats) {
   test("report replays " + format + " without a project", (t) => {
@@ -344,15 +322,6 @@ test(
     assert.match((await waitForFile()).findings[0].message, /again/);
   },
 );
-
-function git(cwd, ...args) {
-  const identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid"];
-  const result = spawnSync("git", [...identity, "-c", "commit.gpgsign=false", ...args], {
-    cwd,
-    encoding: "utf8",
-  });
-  assert.equal(result.status, 0, result.stderr);
-}
 
 test("a saved baseline cannot replace source, a manifest, settings or a link", (t) => {
   const { cwd, run, read, write } = project(t);
@@ -1232,22 +1201,6 @@ test("doctor and mutation read all files that Blood loads for a member", (t) => 
   write("app/package.blood", 'Package { name: "app", unloaded: ["fixture.blood"] }');
   both(0);
 });
-
-/// A member with a pattern that starts at the workspace. Without the workspace, it selects the other file.
-function member(t) {
-  const made = project(t);
-  const { cwd, write } = made;
-  rmSync(join(cwd, "package.blood"));
-  rmSync(join(cwd, "main.blood"));
-  write("ws/workspace.blood", 'Workspace { members: ["app"] }');
-  write(
-    "ws/app/package.blood",
-    'Package { name: "app", entry: "app.main", unloaded: ["./app/fixture.blood"] }',
-  );
-  write("ws/app/main.blood", clean);
-  write("ws/app/fixture.blood", "namespace app\n");
-  return made;
-}
 
 test("audit reads the workspace of a member also in the base version", (t) => {
   const { cwd, run, write } = member(t);

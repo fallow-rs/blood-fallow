@@ -1,0 +1,86 @@
+/// Shared lookup helpers for resolving files, symbols, definitions, and JSON envelopes.
+namespace fallow.lookup.base
+
+@derive(std.Json)
+pub struct Definition {
+    pub symbol: str
+    pub kind: str
+    pub path: str
+    pub line: u64
+    pub end_line: u64
+}
+
+priv fn problem(move message: str) -> fallow.project.Problem { fallow.project.Problem { message } }
+
+/// Wraps JSON fields in the protocol v1 envelope for a read-only command.
+pub fn envelope(kind: str, fields: str) -> str {
+    "{${fallow.report.HEADER},\"kind\":\"$kind\",\"exit_code\":0,$fields}\n"
+}
+
+/// Resolves a relative or absolute source path to its index in `input.sources`.
+pub fn file_id(input: fallow.analysis.Input, path: str) -> u64 needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let full = if path.starts_with("/") { path.clone() } else { fallow.project.join(input.project.root, path) }
+    let root = std.sys.Fs.resolve(input.project.root) ?? { fail problem("cannot resolve `${input.project.root}`") }
+    let file = std.sys.Fs.resolve(full) ?? { fail problem("unknown source file `$path`") }
+    let relative = std.path.relative(root, file)
+    for i in 0..input.sources.len() {
+        if input.sources[i].path == relative { return i }
+    }
+    for u in input.project.unread { if u.path == relative { fail problem(u.failure()) } }
+    fail problem("unknown source file `$path`")
+}
+
+priv fn has_block_op(input: fallow.analysis.Input, id: u64, name: str) -> bool {
+    let d = input.graph.defs[id]
+    if !(d.kind is .Impl | .Trait | .Layer | .Service) || !name.starts_with("${d.path}.") { return false }
+    input.facts[d.file].functions.any({ op => op.name == name && op.line >= d.line && op.end_line <= d.end_line })
+}
+
+/// Operations inside a block share the references and reachability of that block.
+priv fn candidates(input: fallow.analysis.Input, name: str, file: Option<u64>) -> Vec<u64> {
+    let g: view fallow.graph.Graph = input.graph
+    let exact: Vec<u64> = []
+    let suffix: Vec<u64> = []
+    let tail = ".$name"
+    for i in 0..g.defs.len() {
+        let d = g.defs[i]
+        if file is .Some(f) && d.file != f { continue }
+        if fallow.graph.is_named(d.kind) {
+            if d.path == name { exact.push(i) } else if d.path.ends_with(tail) { suffix.push(i) }
+        }
+        if has_block_op(input, i, name) { exact.push(i) }
+    }
+    if exact.is_empty() { suffix } else { exact }
+}
+
+/// Resolves a full symbol name, unique suffix, or `FILE:SYMBOL` target to its definition index.
+pub fn symbol_id(input: fallow.analysis.Input, raw: str) -> u64 needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let file: Option<u64> = .None
+    let name = raw.clone()
+    // A file name can have a colon, but a symbol cannot.
+    let parts = raw.split(":")
+    if parts.len() > 1 {
+        let at = raw.len() - parts[parts.len() - 1].len() - 1
+        file = .Some(file_id(input, raw[0..at])?)
+        name = raw[at + 1..raw.len()].clone()
+    }
+    let ids = candidates(input, name, file)
+    if ids.is_empty() { fail problem("unknown symbol `$raw`") }
+    if ids.len() > 1 {
+        let choices = [describe(definition(input, id)) for id in ids]
+        fail problem("ambiguous symbol `$raw` matches ${std.text.join(choices, ", ")}. Use `FILE:SYMBOL`.")
+    }
+    ids[0]
+}
+
+/// Builds the serializable definition metadata for a definition index.
+pub fn definition(input: fallow.analysis.Input, id: u64) -> Definition {
+    let d = input.graph.defs[id]
+    Definition {
+        symbol: d.path.clone(), kind: d.kind.label(), path: input.sources[d.file].path.clone()
+        line: d.line, end_line: d.end_line
+    }
+}
+
+/// Formats a definition as `symbol (path:line)` for human output and error messages.
+pub fn describe(d: Definition) -> str { "${d.symbol} (${fallow.text.line(d.path)}:${d.line})" }

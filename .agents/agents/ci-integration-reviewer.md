@@ -33,7 +33,7 @@ CI install/build scripts (`ci/`).
 6. **Release build script**: `ci/build-release.sh` must run `blood test`,
    `blood check`, `blood lint`, verify CLI and JSON report version parity with
    `package.blood`, verify SARIF direct-vs-replay byte equality, run
-   `tests/report.test.mjs`, and emit `.sha256` files.
+   `tests/*.test.mjs`, and emit `.sha256` files.
 
 ## Key files
 

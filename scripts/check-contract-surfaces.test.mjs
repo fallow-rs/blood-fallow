@@ -107,6 +107,34 @@ describe("check-contract-surfaces", () => {
     const describedResult = checkHelpVsSchema({ helpOutput: describedOnlyHelp, manifest });
     assert.equal(describedResult.passed, false);
     assert.ok(describedResult.errors.some((e) => e.includes("--fail-on-findings")));
+
+    const streamManifest = {
+      ...manifest,
+      global_flags: [...manifest.global_flags, "--lookup-flag", "--audit-flag", "--project-flag"],
+      flags: [
+        ...manifest.flags,
+        { name: "--lookup-flag", aliases: [], value: "", commands: ["inspect"], description: "" },
+        { name: "--audit-flag", aliases: [], value: "", commands: ["audit"], description: "" },
+        { name: "--project-flag", aliases: [], value: "", commands: ["init"], description: "" },
+      ],
+    };
+    const streamHelp = [
+      helpOutput.trimEnd(),
+      "",
+      "lookup options:",
+      "      --lookup-flag   lookup seam flag",
+      "",
+      "audit options:",
+      "      --audit-flag    audit seam flag",
+      "",
+      "project options:",
+      "      --project-flag  project seam flag",
+      "",
+    ].join("\n");
+    assert.equal(
+      checkHelpVsSchema({ helpOutput: streamHelp, manifest: streamManifest }).passed,
+      true,
+    );
   });
 
   it("detects MCP tool and resource drift against live server metadata", () => {

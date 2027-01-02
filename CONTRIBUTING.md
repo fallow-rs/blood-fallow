@@ -11,7 +11,7 @@ blood build --release -o blood-fallow
 `ci/install-blood.sh` holds the Blood version that CI uses, and `ci/blood-sha256.txt` its checksums. Change both files together.
 Then write the types of `std` again with `node scripts/std-shapes.mjs <toolchain>/share/skill/std.sig <version> > src/standard.blood`.
 
-Add a test for each change that a user can see. Put it in the `src/*_tests.blood` file of the module. The tests in `tests/report.test.mjs` run the release binary.
+Add a test for each change that a user can see. Put it in the `src/*_tests.blood` file of the module. The tests in `tests/*.test.mjs` run the release binary.
 
 ## Quality gates
 

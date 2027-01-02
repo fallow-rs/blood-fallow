@@ -8,9 +8,9 @@ Use this file for a fast architectural map before editing or reviewing.
   `fallow.main`, capabilities `[.Fs, .Process, .Env, .Stdio, .Scheduler]`).
 - `src/`: all Blood source modules (`src/*.blood`) and unit tests
   (`src/*_tests.blood`).
-- `tests/`: release-binary integration tests (`tests/report.test.mjs`),
-  GitHub Action and GitLab integration tests (`tests/integrations.sh`,
-  `tests/gitlab-script.sh`), and `tests/fixtures/`.
+- `tests/`: release-binary integration tests (`tests/*.test.mjs`, shared helpers
+  in `tests/support.mjs`), GitHub Action and GitLab integration tests
+  (`tests/integrations.sh`, `tests/gitlab-script.sh`), and `tests/fixtures/`.
 - `action.yml` and `action/`: GitHub composite action (`install.sh`, `run.sh`).
 - `ci/`: release build script (`build-release.sh`), pinned Blood installer
   (`install-blood.sh`, `blood-sha256.txt`), and GitLab CI template
@@ -55,7 +55,8 @@ Find the first incorrect stage before editing:
   `src/facts.blood`, `src/scope.blood`, `src/receiver.blood`, and
   `src/types.blood`.
 - Definition graphs, cross-file reachability, and compiler caller integration
-  belong in `src/graph.blood`, `src/type_aware.blood`, and `src/lookup.blood`.
+  belong in `src/graph.blood`, `src/type_aware.blood`, `src/lookup_base.blood`,
+  and `src/lookup.blood`.
 - Individual analyses belong in `src/analysis.blood`, `src/dead.blood`,
   `src/deps.blood`, `src/boundaries.blood`, `src/dupes.blood`, `src/health*.blood`,
   `src/security.blood`, `src/flags.blood`, `src/audit.blood`, and
@@ -65,7 +66,8 @@ Find the first incorrect stage before editing:
 - Output contracts, saved-report replay, and schema emission belong in
   `src/finding.blood`, `src/report.blood`, `src/report_formats.blood`,
   `src/report_health.blood`, `src/report_output.blood`,
-  `src/report_saved.blood`, `src/schema.blood`, and `src/text.blood`.
+  `src/report_saved.blood`, `src/schema.blood`, `src/schema_lookup.blood`, and
+  `src/text.blood`.
 - Host and editor integrations belong in `src/rpc.blood`, `src/tools.blood`,
   `src/lsp.blood`, `src/mcp.blood`, `src/watch.blood`, `src/onboard.blood`, and
   `src/hooks.blood`.
@@ -82,12 +84,15 @@ Find the first incorrect stage before editing:
 - `src/hooks.blood`: `setup hooks` command (Git, Claude Code, Codex hooks).
 - `src/watch.blood`: polling watch loop (`--once` and continuous mode).
 
-### Discovery, lexing, and extraction
+### Project
 
 - `src/project.blood`: package and workspace discovery (`package.blood`,
   `workspace.blood`) and file loading.
 - `src/unread.blood`: tracks unreadable files, symlinks, and non-UTF-8 paths so
   analyses omit affected dead-code claims and fail the parse gate safely.
+
+### Lexing and extraction
+
 - `src/lex.blood`: Blood lexer with bracket/string nesting guards (`MAX_DEPTH`).
 - `src/sign.blood`: token signatures for fast comparison without text copies.
 - `src/syntax.blood`: token-level syntax helpers.
@@ -103,8 +108,6 @@ Find the first incorrect stage before editing:
 - `src/graph.blood`: cross-file definition graph and reachability.
 - `src/type_aware.blood`: `--type-aware` caller integration with
   `blood show --callers --json`.
-- `src/lookup.blood`: read-only `trace`, `inspect`, and `guard` queries over
-  the same graph as analyses.
 - `src/analysis.blood`: top-level analysis orchestration and `Report` assembly.
 - `src/dead.blood`: `dead-public`, `dead-private`, `unused-file`, `test-only`.
 - `src/deps.blood`: `unused-dependency` and misplaced dependency checks.
@@ -114,9 +117,22 @@ Find the first incorrect stage before editing:
   `src/health_coverage.blood`, `src/health_targets.blood`,
   `src/health_number.blood`, `src/health_view.blood`: health score, CRAP,
   maintainability, Git hotspots, LCOV coverage, and refactoring targets.
-- `src/audit.blood`: diff-scoped findings against `--changed-since` / `--base`.
 - `src/security.blood`: opt-in `security` candidate rules (`--candidates`).
 - `src/flags.blood`: environment variables, fixed switches, and flag checks.
+
+### Lookup
+
+- `src/lookup_base.blood`: shared lookup helpers for file resolution, symbol
+  resolution, definition metadata, and protocol v1 envelopes.
+- `src/lookup.blood`: read-only `trace`, `inspect`, and `guard` queries over
+  the same graph as analyses.
+
+### Audit
+
+- `src/audit.blood`: diff-scoped findings against `--changed-since` / `--base`.
+
+### Mutation
+
 - `src/mutation.blood`, `src/mutation_ops.blood`, `src/mutation_scope.blood`,
   `src/mutation_authored.blood`, `src/mutation_gate.blood`,
   `src/mutation_lab.blood`, `src/mutation_blood.blood`, `src/mutation_run.blood`,
@@ -129,7 +145,7 @@ Find the first incorrect stage before editing:
   read-only `mutation tasks` and `mutation inspect` queries, CLI-only
   `mutation verify-tests` test-detection verification, and mutation reporting.
 
-### Fix, reporting, and servers
+### Fix and reporting
 
 - `src/fix.blood`, `src/edit.blood`, `src/manifest.blood`, `src/apply.blood`:
   plan-based autofix generation, preview validation, and file application.
@@ -139,12 +155,23 @@ Find the first incorrect stage before editing:
   annotations, Markdown, PR comments, and SVG badge rendering.
 - `src/report_health.blood`, `src/report_saved.blood`, `src/report_output.blood`:
   safe output path guards and `report --from FILE` replay.
-- `src/schema.blood`: protocol v1 JSON Schema and capability manifest.
 - `src/text.blood`: terminal and GitHub workflow command escaping helpers.
+
+### Schema
+
+- `src/schema.blood`: protocol v1 JSON Schema and capability manifest.
+- `src/schema_lookup.blood`: lookup envelope `$defs` and document kinds.
+
+### MCP, LSP, and tools
+
 - `src/rpc.blood`: framed and line-delimited JSON-RPC 2.0 transport with 64 MiB
   size guard.
 - `src/tools.blood`: shared tool registry and argument validation for LSP and
   MCP.
+- `src/resources.blood`: MCP resource catalog and schema-backed rule/tool JSON
+  arrays.
+- `src/agent.blood`, `src/agents.blood`: coding-agent rules, task matrix,
+  embedded guides, and host setup definitions.
 - `src/lsp.blood`: stdio LSP server (diagnostics, hover, `executeCommand`).
 - `src/mcp.blood`: stdio MCP server (protocol versions `2025-11-25` down to
   `2024-11-05`, read-only tools).

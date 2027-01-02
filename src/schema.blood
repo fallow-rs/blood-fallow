@@ -46,34 +46,70 @@ priv fn hook_targets() -> Vec<str> {
     out
 }
 
-priv fn manifest() -> str {
+priv fn manifest_header() -> str {
+    "\"manifest_version\":\"3\",${fallow.report.HEADER}"
+}
+
+priv fn manifest_cli() -> str {
     let cmds = fallow.options.commands()
     let commands = [c.name.clone() for c in cmds]
-    let formats = [f.clone() for f in fallow.report.FORMATS]
-    let severities = [fallow.report.level(s) for s in [fallow.finding.Severity.Error, .Warn, .Off]]
     """
-    "manifest_version":"3",${fallow.report.HEADER},
     "commands":${std.json.encode(commands)},
     "command_details":${std.json.encode(cmds)},
     "global_flags":${std.json.encode(fallow.options.flags())},
     "flags":${std.json.encode(flag_rows())},
     "subcommands":${fallow.options.subcommands_json()},
-    "subcommand_details":${std.json.encode(fallow.options.subcommands())},
+    "subcommand_details":${std.json.encode(fallow.options.subcommands())}
+    """
+}
+
+priv fn manifest_integrations() -> str {
+    """
     "hook_targets":${std.json.encode(hook_targets())},
-    "agent_hosts":${std.json.encode(agent_host_rows())},
+    "agent_hosts":${std.json.encode(agent_host_rows())}
+    """
+}
+
+priv fn manifest_analyses() -> str {
+    let formats = [f.clone() for f in fallow.report.FORMATS]
+    let severities = [fallow.report.level(s) for s in [fallow.finding.Severity.Error, .Warn, .Off]]
+    """
     "output_formats":${std.json.encode(formats)},
     "exit_codes":${fallow.agent.exit_codes_json()},
     "security_candidates":${std.json.encode([c.clone() for c in fallow.security.CANDIDATES])},
     "mutation_operators":${std.json.encode(fallow.mutation.catalog())},
-    "severity_levels":${std.json.encode(severities)},
+    "severity_levels":${std.json.encode(severities)}
+    """
+}
+
+priv fn manifest_agent() -> str {
+    """
     "rules":${fallow.resources.rules_array_json()},
     "rule_groups":${fallow.agent.rule_groups_json()},
     "task_matrix":${std.json.encode(fallow.agent.tasks())},
     "agent_rules":${std.json.encode(fallow.agent.rules())},
-    "agent_guide":${std.json.encode(fallow.agent.guide())},
+    "agent_guide":${std.json.encode(fallow.agent.guide())}
+    """
+}
+
+priv fn manifest_mcp() -> str {
+    """
     "mcp_tools":${fallow.resources.mcp_tools_array_json()},
     "mcp_resources":${std.json.encode(fallow.resources.all())}
     """
+}
+
+priv fn manifest() -> str {
+    let parts: Vec<str> = [
+        manifest_header()
+        manifest_cli()
+        manifest_integrations()
+        manifest_analyses()
+        manifest_agent()
+        manifest_mcp()
+    ]
+    let active = [p.clone() for p in parts if !p.is_empty()]
+    std.text.join(active, ",\n")
 }
 
 priv const HEALTH_SECTIONS: str = """
@@ -178,36 +214,7 @@ priv fn reports(kinds: Vec<str>, analyses: Vec<str>, checks: Vec<str>, names: Ve
     """
 }
 
-priv const QUERIES: str = """
-    "definition":{"type":"object","required":["symbol","kind","path","line","end_line"],"properties":{
-      "symbol":{"type":"string"},"kind":{"type":"string"},"path":{"type":"string"},
-      "line":{"$$ref":"#/$$defs/count"},"end_line":{"$$ref":"#/$$defs/count"}
-    }},
-    "definitions":{"type":"array","items":{"$$ref":"#/$$defs/definition"}},
-    "trace":{"required":["kind","exit_code"],"properties":{"kind":{"const":"trace"},"exit_code":{"const":0},
-      "definition":{"$$ref":"#/$$defs/definition"},"callers":{"$$ref":"#/$$defs/definitions"},"callees":{"$$ref":"#/$$defs/definitions"},
-      "status":{"enum":["live","dead","test-only"]},"reason":{"type":"string"},
-      "from":{"type":"string"},"to":{"type":"string"},"reachable":{"type":"boolean"},"hops":{"$$ref":"#/$$defs/count"},
-      "path":{"type":"array","items":{"type":"object","required":["from","to"],"additionalProperties":{"type":"string"}}},
-      "dependency":{"type":"string"},"declarations":{"$$ref":"#/$$defs/strings"},"warning":{"type":"string"},
-      "sites":{"type":"array","items":{"type":"object","required":["package","path","line","symbol","in_test"]}},
-      "fingerprint":{"type":"string"},"locations":{"type":"array","items":{"$$ref":"#/$$defs/location"}}
-    },"oneOf":[
-      {"required":["definition","status","reason","callers","callees"]},
-      {"required":["from","to","reachable","hops","path","reason"]},
-      {"required":["dependency","declarations","sites"]},{"required":["fingerprint","locations"]}
-    ]},
-    "inspect-target":{"required":["kind","exit_code","file","definitions","references","complexity","findings"],"properties":{
-      "kind":{"const":"inspect-target"},"exit_code":{"const":0},"file":{"type":"string"},"definitions":{"$$ref":"#/$$defs/definitions"},
-      "references":{"type":"array","items":{"type":"object","required":["from","to","path","line"]}},
-      "complexity":{"type":"array","items":{"type":"object","required":["name","line","end_line","cyclomatic","cognitive"]}},
-      "findings":{"$$ref":"#/$$defs/findings"}
-    }},
-    "guard":{"required":["kind","exit_code","files"],"properties":{"kind":{"const":"guard"},"exit_code":{"const":0},
-      "files":{"type":"array","items":{"type":"object","required":["path","rules","violations"],
-        "properties":{"path":{"type":"string"},"rules":{"type":"array","items":{"type":"object","required":["from","deny"]}},
-          "violations":{"$$ref":"#/$$defs/findings"}}}}
-    }},
+priv const EXPLAIN: str = """
     "explain":{"required":["kind","rules"],"properties":{"kind":{"const":"explain"},
       "rules":{"type":"array","items":{"type":"object","required":["rule","analysis","default_severity","meaning","fix"],
         "additionalProperties":{"type":"string"}}}
@@ -567,6 +574,34 @@ priv fn mutations() -> str {
     std.text.join(active, ",\n")
 }
 
+priv fn ref_group(kinds: Vec<str>) -> str {
+    std.text.join(["{\"$$ref\":\"#/$$defs/$k\"}" for k in kinds], ",")
+}
+
+priv fn one_of_groups() -> str {
+    let groups: Vec<Vec<str>> = [
+        ["report", "error", "explain"]
+        fallow.schema.lookup.kinds()
+        ["init", "doctor", "hooks", "agent-setup"]
+        ["fix", "mutation-plan", "mutation", "mutation-tasks", "mutation-inspect", "mutation-verify-tests", "flags"]
+    ]
+    let rows = [ref_group(g) for g in groups if !g.is_empty()]
+    std.text.join(rows, ",\n      ")
+}
+
+priv fn def_groups(kinds: Vec<str>, analyses: Vec<str>, checks: Vec<str>, names: Vec<str>) -> str {
+    let groups: Vec<str> = [
+        reports(kinds, analyses, checks, names)
+        "${fallow.schema.lookup.defs()},\n$EXPLAIN"
+        FIX.clone()
+        FLAGS.clone()
+        mutations()
+        SETUP.clone()
+    ]
+    let active = [g.clone() for g in groups if !g.is_empty()]
+    std.text.join(active, ",\n    ")
+}
+
 pub fn document() -> str {
     let names = [r.name.clone() for r in fallow.finding.rules()]
     let analyses = [a.clone() for a in fallow.analysis.ANALYSES]
@@ -585,10 +620,7 @@ pub fn document() -> str {
       "oneOf":[
         {"$$ref":"#/$$defs/baseline"},
         {"allOf":[{"$$ref":"#/$$defs/header"},{"oneOf":[
-          {"$$ref":"#/$$defs/report"},{"$$ref":"#/$$defs/error"},{"$$ref":"#/$$defs/explain"},
-          {"$$ref":"#/$$defs/trace"},{"$$ref":"#/$$defs/inspect-target"},{"$$ref":"#/$$defs/guard"},
-          {"$$ref":"#/$$defs/init"},{"$$ref":"#/$$defs/doctor"},{"$$ref":"#/$$defs/hooks"},{"$$ref":"#/$$defs/agent-setup"},
-          {"$$ref":"#/$$defs/fix"},{"$$ref":"#/$$defs/mutation-plan"},{"$$ref":"#/$$defs/mutation"},{"$$ref":"#/$$defs/mutation-tasks"},{"$$ref":"#/$$defs/mutation-inspect"},{"$$ref":"#/$$defs/mutation-verify-tests"},{"$$ref":"#/$$defs/flags"}
+          ${one_of_groups()}
         ]}]}
       ],
       "$$defs":{
@@ -606,12 +638,7 @@ pub fn document() -> str {
             ]}}},
         "error":{"required":["error","message","exit_code"],
           "properties":{"error":{"const":true},"message":{"type":"string"},"exit_code":{"const":2}}},
-        ${reports(kinds, analyses, checks, names)},
-        $QUERIES,
-        $FIX,
-        $FLAGS,
-        ${mutations()},
-        $SETUP
+        ${def_groups(kinds, analyses, checks, names)}
       }
     }
 

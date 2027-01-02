@@ -34,5 +34,5 @@ if ! grep -q "\"version\":\"$version\"" "$work/report.json"; then
 fi
 "dist/$asset" report --from "$work/report.json" -fsarif -o "$work/replay"
 cmp "$work/direct" "$work/replay"
-BLOOD_FALLOW="dist/$asset" nice node --test tests/report.test.mjs
+BLOOD_FALLOW="dist/$asset" nice node --test tests/*.test.mjs
 (cd dist && shasum -a 256 "$asset" > "$asset.sha256")

@@ -157,7 +157,7 @@ Any bug fix needs:
 
 1. a minimal reproduction that fails without the fix,
 2. validation against a real Blood project or public fixture,
-3. the relevant full suite (`blood test` and `tests/report.test.mjs`).
+3. the relevant full suite (`blood test` and `tests/*.test.mjs`).
 
 If a step cannot run locally (for example Linux sanitizers on macOS), state
 that explicitly instead of presenting partial evidence as complete.
