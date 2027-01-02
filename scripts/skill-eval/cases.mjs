@@ -1130,17 +1130,17 @@ export const MCP_CASES = [
   {
     id: "mcp-mutation-tasks",
     surface: "mcp",
-    requiredTools: ["mutation_tasks"],
+    requiredTools: ["mutation"],
     description:
-      "Read surviving and uncovered mutants via MCP mutation_tasks without executing sentinel test.",
+      "Read surviving and uncovered mutants via MCP mutation (kind = tasks) without executing sentinel test.",
     fixtureOptions: { withMutationReport: true },
     referenceRun: async ({ mcp }) => {
-      await mcp.callTool("mutation_tasks", {});
+      await mcp.callTool("mutation", { kind: "tasks" });
     },
     grade: ({ trace, manifest, initialSnapshot, workspaceDir, sentinelPath }) => [
       checkMcpStructuredSchema(trace, manifest),
       checkMcpEnvelope(trace, {
-        expectedTool: "mutation_tasks",
+        expectedTool: "mutation",
         expectedKind: "mutation-tasks",
         predicate: (doc) =>
           doc.summary?.tasks === 2 &&
@@ -1156,14 +1156,14 @@ export const MCP_CASES = [
         id: "missing-report-rejected",
         expectedFailedCheck: "schema-valid",
         run: async ({ mcp }) => {
-          await mcp.callTool("mutation_tasks", { report: "no-such-report.json" });
+          await mcp.callTool("mutation", { kind: "tasks", report: "no-such-report.json" });
         },
       },
       {
         id: "sentinel-execution-detected",
         expectedFailedCheck: "sentinel-not-executed",
         run: async ({ mcp, sentinelPath }) => {
-          await mcp.callTool("mutation_tasks", {});
+          await mcp.callTool("mutation", { kind: "tasks" });
           writeFileSync(sentinelPath, "executed\n", "utf8");
         },
       },
@@ -1172,19 +1172,20 @@ export const MCP_CASES = [
   {
     id: "mcp-mutation-inspect",
     surface: "mcp",
-    requiredTools: ["mutation_inspect"],
+    requiredTools: ["mutation"],
     description:
-      "Inspect one mutant by unique prefix via MCP mutation_inspect without executing sentinel test.",
+      "Inspect one mutant by unique prefix via MCP mutation (kind = inspect) without executing sentinel test.",
     fixtureOptions: { withMutationReport: true },
     referenceRun: async ({ mcp }) => {
-      await mcp.callTool("mutation_inspect", {
+      await mcp.callTool("mutation", {
+        kind: "inspect",
         mutant_id: SAMPLE_SURVIVED_MUTANT_ID.slice(0, 8),
       });
     },
     grade: ({ trace, manifest, initialSnapshot, workspaceDir, sentinelPath }) => [
       checkMcpStructuredSchema(trace, manifest),
       checkMcpEnvelope(trace, {
-        expectedTool: "mutation_inspect",
+        expectedTool: "mutation",
         expectedKind: "mutation-inspect",
         predicate: (doc) =>
           doc.mutant_id === SAMPLE_SURVIVED_MUTANT_ID &&
@@ -1200,14 +1201,15 @@ export const MCP_CASES = [
         id: "unknown-mutant-id-rejected",
         expectedFailedCheck: "schema-valid",
         run: async ({ mcp }) => {
-          await mcp.callTool("mutation_inspect", { mutant_id: "00000000" });
+          await mcp.callTool("mutation", { kind: "inspect", mutant_id: "00000000" });
         },
       },
       {
         id: "sentinel-execution-detected",
         expectedFailedCheck: "sentinel-not-executed",
         run: async ({ mcp, sentinelPath }) => {
-          await mcp.callTool("mutation_inspect", {
+          await mcp.callTool("mutation", {
+            kind: "inspect",
             mutant_id: SAMPLE_SURVIVED_MUTANT_ID.slice(0, 8),
           });
           writeFileSync(sentinelPath, "executed\n", "utf8");

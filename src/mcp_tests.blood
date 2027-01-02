@@ -74,9 +74,10 @@ test "initialize, ping, notifications, tools/list, and resources follow the prot
         assert get(m[1], "result").is_object() && get(m[1], "id").as_u64() == .Some(2)
         let tools = get(m[2], "result.tools")
         let names = [text(tools, "$i.name") for i in 0..tools.len()]
-        assert names == ["analyze", "audit", "trace", "inspect", "guard", "explain", "security", "flags", "mutation", "mutation_tasks", "mutation_inspect", "fix_preview", "fix_apply", "doctor"]
+        assert names == ["analyze", "audit", "inspect", "trace", "guard", "explain", "security", "mutation", "fix_preview", "fix_apply", "doctor"]
         for i in 0..tools.len() {
             assert text(tools, "$i.inputSchema.type") == "object"
+            assert get(tools, "$i.inputSchema.oneOf").is_null()
             assert !text(tools, "$i.title").is_empty()
             let writes = text(tools, "$i.name") == "fix_apply"
             assert get(tools, "$i.annotations.readOnlyHint").as_bool() == .Some(!writes)
@@ -123,12 +124,14 @@ test "resources/list, resources/templates/list, and resources/read serve catalog
         assert text(templates, "1.mimeType") == "text/markdown"
         let schema = std.json.Value.parse(text(m[2], "result.contents.0.text"))?
         assert text(m[2], "result.contents.0.mimeType") == "application/schema+json"
-        assert text(schema, "manifest_version") == "3"
+        assert text(schema, "manifest_version") == "4"
         assert get(schema, "agent_hosts").len() == 6
+        assert get(schema, "mcp_tool_aliases").len() == 4
         let rules = std.json.Value.parse(text(m[3], "result.contents.0.text"))?
         assert get(rules, "rules").len() > 0
         let tools = std.json.Value.parse(text(m[4], "result.contents.0.text"))?
-        assert get(tools, "tools").len() == 14
+        assert get(tools, "tools").len() == 11
+        assert get(tools, "aliases").len() == 4
         let tasks = std.json.Value.parse(text(m[5], "result.contents.0.text"))?
         assert get(tasks, "task_matrix").len() > 0 && get(tasks, "agent_rules").len() > 0 && get(tasks, "exit_codes").is_object()
         let explained = std.json.Value.parse(text(m[6], "result.contents.0.text"))?
@@ -193,13 +196,18 @@ test "each read tool gives the same document as the command line" {
         let pairs: Vec<(str, str, Vec<str>)> = [
             ("analyze", "{}", ["--report-only"])
             ("analyze", "{\"kind\":\"dead-code\",\"only_rules\":[\"dead-private\"]}", ["dead-code", "--report-only", "--only-rules=dead-private"])
+            ("analyze", "{\"kind\":\"flags\"}", ["flags"])
             ("check", "{}", ["--report-only"])
             ("check", "{\"analysis\":\"dead-code\"}", ["dead-code", "--report-only"])
             ("trace", "{\"symbol\":\"app.b.go\"}", ["trace", "app.b.go"])
+            ("trace", "{\"kind\":\"symbol\",\"file\":\"b.blood\",\"export_name\":\"go\"}", ["trace", "b.blood:go"])
             ("trace", "{\"from\":\"app\",\"to\":\"app.b\"}", ["trace", "--path", "app", "app.b"])
             ("trace", "{\"dependency\":\"kit\"}", ["trace", "--dependency", "kit"])
+            ("trace", "{\"kind\":\"dependency\",\"package_name\":\"kit\"}", ["trace", "--dependency", "kit"])
             ("inspect", "{\"file\":\"a.blood\"}", ["inspect", "--file", "a.blood"])
             ("inspect", "{\"symbol\":\"app.b.go\"}", ["inspect", "--symbol", "app.b.go"])
+            ("inspect", "{\"kind\":\"target\",\"target\":{\"type\":\"file\",\"file\":\"a.blood\"}}", ["inspect", "--file", "a.blood"])
+            ("inspect", "{\"kind\":\"export\",\"file\":\"b.blood\",\"export_name\":\"go\"}", ["inspect", "--symbol", "b.blood:go"])
             ("guard", "{\"files\":[\"a.blood\",\"b.blood\"]}", ["guard", "a.blood", "b.blood"])
             ("explain", "{\"rules\":[\"dead-public\"]}", ["explain", "dead-public"])
             ("security", "{\"candidates\":true}", ["security", "--candidates", "--report-only"])
@@ -207,6 +215,8 @@ test "each read tool gives the same document as the command line" {
             ("flags", "{}", ["flags"])
             ("mutation", "{\"all\":true}", ["mutation", "--plan", "--all"])
             ("mutation", "{\"paths\":[\"a.blood\"],\"skipped\":true}", ["mutation", "--plan", "a.blood", "--skipped"])
+            ("mutation", "{\"kind\":\"tasks\"}", ["mutation", "tasks"])
+            ("mutation", "{\"kind\":\"inspect\",\"mutant_id\":\"abcdef12\"}", ["mutation", "inspect", "abcdef12"])
             ("mutation_tasks", "{}", ["mutation", "tasks"])
             ("mutation_inspect", "{\"mutant_id\":\"abcdef12\"}", ["mutation", "inspect", "abcdef12"])
             ("fix_preview", "{}", ["fix", "--dry-run"])
@@ -291,10 +301,34 @@ test "a tool cannot get options and reports its errors" {
         ] {
             let m = session(tool(name, input), 0)?
             assert get(m[0], "result.isError").as_bool() == .Some(true)
-            assert !text(m[0], "result.content.0.text").is_empty()
+            let err_doc = std.json.Value.parse(text(m[0], "result.content.0.text"))?
+            assert get(err_doc, "error").as_bool() == .Some(true)
+            assert get(err_doc, "exit_code").as_u64() == .Some(2)
+            assert !text(err_doc, "message").is_empty()
             assert get(m[0], "result.structuredContent").is_null()
         }
+        // report_only: false gives enforced exit_code 1 in structuredContent without isError.
+        let enforced = session(tool("analyze", "{\"kind\":\"dead-code\",\"report_only\":false}"), 0)?
+        assert get(enforced[0], "result.isError").as_bool() == .Some(false)
+        assert get(enforced[0], "result.structuredContent.exit_code").as_u64() == .Some(1)
+        assert get(enforced[0], "result.structuredContent.gate_outcomes.dead-code.enforced").as_bool() == .Some(true)
+        // Combined report_only: false still honors server --config even with empty CLI args.
+        std.sys.write_text("/p/bad.json", "{broken")?
+        let bad_cfg_text = provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(tool("analyze", "{\"report_only\":false}"))
+            assert fallow.cli.command(["mcp", "-r/p", "-c/p/bad.json"]) == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        let bad_cfg = std.json.Value.parse(bad_cfg_text.trim())?
+        assert get(bad_cfg, "result.isError").as_bool() == .Some(true)
         assert !std.sys.Fs.exists("/x")?
+        // Unknown tool keeps JSON-RPC -32602 with nearest-name or v3 replacement hint.
+        let v3_hint = session(tool("project_info", "{}"), 0)?
+        assert get(v3_hint[0], "error.code").as_i64() == .Some(-32602)
+        assert text(v3_hint[0], "error.message") == "Unknown tool 'project_info'. Use project with kind = info."
+        let typo_hint = session(tool("analyz", "{}"), 0)?
+        assert get(typo_hint[0], "error.code").as_i64() == .Some(-32602)
+        assert text(typo_hint[0], "error.message") == "Unknown tool 'analyz'. Did you mean 'analyze'?"
         // Non-ASCII mutant_id prefix must return isError without crashing the MCP session.
         let saved_report = "{${fallow.report.HEADER},\"kind\":\"mutation\",\"exit_code\":1,\"scope\":{\"mode\":\"all\",\"base\":\"origin/main\",\"commit\":\"\",\"paths\":[],\"functions\":1},\"completion\":\"complete\",\"files\":{},\"summary\":{\"counts\":{\"total\":1,\"killed\":0,\"timeout\":0,\"survived\":1,\"no_coverage\":0,\"compile_error\":0,\"runtime_error\":0,\"pending\":0},\"score\":0.0,\"coverage\":1.0},\"mutants\":[{\"mutant_id\":\"abcdef1234567890\",\"file\":\"a.blood\",\"line\":2,\"column\":17,\"span\":[30,38],\"operator\":\"removed-call\",\"function\":\"app.main\",\"original\":\"app.b.go()\",\"replacement\":\"\",\"diff\":\"\",\"status\":\"survived\",\"tests\":1,\"covering_tests\":[]}],\"gate_outcomes\":{\"mutation-survivors\":{\"status\":\"fail\",\"enforced\":true,\"observed\":1,\"threshold\":0}}}\n"
         std.sys.Fs.make_dir_all("/p/.blood-fallow/cache/mutation")?

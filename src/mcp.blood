@@ -10,7 +10,7 @@ priv const BATCHES: str = "2025-03-26"
 /// MCP error code for an unknown resource URI.
 priv const RESOURCE_NOT_FOUND: i64 = -32002
 
-priv const INSTRUCTIONS: str = "Analyze Blood projects with read-only tools (analyze, audit, trace, inspect, guard, explain, security, flags, mutation, mutation_tasks, mutation_inspect, fix_preview, doctor). Run fix_preview first, review the preview and plan_id, then call fix_apply with that plan_id and matching rule filters. Run blood check and blood test after fix_apply. Read blood-fallow://tasks for the task matrix and safety rules."
+priv const INSTRUCTIONS: str = "Analyze Blood projects with read-only tools routed by kind (analyze, audit, inspect, trace, guard, explain, security, mutation, fix_preview, doctor). Run fix_preview first, review the preview and plan_id, then call fix_apply with that plan_id and matching rule filters. Run blood check and blood test after fix_apply. Read blood-fallow://tasks for the task matrix and safety rules."
 
 /// The version that the client asks for, or the newest one.
 priv fn version_for(params: std.json.Value) -> str {
@@ -55,13 +55,22 @@ priv fn read_resource(id: str, params: std.json.Value) -> str {
 /// A failed command is a result with `isError`, so the client can correct its arguments.
 priv fn call(id: str, params: std.json.Value, run: fallow.tools.Call -> fallow.rpc.Reply) -> str {
     let .Some(name) = fallow.rpc.text_field(params, "name") else { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "`name` is missing") }
-    if fallow.tools.find(name).is_none() { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "there is no tool `$name`") }
+    if fallow.tools.find(name).is_none() { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, fallow.tools.args.unknown_tool_message(name)) }
     let input = fallow.rpc.member(params, "arguments")
-    let request = try { fallow.tools.arguments(name, input)? } catch {
-        fallow.tools.Invalid { message } => return fallow.rpc.result(id, content(message, "", true))
+    let request = try { fallow.tools.args.arguments(name, input)? } catch {
+        fallow.tools.args.Invalid { message, context, code, help } => {
+            let err = fallow.tools.args.Invalid { message, context, code, help }
+            return fallow.rpc.result(id, content(fallow.tools.args.invalid_json(err), "", true))
+        }
     }
     let reply = run(request)
-    fallow.rpc.result(id, content(reply.text.trim(), if reply.ok { ",\"structuredContent\":${reply.text.trim()}" } else { "" }, !reply.ok))
+    let trimmed = reply.text.trim()
+    if reply.ok {
+        let extra = if request.text { "" } else { ",\"structuredContent\":$trimmed" }
+        return fallow.rpc.result(id, content(trimmed, extra, false))
+    }
+    let body = if trimmed.starts_with("{") { trimmed.clone() } else { fallow.tools.args.error_json(trimmed) }
+    fallow.rpc.result(id, content(body, "", true))
 }
 
 priv fn content(text: str, extra: str, failed: bool) -> str {

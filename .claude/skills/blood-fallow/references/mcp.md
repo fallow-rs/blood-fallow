@@ -4,38 +4,36 @@
 
 ## Capability Discovery
 
-Inspect `initialize` capabilities and `tools/list` before invoking optional v3 tools or resources:
+Inspect `initialize` capabilities and `tools/list` before invoking optional tools or resources:
 
 - **v2 servers** expose read-only tools (`check`, `trace`, `inspect`, `guard`, `explain`, `security`, `flags`) and do not advertise `resources`.
 - **v3 servers** add `analyze`, `audit`, `doctor`, two-step `fix_preview` / `fix_apply`, plan-only `mutation`, read-only `mutation_tasks` and `mutation_inspect`, static `blood-fallow://` resources, and the `skill://blood-fallow/{path}` resource template.
+- **v4 servers** consolidate tools behind `kind` routing with flat schemas (`analyze` adds `kind = flags`, `mutation` adds `kind = tasks` and `kind = inspect`, `inspect` adds `kind = target` and `export` alias, `trace` accepts canonical `package_name` and `fingerprint`), add `report_only` (default `true`), and keep legacy names (`check`, `flags`, `mutation_tasks`, `mutation_inspect`) callable as aliases.
 
 ## Tool Guidelines
 
 - Prefer MCP tools over shelling out when `blood-fallow mcp` is connected.
-- Parse `structuredContent` from tool results. A failed tool call returns `isError: true` with an error message so the caller can correct arguments.
-- **Two-step fix workflow (v3):** Call `fix_preview` first to inspect proposed edits and obtain a `plan_id`. Show the proposed edits to the user. After approval, call `fix_apply` with the exact `plan_id` and matching scope. `fix_apply` fails closed if the `plan_id` is unknown, the scope differs, or any target file changed on disk after preview.
-- **Read-only mutation tools (v3):** `mutation` only builds a mutation plan (`--plan`), and `mutation_tasks` and `mutation_inspect` only read saved mutation reports. No MCP tool executes the project test suite.
-- Read-only tools (`analyze`, `audit`, `check`, `trace`, `inspect`, `guard`, `explain`, `security`, `flags`, `fix_preview`, `mutation`, `mutation_tasks`, `mutation_inspect`, `doctor`) never modify project files.
+- Parse `structuredContent` from tool results. Validation and runtime failures return `isError: true` with a protocol error JSON document (`{"error":true,"message":...,"exit_code":2}`) and parameter hints so the caller can correct arguments.
+- **Two-step fix workflow:** Call `fix_preview` first to inspect proposed edits and obtain a `plan_id`. Show the proposed edits to the user. After approval, call `fix_apply` with the exact `plan_id` and matching scope. `fix_apply` fails closed if the `plan_id` is unknown, the scope differs, or any target file changed on disk after preview.
+- **Read-only mutation tool:** `mutation` routes `kind = plan` (`--plan`), `kind = tasks`, and `kind = inspect` (legacy aliases `mutation_tasks` and `mutation_inspect` remain callable). No MCP tool executes the project test suite.
+- Read-only tools (`analyze`, `audit`, `inspect`, `trace`, `guard`, `explain`, `security`, `mutation`, `fix_preview`, `doctor`) never modify project files.
 
 ## MCP Tools
 
 <!-- generated:mcp-tools:start -->
-| Tool | Title | Read Only | Modifies Source | CLI Equivalent | Description |
+| Tool | Kinds | Read Only | Modifies Source | CLI Equivalent | Description |
 | --- | --- | --- | --- | --- | --- |
-| `analyze` | Analyze Blood project | yes | no | `blood-fallow --report-only \| blood-fallow {kind} --report-only` | Finds dead code, broken boundaries, repeated code, and complex functions in the project. |
-| `audit` | Audit changes since base ref | yes | no | `blood-fallow audit --report-only` | Reports findings introduced since a Git base ref. |
-| `trace` | Trace symbol, path, dependency, or clone | yes | no | `blood-fallow trace {symbol} \| blood-fallow trace --path {from} {to} \| blood-fallow trace --dependency {dependency} \| blood-fallow duplication --trace {clone}` | Shows the callers, callees, and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group. |
-| `inspect` | Inspect file or symbol | yes | no | `blood-fallow inspect --file {file} \| blood-fallow inspect --symbol {symbol}` | Shows the definitions, references, complexity, and findings of a file or a symbol. |
-| `guard` | Check architecture boundaries for files | yes | no | `blood-fallow guard {files}` | Shows the boundary rules and violations of source files. Use it before an edit. |
-| `explain` | Explain rules and fixes | yes | no | `blood-fallow explain {rules}` | Explains rules and their fixes. |
-| `security` | Find security candidates | yes | no | `blood-fallow security --report-only` | Finds security candidates. A person must verify each one. |
-| `flags` | List feature flags and switches | yes | no | `blood-fallow flags` | Lists environment variables, fixed switches, and flag checks, with their reachability. |
-| `mutation` | Plan mutation tests | yes | no | `blood-fallow mutation --plan \| blood-fallow mutation --plan {paths}` | Plans mutation tests without running the test suite. |
-| `mutation_tasks` | List open mutation tasks | yes | no | `blood-fallow mutation tasks` | Lists surviving and uncovered mutants from a saved mutation report with source context without running tests. |
-| `mutation_inspect` | Inspect saved mutant | yes | no | `blood-fallow mutation inspect {mutant_id}` | Shows full details and source context for one mutant from a saved mutation report without running tests. |
-| `fix_preview` | Preview autofix edits | yes | no | `blood-fallow fix --dry-run` | Previews auto-fixable edits and returns a plan_id without modifying files. |
-| `fix_apply` | Apply approved autofix plan | no | yes | `blood-fallow fix --plan FILE` | Applies the exact autofix plan identified by plan_id from fix_preview. |
-| `doctor` | Check project and toolchain setup | yes | no | `blood-fallow doctor` | Checks the project, configuration, hooks, CI, and Blood toolchain. |
+| `analyze` | `combined`, `dead-code`, `architecture`, `duplication`, `health`, `flags` | yes | no | `blood-fallow --report-only \| blood-fallow dead-code --report-only \| blood-fallow architecture --report-only \| blood-fallow duplication --report-only \| blood-fallow health --report-only \| blood-fallow flags` | Finds dead code, broken boundaries, repeated code, complex functions, and feature flags. |
+| `audit` | `report` | yes | no | `blood-fallow audit --report-only` | Reports findings introduced since a Git base ref. |
+| `inspect` | `target`, `file`, `symbol` | yes | no | `blood-fallow inspect --file {file} \| blood-fallow inspect --symbol {symbol}` | Shows definitions, references, complexity, and findings of a file or symbol. |
+| `trace` | `symbol`, `import-path`, `dependency`, `clone` | yes | no | `blood-fallow trace {symbol} \| blood-fallow trace --path {from} {to} \| blood-fallow trace --dependency {package_name} \| blood-fallow duplication --trace {fingerprint}` | Traces symbol callers/callees, namespace paths, dependency uses, or clone groups. |
+| `guard` | none | yes | no | `blood-fallow guard {files}` | Shows boundary rules and violations of source files. Use before editing. |
+| `explain` | none | yes | no | `blood-fallow explain {rules}` | Explains rules and their fixes. |
+| `security` | none | yes | no | `blood-fallow security --report-only` | Finds security candidates. A person must verify each one. |
+| `mutation` | `plan`, `tasks`, `inspect` | yes | no | `blood-fallow mutation --plan \| blood-fallow mutation --plan {paths} \| blood-fallow mutation tasks \| blood-fallow mutation inspect {mutant_id}` | Plans mutation tests or reads saved mutation reports without running tests. |
+| `fix_preview` | none | yes | no | `blood-fallow fix --dry-run` | Previews auto-fixable edits and returns a plan_id without modifying files. |
+| `fix_apply` | none | no | yes | `blood-fallow fix --plan FILE` | Applies the exact autofix plan identified by plan_id from fix_preview. |
+| `doctor` | none | yes | no | `blood-fallow doctor` | Checks the project, configuration, hooks, CI, and Blood toolchain. |
 <!-- generated:mcp-tools:end -->
 
 ## MCP Resources

@@ -1,0 +1,51 @@
+namespace fallow.nearest
+
+test "word alignment matches abbreviations over longer prefix-sharing names" {
+    let candidates: Vec<str> = [
+        "unused-files", "unused-exports", "unused-deps", "unused-dependency-overrides", "circular-deps"
+    ]
+    assert names("unused-dependencies", candidates, 1) == ["unused-deps"]
+    assert closest_match("unused-dependencies", candidates).is_none()
+}
+
+test "novel tokens receive no suggestion" {
+    let candidates: Vec<str> = ["unused-files", "unused-exports", "types", "unused-deps"]
+    assert names("teleport", candidates, 3).is_empty()
+}
+
+test "misspelled words fall back to edit distance within 2" {
+    assert name_affinity("check_health", "check_hexlth") == 4
+    assert names("check_hexlth", ["check_health", "find_duplication"], 1) == ["check_health"]
+    assert names("anxlyze", ["analyze", "audit", "trace"], 3) == ["analyze"]
+    assert names("xile", ["target", "file", "symbol"], 1) == ["file"]
+}
+
+test "partial containment and ranking break ties deterministically by name" {
+    assert names("health", ["check_health", "find_duplication"], 1) == ["check_health"]
+    assert names("unused-export", ["unused-deps", "unused-exports", "unused-export-types"], 2) == [
+        "unused-exports", "unused-export-types"
+    ]
+    assert names("foo", ["foo_b", "foo_a"], 2) == ["foo_a", "foo_b"]
+    assert names("foo", ["foo_b", "foo_a"], 0).is_empty()
+}
+
+test "camel_to_snake normalizes camelCase, kebab-case, and digit transitions" {
+    assert camel_to_snake("onlyRules") == "only_rules"
+    assert camel_to_snake("only-rules") == "only_rules"
+    assert camel_to_snake("minCommits") == "min_commits"
+    assert camel_to_snake("reportOnly") == "report_only"
+    assert camel_to_snake("planId") == "plan_id"
+    assert camel_to_snake("v2Api") == "v2_api"
+    assert camel_to_snake("URLPath") == "urlpath"
+    assert camel_to_snake("package_name") == "package_name"
+}
+
+test "levenshtein handles empty strings, edits, and short inputs" {
+    assert levenshtein("", "") == 0
+    assert levenshtein("abc", "") == 3
+    assert levenshtein("", "abc") == 3
+    assert levenshtein("abc", "abcd") == 1
+    assert closest_match("rea", ["react"]).is_none()
+    assert closest_match("react", ["react"]).is_none()
+    assert closest_match("REACX", ["react"]) == .Some("react")
+}

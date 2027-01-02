@@ -17,39 +17,47 @@ priv fn command_of(argv: Vec<str>) -> str {
 
 priv fn parse_json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
 
-test "every tool option flag is accepted by its command and schemas are valid JSON objects" {
+test "every tool option flag is accepted by its command and schemas are flat valid JSON objects" {
     let all = fallow.tools.all()
-    assert all.len() == 14
+    assert all.len() == 11
     for t in all {
-        assert !t.title.is_empty() && !t.about.is_empty() && !t.forms.is_empty()
+        assert !t.title.is_empty() && !t.about.is_empty() && !t.routes.is_empty()
         let schema = parse_json(fallow.tools.input_schema(t))?
         assert schema.get_view("type") is .Some(v) && v.as_str() == .Some("object")
         assert schema.get_view("additionalProperties") is .Some(ap) && ap.as_bool() == .Some(false)
-        let cmds: Vec<str> = []
-        if t.name == "analyze" {
-            cmds.push("combined")
-            for a in fallow.analysis.ANALYSES { cmds.push(a.clone()) }
-        } else {
-            for f in t.forms {
-                let c = command_of(f.argv)
-                if !cmds.contains(c) { cmds.push(c) }
+        assert schema.get_view("oneOf").is_none()
+        let arg_keys = [a.key.clone() for a in t.args]
+        let used_keys: Vec<str> = []
+        for r in t.routes {
+            let cmd = command_of(r.argv)
+            for k in r.needs {
+                assert arg_keys.contains(k)
+                if !used_keys.contains(k) { used_keys.push(k.clone()) }
+            }
+            for k in r.optional {
+                assert arg_keys.contains(k)
+                if !used_keys.contains(k) { used_keys.push(k.clone()) }
+                for a in t.args {
+                    if a.key == k && !a.option.is_empty() { assert accepts_flag(cmd, a.option) }
+                }
             }
         }
-        for a in t.args {
-            if a.option.is_empty() { continue }
-            assert cmds.any({ c => accepts_flag(c, a.option) })
-        }
+        for k in arg_keys { assert used_keys.contains(k) }
     }
 }
 
-test "reads excludes mutating tools and forbidden commands are unreachable" {
+test "reads excludes mutating tools, aliases point to valid routes, and forbidden commands are unreachable" {
     let reads = fallow.tools.reads()
-    assert reads.len() == 13
+    assert reads.len() == 10
     assert !reads.any({ t => t.name == "fix_apply" })
     assert fallow.tools.all().any({ t => t.name == "fix_apply" && t.effect is .Writes })
+    for a in fallow.tools.aliases() {
+        assert fallow.tools.find(a.name).is_some()
+        assert !fallow.tools.all().any({ t => t.name == a.name })
+    }
     for forbidden in ["watch", "lsp", "mcp", "init", "setup", "report", "fix"] {
         assert fallow.tools.find(forbidden).is_none()
-        assert (try fallow.tools.arguments(forbidden, .Null)).is_err()
+        assert (try fallow.tools.args.arguments(forbidden, .Null)).is_err()
     }
     let denied_flags: Vec<str> = ["--output-file", "-o", "--json-file", "--sarif-file", "--save-baseline", "--root", "--config"]
     for t in fallow.tools.all() {
@@ -57,64 +65,68 @@ test "reads excludes mutating tools and forbidden commands are unreachable" {
     }
 }
 
-test "analyze and legacy check alias translate forms and option values safely" {
-    let bare = fallow.tools.arguments("analyze", parse_json("{}")?)?
+test "analyze and legacy check alias translate routes and option values safely" {
+    let bare = fallow.tools.args.arguments("analyze", parse_json("{}")?)?
     assert bare.args == ["--report-only"] && bare.approved.is_none()
-    let legacy = fallow.tools.arguments("check", parse_json("{\"analysis\":\"dead-code\",\"type_aware\":true}")?)?
+    let legacy = fallow.tools.args.arguments("check", parse_json("{\"analysis\":\"dead-code\",\"type_aware\":true}")?)?
     assert legacy.args == ["dead-code", "--report-only", "--type-aware"]
-    let health = fallow.tools.arguments("analyze", parse_json("{\"kind\":\"health\",\"hotspots\":true,\"top\":5,\"sort\":\"cognitive\",\"since\":\"90d\",\"min_commits\":2,\"lean\":true}")?)?
+    let health = fallow.tools.args.arguments("analyze", parse_json("{\"kind\":\"health\",\"hotspots\":true,\"top\":5,\"sort\":\"cognitive\",\"since\":\"90d\",\"min_commits\":2,\"lean\":true}")?)?
     assert health.args == ["health", "--report-only", "--hotspots", "--top=5", "--sort=cognitive", "--since=90d", "--min-commits=2", "--lean"]
-    let rules = fallow.tools.arguments("analyze", parse_json("{\"kind\":\"dead-code\",\"only_rules\":[\"dead-public\",\"dead-private\"]}")?)?
+    let rules = fallow.tools.args.arguments("analyze", parse_json("{\"kind\":\"dead-code\",\"only_rules\":[\"dead-public\",\"dead-private\"]}")?)?
     assert rules.args == ["dead-code", "--report-only", "--only-rules=dead-public,dead-private"]
-    assert (try fallow.tools.arguments("analyze", parse_json("{\"analysis\":\"dead-code\"}")?)).is_err()
-    assert (try fallow.tools.arguments("check", parse_json("{\"analysis\":\"dead-code\",\"kind\":\"health\"}")?)).is_err()
-    assert (try fallow.tools.arguments("analyze", parse_json("{\"kind\":\"security\"}")?)).is_err()
-    assert (try fallow.tools.arguments("analyze", parse_json("{\"only_rules\":[\"a,b\"]}")?)).is_err()
-    assert (try fallow.tools.arguments("analyze", parse_json("{\"top\":-1}")?)).is_err()
-    assert (try fallow.tools.arguments("analyze", parse_json("{\"coverage\":\"--evil\"}")?)).is_err()
+    assert (try fallow.tools.args.arguments("analyze", parse_json("{\"analysis\":\"dead-code\"}")?)).is_err()
+    assert (try fallow.tools.args.arguments("check", parse_json("{\"analysis\":\"dead-code\",\"kind\":\"health\"}")?)).is_err()
+    assert (try fallow.tools.args.arguments("analyze", parse_json("{\"kind\":\"security\"}")?)).is_err()
+    assert (try fallow.tools.args.arguments("analyze", parse_json("{\"kind\":\"dead-code\",\"only_rules\":[\"a,b\"]}")?)).is_err()
+    assert (try fallow.tools.args.arguments("analyze", parse_json("{\"kind\":\"health\",\"top\":-1}")?)).is_err()
+    assert (try fallow.tools.args.arguments("analyze", parse_json("{\"coverage\":\"--evil\"}")?)).is_err()
 }
 
-test "every mutation tool form uses --plan, tasks, or inspect" {
+test "every mutation route uses --plan, tasks, or inspect" {
     for t in fallow.tools.all() {
-        for f in t.forms {
-            for i in 0..f.argv.len() {
-                if f.argv[i] != "mutation" { continue }
-                assert i + 1 < f.argv.len()
-                let next = f.argv[i + 1]
+        for r in t.routes {
+            for i in 0..r.argv.len() {
+                if r.argv[i] != "mutation" { continue }
+                assert i + 1 < r.argv.len()
+                let next = r.argv[i + 1]
                 assert next == "--plan" || next == "tasks" || next == "inspect"
             }
         }
     }
-    let tasks = fallow.tools.arguments("mutation_tasks", parse_json("{\"report\":\"saved.json\"}")?)?
+    let tasks = fallow.tools.args.arguments("mutation_tasks", parse_json("{\"report\":\"saved.json\"}")?)?
     assert tasks.args == ["mutation", "tasks", "--report=saved.json"] && tasks.approved.is_none()
-    let tasks_default = fallow.tools.arguments("mutation_tasks", parse_json("{}")?)?
+    let tasks_kind = fallow.tools.args.arguments("mutation", parse_json("{\"kind\":\"tasks\",\"report\":\"saved.json\"}")?)?
+    assert tasks_kind.args == ["mutation", "tasks", "--report=saved.json"]
+    let tasks_default = fallow.tools.args.arguments("mutation_tasks", parse_json("{}")?)?
     assert tasks_default.args == ["mutation", "tasks"] && tasks_default.approved.is_none()
-    let insp = fallow.tools.arguments("mutation_inspect", parse_json("{\"mutant_id\":\"abcdef12\",\"report\":\"saved.json\"}")?)?
+    let insp = fallow.tools.args.arguments("mutation_inspect", parse_json("{\"mutant_id\":\"abcdef12\",\"report\":\"saved.json\"}")?)?
     assert insp.args == ["mutation", "inspect", "abcdef12", "--report=saved.json"] && insp.approved.is_none()
-    assert (try fallow.tools.arguments("mutation_inspect", parse_json("{}")?)).is_err()
-    assert (try fallow.tools.arguments("mutation_inspect", parse_json("{\"mutant_id\":\"--plan\"}")?)).is_err()
-    assert (try fallow.tools.arguments("mutation_tasks", parse_json("{\"report\":\"--evil\"}")?)).is_err()
+    let insp_kind = fallow.tools.args.arguments("mutation", parse_json("{\"kind\":\"inspect\",\"mutant_id\":\"abcdef12\",\"report\":\"saved.json\"}")?)?
+    assert insp_kind.args == ["mutation", "inspect", "abcdef12", "--report=saved.json"]
+    assert (try fallow.tools.args.arguments("mutation_inspect", parse_json("{}")?)).is_err()
+    assert (try fallow.tools.args.arguments("mutation_inspect", parse_json("{\"mutant_id\":\"--plan\"}")?)).is_err()
+    assert (try fallow.tools.args.arguments("mutation_tasks", parse_json("{\"report\":\"--evil\"}")?)).is_err()
 }
 
 test "mutation always includes --plan and fix_apply puts plan_id only in approved" {
     for raw in ["{}", "{\"all\":true,\"skipped\":true}", "{\"base\":\"main\"}", "{\"paths\":[\"src/a.blood\",\"src/b.blood\"]}", "{\"operators\":[\"arithmetic-operator\",\"return-value\"],\"exclude_operators\":[\"return-value\"]}", "{\"mutants\":\"mutants.json\"}"] {
-        let call = fallow.tools.arguments("mutation", parse_json(raw)?)?
+        let call = fallow.tools.args.arguments("mutation", parse_json(raw)?)?
         assert call.args[0] == "mutation" && call.args[1] == "--plan" && call.approved.is_none()
     }
-    let filtered = fallow.tools.arguments("mutation", parse_json("{\"operators\":[\"default\"],\"exclude_operators\":[\"unary-operator\"]}")?)?
+    let filtered = fallow.tools.args.arguments("mutation", parse_json("{\"operators\":[\"default\"],\"exclude_operators\":[\"unary-operator\"]}")?)?
     assert filtered.args == ["mutation", "--plan", "--operators=default", "--exclude-operators=unary-operator"]
-    let with_mutants = fallow.tools.arguments("mutation", parse_json("{\"mutants\":\"mutants.json\"}")?)?
+    let with_mutants = fallow.tools.args.arguments("mutation", parse_json("{\"mutants\":\"mutants.json\"}")?)?
     assert with_mutants.args == ["mutation", "--plan", "--mutants=mutants.json"]
-    assert (try fallow.tools.arguments("mutation", parse_json("{\"mutants\":\"--evil\"}")?)).is_err()
-    let preview = fallow.tools.arguments("fix_preview", parse_json("{\"only_rules\":[\"dead-private\"]}")?)?
+    assert (try fallow.tools.args.arguments("mutation", parse_json("{\"mutants\":\"--evil\"}")?)).is_err()
+    let preview = fallow.tools.args.arguments("fix_preview", parse_json("{\"only_rules\":[\"dead-private\"]}")?)?
     assert preview.args == ["fix", "--dry-run", "--only-rules=dead-private"] && preview.approved.is_none()
-    let apply = fallow.tools.arguments("fix_apply", parse_json("{\"plan_id\":\"sha256:abc\",\"only_rules\":[\"dead-private\"]}")?)?
+    let apply = fallow.tools.args.arguments("fix_apply", parse_json("{\"plan_id\":\"sha256:abc\",\"only_rules\":[\"dead-private\"]}")?)?
     assert apply.args == ["fix", "--only-rules=dead-private"]
     assert apply.approved == .Some("sha256:abc")
     assert !apply.args.any({ a => a.contains("sha256:") || a == "--plan" })
     assert fallow.tools.find("fix_apply") is .Some(t) && fallow.tools.cli_summary(t) == "blood-fallow fix --plan FILE"
-    assert (try fallow.tools.arguments("fix_apply", parse_json("{}")?)).is_err()
-    assert (try fallow.tools.arguments("fix_apply", parse_json("{\"plan_id\":\"\"}")?)).is_err()
+    assert (try fallow.tools.args.arguments("fix_apply", parse_json("{}")?)).is_err()
+    assert (try fallow.tools.args.arguments("fix_apply", parse_json("{\"plan_id\":\"\"}")?)).is_err()
 }
 
 test "agent catalogs and report formats stay consistent" {

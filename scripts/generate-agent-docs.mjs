@@ -40,8 +40,8 @@ Generate schema-driven Markdown tables in skills/blood-fallow/** and
 docs/editors.md, or embed skills/blood-fallow/** into src/skill.generated.blood.
 
 Options:
-  --bin <path>          Run "<path> schema" to read the v3 manifest
-  --schema-file <path>  Read the v3 manifest JSON from a file
+  --bin <path>          Run "<path> schema" to read the capability manifest
+  --schema-file <path>  Read the capability manifest JSON from a file
   --check               Check table blocks without writing files
   --embed               Generate src/skill.generated.blood from skills/blood-fallow
   --embed-check         Check src/skill.generated.blood without writing
@@ -142,16 +142,21 @@ const renderRules = (manifest) => {
 
 const renderMcpTools = (manifest) => {
   const items = requireArray(manifest, "mcp_tools");
-  const rows = items.map((item) => [
-    formatCode(item.name),
-    escapeCell(item.title ?? ""),
-    item.read_only ? "yes" : "no",
-    item.modifies_source ? "yes" : "no",
-    item.cli ? formatCode(item.cli) : "none",
-    escapeCell(item.description),
-  ]);
+  const rows = items.map((item) => {
+    const kindEnum = item.input_schema?.properties?.kind?.enum;
+    const kinds =
+      Array.isArray(kindEnum) && kindEnum.length > 0 ? kindEnum.map(formatCode).join(", ") : "none";
+    return [
+      formatCode(item.name),
+      kinds,
+      item.read_only ? "yes" : "no",
+      item.modifies_source ? "yes" : "no",
+      item.cli ? formatCode(item.cli) : "none",
+      escapeCell(item.description),
+    ];
+  });
   return renderTable(
-    ["Tool", "Title", "Read Only", "Modifies Source", "CLI Equivalent", "Description"],
+    ["Tool", "Kinds", "Read Only", "Modifies Source", "CLI Equivalent", "Description"],
     rows,
   );
 };

@@ -53,12 +53,12 @@ Route by task before running a full scan.
 | Check architecture boundary rules before editing files | `guard` | `blood-fallow guard FILE... --format json --quiet` | Reports active rules and violations for the listed files. |
 | Explain rules and their recommended fixes | `explain` | `blood-fallow explain RULE... --format json --quiet` | Reads no project files. |
 | Scan for security candidates | `security` | `blood-fallow security --format json --quiet --report-only` | Pass --candidates for lower-confidence rules; a person must verify each finding. |
-| List environment variables, fixed switches, and feature flags | `flags` | `blood-fallow flags --format json --quiet` | Shows reachability and dead branches for each switch. |
+| List environment variables, fixed switches, and feature flags | `analyze` | `blood-fallow flags --format json --quiet` | Pass kind = flags (or legacy alias flags). Shows reachability and dead branches for each switch. |
 | Preview autofix edits without modifying source files | `fix_preview` | `blood-fallow fix --dry-run --format json --quiet` | Returns the edit plan and plan_id required before applying edits. |
 | Apply a reviewed autofix plan | `fix_apply` | `blood-fallow fix --plan FILE --format json --quiet` | Requires the exact plan_id from fix_preview in MCP or a saved preview file on CLI. |
-| Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` | Always runs with --plan in MCP; ask a person before running mutants against tests. |
-| List surviving and uncovered mutants from a saved mutation report | `mutation_tasks` | `blood-fallow mutation tasks --format json --quiet` | Reads .blood-fallow/cache/mutation/last.json (or --report FILE) without running tests. |
-| Inspect one mutant and its source context from a saved mutation report | `mutation_inspect` | `blood-fallow mutation inspect MUTANT_ID --format json --quiet` | Accepts a full mutant_id or unique prefix of at least 6 characters without running tests. |
+| Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` | Pass kind = plan (default). Always runs with --plan in MCP; ask a person before running mutants against tests. |
+| List surviving and uncovered mutants from a saved mutation report | `mutation` | `blood-fallow mutation tasks --format json --quiet` | Pass kind = tasks (or legacy alias mutation_tasks). Reads .blood-fallow/cache/mutation/last.json (or --report FILE) without running tests. |
+| Inspect one mutant and its source context from a saved mutation report | `mutation` | `blood-fallow mutation inspect MUTANT_ID --format json --quiet` | Pass kind = inspect (or legacy alias mutation_inspect). Accepts a full mutant_id or unique prefix of at least 6 characters without running tests. |
 | Check project layout, configuration, hooks, CI, and Blood toolchain | `doctor` | `blood-fallow doctor --format json --quiet` | Returns exit code 2 when any check reports status error. |
 <!-- generated:task-matrix:end -->
 

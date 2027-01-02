@@ -4,13 +4,17 @@ paths:
   - "src/lsp_tests.blood"
   - "src/rpc.blood"
   - "src/tools.blood"
+  - "src/tools_args.blood"
   - "docs/editors.md"
 ---
 
 # LSP server rules
 
-- Keep `src/lsp.blood` a thin stdio adapter over shared analysis and
-  `src/tools.blood`.
+- Keep `src/lsp.blood` a thin stdio adapter over shared analysis,
+  `src/tools.blood`, and `src/tools_args.blood`.
+- Advertise both canonical read-only tools and legacy read aliases
+  (`check`, `flags`, `mutation_tasks`, `mutation_inspect`) in
+  `executeCommandProvider.commands`, while keeping `fix_apply` excluded.
 - Enforce the 64 MiB frame limit and protocol checks in `src/rpc.blood`; exit
   with code 1 and a stderr message on malformed framing or oversized frames.
 - Advertise only implemented capabilities in `initialize`.

@@ -1,0 +1,695 @@
+/// Kind-based MCP/LSP argument validation, legacy alias translation, and error hints.
+namespace fallow.tools.args
+
+pub struct Invalid {
+    pub message: str
+    pub context: str = ""
+    pub code: str = ""
+    pub help: str = ""
+}
+
+priv fn invalid(message: str, context: str) -> Invalid {
+    Invalid { message: message.clone(), context: context.clone() }
+}
+
+/// Formats a structured validation failure as the protocol error JSON document.
+pub fn invalid_json(e: Invalid) -> str {
+    let out = "{\"error\":true,\"message\":${std.json.encode(e.message)},\"exit_code\":2"
+    if !e.code.is_empty() { out.push(",\"code\":${std.json.encode(e.code)}") }
+    if !e.help.is_empty() { out.push(",\"help\":${std.json.encode(e.help)}") }
+    if !e.context.is_empty() { out.push(",\"context\":${std.json.encode(e.context)}") }
+    out.push("}")
+    out
+}
+
+/// Formats a plain error message as the protocol error JSON document.
+pub fn error_json(message: str) -> str {
+    "{\"error\":true,\"message\":${std.json.encode(message)},\"exit_code\":2}"
+}
+
+/// Replacement hints for TS v3 tool names that have a Blood equivalent.
+priv const V3_REPLACEMENTS: [(str, str); 20] = [
+    ("check_architecture", "analyze with kind = architecture")
+    ("find_dupes", "analyze with kind = duplication")
+    ("check_health", "analyze with kind = health")
+    ("feature_flags", "analyze with kind = flags")
+    ("decision_surface", "audit with kind = decision-surface")
+    ("inspect_target", "inspect with kind = target")
+    ("trace_file", "inspect with kind = file")
+    ("trace_export", "inspect with kind = symbol")
+    ("impact_closure", "inspect with kind = impact-closure")
+    ("trace_symbol", "trace with kind = symbol")
+    ("trace_import_path", "trace with kind = import-path")
+    ("trace_dependency", "trace with kind = dependency")
+    ("trace_clone", "trace with kind = clone")
+    ("symbol_impact", "trace with kind = symbol-impact")
+    ("fallow_explain", "explain with rules")
+    ("security_candidates", "security with candidates = true")
+    ("mutation_plan", "mutation with kind = plan")
+    ("project_info", "project with kind = info")
+    ("list_boundaries", "project with kind = boundaries")
+    ("list_suppressions", "project with kind = suppressions")
+]
+
+/// Builds an actionable unknown-tool error message with replacement or nearest-name hints.
+pub fn unknown_tool_message(tool: str) -> str {
+    for (old, replacement) in V3_REPLACEMENTS {
+        if old == tool { return "Unknown tool '$tool'. Use $replacement." }
+    }
+    let names = [t.name.clone() for t in fallow.tools.all()]
+    let suggestions = fallow.nearest.names(tool, names, 3)
+    if !suggestions.is_empty() {
+        let quoted = ["'$s'" for s in suggestions]
+        return "Unknown tool '$tool'. Did you mean ${std.text.join(quoted, ", ")}?"
+    }
+    "Unknown tool '$tool'. Available tools: ${std.text.join(names, ", ")}."
+}
+
+priv fn json_type_label(v: std.json.Value) -> str {
+    if v.is_null() { return "null" }
+    if v.as_bool().is_some() { return "boolean" }
+    if v.as_i64().is_some() || v.as_u64().is_some() { return "integer" }
+    if v.is_number() { return "number" }
+    if v.is_str() { return "string" }
+    if v.is_array() { return "array" }
+    "object"
+}
+
+priv fn normalize_selector(raw: str) -> str {
+    let trimmed = raw.trim()
+    let out: Vec<u8> = []
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '_' {
+            out.push('-')
+        } else if b >= 'A' && b <= 'Z' {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn choices_list(t: fallow.tools.Tool) -> str {
+    std.text.join([r.kind.clone() for r in t.routes], ", ")
+}
+
+priv fn route_accepts(r: fallow.tools.Route, key: str) -> bool {
+    r.needs.contains(key) || r.optional.contains(key)
+}
+
+priv fn routes_accepting(t: fallow.tools.Tool, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in t.routes {
+        if route_accepts(r, key) && !r.kind.is_empty() { out.push(r.kind.clone()) }
+    }
+    out
+}
+
+priv fn route_by_kind(t: fallow.tools.Tool, kind: str) -> Option<fallow.tools.Route> {
+    let target = if t.name == "inspect" && kind == "export" { "symbol" } else { kind.clone() }
+    for r in t.routes { if r.kind == target { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn suggest_kind(t: fallow.tools.Tool, raw: str) -> Option<str> {
+    let normalized = normalize_selector(raw)
+    if t.name == "inspect" && normalized == "export" { return .Some("symbol") }
+    let choices = [r.kind.clone() for r in t.routes]
+    if choices.contains(normalized) { return .Some(normalized) }
+    let hits = fallow.nearest.names(normalized, choices, 1)
+    if hits.is_empty() { .None } else { .Some(hits[0].clone()) }
+}
+
+struct Extracted {
+    keys: Vec<str>
+    entries: Map<str, std.json.Value>
+}
+
+priv fn map_alias_key(alias: Option<fallow.tools.Alias>, raw_key: str) -> str {
+    if alias is .Some(a) {
+        for km in a.keys { if km.from == raw_key { return km.to.clone() } }
+    }
+    raw_key.clone()
+}
+
+priv fn extract_entries(tool_name: str, alias: Option<fallow.tools.Alias>, input: std.json.Value) -> Extracted fails { Invalid } {
+    let keys: Vec<str> = []
+    let entries: Map<str, std.json.Value> = Map.new()
+    if !input.is_null() {
+        let .Object { keys: raw_keys, values: raw_vals } = input else {
+            fail invalid("Tool arguments must be an object, got ${json_type_label(input)}.", "arguments")
+        }
+        for i in 0..raw_keys.len() {
+            let raw_key = raw_keys[i]
+            let key = map_alias_key(alias, raw_key)
+            if alias is .Some(a) && !a.kind.is_empty() && key == "kind" {
+                fail invalid("Unknown parameter 'kind' for $tool_name.", "kind")
+            }
+            if entries.contains(key) {
+                fail invalid("Duplicate parameter '$raw_key'.", raw_key)
+            }
+            keys.push(key.clone())
+            entries.insert(key, raw_vals[i].clone())
+        }
+    }
+    if alias is .Some(a) && !a.kind.is_empty() {
+        entries.insert("kind", std.json.Value.Str(a.kind.clone()))
+    }
+    Extracted { keys, entries }
+}
+
+/// Checks if a caller-supplied key matches the effective key set of `route` for kind inference.
+priv fn effective_key_for_inference(tool_name: str, key: str, entries: Map<str, std.json.Value>) -> str {
+    if tool_name == "trace" && key == "dependency" { return "package_name" }
+    if tool_name == "trace" && key == "clone" { return "fingerprint" }
+    if (tool_name == "inspect" || tool_name == "trace") && key == "export_name" && entries.contains("file") {
+        return "symbol"
+    }
+    key.clone()
+}
+
+priv fn trace_alias_present(need: str, entries: Map<str, std.json.Value>) -> bool {
+    (need == "package_name" && entries.contains("dependency")) || (need == "fingerprint" && entries.contains("clone"))
+}
+
+priv fn need_present(tool_name: str, need: str, entries: Map<str, std.json.Value>) -> bool {
+    if entries.contains(need) { return true }
+    if tool_name == "trace" && trace_alias_present(need, entries) { return true }
+    need == "symbol" && (tool_name == "inspect" || tool_name == "trace") && entries.contains("file") && entries.contains("export_name")
+}
+
+priv fn route_needs_satisfied(t: fallow.tools.Tool, r: fallow.tools.Route, entries: Map<str, std.json.Value>) -> bool {
+    r.needs.all({ need => need_present(t.name, need, entries) })
+}
+
+priv fn key_belongs_to_any_route(t: fallow.tools.Tool, key: str, entries: Map<str, std.json.Value>) -> bool {
+    let eff = effective_key_for_inference(t.name, key, entries)
+    t.routes.any({ r => route_accepts(r, eff) })
+}
+
+priv fn route_matches_strict(t: fallow.tools.Tool, r: fallow.tools.Route, keys: Vec<str>, entries: Map<str, std.json.Value>) -> bool {
+    if !route_needs_satisfied(t, r, entries) { return false }
+    keys.all({ k => route_accepts(r, effective_key_for_inference(t.name, k, entries)) })
+}
+
+priv fn route_matches_relaxed(t: fallow.tools.Tool, r: fallow.tools.Route, keys: Vec<str>, entries: Map<str, std.json.Value>) -> bool {
+    if !route_needs_satisfied(t, r, entries) { return false }
+    keys.all({ k =>
+        let eff = effective_key_for_inference(t.name, k, entries)
+        route_accepts(r, eff) || !key_belongs_to_any_route(t, k, entries)
+    })
+}
+
+priv fn infer_route(t: fallow.tools.Tool, keys: Vec<str>, entries: Map<str, std.json.Value>) -> fallow.tools.Route fails { Invalid } {
+    if (t.name == "inspect" || t.name == "trace") && entries.contains("export_name") && !entries.contains("file") {
+        fail invalid("Unknown parameter 'export_name'. Use 'symbol'.", "export_name")
+    }
+    for r in t.routes { if route_matches_strict(t, r, keys, entries) { return r.clone() } }
+    for r in t.routes { if route_matches_relaxed(t, r, keys, entries) { return r.clone() } }
+    fail invalid("${t.name} requires kind. Choose one of ${choices_list(t)}.", "kind")
+}
+
+priv fn resolve_route(t: fallow.tools.Tool, keys: Vec<str>, entries: Map<str, std.json.Value>) -> fallow.tools.Route fails { Invalid } {
+    if !fallow.tools.has_kind(t) { return t.routes[0].clone() }
+    for old in ["view", "action"] {
+        if entries.contains(old) {
+            fail invalid("Unknown parameter '$old'. Use 'kind'.", old)
+        }
+    }
+    if entries.get_cloned("kind") is .Some(val) {
+        let .Some(raw) = val.as_str() else {
+            fail invalid("Parameter 'kind' must be a string, got ${json_type_label(val)}. Choose one of ${choices_list(t)}.", "kind")
+        }
+        if route_by_kind(t, raw) is .Some(r) { return r }
+        let choices = choices_list(t)
+        if suggest_kind(t, raw) is .Some(best) {
+            fail invalid("Unknown kind '$raw'. Use '$best'. Choose one of $choices.", "kind")
+        }
+        fail invalid("Unknown kind '$raw'. Choose one of $choices.", "kind")
+    }
+    if !t.default_kind.is_empty() {
+        if route_by_kind(t, t.default_kind) is .Some(r) { return r }
+    }
+    infer_route(t, keys, entries)?
+}
+
+priv const RULE_GROUP_HINTS: [str; 4] = ["cycles", "boundaries", "suppressions", "misplaced-deps"]
+
+priv fn is_rule_word(word: str, known: Vec<fallow.finding.Rule>) -> bool {
+    if fallow.analysis.ANALYSES[0..4].any({ a => a == word }) { return false }
+    word.starts_with("unused-") || RULE_GROUP_HINTS[0..4].any({ g => g == word }) || known.any({ r => r.name == word })
+}
+
+priv fn looks_like_rule_list(v: view std.json.Value) -> bool {
+    if !v.is_array() { return false }
+    let known = fallow.finding.rules()
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) && item.as_str() is .Some(word) && is_rule_word(word, known) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_only_skip_legacy(t: fallow.tools.Tool, r: fallow.tools.Route, entries: Map<str, std.json.Value>) fails { Invalid } {
+    if t.name != "analyze" && t.name != "audit" { return }
+    let has_rules = route_accepts(r, "only_rules")
+    let has_analyses = route_accepts(r, "only_analyses")
+    for (old, rule_name, analysis_name, rule_alias) in [
+        ("only", "only_rules", "only_analyses", false)
+        ("skip", "skip_rules", "skip_analyses", false)
+        ("select", "only_rules", "only_analyses", true)
+        ("deselect", "skip_rules", "skip_analyses", true)
+    ] {
+        let .Some(val) = entries.get_view(old) else { continue }
+        if t.name == "audit" {
+            fail invalid("Unknown parameter '$old'. Use '$analysis_name'.", old)
+        }
+        if has_rules { fail invalid("Unknown parameter '$old'. Use '$rule_name'.", old) }
+        if rule_alias || looks_like_rule_list(val) {
+            fail invalid("Unknown parameter '$old' for analyze (kind = ${r.kind}). Use '$rule_name' with kind = dead-code, architecture, duplication, or health.", old)
+        }
+        if has_analyses { fail invalid("Unknown parameter '$old'. Use '$analysis_name'.", old) }
+        fail invalid("Unknown parameter '$old' for analyze (kind = ${r.kind}). Use '$rule_name' with kind = dead-code, architecture, duplication, or health, or '$analysis_name' with kind = combined.", old)
+    }
+}
+
+priv fn check_renames(t: fallow.tools.Tool, r: fallow.tools.Route, entries: Map<str, std.json.Value>) fails { Invalid } {
+    if entries.contains("workspace") {
+        fail invalid("Unknown parameter 'workspace'. Use 'package'.", "workspace")
+    }
+    if t.name == "explain" && entries.contains("rule") {
+        fail invalid("Unknown parameter 'rule'. Use 'rules'.", "rule")
+    }
+    if t.name == "inspect" && entries.contains("compact") {
+        fail invalid("Unknown parameter 'compact'. Use 'format'.", "compact")
+    }
+    check_only_skip_legacy(t, r, entries)?
+}
+
+struct ParamSuggestion { name: str, required_kinds: Vec<str> }
+
+priv fn route_keys(r: fallow.tools.Route) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in r.needs { if !out.contains(k) { out.push(k.clone()) } }
+    for k in r.optional { if !out.contains(k) { out.push(k.clone()) } }
+    out
+}
+
+priv fn suggest_parameter(t: fallow.tools.Tool, r: fallow.tools.Route, field: str) -> Option<ParamSuggestion> {
+    let normalized = fallow.nearest.camel_to_snake(field)
+    let active = route_keys(r)
+    if active.contains(normalized) {
+        return .Some(ParamSuggestion { name: normalized, required_kinds: [] })
+    }
+    let active_hits = fallow.nearest.names(normalized, active, 1)
+    if !active_hits.is_empty() {
+        return .Some(ParamSuggestion { name: active_hits[0].clone(), required_kinds: [] })
+    }
+    let all_keys: Vec<str> = []
+    for route in t.routes {
+        for k in route_keys(route) { if !all_keys.contains(k) { all_keys.push(k.clone()) } }
+    }
+    let matched: Option<str> = if all_keys.contains(normalized) {
+        .Some(normalized)
+    } else {
+        let hits = fallow.nearest.names(normalized, all_keys, 1)
+        if hits.is_empty() { .None } else { .Some(hits[0].clone()) }
+    }
+    let .Some(name) = matched else { return .None }
+    .Some(ParamSuggestion { name: name.clone(), required_kinds: routes_accepting(t, name) })
+}
+
+struct UnknownItem { field: str, suggestion: Option<ParamSuggestion> }
+struct WrongKindItem { field: str, kinds: Vec<str> }
+
+priv fn format_single_unknown(tool: str, field: str, suggestion: Option<ParamSuggestion>) -> str {
+    let .Some(s) = suggestion else { return "Unknown parameter '$field' for $tool." }
+    if s.required_kinds.is_empty() {
+        return "Unknown parameter '$field' for $tool. Did you mean '${s.name}'?"
+    }
+    "Unknown parameter '$field' for $tool. Did you mean '${s.name}' (requires kind = ${std.text.join(s.required_kinds, " or ")})?"
+}
+
+priv fn format_unknown_item(field: str, suggestion: Option<ParamSuggestion>) -> str {
+    let .Some(s) = suggestion else { return "'$field'" }
+    if s.required_kinds.is_empty() { return "'$field' (did you mean '${s.name}'?)" }
+    "'$field' (did you mean '${s.name}', requires kind = ${std.text.join(s.required_kinds, " or ")}?)"
+}
+
+priv fn unknown_context(unknown: Vec<UnknownItem>, wrong_kind: Vec<WrongKindItem>) -> str {
+    let ctx_fields = [u.field.clone() for u in unknown]
+    for w in wrong_kind { ctx_fields.push(w.field.clone()) }
+    std.text.join(ctx_fields, ", ")
+}
+
+priv fn format_unknown_error(tool: str, unknown: Vec<UnknownItem>, wrong_kind: Vec<WrongKindItem>) -> Invalid {
+    let context = unknown_context(unknown, wrong_kind)
+    if unknown.len() == 1 && wrong_kind.is_empty() {
+        return invalid(format_single_unknown(tool, unknown[0].field, unknown[0].suggestion), context)
+    }
+    if wrong_kind.len() == 1 && unknown.is_empty() {
+        return invalid("Parameter '${wrong_kind[0].field}' requires kind = ${std.text.join(wrong_kind[0].kinds, " or ")}.", context)
+    }
+    let parts: Vec<str> = []
+    if !unknown.is_empty() {
+        let items = [format_unknown_item(u.field, u.suggestion) for u in unknown]
+        parts.push("Unknown parameters for $tool: ${std.text.join(items, ", ")}.")
+    }
+    for w in wrong_kind {
+        parts.push("Parameter '${w.field}' requires kind = ${std.text.join(w.kinds, " or ")}.")
+    }
+    invalid(std.text.join(parts, " "), context)
+}
+
+priv fn check_unknown_parameters(t: fallow.tools.Tool, r: fallow.tools.Route, keys: Vec<str>) fails { Invalid } {
+    let unknown: Vec<UnknownItem> = []
+    let wrong_kind: Vec<WrongKindItem> = []
+    for field in keys {
+        if field == "kind" && fallow.tools.has_kind(t) { continue }
+        if route_accepts(r, field) { continue }
+        let kinds = routes_accepting(t, field)
+        if kinds.is_empty() {
+            unknown.push(UnknownItem { field: field.clone(), suggestion: suggest_parameter(t, r, field) })
+        } else {
+            wrong_kind.push(WrongKindItem { field: field.clone(), kinds })
+        }
+    }
+    if !unknown.is_empty() || !wrong_kind.is_empty() {
+        fail format_unknown_error(t.name, unknown, wrong_kind)
+    }
+}
+
+/// Validates a CLI operand so a leading `-` cannot be parsed as a flag.
+priv fn operand(key: str, text: str) -> str fails { Invalid } {
+    if text.is_empty() || text.starts_with("-") {
+        fail invalid("Parameter '$key' must not be empty or start with '-'.", key)
+    }
+    if !text.starts_with("file://") { return text.clone() }
+    fallow.rpc.file_path(text) ?? { fail invalid("Parameter '$key' is not a valid local file URI.", key) }
+}
+
+priv fn parse_symbol_pair(file_val: std.json.Value, export_val: std.json.Value, file_key: str, export_key: str) -> str fails { Invalid } {
+    let .Some(f_raw) = file_val.as_str() else {
+        fail invalid("Parameter '$file_key' must be a string, got ${json_type_label(file_val)}.", file_key)
+    }
+    let .Some(e_raw) = export_val.as_str() else {
+        fail invalid("Parameter '$export_key' must be a string, got ${json_type_label(export_val)}.", export_key)
+    }
+    let clean_file = operand(file_key, f_raw)?
+    let clean_export = operand(export_key, e_raw)?
+    if clean_export.contains(":") {
+        fail invalid("Parameter '$export_key' must not contain ':'.", export_key)
+    }
+    "$clean_file:$clean_export"
+}
+
+priv fn remove_key(mut keys: Vec<str>, name: str) {
+    keys.retain { k => k != name }
+}
+
+priv fn rename_legacy_key(mut keys: Vec<str>, mut entries: Map<str, std.json.Value>, old: str, canonical: str) fails { Invalid } {
+    let .Some(v) = entries.get_cloned(old) else { return }
+    if entries.contains(canonical) {
+        fail invalid("Duplicate parameter '$canonical'.", old)
+    }
+    entries.remove(old)
+    remove_key(mut keys, old)
+    entries.insert(canonical.clone(), v)
+    keys.push(canonical.clone())
+}
+
+priv fn symbol_conflict_context(has_file: bool, has_export: bool) -> str {
+    if has_file && has_export { return "symbol, file, export_name" }
+    if has_file { "symbol, file" } else { "symbol, export_name" }
+}
+
+priv fn replace_symbol_pair(mut keys: Vec<str>, mut entries: Map<str, std.json.Value>) fails { Invalid } {
+    let combined = parse_symbol_pair(entries.get_cloned("file") ?? .Null, entries.get_cloned("export_name") ?? .Null, "file", "export_name")?
+    entries.remove("file")
+    entries.remove("export_name")
+    remove_key(mut keys, "file")
+    remove_key(mut keys, "export_name")
+    entries.insert("symbol", std.json.Value.Str(combined))
+    keys.push("symbol")
+}
+
+priv fn normalize_symbol_pair(tool_name: str, mut keys: Vec<str>, mut entries: Map<str, std.json.Value>) fails { Invalid } {
+    let has_file = entries.contains("file")
+    let has_export = entries.contains("export_name")
+    if entries.contains("symbol") && (has_file || has_export) {
+        fail invalid("Pass either 'symbol' or both 'file' and 'export_name', not both.", symbol_conflict_context(has_file, has_export))
+    }
+    if has_export && !has_file {
+        fail invalid("Unknown parameter 'export_name'. Use 'symbol'.", "export_name")
+    }
+    if has_file && !has_export {
+        fail invalid("Missing required parameter 'export_name' for $tool_name (kind = symbol).", "export_name")
+    }
+    if has_file { replace_symbol_pair(mut keys, mut entries)? }
+}
+
+/// Normalizes legacy keys (`dependency`, `clone`) before unknown-parameter checks.
+priv fn normalize_legacy_keys(t: fallow.tools.Tool, r: fallow.tools.Route, mut keys: Vec<str>, mut entries: Map<str, std.json.Value>) fails { Invalid } {
+    if t.name == "trace" && r.kind == "dependency" { rename_legacy_key(mut keys, mut entries, "dependency", "package_name")? }
+    if t.name == "trace" && r.kind == "clone" { rename_legacy_key(mut keys, mut entries, "clone", "fingerprint")? }
+}
+
+priv fn check_missing_required(t: fallow.tools.Tool, r: fallow.tools.Route, entries: Map<str, std.json.Value>) fails { Invalid } {
+    let missing = [k.clone() for k in r.needs if !entries.contains(k)]
+    if missing.is_empty() { return }
+    let context = std.text.join(missing, ", ")
+    let scope = if r.kind.is_empty() { t.name.clone() } else { "${t.name} (kind = ${r.kind})" }
+    if missing.len() == 1 {
+        fail invalid("Missing required parameter '${missing[0]}' for $scope.", context)
+    }
+    fail invalid("Missing required parameters for $scope: $context.", context)
+}
+
+priv fn extract_target_fields(v: std.json.Value) -> Map<str, std.json.Value> fails { Invalid } {
+    let .Object { keys, values } = v else {
+        fail invalid("Parameter 'target' must be an object, got ${json_type_label(v)}.", "target")
+    }
+    let fields: Map<str, std.json.Value> = Map.new()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k != "type" && k != "file" && k != "symbol" && k != "export_name" {
+            fail invalid("Unknown parameter 'target.$k' for inspect.", "target.$k")
+        }
+        fields.insert(k.clone(), values[i].clone())
+    }
+    fields
+}
+
+priv fn parse_file_target(fields: Map<str, std.json.Value>) -> Vec<str> fails { Invalid } {
+    for bad in ["symbol", "export_name"] {
+        if fields.contains(bad) {
+            fail invalid("Parameter 'target.$bad' cannot be used when target.type = file.", "target.$bad")
+        }
+    }
+    let .Some(fv) = fields.get_cloned("file") else {
+        fail invalid("Missing required parameter 'target.file' for inspect (kind = target).", "target.file")
+    }
+    let .Some(f_raw) = fv.as_str() else {
+        fail invalid("Parameter 'target.file' must be a string, got ${json_type_label(fv)}.", "target.file")
+    }
+    ["inspect", "--file", operand("target.file", f_raw)?]
+}
+
+priv fn parse_target_symbol_value(sv: std.json.Value) -> Vec<str> fails { Invalid } {
+    let .Some(s_raw) = sv.as_str() else {
+        fail invalid("Parameter 'target.symbol' must be a string, got ${json_type_label(sv)}.", "target.symbol")
+    }
+    ["inspect", "--symbol", operand("target.symbol", s_raw)?]
+}
+
+priv fn parse_symbol_target(fields: Map<str, std.json.Value>) -> Vec<str> fails { Invalid } {
+    let has_file = fields.contains("file")
+    let has_export = fields.contains("export_name")
+    if fields.get_cloned("symbol") is .Some(sv) {
+        if has_file || has_export {
+            fail invalid("Pass either 'target.symbol' or both 'target.file' and 'target.export_name', not both.", "target.symbol")
+        }
+        return parse_target_symbol_value(sv)?
+    }
+    if has_export && !has_file {
+        fail invalid("Unknown parameter 'target.export_name'. Use 'target.symbol'.", "target.export_name")
+    }
+    if has_file && !has_export {
+        fail invalid("Missing required parameter 'target.export_name' for inspect (kind = target).", "target.export_name")
+    }
+    if !has_file {
+        fail invalid("Missing required parameter 'target.symbol' for inspect (kind = target).", "target.symbol")
+    }
+    let sym = parse_symbol_pair(fields.get_cloned("file") ?? .Null, fields.get_cloned("export_name") ?? .Null, "target.file", "target.export_name")?
+    ["inspect", "--symbol", sym]
+}
+
+priv fn parse_target_object(v: std.json.Value) -> Vec<str> fails { Invalid } {
+    let fields = extract_target_fields(v)?
+    let .Some(ty_val) = fields.get_cloned("type") else {
+        fail invalid("Missing required parameter 'target.type' for inspect (kind = target).", "target.type")
+    }
+    let .Some(ty) = ty_val.as_str() else {
+        fail invalid("Parameter 'target.type' must be a string, got ${json_type_label(ty_val)}.", "target.type")
+    }
+    if ty == "file" { return parse_file_target(fields)? }
+    if ty == "symbol" || ty == "export" { return parse_symbol_target(fields)? }
+    fail invalid("Unknown target.type '$ty'. Choose one of file, symbol.", "target.type")
+}
+
+priv fn parse_texts(key: str, v: std.json.Value, forbid_comma: bool) -> Vec<str> fails { Invalid } {
+    if !v.is_array() {
+        fail invalid("Parameter '$key' must be an array, got ${json_type_label(v)}.", key)
+    }
+    if v.len() == 0 {
+        fail invalid("Parameter '$key' must contain at least 1 item, got 0.", key)
+    }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let item = v.at(i) ?? .Null
+        let .Some(word) = item.as_str() else {
+            fail invalid("Parameter '$key' items must be a string, got ${json_type_label(item)}.", key)
+        }
+        let clean = operand(key, word)?
+        if forbid_comma && clean.contains(",") {
+            fail invalid("Parameter '$key' item '$word' must not contain ','.", key)
+        }
+        out.push(clean)
+    }
+    out
+}
+
+priv fn parse_choice(key: str, v: std.json.Value, choices: Vec<str>) -> str fails { Invalid } {
+    let .Some(text) = v.as_str() else {
+        fail invalid("Parameter '$key' must be a string, got ${json_type_label(v)}.", key)
+    }
+    let clean = operand(key, text)?
+    if !choices.contains(clean) {
+        let list = std.text.join(choices, ", ")
+        let hits = fallow.nearest.names(normalize_selector(clean), choices, 1)
+        if !hits.is_empty() {
+            fail invalid("Unknown $key '$clean'. Use '${hits[0]}'. Choose one of $list.", key)
+        }
+        fail invalid("Unknown $key '$clean'. Choose one of $list.", key)
+    }
+    clean
+}
+
+priv fn parse_option(a: fallow.tools.Arg, v: std.json.Value) -> Option<str> fails { Invalid } {
+    match a.kind {
+        .Flag => {
+            let .Some(on) = v.as_bool() else {
+                fail invalid("Parameter '${a.key}' must be a boolean, got ${json_type_label(v)}.", a.key)
+            }
+            if on { .Some(a.option.clone()) } else { .None }
+        }
+        .Count => {
+            if v.as_u64() is .Some(n) { return .Some("${a.option}=$n") }
+            if v.as_i64() is .Some(n) {
+                fail invalid("Parameter '${a.key}' must be an integer >= 0, got $n.", a.key)
+            }
+            fail invalid("Parameter '${a.key}' must be an integer, got ${json_type_label(v)}.", a.key)
+        }
+        .Text => {
+            let .Some(text) = v.as_str() else {
+                fail invalid("Parameter '${a.key}' must be a string, got ${json_type_label(v)}.", a.key)
+            }
+            .Some("${a.option}=${operand(a.key, text)?}")
+        }
+        .Choice(choices) => .Some("${a.option}=${parse_choice(a.key, v, choices)?}")
+        .Texts => {
+            let items = parse_texts(a.key, v, true)?
+            .Some("${a.option}=${std.text.join(items, ",")}")
+        }
+        .Json => fail invalid("Parameter '${a.key}' is not a valid option.", a.key)
+    }
+}
+
+priv fn parse_placed(a: fallow.tools.Arg, v: std.json.Value) -> Vec<str> fails { Invalid } {
+    match a.kind {
+        .Text => {
+            let .Some(text) = v.as_str() else {
+                fail invalid("Parameter '${a.key}' must be a string, got ${json_type_label(v)}.", a.key)
+            }
+            [operand(a.key, text)?]
+        }
+        .Choice(choices) => [parse_choice(a.key, v, choices)?]
+        .Texts => parse_texts(a.key, v, false)?
+        _ => fail invalid("Parameter '${a.key}' is not a valid placed argument.", a.key)
+    }
+}
+
+priv fn apply_fills(r: fallow.tools.Route, mut entries: Map<str, std.json.Value>) {
+    for f in r.fills {
+        if entries.contains(f.key) { continue }
+        let val: std.json.Value = if f.value == "true" {
+            .Bool(true)
+        } else if f.value == "false" {
+            .Bool(false)
+        } else {
+            .Str(f.value.clone())
+        }
+        entries.insert(f.key.clone(), val)
+    }
+}
+
+priv fn expand_argv(route: fallow.tools.Route, t: fallow.tools.Tool, placed_vals: Map<str, Vec<str>>, opt_vals: Map<str, str>) -> Vec<str> {
+    let args: Vec<str> = []
+    for word in route.argv {
+        if word.len() > 2 && word.starts_with("{") && word.ends_with("}") {
+            let key = word[1..word.len() - 1]
+            for item in placed_vals.get_cloned(key) ?? [] { args.push(item.clone()) }
+        } else {
+            args.push(word.clone())
+        }
+    }
+    for a in t.args {
+        if !a.option.is_empty() && opt_vals.get_cloned(a.key) is .Some(word) { args.push(word) }
+    }
+    args
+}
+
+priv fn build_call(t: fallow.tools.Tool, route: fallow.tools.Route, entries: Map<str, std.json.Value>) -> fallow.tools.Call fails { Invalid } {
+    if t.name == "inspect" && route.kind == "target" {
+        let target_argv = parse_target_object(entries.get_cloned("target") ?? .Null)?
+        return fallow.tools.Call { args: target_argv, approved: .None, text: false }
+    }
+    let placed_vals: Map<str, Vec<str>> = Map.new()
+    let opt_vals: Map<str, str> = Map.new()
+    let approved: Option<str> = .None
+    for a in t.args {
+        if !route_accepts(route, a.key) { continue }
+        let .Some(v) = entries.get_cloned(a.key) else { continue }
+        if a.option.is_empty() {
+            let vals = parse_placed(a, v)?
+            if a.key == "plan_id" { approved = .Some(vals[0].clone()) } else { placed_vals.insert(a.key.clone(), vals) }
+        } else if parse_option(a, v)? is .Some(word) {
+            opt_vals.insert(a.key.clone(), word)
+        }
+    }
+    fallow.tools.Call { args: expand_argv(route, t, placed_vals, opt_vals), approved, text: false }
+}
+
+/// Validates JSON arguments for a tool or legacy alias and translates them into a CLI `Call`.
+pub fn arguments(tool_name: str, input: std.json.Value) -> fallow.tools.Call fails { Invalid } {
+    let alias = fallow.tools.find_alias(tool_name)
+    let .Some(t) = fallow.tools.find(tool_name) else {
+        fail invalid(unknown_tool_message(tool_name), "tool")
+    }
+    let ext = extract_entries(tool_name, alias, input)?
+    let keys = ext.keys
+    let entries = ext.entries
+    let route = resolve_route(t, keys, entries)?
+    normalize_legacy_keys(t, route, mut keys, mut entries)?
+    check_renames(t, route, entries)?
+    check_unknown_parameters(t, route, keys)?
+    if (t.name == "inspect" || t.name == "trace") && route.kind == "symbol" {
+        normalize_symbol_pair(t.name, mut keys, mut entries)?
+    }
+    check_missing_required(t, route, entries)?
+    apply_fills(route, mut entries)
+    build_call(t, route, entries)?
+}

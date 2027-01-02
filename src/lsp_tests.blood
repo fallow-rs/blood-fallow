@@ -68,7 +68,7 @@ test "a session initializes, publishes the CLI findings and shuts down" {
         assert get(m[0], "result.capabilities.hoverProvider").as_bool() == .Some(true)
         let cmds = get(m[0], "result.capabilities.executeCommandProvider.commands")
         let names = [text(cmds, "$i") for i in 0..cmds.len()]
-        assert names.contains("blood-fallow.analyze") && names.contains("blood-fallow.mutation_tasks") && names.contains("blood-fallow.mutation_inspect") && names.contains("blood-fallow.fix_preview") && !names.contains("blood-fallow.fix_apply")
+        assert names.contains("blood-fallow.analyze") && names.contains("blood-fallow.check") && names.contains("blood-fallow.flags") && names.contains("blood-fallow.mutation_tasks") && names.contains("blood-fallow.mutation_inspect") && names.contains("blood-fallow.fix_preview") && !names.contains("blood-fallow.fix_apply")
         assert text(m[1], "method") == "textDocument/publishDiagnostics"
         assert text(m[1], "params.uri") == "file:///p/a%20b.blood"
         let finding = get(cli(["--report-only"])?, "findings.0")

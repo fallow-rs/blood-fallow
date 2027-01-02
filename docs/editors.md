@@ -26,17 +26,14 @@ LSP exposes only read-only tools (`fix_apply` stays MCP-only).
 
 | Tool | Effect | Arguments |
 | --- | --- | --- |
-| `analyze` (alias `check`) | read-only | optional `kind` (or `analysis` on `check`), rule/analysis filters, duplication, complexity, health section, `type_aware`, `near`, `lean` |
-| `audit` | read-only | optional `base`, analysis filters, duplication, complexity, `near`, `lean` |
-| `trace` | read-only | `symbol`, or `from` and `to`, or `dependency`, or `clone` |
-| `inspect` | read-only | `file` or `symbol` |
+| `analyze` (aliases `check`, `flags`) | read-only | optional `kind` (`combined`, `dead-code`, `architecture`, `duplication`, `health`, `flags`; or `analysis` on `check`), `report_only` (default `true`), rule/analysis filters, duplication, complexity, health section, `type_aware`, `near`, `lean` |
+| `audit` | read-only | optional `kind` (`report`), `report_only` (default `true`), `base`, analysis filters, duplication, complexity, `near`, `lean` |
+| `inspect` | read-only | optional `kind` (`target`, `file`, `symbol`; alias `export`), `target`, `file`, `symbol`, or `file` + `export_name` |
+| `trace` | read-only | optional `kind` (`symbol`, `import-path`, `dependency`, `clone`), `symbol` (or `file` + `export_name`), `from` and `to`, `package_name` (legacy `dependency`), or `fingerprint` (legacy `clone`) |
 | `guard` | read-only | `files` |
 | `explain` | read-only | `rules` |
-| `security` | read-only | optional `candidates`, `only_rules`, `skip_rules` |
-| `flags` | read-only | none |
-| `mutation` | read-only | optional `paths`, `base`, `all`, `skipped`, `operators`, `exclude_operators`, `mutants` (always runs `--plan`, never executes tests) |
-| `mutation_tasks` | read-only | optional `report` (reads saved mutation report, never executes tests) |
-| `mutation_inspect` | read-only | required `mutant_id`, optional `report` (reads saved mutation report, never executes tests) |
+| `security` | read-only | optional `report_only` (default `true`), `candidates`, `only_rules`, `skip_rules` |
+| `mutation` (aliases `mutation_tasks`, `mutation_inspect`) | read-only | optional `kind` (`plan`, `tasks`, `inspect`), plan options (`paths`, `base`, `all`, `skipped`, `operators`, `exclude_operators`, `mutants`), saved-report options (`report`, `mutant_id`); never executes tests |
 | `fix_preview` | read-only | optional `only_rules`, `skip_rules` (returns edit preview and `plan_id`) |
 | `fix_apply` (MCP only) | writes | required `plan_id`, optional `only_rules`, `skip_rules` |
 | `doctor` | read-only | none |
@@ -159,10 +156,10 @@ zed::register_extension!(Fallow);
 
 ## MCP server
 
-The server exposes the 14 tools below. Thirteen tools are read-only
+The server exposes the 11 canonical tools below. Ten tools are read-only
 (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`)
-and never change project files. `mutation` always passes `--plan`, and `mutation_tasks` and
-`mutation_inspect` read saved reports only, so MCP never executes project tests.
+and never change project files. `mutation` routes `plan` (`--plan`), `tasks`, and `inspect`
+without executing project tests.
 
 `fix_apply` is the single mutating tool (`readOnlyHint: false`, `destructiveHint: true`,
 `idempotentHint: false`, `openWorldHint: false`). Run `fix_preview` first, review its edits and
@@ -170,30 +167,36 @@ and never change project files. `mutation` always passes `--plan`, and `mutation
 `fix_apply`. If a file or option changed since the preview, `fix_apply` returns `isError: true` and
 modifies no files. Run `blood check` and `blood test` after `fix_apply`.
 
-`tools/list` advertises `analyze` and `tools/call` accepts the legacy `check` alias (mapping
-`analysis` to `kind`). A failed tool gives `isError: true` and the message of the command line.
-The server accepts a JSON-RPC batch only in protocol version `2025-03-26`, because the other
-versions do not have batches.
+Multi-operation tools route by `kind` and use flat input schemas without top-level `oneOf`.
+`tools/call` also accepts the legacy aliases `check` (mapping `analysis` to `kind`), `flags`
+(`analyze` with `kind = flags`), `mutation_tasks` (`mutation` with `kind = tasks`), and
+`mutation_inspect` (`mutation` with `kind = inspect`), while `tools/list` advertises only the
+canonical tools. `lsp` advertises both canonical and legacy read-only names so existing editor
+bindings keep working.
+
+An unknown tool returns JSON-RPC `-32602` with nearest-name or replacement hints. Validation and
+runtime failures return `isError: true` with a protocol error JSON document
+(`{"error":true,"message":...,"exit_code":2}`) and actionable parameter hints. `analyze`, `audit`,
+and `security` default `report_only` to `true`; pass `report_only: false` to get the enforced exit
+code in the returned report document. The server accepts a JSON-RPC batch only in protocol version
+`2025-03-26`, because the other versions do not have batches.
 
 ### MCP tools
 
 <!-- generated:mcp-tools:start -->
-| Tool | Title | Read Only | Modifies Source | CLI Equivalent | Description |
+| Tool | Kinds | Read Only | Modifies Source | CLI Equivalent | Description |
 | --- | --- | --- | --- | --- | --- |
-| `analyze` | Analyze Blood project | yes | no | `blood-fallow --report-only \| blood-fallow {kind} --report-only` | Finds dead code, broken boundaries, repeated code, and complex functions in the project. |
-| `audit` | Audit changes since base ref | yes | no | `blood-fallow audit --report-only` | Reports findings introduced since a Git base ref. |
-| `trace` | Trace symbol, path, dependency, or clone | yes | no | `blood-fallow trace {symbol} \| blood-fallow trace --path {from} {to} \| blood-fallow trace --dependency {dependency} \| blood-fallow duplication --trace {clone}` | Shows the callers, callees, and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group. |
-| `inspect` | Inspect file or symbol | yes | no | `blood-fallow inspect --file {file} \| blood-fallow inspect --symbol {symbol}` | Shows the definitions, references, complexity, and findings of a file or a symbol. |
-| `guard` | Check architecture boundaries for files | yes | no | `blood-fallow guard {files}` | Shows the boundary rules and violations of source files. Use it before an edit. |
-| `explain` | Explain rules and fixes | yes | no | `blood-fallow explain {rules}` | Explains rules and their fixes. |
-| `security` | Find security candidates | yes | no | `blood-fallow security --report-only` | Finds security candidates. A person must verify each one. |
-| `flags` | List feature flags and switches | yes | no | `blood-fallow flags` | Lists environment variables, fixed switches, and flag checks, with their reachability. |
-| `mutation` | Plan mutation tests | yes | no | `blood-fallow mutation --plan \| blood-fallow mutation --plan {paths}` | Plans mutation tests without running the test suite. |
-| `mutation_tasks` | List open mutation tasks | yes | no | `blood-fallow mutation tasks` | Lists surviving and uncovered mutants from a saved mutation report with source context without running tests. |
-| `mutation_inspect` | Inspect saved mutant | yes | no | `blood-fallow mutation inspect {mutant_id}` | Shows full details and source context for one mutant from a saved mutation report without running tests. |
-| `fix_preview` | Preview autofix edits | yes | no | `blood-fallow fix --dry-run` | Previews auto-fixable edits and returns a plan_id without modifying files. |
-| `fix_apply` | Apply approved autofix plan | no | yes | `blood-fallow fix --plan FILE` | Applies the exact autofix plan identified by plan_id from fix_preview. |
-| `doctor` | Check project and toolchain setup | yes | no | `blood-fallow doctor` | Checks the project, configuration, hooks, CI, and Blood toolchain. |
+| `analyze` | `combined`, `dead-code`, `architecture`, `duplication`, `health`, `flags` | yes | no | `blood-fallow --report-only \| blood-fallow dead-code --report-only \| blood-fallow architecture --report-only \| blood-fallow duplication --report-only \| blood-fallow health --report-only \| blood-fallow flags` | Finds dead code, broken boundaries, repeated code, complex functions, and feature flags. |
+| `audit` | `report` | yes | no | `blood-fallow audit --report-only` | Reports findings introduced since a Git base ref. |
+| `inspect` | `target`, `file`, `symbol` | yes | no | `blood-fallow inspect --file {file} \| blood-fallow inspect --symbol {symbol}` | Shows definitions, references, complexity, and findings of a file or symbol. |
+| `trace` | `symbol`, `import-path`, `dependency`, `clone` | yes | no | `blood-fallow trace {symbol} \| blood-fallow trace --path {from} {to} \| blood-fallow trace --dependency {package_name} \| blood-fallow duplication --trace {fingerprint}` | Traces symbol callers/callees, namespace paths, dependency uses, or clone groups. |
+| `guard` | none | yes | no | `blood-fallow guard {files}` | Shows boundary rules and violations of source files. Use before editing. |
+| `explain` | none | yes | no | `blood-fallow explain {rules}` | Explains rules and their fixes. |
+| `security` | none | yes | no | `blood-fallow security --report-only` | Finds security candidates. A person must verify each one. |
+| `mutation` | `plan`, `tasks`, `inspect` | yes | no | `blood-fallow mutation --plan \| blood-fallow mutation --plan {paths} \| blood-fallow mutation tasks \| blood-fallow mutation inspect {mutant_id}` | Plans mutation tests or reads saved mutation reports without running tests. |
+| `fix_preview` | none | yes | no | `blood-fallow fix --dry-run` | Previews auto-fixable edits and returns a plan_id without modifying files. |
+| `fix_apply` | none | no | yes | `blood-fallow fix --plan FILE` | Applies the exact autofix plan identified by plan_id from fix_preview. |
+| `doctor` | none | yes | no | `blood-fallow doctor` | Checks the project, configuration, hooks, CI, and Blood toolchain. |
 <!-- generated:mcp-tools:end -->
 
 ### MCP resources

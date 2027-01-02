@@ -47,7 +47,7 @@ priv fn hook_targets() -> Vec<str> {
 }
 
 priv fn manifest_header() -> str {
-    "\"manifest_version\":\"3\",${fallow.report.HEADER}"
+    "\"manifest_version\":\"4\",${fallow.report.HEADER}"
 }
 
 priv fn manifest_cli() -> str {
@@ -95,6 +95,7 @@ priv fn manifest_agent() -> str {
 priv fn manifest_mcp() -> str {
     """
     "mcp_tools":${fallow.resources.mcp_tools_array_json()},
+    "mcp_tool_aliases":${fallow.resources.mcp_tool_aliases_array_json()},
     "mcp_resources":${std.json.encode(fallow.resources.all())}
     """
 }

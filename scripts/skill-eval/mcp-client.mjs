@@ -48,6 +48,7 @@ export const startMcpClient = ({
   });
 
   child.stdin.on("error", (error) => {
+    if (error?.code === "EPIPE") return;
     failAllPending(new Error(`MCP server stdin error: ${error.message}`));
   });
 

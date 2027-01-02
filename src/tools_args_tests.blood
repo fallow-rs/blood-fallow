@@ -1,0 +1,173 @@
+namespace fallow.tools.args.tests
+
+priv fn parse_json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+priv fn expect_err(tool: str, json: str) -> fallow.tools.args.Invalid fails { std.json.Bad } {
+    let parsed = parse_json(json)?
+    try {
+        let _ = fallow.tools.args.arguments(tool, parsed)?
+        assert false
+        fallow.tools.args.Invalid { message: "" }
+    } catch {
+        fallow.tools.args.Invalid { message, context, code, help } => {
+            fallow.tools.args.Invalid { message, context, code, help }
+        }
+    }
+}
+
+test "camelCase parameters suggest their snake_case names across all tools" {
+    let cases: Vec<(str, str, str)> = [
+        ("analyze", "{\"kind\":\"dead-code\",\"onlyRules\":[\"dead-private\"]}", "only_rules")
+        ("analyze", "{\"kind\":\"dead-code\",\"skipRules\":[\"dead-private\"]}", "skip_rules")
+        ("analyze", "{\"onlyAnalyses\":[\"dead-code\"]}", "only_analyses")
+        ("analyze", "{\"skipAnalyses\":[\"health\"]}", "skip_analyses")
+        ("analyze", "{\"typeAware\":true}", "type_aware")
+        ("analyze", "{\"minTokens\":50}", "min_tokens")
+        ("analyze", "{\"minLines\":5}", "min_lines")
+        ("analyze", "{\"minOccurrences\":2}", "min_occurrences")
+        ("analyze", "{\"skipLocal\":true}", "skip_local")
+        ("analyze", "{\"maxCyclomatic\":10}", "max_cyclomatic")
+        ("analyze", "{\"maxCognitive\":15}", "max_cognitive")
+        ("analyze", "{\"maxCrap\":20}", "max_crap")
+        ("analyze", "{\"kind\":\"health\",\"fileScores\":true}", "file_scores")
+        ("analyze", "{\"kind\":\"health\",\"coverageGaps\":true}", "coverage_gaps")
+        ("analyze", "{\"kind\":\"health\",\"minCommits\":2}", "min_commits")
+        ("analyze", "{\"reportOnly\":false}", "report_only")
+        ("audit", "{\"reportOnly\":false}", "report_only")
+        ("audit", "{\"onlyAnalyses\":[\"dead-code\"]}", "only_analyses")
+        ("security", "{\"reportOnly\":false}", "report_only")
+        ("security", "{\"onlyRules\":[\"shell-exec\"]}", "only_rules")
+        ("inspect", "{\"kind\":\"symbol\",\"file\":\"a.blood\",\"exportName\":\"run\"}", "export_name")
+        ("trace", "{\"kind\":\"symbol\",\"file\":\"a.blood\",\"exportName\":\"run\"}", "export_name")
+        ("trace", "{\"kind\":\"dependency\",\"packageName\":\"kit\"}", "package_name")
+        ("mutation", "{\"excludeOperators\":[\"unary-operator\"]}", "exclude_operators")
+        ("mutation", "{\"kind\":\"inspect\",\"mutantId\":\"abcdef12\"}", "mutant_id")
+        ("fix_apply", "{\"planId\":\"sha256:abc\"}", "plan_id")
+    ]
+    for (tool, raw, want) in cases {
+        let err = expect_err(tool, raw)?
+        assert err.message.contains("Did you mean '$want'")
+    }
+}
+
+test "one-edit typos in every canonical tool name and kind produce exact hints" {
+    let tool_typos: Vec<(str, str)> = [
+        ("analyz", "analyze")
+        ("audix", "audit")
+        ("inspec", "inspect")
+        ("traxe", "trace")
+        ("guaxd", "guard")
+        ("explxin", "explain")
+        ("securxty", "security")
+        ("mutaton", "mutation")
+        ("fix_prevxew", "fix_preview")
+        ("fix_apxly", "fix_apply")
+        ("doctr", "doctor")
+    ]
+    for (bad, want) in tool_typos {
+        let msg = fallow.tools.args.unknown_tool_message(bad)
+        assert msg == "Unknown tool '$bad'. Did you mean '$want'?"
+    }
+    let kind_typos: Vec<(str, str, str)> = [
+        ("analyze", "combxned", "combined")
+        ("analyze", "dead_code", "dead-code")
+        ("analyze", "dead-cod", "dead-code")
+        ("analyze", "architxcture", "architecture")
+        ("analyze", "duplicaton", "duplication")
+        ("analyze", "hexlth", "health")
+        ("analyze", "flxgs", "flags")
+        ("audit", "reprt", "report")
+        ("inspect", "tarxet", "target")
+        ("inspect", "xile", "file")
+        ("inspect", "symxol", "symbol")
+        ("trace", "symxol", "symbol")
+        ("trace", "import_path", "import-path")
+        ("trace", "depexdency", "dependency")
+        ("trace", "cloxe", "clone")
+        ("mutation", "plax", "plan")
+        ("mutation", "txsks", "tasks")
+        ("mutation", "inspec", "inspect")
+    ]
+    for (tool, bad, want) in kind_typos {
+        let err = expect_err(tool, "{\"kind\":\"$bad\"}")?
+        assert err.message.starts_with("Unknown kind '$bad'. Use '$want'. Choose one of ")
+        assert err.context == "kind"
+    }
+}
+
+test "rename, selector, wrong-kind, and v3 tool replacement hints match contract" {
+    assert expect_err("analyze", "{\"view\":\"health\"}")?.message == "Unknown parameter 'view'. Use 'kind'."
+    assert expect_err("trace", "{\"action\":\"symbol\"}")?.message == "Unknown parameter 'action'. Use 'kind'."
+    assert expect_err("analyze", "{\"workspace\":\"app\"}")?.message == "Unknown parameter 'workspace'. Use 'package'."
+    assert expect_err("explain", "{\"rule\":[\"dead-public\"]}")?.message == "Unknown parameter 'rule'. Use 'rules'."
+    assert expect_err("inspect", "{\"file\":\"a.blood\",\"compact\":true}")?.message == "Unknown parameter 'compact'. Use 'format'."
+    assert expect_err("inspect", "{\"export_name\":\"go\"}")?.message == "Unknown parameter 'export_name'. Use 'symbol'."
+    assert expect_err("inspect", "{\"kind\":\"symbol\",\"export_name\":\"go\"}")?.message == "Unknown parameter 'export_name'. Use 'symbol'."
+    assert expect_err("trace", "{\"export_name\":\"go\"}")?.message == "Unknown parameter 'export_name'. Use 'symbol'."
+    assert expect_err("analyze", "{\"only\":[\"dead-code\"]}")?.message == "Unknown parameter 'only'. Use 'only_analyses'."
+    assert expect_err("analyze", "{\"skip\":[\"dead-code\"]}")?.message == "Unknown parameter 'skip'. Use 'skip_analyses'."
+    assert expect_err("analyze", "{\"kind\":\"dead-code\",\"only\":[\"dead-private\"]}")?.message == "Unknown parameter 'only'. Use 'only_rules'."
+    assert expect_err("audit", "{\"skip\":[\"health\"]}")?.message == "Unknown parameter 'skip'. Use 'skip_analyses'."
+    assert expect_err("inspect", "{\"kind\":\"symbol\",\"symbol\":\"app.go\",\"file\":\"a.blood\"}")?.message == "Pass either 'symbol' or both 'file' and 'export_name', not both."
+    assert expect_err("trace", "{\"kind\":\"symbol\",\"symbol\":\"app.go\",\"file\":\"a.blood\"}")?.message == "Pass either 'symbol' or both 'file' and 'export_name', not both."
+
+    assert expect_err("analyze", "{\"only_rules\":[\"dead-private\"]}")?.message == "Parameter 'only_rules' requires kind = dead-code or architecture or duplication or health."
+    assert expect_err("analyze", "{\"onlyRules\":[\"dead-private\"]}")?.message == "Unknown parameter 'onlyRules' for analyze. Did you mean 'only_rules' (requires kind = dead-code or architecture or duplication or health)?"
+    assert expect_err("analyze", "{\"kind\":\"dead-code\",\"only_analyses\":[\"health\"]}")?.message == "Parameter 'only_analyses' requires kind = combined."
+    assert expect_err("mutation", "{\"mutant_id\":\"abcdef12\"}")?.message == "Parameter 'mutant_id' requires kind = inspect."
+    assert expect_err("inspect", "{\"kind\":\"file\",\"symbol\":\"app.go\"}")?.message == "Parameter 'symbol' requires kind = symbol."
+    assert expect_err("trace", "{\"kind\":\"symbol\",\"from\":\"app\"}")?.message == "Parameter 'from' requires kind = import-path."
+
+    assert fallow.tools.args.unknown_tool_message("project_info") == "Unknown tool 'project_info'. Use project with kind = info."
+    assert fallow.tools.args.unknown_tool_message("check_health") == "Unknown tool 'check_health'. Use analyze with kind = health."
+    assert fallow.tools.args.unknown_tool_message("trace_export") == "Unknown tool 'trace_export'. Use inspect with kind = symbol."
+    assert fallow.tools.args.unknown_tool_message("fallow_explain") == "Unknown tool 'fallow_explain'. Use explain with rules."
+    assert fallow.tools.args.unknown_tool_message("zzzzzz").starts_with("Unknown tool 'zzzzzz'. Available tools: ")
+}
+
+test "type, required, multi-unknown, and protocol error formatting match TS wording" {
+    assert expect_err("analyze", "{\"kind\":42}")?.message.starts_with("Parameter 'kind' must be a string, got integer. Choose one of ")
+    assert expect_err("trace", "{}")?.message == "trace requires kind. Choose one of symbol, import-path, dependency, clone."
+    assert expect_err("inspect", "{}")?.message == "inspect requires kind. Choose one of target, file, symbol."
+    assert expect_err("trace", "{\"kind\":\"import-path\",\"from\":\"app\"}")?.message == "Missing required parameter 'to' for trace (kind = import-path)."
+    assert expect_err("guard", "{}")?.message == "Missing required parameter 'files' for guard."
+    assert expect_err("guard", "{\"files\":[]}")?.message == "Parameter 'files' must contain at least 1 item, got 0."
+    assert expect_err("guard", "{\"files\":[1]}")?.message == "Parameter 'files' items must be a string, got integer."
+    assert expect_err("analyze", "{\"kind\":\"health\",\"top\":-1}")?.message == "Parameter 'top' must be an integer >= 0, got -1."
+    assert expect_err("security", "{\"candidates\":1}")?.message == "Parameter 'candidates' must be a boolean, got integer."
+    assert expect_err("analyze", "{\"reportOnly\":false,\"bogus\":1}")?.message == "Unknown parameters for analyze: 'reportOnly' (did you mean 'report_only'?), 'bogus'."
+
+    let sample = fallow.tools.args.Invalid {
+        message: "bad input", context: "kind", code: "BLOOD_FALLOW_INVALID_QUERY", help: "try again"
+    }
+    let doc = parse_json(fallow.tools.args.invalid_json(sample))?
+    assert doc.get_view("error") is .Some(e) && e.as_bool() == .Some(true)
+    assert doc.get_view("exit_code") is .Some(c) && c.as_u64() == .Some(2)
+    assert doc.get_view("message") is .Some(m) && m.as_str() == .Some("bad input")
+    assert doc.get_view("context") is .Some(ctx) && ctx.as_str() == .Some("kind")
+    assert doc.get_view("code") is .Some(cd) && cd.as_str() == .Some("BLOOD_FALLOW_INVALID_QUERY")
+    assert doc.get_view("help") is .Some(h) && h.as_str() == .Some("try again")
+}
+
+test "inspect target lifting, export alias, file+export_name pairs, trace canonical/legacy keys, and report_only work" {
+    assert fallow.tools.args.arguments("inspect", parse_json("{\"kind\":\"target\",\"target\":{\"type\":\"file\",\"file\":\"src/a.blood\"}}")?)?.args == ["inspect", "--file", "src/a.blood"]
+    assert fallow.tools.args.arguments("inspect", parse_json("{\"target\":{\"type\":\"symbol\",\"symbol\":\"app.go\"}}")?)?.args == ["inspect", "--symbol", "app.go"]
+    assert fallow.tools.args.arguments("inspect", parse_json("{\"target\":{\"type\":\"export\",\"file\":\"src/a.blood\",\"export_name\":\"go\"}}")?)?.args == ["inspect", "--symbol", "src/a.blood:go"]
+    assert fallow.tools.args.arguments("inspect", parse_json("{\"kind\":\"export\",\"file\":\"src/a.blood\",\"export_name\":\"go\"}")?)?.args == ["inspect", "--symbol", "src/a.blood:go"]
+    assert fallow.tools.args.arguments("inspect", parse_json("{\"file\":\"src/a.blood\",\"export_name\":\"go\"}")?)?.args == ["inspect", "--symbol", "src/a.blood:go"]
+    assert expect_err("inspect", "{\"kind\":\"target\",\"target\":{\"type\":\"file\",\"symbol\":\"app.go\"}}")?.context == "target.symbol"
+    assert expect_err("inspect", "{\"kind\":\"target\",\"target\":\"bad\"}")?.message == "Parameter 'target' must be an object, got string."
+
+    assert fallow.tools.args.arguments("trace", parse_json("{\"file\":\"src/a.blood\",\"export_name\":\"go\"}")?)?.args == ["trace", "src/a.blood:go"]
+    assert fallow.tools.args.arguments("trace", parse_json("{\"kind\":\"dependency\",\"package_name\":\"kit\"}")?)?.args == ["trace", "--dependency", "kit"]
+    assert fallow.tools.args.arguments("trace", parse_json("{\"dependency\":\"kit\"}")?)?.args == ["trace", "--dependency", "kit"]
+    assert fallow.tools.args.arguments("trace", parse_json("{\"kind\":\"clone\",\"fingerprint\":\"dup:123\"}")?)?.args == ["duplication", "--trace", "dup:123"]
+    assert fallow.tools.args.arguments("trace", parse_json("{\"clone\":\"dup:123\"}")?)?.args == ["duplication", "--trace", "dup:123"]
+
+    assert fallow.tools.args.arguments("analyze", parse_json("{\"report_only\":false}")?)?.args == []
+    assert fallow.tools.args.arguments("analyze", parse_json("{\"kind\":\"dead-code\",\"report_only\":false}")?)?.args == ["dead-code"]
+    assert fallow.tools.args.arguments("audit", parse_json("{\"report_only\":false}")?)?.args == ["audit"]
+    assert fallow.tools.args.arguments("security", parse_json("{\"report_only\":false}")?)?.args == ["security"]
+    assert fallow.tools.args.arguments("analyze", parse_json("{\"kind\":\"flags\"}")?)?.args == ["flags"]
+    assert fallow.tools.args.arguments("flags", parse_json("{}")?)?.args == ["flags"]
+}

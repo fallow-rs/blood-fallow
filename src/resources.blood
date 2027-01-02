@@ -81,7 +81,23 @@ pub fn mcp_tools_array_json() -> str {
     for t in fallow.tools.all() {
         let read_only = t.effect is .Reads
         let modifies = t.effect is .Writes
-        rows.push("{\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.about)},\"read_only\":$read_only,\"modifies_source\":$modifies,\"cli\":${std.json.encode(fallow.tools.cli_summary(t))},\"input_schema\":${fallow.tools.input_schema(t)}}")
+        rows.push("{\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.about)},\"read_only\":$read_only,\"modifies_source\":$modifies,\"cli\":${std.json.encode(fallow.tools.cli_summary(t))},\"cli_commands\":${fallow.tools.cli_commands_json(t)},\"input_schema\":${fallow.tools.input_schema(t)}}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// Encodes all legacy MCP tool aliases as a JSON array. Shared by `blood-fallow://tools` and `schema`.
+pub fn mcp_tool_aliases_array_json() -> str {
+    let rows: Vec<str> = []
+    for a in fallow.tools.aliases() {
+        let kind = if !a.kind.is_empty() {
+            a.kind.clone()
+        } else if fallow.tools.find(a.tool) is .Some(t) {
+            t.default_kind.clone()
+        } else {
+            ""
+        }
+        rows.push("{\"name\":${std.json.encode(a.name)},\"tool\":${std.json.encode(a.tool)},\"kind\":${std.json.encode(kind)}}")
     }
     "[${std.text.join(rows, ",")}]"
 }
@@ -138,7 +154,7 @@ pub fn read(uri: str, schema_doc: () -> str) -> Content fails { NotFound } {
         return Content { uri: uri.clone(), mime_type: "application/json", text: "{\"rules\":${rules_array_json()}}\n" }
     }
     if uri == "blood-fallow://tools" {
-        return Content { uri: uri.clone(), mime_type: "application/json", text: "{\"tools\":${mcp_tools_array_json()}}\n" }
+        return Content { uri: uri.clone(), mime_type: "application/json", text: "{\"tools\":${mcp_tools_array_json()},\"aliases\":${mcp_tool_aliases_array_json()}}\n" }
     }
     if uri == "blood-fallow://tasks" {
         let body = "{\"task_matrix\":${std.json.encode(fallow.agent.tasks())},\"agent_rules\":${std.json.encode(fallow.agent.rules())},\"exit_codes\":${fallow.agent.exit_codes_json()},\"rule_groups\":${fallow.agent.rule_groups_json()}}\n"
