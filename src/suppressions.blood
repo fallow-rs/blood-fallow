@@ -1,0 +1,266 @@
+/// Read-only inventory of `fallow-ignore` suppression comments.
+namespace fallow.suppressions
+
+@derive(std.Json)
+struct KindCount {
+    kind: str
+    count: u64
+}
+
+@derive(std.Json)
+struct Summary {
+    total: u64
+    files: u64
+    without_reason: u64
+    stale: u64
+    by_kind: Vec<KindCount>
+}
+
+@derive(std.Json)
+struct Entry {
+    line: u64
+    kind: str
+    level: str
+    origin: str
+    reason: Option<str>
+    reason_present: bool
+    stale: bool
+    @std.Json(omit_empty)
+    kind_known: Option<bool> = .None
+}
+
+@derive(std.Json)
+struct FileInventory {
+    path: str
+    suppressions: Vec<Entry>
+}
+
+struct Inventory {
+    summary: Summary
+    files: Vec<FileInventory>
+    unread: Vec<str>
+}
+
+priv fn problem(message: str) -> fallow.project.Problem {
+    fallow.project.Problem { message: message.clone() }
+}
+
+priv fn plural(n: u64, word: str) -> str {
+    if n == 1 { "1 $word" } else { "$n ${word}s" }
+}
+
+/// Cleans the tail of a comment after the last rule token (stripping leading commas, `--`, or `-`).
+priv fn clean_dash_reason(raw: str) -> Option<str> {
+    let i: u64 = 0
+    while i < raw.len() && (raw.byte(i) == ' ' || raw.byte(i) == '\t' || raw.byte(i) == ',') { i += 1 }
+    let rest = raw[i..raw.len()].trim()
+    if rest.starts_with("--") {
+        rest = rest[2..rest.len()].trim()
+    } else if rest.starts_with("-") {
+        rest = rest[1..rest.len()].trim()
+    }
+    if rest.is_empty() { .None } else { .Some(rest.clone()) }
+}
+
+/// Whether `all[idx]` belongs to the rule list of the comment rather than un-dashed prose.
+priv fn is_rule_token(text: str, all: Vec<fallow.syntax.Suppression>, first: u64, idx: u64, end: u64, known: Set<str>, valid_text: bool) -> bool {
+    if idx == first || known.contains(all[idx].rule) { return true }
+    if !valid_text { return false }
+    let prev_hi = all[idx - 1].hi
+    let cur_lo = all[idx].lo
+    if prev_hi > cur_lo || !text[prev_hi..cur_lo].contains(",") { return false }
+    if idx + 1 == end { return true }
+    let cur_hi = all[idx].hi
+    let next_lo = all[idx + 1].lo
+    cur_hi <= next_lo && text[cur_hi..next_lo].contains(",")
+}
+
+/// Extracts the reason from either un-dashed prose (`rule_end < end`) or a `--` / `-` tail.
+priv fn comment_reason(text: str, all: Vec<fallow.syntax.Suppression>, rule_end: u64, end: u64, comment_end: u64) -> Option<str> {
+    if comment_end > text.len() { return .None }
+    if rule_end < end {
+        let prose_lo = all[rule_end].lo
+        if prose_lo > comment_end { return .None }
+        let prose = text[prose_lo..comment_end].trim()
+        return if prose.is_empty() { .None } else { .Some(prose.clone()) }
+    }
+    let tail_lo = all[end - 1].hi
+    if tail_lo <= comment_end { clean_dash_reason(text[tail_lo..comment_end].clone()) } else { .None }
+}
+
+/// Splits one comment's suppression tokens into `(rule_indices, reason)`.
+///
+/// Mirrors `fallow.fix.with_prose`: a known rule sequence followed by un-dashed prose treats the
+/// prose words as the reason, while a single unknown token or a comma-delimited unknown token
+/// followed by another comma, `--`, or the end of the comment stays an unknown rule name.
+priv fn split_comment(text: str, all: Vec<fallow.syntax.Suppression>, first: u64, end: u64, known: Set<str>) -> (Vec<u64>, Option<str>) {
+    let comment_end = all[first].to
+    let valid_text = comment_end <= text.len()
+    let rule_end = first
+    while rule_end < end && is_rule_token(text, all, first, rule_end, end, known, valid_text) {
+        rule_end += 1
+    }
+    ([i for i in first..rule_end], comment_reason(text, all, rule_end, end, comment_end))
+}
+
+priv fn stale_set(input: fallow.analysis.Input, c: fallow.config.Config) -> Set<str> needs { std.sys.Fs } {
+    let eval_config = c.clone()
+    eval_config.ignore = []
+    if eval_config.rules.get_cloned("stale-suppression") == .Some("off") {
+        eval_config.rules.insert("stale-suppression", "warn")
+    }
+    let checks: Vec<str> = [a.clone() for a in fallow.analysis.ANALYSES]
+    checks.push("security")
+    let report = fallow.analysis.evaluate(input, eval_config, checks, false, [], [])
+    let out: Set<str> = Set.new()
+    for f in report.findings {
+        if f.rule == "stale-suppression" { out.insert(f.id.clone()) }
+    }
+    out
+}
+
+priv fn git_changed_paths(root: str, base: str) -> Set<str> needs { std.sys.Process } fails { fallow.project.Problem } {
+    if base.starts_with("-") { fail problem("`$base` is not a Git revision") }
+    let commit = fallow.audit.merge_base(root, base)?
+    let diff_args: Vec<str> = [
+        "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv"
+        "--text", "-M", "--relative", "--name-status", "-z", commit, "--"
+    ]
+    let out: Set<str> = Set.new()
+    for (path, _) in fallow.mutation.scope.changed_files(fallow.audit.git_fields(root, diff_args)?) {
+        if !path.is_empty() { out.insert(path.clone()) }
+    }
+    for path in fallow.audit.git_fields(root, ["ls-files", "--others", "--exclude-standard", "-z"])?.split("\0") {
+        if !path.is_empty() { out.insert(path.clone()) }
+    }
+    out
+}
+
+priv fn selected_files(input: fallow.analysis.Input, files: Vec<str>, root: str, changed_since: Option<str>) -> Vec<bool> needs { std.sys.Fs, std.sys.Process } fails { fallow.project.Problem } {
+    let selected = Vec.filled<bool>(input.sources.len(), true)
+    if !files.is_empty() {
+        let wanted = Vec.filled<bool>(input.sources.len(), false)
+        for raw in files {
+            let id = fallow.lookup.base.file_id(input, raw)?
+            wanted[id] = true
+        }
+        for i in 0..selected.len() { selected[i] = selected[i] && wanted[i] }
+    }
+    if changed_since is .Some(base) {
+        let changed = git_changed_paths(root, base)?
+        for i in 0..selected.len() { selected[i] = selected[i] && changed.contains(input.sources[i].path) }
+    }
+    selected
+}
+
+priv fn file_entries(source: fallow.facts.Source, facts: fallow.facts.Facts, known: Set<str>, stale_ids: Set<str>) -> Vec<Entry> {
+    let all = facts.suppressions
+    let entries: Vec<Entry> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let from = all[i].from
+        let end = i + 1
+        while end < all.len() && all[end].from == from { end += 1 }
+        let (kept, reason) = split_comment(source.text, all, i, end, known)
+        for idx in kept {
+            let s = all[idx]
+            let is_known = known.contains(s.rule)
+            let is_stale = stale_ids.contains(fallow.finding.id_of("stale-suppression", "${s.rule}:${s.line}@${source.path}"))
+            entries.push(Entry {
+                line: s.line
+                kind: s.rule.clone()
+                level: if s.target == 0 { "file" } else { "line" }
+                origin: "comment"
+                reason: reason.clone()
+                reason_present: reason.is_some()
+                stale: is_stale
+                kind_known: if is_known { .None } else { .Some(false) }
+            })
+        }
+        i = end
+    }
+    entries.sort_by { a, b => if a.line != b.line { a.line.cmp(b.line) } else { a.kind.cmp(b.kind) } }
+    entries
+}
+
+priv fn build_summary(files: Vec<FileInventory>) -> Summary {
+    let total: u64 = 0
+    let without_reason: u64 = 0
+    let stale: u64 = 0
+    let counts: Map<str, u64> = Map.new()
+    for f in files {
+        for e in f.suppressions {
+            total += 1
+            if !e.reason_present { without_reason += 1 }
+            if e.stale { stale += 1 }
+            counts.insert(e.kind.clone(), (counts.get_cloned(e.kind) ?? 0) + 1)
+        }
+    }
+    let by_kind: Vec<KindCount> = []
+    for k in counts.keys_view() {
+        by_kind.push(KindCount { kind: k.clone(), count: counts.get_cloned(k) ?? 0 })
+    }
+    by_kind.sort_by { a, b => if a.count != b.count { b.count.cmp(a.count) } else { a.kind.cmp(b.kind) } }
+    Summary { total, files: files.len(), without_reason, stale, by_kind }
+}
+
+priv fn entry_tags(e: Entry) -> str {
+    let tags: Vec<str> = []
+    if e.level == "file" { tags.push("file-wide") }
+    if e.kind_known == .Some(false) { tags.push("unknown kind, no effect") }
+    if e.stale { tags.push("stale") }
+    if tags.is_empty() { "" } else { " (${std.text.join(tags, ", ")})" }
+}
+
+priv fn render_human(inv: Inventory) -> str {
+    let out = if inv.summary.total == 0 {
+        "No suppression markers found.\n"
+    } else {
+        let text = "Suppression inventory (${inv.summary.total})\n"
+        for f in inv.files {
+            text.push("\n${fallow.text.line(f.path)}\n")
+            for e in f.suppressions {
+                let reason = match e.reason {
+                    .Some(r) => "reason: ${fallow.text.line(r)}"
+                    .None => "reason: missing"
+                }
+                text.push("  :${e.line}  ${fallow.text.line(e.kind)}${entry_tags(e)}  $reason\n")
+            }
+        }
+        text.push("\nTotals by kind\n")
+        for row in inv.summary.by_kind {
+            text.push("  ${fallow.text.line(row.kind)}: ${row.count}\n")
+        }
+        text.push("\n${plural(inv.summary.total, "suppression")} in ${plural(inv.summary.files, "file")}, ${inv.summary.without_reason} without reason, ${inv.summary.stale} stale\n")
+        text
+    }
+    if !inv.unread.is_empty() {
+        out.push("\nUnread (${inv.unread.len()})\n")
+        for u in inv.unread { out.push("  ${fallow.text.line(u)}\n") }
+    }
+    out
+}
+
+priv fn render_json(inv: Inventory) -> str {
+    let unread = if inv.unread.is_empty() { "" } else { ",\"unread\":${std.json.encode(inv.unread)}" }
+    fallow.lookup.base.envelope("suppression-inventory", "\"summary\":${std.json.encode(inv.summary)},\"files\":${std.json.encode(inv.files)}$unread")
+}
+
+/// Renders `project suppressions` in human or JSON format.
+pub fn inventory(input: fallow.analysis.Input, c: fallow.config.Config, files: Vec<str>, root: str, changed_since: Option<str>, json: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { fallow.project.Problem } {
+    let selected = selected_files(input, files, root, changed_since)?
+    let stale_ids = stale_set(input, c)
+    let known: Set<str> = Set.new()
+    for r in fallow.finding.rules() { known.insert(r.name.clone()) }
+    let items: Vec<FileInventory> = []
+    for i in 0..input.sources.len() {
+        if !selected[i] { continue }
+        let entries = file_entries(input.sources[i], input.facts[i], known, stale_ids)
+        if !entries.is_empty() {
+            items.push(FileInventory { path: input.sources[i].path.clone(), suppressions: entries })
+        }
+    }
+    items.sort_by { a, b => a.path.cmp(b.path) }
+    let inv = Inventory { summary: build_summary(items), files: items, unread: fallow.project.view.unread_paths(input.project.unread) }
+    if json { render_json(inv) } else { render_human(inv) }
+}

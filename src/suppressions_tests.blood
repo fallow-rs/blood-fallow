@@ -1,0 +1,147 @@
+namespace fallow.suppressions.tests
+
+priv fn invoke(root: str, args: Vec<str>, format: str, expected: u8) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        let argv: Vec<str> = ["--root", root.clone()]
+        for a in args { argv.push(a.clone()) }
+        argv.push("--format")
+        argv.push(format.clone())
+        let code = fallow.cli.command(argv)
+        assert code == expected
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+test "project suppressions reports empty inventory on clean project" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.write_text("/c/package.blood", "Package { name: \"clean\" }")?
+        std.sys.write_text("/c/main.blood", "namespace clean\npub fn main() {}\n")?
+        let json = invoke("/c", ["project", "suppressions"], "json", 0)?
+        let doc = std.json.Cursor.new(json)
+        assert doc.field("kind")?.as_str()? == "suppression-inventory"
+        assert doc.field("exit_code")?.as_u64()? == 0
+        let sum = doc.field("summary")?
+        assert sum.field("total")?.as_u64()? == 0
+        assert sum.field("files")?.as_u64()? == 0
+        assert sum.field("without_reason")?.as_u64()? == 0
+        assert sum.field("stale")?.as_u64()? == 0
+        assert json.contains("\"by_kind\":[]") && json.contains("\"files\":[]")
+        let human = invoke("/c", ["project", "suppressions"], "human", 0)?
+        assert human == "No suppression markers found.\n"
+    }
+}
+
+test "project suppressions extracts dash reasons, un-dashed prose, unknown kinds, and staleness" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/s")?
+        std.sys.write_text("/s/package.blood", "Package { name: \"app\" }")?
+        std.sys.write_text("/s/a.blood", """
+            // fallow-ignore-file unused-file -- kept for fixture
+            namespace app
+            pub fn main() {}
+            // fallow-ignore-next-line dead-private -- a plugin calls it
+            priv fn hook() {}
+            // fallow-ignore-next-line dead-private, complexity because runtime loads it
+            priv fn dyn_hook() {}
+            // fallow-ignore-next-line bogus-rule -- old marker
+            priv fn other() {}
+            // fallow-ignore-next-line complexity
+            priv fn simple() {}
+            """)?
+        let json = invoke("/s", ["project", "suppressions"], "json", 0)?
+        let doc = std.json.Cursor.new(json)
+        let sum = doc.field("summary")?
+        // Entries: unused-file (stale, reason), dead-private (active, reason), dead-private (active, prose),
+        // complexity (stale, prose), bogus-rule (stale, unknown, reason), complexity (stale, no reason).
+        assert sum.field("total")?.as_u64()? == 6
+        assert sum.field("files")?.as_u64()? == 1
+        assert sum.field("without_reason")?.as_u64()? == 1
+        assert sum.field("stale")?.as_u64()? == 4
+        // by_kind sorted by count desc, then kind asc: complexity (2), dead-private (2), bogus-rule (1), unused-file (1)
+        let kinds = sum.field("by_kind")?
+        assert kinds.index(0)?.field("kind")?.as_str()? == "complexity"
+        assert kinds.index(0)?.field("count")?.as_u64()? == 2
+        assert kinds.index(1)?.field("kind")?.as_str()? == "dead-private"
+        assert kinds.index(1)?.field("count")?.as_u64()? == 2
+        assert kinds.index(2)?.field("kind")?.as_str()? == "bogus-rule"
+        assert kinds.index(3)?.field("kind")?.as_str()? == "unused-file"
+        let sups = doc.field("files")?.index(0)?.field("suppressions")?
+        // Line 1: unused-file (file-level)
+        assert sups.index(0)?.field("level")?.as_str()? == "file"
+        assert sups.index(0)?.field("origin")?.as_str()? == "comment"
+        assert sups.index(0)?.field("reason")?.as_str()? == "kept for fixture"
+        assert sups.index(0)?.field("reason_present")?.as_bool()?
+        assert sups.index(0)?.field("stale")?.as_bool()?
+        assert (try sups.index(0)?.field("kind_known")).is_err()
+        // Line 4: active dead-private with -- reason
+        assert sups.index(1)?.field("kind")?.as_str()? == "dead-private"
+        assert !sups.index(1)?.field("stale")?.as_bool()?
+        assert sups.index(1)?.field("reason")?.as_str()? == "a plugin calls it"
+        // Line 6: complexity + dead-private with un-dashed prose (sorted by kind asc on same line)
+        assert sups.index(2)?.field("kind")?.as_str()? == "complexity"
+        assert sups.index(2)?.field("reason")?.as_str()? == "because runtime loads it"
+        assert sups.index(2)?.field("stale")?.as_bool()?
+        assert sups.index(3)?.field("kind")?.as_str()? == "dead-private"
+        assert sups.index(3)?.field("reason")?.as_str()? == "because runtime loads it"
+        assert !sups.index(3)?.field("stale")?.as_bool()?
+        // Line 8: bogus-rule with kind_known: false
+        assert sups.index(4)?.field("kind")?.as_str()? == "bogus-rule"
+        assert !sups.index(4)?.field("kind_known")?.as_bool()?
+        assert sups.index(4)?.field("stale")?.as_bool()?
+        // Line 10: complexity with no reason -> null
+        assert sups.index(5)?.field("kind")?.as_str()? == "complexity"
+        assert !sups.index(5)?.field("reason_present")?.as_bool()?
+        let val = std.json.Value.parse(json)?
+        assert val.get("files")?.at(0)?.get("suppressions")?.at(5)?.get("reason")?.is_null()
+        let human = invoke("/s", ["project", "suppressions"], "human", 0)?
+        assert human.contains("Suppression inventory (6)")
+        assert human.contains("file-wide") && human.contains("unknown kind, no effect")
+        assert human.contains("reason: missing") && human.contains("reason: because runtime loads it")
+        assert human.contains("6 suppressions in 1 file, 1 without reason, 4 stale")
+    }
+}
+
+test "project suppressions supports repeatable --file filter and rejects unknown file" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/f")?
+        std.sys.write_text("/f/package.blood", "Package { name: \"app\" }")?
+        std.sys.write_text("/f/a.blood", "namespace app\npub fn main() {}\n// fallow-ignore-next-line dead-private -- a\npriv fn fa() {}\n")?
+        std.sys.write_text("/f/b.blood", "namespace app\n// fallow-ignore-next-line dead-private -- b\npriv fn fb() {}\n")?
+        std.sys.write_text("/f/c.blood", "namespace app\n// fallow-ignore-next-line dead-private -- c\npriv fn fc() {}\n")?
+        let one = invoke("/f", ["project", "suppressions", "--file", "a.blood"], "json", 0)?
+        assert std.json.Cursor.new(one).field("summary")?.field("total")?.as_u64()? == 1
+        assert std.json.Cursor.new(one).field("files")?.index(0)?.field("path")?.as_str()? == "a.blood"
+        let two = invoke("/f", ["project", "suppressions", "--file", "c.blood", "--file", "a.blood", "--file", "a.blood"], "json", 0)?
+        let doc = std.json.Cursor.new(two)
+        assert doc.field("summary")?.field("total")?.as_u64()? == 2
+        assert doc.field("summary")?.field("files")?.as_u64()? == 2
+        assert doc.field("files")?.index(0)?.field("path")?.as_str()? == "a.blood"
+        assert doc.field("files")?.index(1)?.field("path")?.as_str()? == "c.blood"
+        let err = invoke("/f", ["project", "suppressions", "--file", "missing.blood"], "json", 2)?
+        assert std.json.Cursor.new(err).field("error")?.as_bool()?
+    }
+}
+
+test "project suppressions checks staleness even when config disables stale-suppression or ignores paths" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/d/gen")?
+        std.sys.write_text("/d/package.blood", "Package { name: \"app\" }")?
+        std.sys.write_text("/d/blood-fallow.json", "{\"ignore\":[\"gen/*\"],\"rules\":{\"stale-suppression\":\"off\"}}")?
+        std.sys.write_text("/d/a.blood", "namespace app\n// fallow-ignore-next-line complexity -- unused\npub fn main() {}\n// fallow-ignore-next-line dead-private, we need it\npriv fn comma_prose() {}\n")?
+        std.sys.write_text("/d/gen/g.blood", "namespace app.gen\n// fallow-ignore-next-line complexity -- unused in ignored\n// fallow-ignore-next-line bogus -- unknown in ignored\npub fn g() {}\n")?
+        let json = invoke("/d", ["project", "suppressions"], "json", 0)?
+        let doc = std.json.Cursor.new(json)
+        assert doc.field("summary")?.field("total")?.as_u64()? == 4
+        assert doc.field("summary")?.field("stale")?.as_u64()? == 3
+        let a_sups = doc.field("files")?.index(0)?.field("suppressions")?
+        assert a_sups.index(0)?.field("stale")?.as_bool()?
+        assert a_sups.index(1)?.field("kind")?.as_str()? == "dead-private"
+        assert a_sups.index(1)?.field("reason")?.as_str()? == "we need it"
+        assert !a_sups.index(1)?.field("stale")?.as_bool()?
+        let g_sups = doc.field("files")?.index(1)?.field("suppressions")?
+        assert g_sups.index(0)?.field("stale")?.as_bool()?
+        assert g_sups.index(1)?.field("stale")?.as_bool()?
+        assert !g_sups.index(1)?.field("kind_known")?.as_bool()?
+    }
+}

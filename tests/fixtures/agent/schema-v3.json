@@ -23,6 +23,7 @@
     "trace",
     "inspect",
     "guard",
+    "project",
     "fix",
     "mutation",
     "flags",
@@ -107,6 +108,12 @@
       "name": "guard",
       "usage": "blood-fallow guard FILE...",
       "summary": "Show boundary rules and active violations for source files.",
+      "agent_use": "run"
+    },
+    {
+      "name": "project",
+      "usage": "blood-fallow project info | boundaries | suppressions [OPTIONS]",
+      "summary": "Inspect project packages, files, entry points, boundaries, and suppressions.",
       "agent_use": "run"
     },
     {
@@ -240,6 +247,9 @@
     "--path",
     "--dependency",
     "--trace",
+    "--files",
+    "--entry-points",
+    "--boundaries",
     "--dry-run",
     "--plan",
     "--skipped",
@@ -295,6 +305,10 @@
         "duplication --trace",
         "inspect",
         "guard",
+        "project",
+        "project info",
+        "project boundaries",
+        "project suppressions",
         "fix",
         "mutation",
         "mutation tasks",
@@ -333,6 +347,10 @@
         "duplication --trace",
         "inspect",
         "guard",
+        "project",
+        "project info",
+        "project boundaries",
+        "project suppressions",
         "fix",
         "mutation",
         "mutation verify-tests",
@@ -365,6 +383,10 @@
         "duplication --trace",
         "inspect",
         "guard",
+        "project",
+        "project info",
+        "project boundaries",
+        "project suppressions",
         "fix",
         "mutation",
         "mutation tasks",
@@ -403,6 +425,10 @@
         "duplication --trace",
         "inspect",
         "guard",
+        "project",
+        "project info",
+        "project boundaries",
+        "project suppressions",
         "fix",
         "mutation",
         "mutation tasks",
@@ -439,6 +465,10 @@
         "duplication --trace",
         "inspect",
         "guard",
+        "project",
+        "project info",
+        "project boundaries",
+        "project suppressions",
         "fix",
         "mutation",
         "mutation tasks",
@@ -473,6 +503,10 @@
         "duplication --trace",
         "inspect",
         "guard",
+        "project",
+        "project info",
+        "project boundaries",
+        "project suppressions",
         "fix",
         "mutation",
         "mutation tasks",
@@ -650,9 +684,10 @@
       "commands": [
         "audit",
         "mutation",
-        "mutation verify-tests"
+        "mutation verify-tests",
+        "project suppressions"
       ],
-      "description": "Git base ref for audit, mutation, and mutation verify-tests (default: origin/main)."
+      "description": "Git base ref for audit, mutation, mutation verify-tests (default: origin/main), and project suppressions (no default)."
     },
     {
       "name": "--save-baseline",
@@ -1015,9 +1050,10 @@
       "aliases": [],
       "value": "PATH",
       "commands": [
-        "inspect"
+        "inspect",
+        "project suppressions"
       ],
-      "description": "Inspect one source file."
+      "description": "Inspect one source file, or filter project suppressions to PATH (repeatable)."
     },
     {
       "name": "--symbol",
@@ -1057,6 +1093,33 @@
         "duplication --trace"
       ],
       "description": "Show all locations of a clone group."
+    },
+    {
+      "name": "--files",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "project info"
+      ],
+      "description": "Include the sorted list of project source files in project info."
+    },
+    {
+      "name": "--entry-points",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "project info"
+      ],
+      "description": "Include entry points in project info."
+    },
+    {
+      "name": "--boundaries",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "project info"
+      ],
+      "description": "Include boundary rules and namespaces in project info."
     },
     {
       "name": "--dry-run",
@@ -1317,6 +1380,11 @@
     }
   ],
   "subcommands": {
+    "project": [
+      "info",
+      "boundaries",
+      "suppressions"
+    ],
     "mutation": [
       "tasks",
       "inspect",
@@ -1339,6 +1407,24 @@
     ]
   },
   "subcommand_details": [
+    {
+      "name": "project info",
+      "usage": "blood-fallow project info [--files] [--entry-points] [--boundaries]",
+      "summary": "Show project packages, file count, entry points, and optional listings.",
+      "agent_use": "run"
+    },
+    {
+      "name": "project boundaries",
+      "usage": "blood-fallow project boundaries",
+      "summary": "Show configured namespace boundary rules and project namespaces.",
+      "agent_use": "run"
+    },
+    {
+      "name": "project suppressions",
+      "usage": "blood-fallow project suppressions [--file PATH]... [--changed-since REF]",
+      "summary": "List fallow-ignore suppression comments with reasons and staleness.",
+      "agent_use": "run"
+    },
     {
       "name": "mutation tasks",
       "usage": "blood-fallow mutation tasks [--report FILE]",
@@ -2636,6 +2722,15 @@
               "$ref": "#/$defs/guard"
             },
             {
+              "$ref": "#/$defs/project-info"
+            },
+            {
+              "$ref": "#/$defs/list-boundaries"
+            },
+            {
+              "$ref": "#/$defs/suppression-inventory"
+            },
+            {
               "$ref": "#/$defs/init"
             },
             {
@@ -3774,6 +3869,331 @@
               "type": "string"
             }
           }
+        }
+      }
+    },
+    "project_package": {
+      "type": "object",
+      "required": [
+        "name",
+        "path",
+        "origin"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "origin": {
+          "enum": [
+            "member",
+            "workspace",
+            "blood",
+            "path",
+            "git"
+          ]
+        }
+      }
+    },
+    "project_entry_point": {
+      "type": "object",
+      "required": [
+        "path",
+        "source",
+        "symbol"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "package-entry",
+            "test",
+            "public-api"
+          ]
+        },
+        "symbol": {
+          "type": "string"
+        }
+      }
+    },
+    "project_boundary_rule": {
+      "type": "object",
+      "required": [
+        "from",
+        "deny",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "deny": {
+          "$ref": "#/$defs/strings"
+        },
+        "reason": {
+          "type": "string"
+        }
+      }
+    },
+    "project_namespace": {
+      "type": "object",
+      "required": [
+        "name",
+        "file_count"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "file_count": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "project_boundaries": {
+      "type": "object",
+      "required": [
+        "configured",
+        "rule_count",
+        "rules",
+        "namespace_count",
+        "namespaces"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "configured": {
+          "type": "boolean"
+        },
+        "rule_count": {
+          "$ref": "#/$defs/count"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project_boundary_rule"
+          }
+        },
+        "namespace_count": {
+          "$ref": "#/$defs/count"
+        },
+        "namespaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project_namespace"
+          }
+        }
+      }
+    },
+    "project-info": {
+      "required": [
+        "kind",
+        "exit_code",
+        "package_count",
+        "packages",
+        "file_count",
+        "entry_point_count"
+      ],
+      "properties": {
+        "kind": {
+          "const": "project-info"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "package_count": {
+          "$ref": "#/$defs/count"
+        },
+        "packages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project_package"
+          }
+        },
+        "file_count": {
+          "$ref": "#/$defs/count"
+        },
+        "files": {
+          "$ref": "#/$defs/strings"
+        },
+        "entry_point_count": {
+          "$ref": "#/$defs/count"
+        },
+        "entry_points": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project_entry_point"
+          }
+        },
+        "boundaries": {
+          "$ref": "#/$defs/project_boundaries"
+        },
+        "unread": {
+          "$ref": "#/$defs/strings"
+        }
+      }
+    },
+    "list-boundaries": {
+      "required": [
+        "kind",
+        "exit_code",
+        "boundaries"
+      ],
+      "properties": {
+        "kind": {
+          "const": "list-boundaries"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "boundaries": {
+          "$ref": "#/$defs/project_boundaries"
+        }
+      }
+    },
+    "suppression_kind_count": {
+      "type": "object",
+      "required": [
+        "kind",
+        "count"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "count": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "suppression_summary": {
+      "type": "object",
+      "required": [
+        "total",
+        "files",
+        "without_reason",
+        "stale",
+        "by_kind"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "total": {
+          "$ref": "#/$defs/count"
+        },
+        "files": {
+          "$ref": "#/$defs/count"
+        },
+        "without_reason": {
+          "$ref": "#/$defs/count"
+        },
+        "stale": {
+          "$ref": "#/$defs/count"
+        },
+        "by_kind": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/suppression_kind_count"
+          }
+        }
+      }
+    },
+    "suppression_entry": {
+      "type": "object",
+      "required": [
+        "line",
+        "kind",
+        "level",
+        "origin",
+        "reason",
+        "reason_present",
+        "stale"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "line": {
+          "$ref": "#/$defs/count"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "level": {
+          "enum": [
+            "file",
+            "line"
+          ]
+        },
+        "origin": {
+          "const": "comment"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason_present": {
+          "type": "boolean"
+        },
+        "stale": {
+          "type": "boolean"
+        },
+        "kind_known": {
+          "const": false
+        }
+      }
+    },
+    "suppression_file": {
+      "type": "object",
+      "required": [
+        "path",
+        "suppressions"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "suppressions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/suppression_entry"
+          }
+        }
+      }
+    },
+    "suppression-inventory": {
+      "required": [
+        "kind",
+        "exit_code",
+        "summary",
+        "files"
+      ],
+      "properties": {
+        "kind": {
+          "const": "suppression-inventory"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "summary": {
+          "$ref": "#/$defs/suppression_summary"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/suppression_file"
+          }
+        },
+        "unread": {
+          "$ref": "#/$defs/strings"
         }
       }
     },

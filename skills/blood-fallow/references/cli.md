@@ -27,6 +27,7 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `trace` | `blood-fallow trace SYMBOL \| --path FROM TO \| --dependency NAME` | Trace callers, callees, namespace paths, or dependency uses. | run |
 | `inspect` | `blood-fallow inspect --file PATH \| --symbol SYMBOL` | Show definitions, references, complexity, and findings for one file or symbol. | run |
 | `guard` | `blood-fallow guard FILE...` | Show boundary rules and active violations for source files. | run |
+| `project` | `blood-fallow project info \| boundaries \| suppressions [OPTIONS]` | Inspect project packages, files, entry points, boundaries, and suppressions. | run |
 | `fix` | `blood-fallow fix [--dry-run \| --plan FILE]` | Remove auto-fixable dead definitions, dependencies, and stale suppressions. | preview-first |
 | `mutation` | `blood-fallow mutation [--plan] [PATH...]` | Plan or run mutation tests against the test suite. | plan-first |
 | `flags` | `blood-fallow flags [OPTIONS]` | List environment variables, fixed switches, and flag checks with reachability. | run |
@@ -39,6 +40,9 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `schema` | `blood-fallow schema` | Print the protocol v1 JSON Schema and CLI capability manifest. | run |
 | `help` | `blood-fallow --help` | Print CLI usage and options. | run |
 | `version` | `blood-fallow --version` | Print the blood-fallow version. | run |
+| `project info` | `blood-fallow project info [--files] [--entry-points] [--boundaries]` | Show project packages, file count, entry points, and optional listings. | run |
+| `project boundaries` | `blood-fallow project boundaries` | Show configured namespace boundary rules and project namespaces. | run |
+| `project suppressions` | `blood-fallow project suppressions [--file PATH]... [--changed-since REF]` | List fallow-ignore suppression comments with reasons and staleness. | run |
 | `mutation tasks` | `blood-fallow mutation tasks [--report FILE]` | List surviving and uncovered mutants from a saved mutation report with source context. | run |
 | `mutation inspect` | `blood-fallow mutation inspect MUTANT_ID [--report FILE]` | Show full details and source context for one mutant from a saved mutation report. | run |
 | `mutation verify-tests` | `blood-fallow mutation verify-tests [--base REF]` | Verify that changed tests detect production changes since a Git base ref. | ask-first |
@@ -49,12 +53,12 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 <!-- generated:flags:start -->
 | Flag | Aliases | Value | Commands | Description |
 | --- | --- | --- | --- | --- |
-| `--root` | `-r` | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema, lsp, mcp, setup hooks run | Project folder (default: current folder). |
-| `--config` | `-c` | `FILE` | combined, dead-code, architecture, duplication, health, security, audit, watch, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation verify-tests, flags, doctor, lsp, mcp | Path to a blood-fallow.json configuration file. |
-| `--quiet` | `-q` | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema, lsp, mcp | Suppress progress output. |
-| `--format` | `-f` | `FORMAT` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Output format. |
-| `--output-file` | `-o` | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Write the primary report to PATH instead of stdout. |
-| `--pretty` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Indent JSON output. |
+| `--root` | `-r` | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema, lsp, mcp, setup hooks run | Project folder (default: current folder). |
+| `--config` | `-c` | `FILE` | combined, dead-code, architecture, duplication, health, security, audit, watch, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation verify-tests, flags, doctor, lsp, mcp | Path to a blood-fallow.json configuration file. |
+| `--quiet` | `-q` | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema, lsp, mcp | Suppress progress output. |
+| `--format` | `-f` | `FORMAT` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Output format. |
+| `--output-file` | `-o` | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Write the primary report to PATH instead of stdout. |
+| `--pretty` | none | none | combined, dead-code, architecture, duplication, health, security, audit, watch, report, trace, trace --path, trace --dependency, duplication --trace, inspect, guard, project, project info, project boundaries, project suppressions, fix, mutation, mutation tasks, mutation inspect, mutation verify-tests, flags, explain, init, doctor, setup, schema | Indent JSON output. |
 | `--json-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write the full JSON report to PATH. |
 | `--sarif-file` | none | `PATH` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Also write SARIF output to PATH. |
 | `--report-path-prefix` | none | `DIR` | combined, dead-code, architecture, duplication, health, security, audit, watch, report | Project folder relative to the repository root for CI reports. |
@@ -66,7 +70,7 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--skip-analyses` | none | `LIST` | combined, audit, watch | Skip the listed analyses. |
 | `--only-rules` | none | `LIST` | dead-code, architecture, duplication, health, security, fix | Report or fix only the listed rules or rule groups. |
 | `--skip-rules` | none | `LIST` | dead-code, architecture, duplication, health, security, fix | Exclude the listed rules or rule groups. |
-| `--changed-since` | `--base` | `REF` | audit, mutation, mutation verify-tests | Git base ref for audit, mutation, and mutation verify-tests (default: origin/main). |
+| `--changed-since` | `--base` | `REF` | audit, mutation, mutation verify-tests, project suppressions | Git base ref for audit, mutation, mutation verify-tests (default: origin/main), and project suppressions (no default). |
 | `--save-baseline` | none | `FILE` | combined, dead-code, architecture, duplication, health, security | Write current findings to a baseline file. |
 | `--baseline` | none | `FILE` | combined, dead-code, architecture, duplication, health, security, watch, inspect, guard | Omit findings present in the baseline file. |
 | `--no-baseline` | none | none | combined, dead-code, architecture, duplication, health, security, watch, inspect, guard | Ignore a baseline configured in blood-fallow.json. |
@@ -95,11 +99,14 @@ Run `blood-fallow --help` for live usage or `blood-fallow schema` for the machin
 | `--since` | none | `WINDOW` | health | Git history window for hotspots (default: 12m). |
 | `--min-commits` | none | `N` | health | Minimum commits for a hotspot (default: 3). |
 | `--candidates` | none | none | security | Include lower-confidence security candidate rules. |
-| `--file` | none | `PATH` | inspect | Inspect one source file. |
+| `--file` | none | `PATH` | inspect, project suppressions | Inspect one source file, or filter project suppressions to PATH (repeatable). |
 | `--symbol` | none | `SYMBOL` | inspect | Inspect one symbol. |
 | `--path` | none | `FROM TO` | trace, trace --path | Find the shortest directed path between two namespaces. |
 | `--dependency` | none | `NAME` | trace, trace --dependency | List declarations and uses of a package. |
 | `--trace` | none | `ID` | duplication, duplication --trace | Show all locations of a clone group. |
+| `--files` | none | none | project info | Include the sorted list of project source files in project info. |
+| `--entry-points` | none | none | project info | Include entry points in project info. |
+| `--boundaries` | none | none | project info | Include boundary rules and namespaces in project info. |
 | `--dry-run` | none | none | fix, setup | Preview autofix edits or setup agent changes without modifying files. |
 | `--plan` | none | `[FILE]` | fix, mutation | Apply a preview file for fix (--plan FILE), or plan mutants without running tests for mutation (--plan). |
 | `--skipped` | none | none | mutation | Include equivalent skipped mutants in mutation --plan output. |

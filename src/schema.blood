@@ -583,6 +583,7 @@ priv fn one_of_groups() -> str {
     let groups: Vec<Vec<str>> = [
         ["report", "error", "explain"]
         fallow.schema.lookup.kinds()
+        fallow.schema.project.kinds()
         ["init", "doctor", "hooks", "agent-setup"]
         ["fix", "mutation-plan", "mutation", "mutation-tasks", "mutation-inspect", "mutation-verify-tests", "flags"]
     ]
@@ -594,6 +595,7 @@ priv fn def_groups(kinds: Vec<str>, analyses: Vec<str>, checks: Vec<str>, names:
     let groups: Vec<str> = [
         reports(kinds, analyses, checks, names)
         "${fallow.schema.lookup.defs()},\n$EXPLAIN"
+        fallow.schema.project.defs()
         FIX.clone()
         FLAGS.clone()
         mutations()

@@ -90,6 +90,15 @@ Find the first incorrect stage before editing:
   `workspace.blood`) and file loading.
 - `src/unread.blood`: tracks unreadable files, symlinks, and non-UTF-8 paths so
   analyses omit affected dead-code claims and fail the parse gate safely.
+- `src/project_view.blood`: read-only `project info` and `project boundaries`
+  views in human and JSON formats.
+- `src/suppressions.blood`: read-only `project suppressions` inventory with
+  reason extraction, rule validation, staleness cross-reference, and file or
+  Git diff filtering.
+- `src/cli_project.blood`: CLI option parsing and dispatch for `project`
+  subcommands.
+- `src/schema_project.blood`: JSON Schema `$defs` and document kinds for
+  `project-info`, `list-boundaries`, and `suppression-inventory`.
 
 ### Lexing and extraction
 
