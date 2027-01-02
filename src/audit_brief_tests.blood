@@ -1,0 +1,149 @@
+namespace fallow.audit.brief
+
+test "classify_risk and review_effort follow file and net-line thresholds" {
+    assert classify_risk(1, 10) == "low" && review_effort("low") == "glance"
+    assert classify_risk(4, -99) == "low"
+    assert classify_risk(5, 0) == "medium" && review_effort("medium") == "review"
+    assert classify_risk(1, -100) == "medium"
+    assert classify_risk(20, 0) == "high" && review_effort("high") == "deep_dive"
+    assert classify_risk(1, -500) == "high"
+}
+
+test "churn_weight uses 3, 8, and 20 bands" {
+    assert churn_weight(0.0) == 0
+    assert churn_weight(2.99) == 0
+    assert churn_weight(3.0) == 1
+    assert churn_weight(8.0) == 2
+    assert churn_weight(20.0) == 3
+}
+
+test "partition orders definitions before consumers and finds independent slices" {
+    let index = fallow.graph.index.Index {
+        files: ["core/a.blood", "app/b.blood", "docs/c.blood"]
+        packages: [0, 0, 0]
+        in_test: [false, false, false]
+        out: [
+            []
+            [fallow.graph.index.Edge { to: 0, symbols: ["core.f"], exported: ["core.f"] }]
+            []
+        ]
+        back: [[1], [], []]
+        guessed_back: [[], [], []]
+    }
+    let part = build_partition(index, [0, 1, 2])
+    assert part.units.len() == 3
+    assert part.order == ["core", "app", "docs"]
+    assert part.independent_slices == [["app", "core"], ["docs"]]
+}
+
+test "impact closure caps sample at 10 and rolls up directories heaviest first" {
+    let files: Vec<str> = ["seed.blood"]
+    let packages: Vec<u64> = [0]
+    let in_test: Vec<bool> = [false]
+    let out: Vec<Vec<fallow.graph.index.Edge>> = [[]]
+    let back: Vec<Vec<u64>> = [[]]
+    let guessed_back: Vec<Vec<u64>> = [[]]
+    for i in 0..12 {
+        let dir = if i < 8 { "heavy" } else { "light" }
+        files.push("$dir/f${if i < 10 { "0" } else { "" }}$i.blood")
+        packages.push(0)
+        in_test.push(false)
+        out.push([fallow.graph.index.Edge { to: 0, symbols: ["seed.api"], exported: ["seed.api"] }])
+        back[0].push(i + 1)
+        back.push([])
+        guessed_back.push([])
+    }
+    let index = fallow.graph.index.Index { files, packages, in_test, out, back, guessed_back }
+    let closure = build_impact(index, [0])
+    assert closure.affected_count == 12
+    assert closure.affected_not_shown.len() == 10
+    assert closure.affected_by_dir.len() == 2
+    assert closure.affected_by_dir[0].dir == "heavy" && closure.affected_by_dir[0].count == 8
+    assert closure.affected_by_dir[1].dir == "light" && closure.affected_by_dir[1].count == 4
+    assert closure.affected_by_dir_omitted == 0
+    assert closure.coordination_gap.len() == 12
+}
+
+test "focus scoring applies weights, caps, labels, and complete partition" {
+    let index = fallow.graph.index.Index {
+        files: ["src/api.blood", "src/leaf.blood", "src/c1.blood", "src/c2.blood"]
+        packages: [0, 0, 0, 0]
+        in_test: [false, false, false, false]
+        out: [
+            [fallow.graph.index.Edge { to: 1, symbols: ["leaf.x"], exported: ["leaf.x"] }]
+            []
+            [fallow.graph.index.Edge { to: 0, symbols: ["api.f"], exported: ["api.f"] }]
+            [fallow.graph.index.Edge { to: 0, symbols: ["api.f"], exported: ["api.f"] }]
+        ]
+        back: [[2, 3], [0], [], []]
+        guessed_back: [[], [], [], []]
+    }
+    let churn: Map<str, ChurnInfo> = Map.new()
+    churn.insert("src/api.blood", ChurnInfo { commits: 9, weighted_commits: 8.5 })
+    let worsened: Map<str, u64> = Map.new()
+    worsened.insert("src/api.blood", 3)
+    let weak_reach: Map<str, u64> = Map.new()
+    weak_reach.insert("src/api.blood", 2)
+    let survivors: Map<str, u64> = Map.new()
+    survivors.insert("src/api.blood", 5)
+
+    let map = build_focus(FocusInputs {
+        index
+        changed_ids: [0, 1]
+        boundary_files: to_set(["src/api.blood"])
+        public_api_files: to_set(["src/api.blood"])
+        coord_files: to_set(["src/api.blood"])
+        churn, worsened, weak_reach, survivors
+    })
+    assert map.review_here.len() == 1
+    assert map.deprioritized.len() == 1
+    let top = map.review_here[0]
+    assert top.file == "src/api.blood" && top.label == "review_here"
+    // fan_io = 2*2 + 1*1 = 5; risk_zone = 2*2 = 4; change_shape = 2*2 = 4; churn = 2; worsened = cap(6,4) = 4; test_reach = 2; mutation = cap(5,4) = 4; total = 25
+    assert top.score == FocusScore { fan_io: 5, risk_zone: 4, change_shape: 4, churn: 2, worsened: 4, test_reach: 2, mutation: 4, total: 25 }
+    assert top.reason.contains("fan-in (2 importers)") && top.reason.contains("widens the public API") && top.reason.contains("5 surviving mutants on changed lines")
+    let dep = map.deprioritized[0]
+    assert dep.file == "src/leaf.blood" && dep.label == "not_prioritized" && dep.score.total == 2
+}
+
+test "overlaps_added matches hunk ranges and newly added untracked files" {
+    let changes = fallow.audit.changes.Changes {
+        commit: "abc", git_root: "/r", prefix: ""
+        files: [
+            fallow.audit.changes.Change { path: "src/a.blood", old_path: "src/a.blood", status: "M" }
+            fallow.audit.changes.Change { path: "src/new.blood", old_path: "src/new.blood", status: "A" }
+        ]
+        diffs: [
+            fallow.audit.changes.FileDiff {
+                path: "src/a.blood", old_path: "src/a.blood"
+                hunks: [fallow.audit.changes.Hunk { old_start: 10, old_count: 1, new_start: 10, new_count: 3, added: ["a", "b", "c"], removed: ["x"] }]
+            }
+        ]
+        ci_files: []
+    }
+    let (ranges, whole) = added_ranges_by_file(changes)
+    assert overlaps_added(ranges, whole, "src/a.blood", 10, 10)
+    assert overlaps_added(ranges, whole, "src/a.blood", 12, 14)
+    assert !overlaps_added(ranges, whole, "src/a.blood", 1, 9)
+    assert overlaps_added(ranges, whole, "src/new.blood", 1, 1)
+}
+
+test "push_human_deltas escapes newlines and control characters in untrusted values" {
+    let d = fallow.audit.deltas.Deltas {
+        boundary_introduced: ["ui->db\nforged"]
+        cycle_introduced: ["a,b\x1b[31m"]
+        public_api_added: ["app.ok"]
+        public_api_removed: [fallow.audit.deltas.PublicApiRemoval { symbol: "app.old", consumers: ["src/a\nb.blood"] }]
+        dependency_added: ["package.blood::dep\nfake"]
+        dependency_major_bumped: ["package.blood::http@v1.0->v2.0\n  findings: dead-code 0"]
+        boundary_files: []
+        public_api_added_files: []
+        boundaries_touched: ["ui\nfake"]
+    }
+    let out = ""
+    push_human_deltas(mut out, d)
+    assert !out.contains("\nforged")
+    assert !out.contains("\n  findings: dead-code 0")
+    assert !out.contains("\x1b")
+    assert clean_list(d.boundaries_touched) == "ui\\nfake"
+}

@@ -1,0 +1,315 @@
+/// Diff-aware API, boundary, cycle, dependency, and complexity deltas between base and head snapshots.
+namespace fallow.audit.deltas
+
+/// One public symbol removed between base and head, with its base consumer files.
+@derive(Eq, Show, std.Json)
+pub struct PublicApiRemoval {
+    pub symbol: str
+    pub consumers: Vec<str>
+}
+
+/// Deterministic structural deltas between base and head snapshots.
+pub struct Deltas {
+    pub boundary_introduced: Vec<str>
+    pub cycle_introduced: Vec<str>
+    pub public_api_added: Vec<str>
+    pub public_api_removed: Vec<PublicApiRemoval>
+    pub dependency_added: Vec<str>
+    pub dependency_major_bumped: Vec<str>
+    /// Root-relative `from_file`s of introduced boundary edges, sorted and deduped.
+    pub boundary_files: Vec<str>
+    /// Root-relative declaring files of added public symbols, sorted and deduped.
+    pub public_api_added_files: Vec<str>
+    /// Boundary zones touched by active head boundary violations, sorted and deduped.
+    pub boundaries_touched: Vec<str>
+}
+
+/// Cognitive score before and after a change.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MetricPair {
+    pub previous: u64
+    pub current: u64
+}
+
+/// One new same-file helper reachable from a cleared complexity function.
+@derive(Eq, Show, std.Json)
+pub struct NewHelper {
+    pub name: str
+    pub line: u64
+    pub call_sites: u64
+}
+
+/// One function whose complexity finding was cleared between base and head.
+@derive(Eq, Show, std.Json)
+pub struct ClearedFunction {
+    pub path: str
+    pub name: str
+    pub line: u64
+    pub cognitive: MetricPair
+    pub expanded_cognitive: MetricPair
+    pub new_helpers: Vec<NewHelper>
+}
+
+/// Summary of complexity findings cleared between base and head.
+@derive(Eq, Show, std.Json)
+pub struct ClearedComplexity {
+    pub functions: Vec<ClearedFunction>
+    pub not_compared: u64
+}
+
+priv fn boundary_key(e: fallow.audit.snapshot.BoundaryEdge) -> str {
+    "${e.from_zone}->${e.to_zone}"
+}
+
+priv fn diff_boundaries(base_edges: Vec<fallow.audit.snapshot.BoundaryEdge>, head_edges: Vec<fallow.audit.snapshot.BoundaryEdge>) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let base_keys: Set<str> = Set.new()
+    for e in base_edges { let _ = base_keys.insert(boundary_key(e)) }
+    let introduced_set: Set<str> = Set.new()
+    let files_set: Set<str> = Set.new()
+    let zones_set: Set<str> = Set.new()
+    for e in head_edges {
+        let _ = zones_set.insert(e.from_zone.clone())
+        let _ = zones_set.insert(e.to_zone.clone())
+        let key = boundary_key(e)
+        if !base_keys.contains(key) {
+            let _ = introduced_set.insert(key)
+            let _ = files_set.insert(e.from_file.clone())
+        }
+    }
+    let introduced = [k.clone() for k in introduced_set.items_view()]
+    let files = [f.clone() for f in files_set.items_view()]
+    let zones = [z.clone() for z in zones_set.items_view()]
+    introduced.sort()
+    files.sort()
+    zones.sort()
+    (introduced, files, zones)
+}
+
+priv fn diff_cycles(base_cycles: Vec<str>, head_cycles: Vec<str>) -> Vec<str> {
+    let base_set: Set<str> = Set.new()
+    for c in base_cycles { let _ = base_set.insert(c.clone()) }
+    let out: Vec<str> = []
+    for c in head_cycles {
+        if !base_set.contains(c) && !out.contains(c) { out.push(c.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn diff_public_api(base_api: Vec<fallow.audit.snapshot.PublicSymbol>, head_api: Vec<fallow.audit.snapshot.PublicSymbol>) -> (Vec<str>, Vec<PublicApiRemoval>, Vec<str>) {
+    let base_map: Map<str, fallow.audit.snapshot.PublicSymbol> = Map.new()
+    let head_set: Set<str> = Set.new()
+    for s in base_api { base_map.insert(s.symbol.clone(), s.clone()) }
+    let added: Vec<str> = []
+    let added_files: Vec<str> = []
+    for s in head_api {
+        let _ = head_set.insert(s.symbol.clone())
+        if !base_map.contains(s.symbol) {
+            added.push(s.symbol.clone())
+            added_files.push(s.file.clone())
+        }
+    }
+    let removed: Vec<PublicApiRemoval> = []
+    for s in base_api {
+        if !head_set.contains(s.symbol) {
+            removed.push(PublicApiRemoval { symbol: s.symbol.clone(), consumers: s.consumers.clone() })
+        }
+    }
+    added.sort()
+    added_files.sort()
+    added_files.dedup()
+    removed.sort_by { a, b => a.symbol.cmp(b.symbol) }
+    (added, removed, added_files)
+}
+
+priv fn parse_digits_prefix(s: str) -> (str, str) {
+    let end: u64 = 0
+    while end < s.len() && s.byte(end) >= '0' && s.byte(end) <= '9' { end += 1 }
+    (s[0..end].clone(), s[end..s.len()].clone())
+}
+
+/// Parses the major and minor numbers from a semver-like tag such as `v1.2.3`, `0.4.0`, or `v2`.
+priv fn parse_major_minor(raw: str) -> Option<(u64, u64)> {
+    let trimmed = if raw.starts_with("v") || raw.starts_with("V") { raw[1..raw.len()] } else { raw }
+    let (maj_s, after_maj) = parse_digits_prefix(trimmed)
+    if maj_s.is_empty() { return .None }
+    let major = (try std.num.parse_u64(maj_s)).ok() ?? { return .None }
+    if after_maj.is_empty() || after_maj.starts_with("-") || after_maj.starts_with("+") { return .Some((major, 0)) }
+    if !after_maj.starts_with(".") { return .None }
+    let (min_s, _) = parse_digits_prefix(after_maj[1..after_maj.len()])
+    if min_s.is_empty() { return .None }
+    let minor = (try std.num.parse_u64(min_s)).ok() ?? { return .None }
+    .Some((major, minor))
+}
+
+priv fn is_major_bump(from_ver: str, to_ver: str) -> bool {
+    let .Some((bmaj, bmin)) = parse_major_minor(from_ver) else { return false }
+    let .Some((hmaj, hmin)) = parse_major_minor(to_ver) else { return false }
+    hmaj > bmaj || (bmaj == 0 && hmaj == 0 && hmin > bmin)
+}
+
+priv fn dep_key(d: fallow.audit.snapshot.Dependency) -> str { "${d.manifest}::${d.name}" }
+
+priv fn diff_dependencies(base_deps: Vec<fallow.audit.snapshot.Dependency>, head_deps: Vec<fallow.audit.snapshot.Dependency>) -> (Vec<str>, Vec<str>) {
+    let base_map: Map<str, str> = Map.new()
+    for d in base_deps { base_map.insert(dep_key(d), d.version.clone()) }
+    let added: Vec<str> = []
+    let bumped: Vec<str> = []
+    for d in head_deps {
+        let key = dep_key(d)
+        if base_map.get_view(key) is .Some(old_ver) {
+            if is_major_bump(old_ver, d.version) { bumped.push("$key@$old_ver->${d.version}") }
+        } else {
+            added.push(key)
+        }
+    }
+    added.sort()
+    bumped.sort()
+    (added, bumped)
+}
+
+priv fn head_zones(head_edges: Vec<fallow.audit.snapshot.BoundaryEdge>) -> Vec<str> {
+    let zones_set: Set<str> = Set.new()
+    for e in head_edges {
+        let _ = zones_set.insert(e.from_zone.clone())
+        let _ = zones_set.insert(e.to_zone.clone())
+    }
+    let zones = [z.clone() for z in zones_set.items_view()]
+    zones.sort()
+    zones
+}
+
+/// Computes structural deltas between optional `base` and `head` snapshots.
+/// Without a base snapshot, delta lists stay empty while `boundaries_touched` reflects `head`.
+pub fn compute(base: Option<fallow.audit.snapshot.Snapshot>, head: fallow.audit.snapshot.Snapshot) -> Deltas {
+    let .Some(b) = base else {
+        return Deltas {
+            boundary_introduced: [], cycle_introduced: [], public_api_added: [], public_api_removed: []
+            dependency_added: [], dependency_major_bumped: [], boundary_files: [], public_api_added_files: []
+            boundaries_touched: head_zones(head.boundary_edges)
+        }
+    }
+    let (boundary_introduced, boundary_files, boundaries_touched) = diff_boundaries(b.boundary_edges, head.boundary_edges)
+    let cycle_introduced = diff_cycles(b.cycles, head.cycles)
+    let (public_api_added, public_api_removed, public_api_added_files) = diff_public_api(b.public_api, head.public_api)
+    let (dependency_added, dependency_major_bumped) = diff_dependencies(b.dependencies, head.dependencies)
+    Deltas {
+        boundary_introduced, cycle_introduced, public_api_added, public_api_removed
+        dependency_added, dependency_major_bumped, boundary_files, public_api_added_files, boundaries_touched
+    }
+}
+
+/// Encodes the wire JSON object for `deltas`.
+pub fn Deltas.json(d: Deltas) -> str {
+    "{\"boundary_introduced\":${std.json.encode(d.boundary_introduced)},\"cycle_introduced\":${std.json.encode(d.cycle_introduced)},\"public_api_added\":${std.json.encode(d.public_api_added)},\"public_api_removed\":${std.json.encode(d.public_api_removed)},\"dependency_added\":${std.json.encode(d.dependency_added)},\"dependency_major_bumped\":${std.json.encode(d.dependency_major_bumped)}}"
+}
+
+priv fn group_functions(list: Vec<fallow.audit.snapshot.FunctionSnap>) -> Map<str, Vec<fallow.audit.snapshot.FunctionSnap>> {
+    let out: Map<str, Vec<fallow.audit.snapshot.FunctionSnap>> = Map.new()
+    for f in list {
+        let rows = out.remove(f.path) ?? []
+        rows.push(f.clone())
+        out.insert(f.path.clone(), rows)
+    }
+    out
+}
+
+priv fn unique_by_name(rows: Vec<fallow.audit.snapshot.FunctionSnap>) -> Map<str, Option<fallow.audit.snapshot.FunctionSnap>> {
+    let out: Map<str, Option<fallow.audit.snapshot.FunctionSnap>> = Map.new()
+    for f in rows {
+        if out.contains(f.name) {
+            out.insert(f.name.clone(), .None)
+        } else {
+            out.insert(f.name.clone(), .Some(f.clone()))
+        }
+    }
+    out
+}
+
+priv fn collect_new_helpers(target: fallow.audit.snapshot.FunctionSnap, base_rows: Vec<fallow.audit.snapshot.FunctionSnap>, head_unique: Map<str, Option<fallow.audit.snapshot.FunctionSnap>>) -> Vec<NewHelper> {
+    let existed: Set<str> = Set.new()
+    for f in base_rows { let _ = existed.insert(f.name.clone()) }
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(target.name.clone())
+    let queue: Vec<fallow.audit.snapshot.FunctionSnap> = [target.clone()]
+    let helpers: Vec<NewHelper> = []
+    while (try queue.pop()).ok() is .Some(cur) {
+        for callee in cur.callees {
+            if existed.contains(callee) || !seen.insert(callee.clone()) { continue }
+            if head_unique.get_cloned(callee) is .Some(.Some(h)) {
+                helpers.push(NewHelper { name: h.name.clone(), line: h.line, call_sites: h.call_sites })
+                queue.push(h)
+            }
+        }
+    }
+    helpers.sort_by { a, b => if a.line != b.line { a.line.cmp(b.line) } else { a.name.cmp(b.name) } }
+    helpers
+}
+
+priv fn compare_file_cleared(path: str, base_rows: Vec<fallow.audit.snapshot.FunctionSnap>, head_rows: Vec<fallow.audit.snapshot.FunctionSnap>, mut out: Vec<ClearedFunction>, mut not_compared: u64) {
+    let base_unique = unique_by_name(base_rows)
+    let head_unique = unique_by_name(head_rows)
+    let seen_names: Set<str> = Set.new()
+    for bf in base_rows {
+        if !bf.over_limit || !seen_names.insert(bf.name.clone()) { continue }
+        if head_rows.any({ hf => hf.name == bf.name && hf.over_limit }) { continue }
+        let .Some(.Some(before)) = base_unique.get_cloned(bf.name) else {
+            not_compared += 1
+            continue
+        }
+        let .Some(.Some(after)) = head_unique.get_cloned(bf.name) else {
+            not_compared += 1
+            continue
+        }
+        if after.over_limit || after.cognitive >= before.cognitive { continue }
+        let helpers = collect_new_helpers(after, base_rows, head_unique)
+        out.push(ClearedFunction {
+            path: path.clone(), name: after.name.clone(), line: after.line
+            cognitive: MetricPair { previous: before.cognitive, current: after.cognitive }
+            expanded_cognitive: MetricPair { previous: before.expanded_cognitive, current: after.expanded_cognitive }
+            new_helpers: helpers
+        })
+    }
+}
+
+/// Compares over-limit functions between base and head snapshots to report cleared complexity.
+pub fn cleared_complexity(base: Option<fallow.audit.snapshot.Snapshot>, head: fallow.audit.snapshot.Snapshot, renames: Map<str, str>) -> Option<ClearedComplexity> {
+    let .Some(b) = base else { return .None }
+    let base_by_file = group_functions(b.functions)
+    let head_by_file = group_functions(head.functions)
+    let functions: Vec<ClearedFunction> = []
+    let not_compared: u64 = 0
+    for path in head_by_file.keys_view() {
+        let old_path = renames.get_cloned(path) ?? path.clone()
+        let .Some(base_rows) = base_by_file.get_view(old_path) else { continue }
+        let head_rows = head_by_file.get_cloned(path) ?? []
+        compare_file_cleared(path, base_rows.clone(), head_rows, mut functions, mut not_compared)
+    }
+    if functions.is_empty() && not_compared == 0 { return .None }
+    functions.sort_by { a, b => if a.path != b.path { a.path.cmp(b.path) } else { a.line.cmp(b.line) } }
+    .Some(ClearedComplexity { functions, not_compared })
+}
+
+/// Counts over-limit functions per file whose cyclomatic or cognitive score grew against base.
+pub fn worsened_counts(base: Option<fallow.audit.snapshot.Snapshot>, head: fallow.audit.snapshot.Snapshot, renames: Map<str, str>) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    let .Some(b) = base else { return counts }
+    let base_by_file = group_functions(b.functions)
+    let head_by_file = group_functions(head.functions)
+    for path in head_by_file.keys_view() {
+        let old_path = renames.get_cloned(path) ?? path.clone()
+        let .Some(base_rows) = base_by_file.get_cloned(old_path) else { continue }
+        let head_rows = head_by_file.get_cloned(path) ?? []
+        let base_unique = unique_by_name(base_rows)
+        let head_unique = unique_by_name(head_rows)
+        let grew: u64 = 0
+        for name in head_unique.keys_view() {
+            let .Some(.Some(after)) = head_unique.get_cloned(name) else { continue }
+            if !after.over_limit { continue }
+            let .Some(.Some(before)) = base_unique.get_cloned(name) else { continue }
+            if after.cyclomatic > before.cyclomatic || after.cognitive > before.cognitive { grew += 1 }
+        }
+        if grew > 0 { counts.insert(path.clone(), grew) }
+    }
+    counts
+}

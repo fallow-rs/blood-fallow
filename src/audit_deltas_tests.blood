@@ -1,0 +1,129 @@
+namespace fallow.audit.deltas
+
+priv fn empty_snap() -> fallow.audit.snapshot.Snapshot {
+    fallow.audit.snapshot.Snapshot {
+        suppressions: []
+        test_files: []
+        config: fallow.audit.snapshot.config_snap(fallow.config.Config {}, "blood-fallow.json")
+        ci_files: []
+        incomplete: []
+    }
+}
+
+priv fn fn_snap(path: str, name: str, line: u64, cyc: u64, cog: u64, exp: u64, over: bool, sites: u64, callees: Vec<str>) -> fallow.audit.snapshot.FunctionSnap {
+    fallow.audit.snapshot.FunctionSnap {
+        path: path.clone(), name: name.clone(), line, cyclomatic: cyc, cognitive: cog, expanded_cognitive: exp, over_limit: over, call_sites: sites, callees: callees.clone()
+    }
+}
+
+test "compute detects boundary, cycle, public API, and dependency deltas" {
+    let base = empty_snap()
+    base.boundary_edges = [
+        fallow.audit.snapshot.BoundaryEdge { from_zone: "ui", to_zone: "db", from_file: "src/ui.blood" }
+    ]
+    base.cycles = ["app.a,app.b"]
+    base.public_api = [
+        fallow.audit.snapshot.PublicSymbol { symbol: "app.keep", file: "src/lib.blood", consumers: [] }
+        fallow.audit.snapshot.PublicSymbol { symbol: "app.old", file: "src/lib.blood", consumers: ["src/caller.blood"] }
+    ]
+    base.dependencies = [
+        fallow.audit.snapshot.Dependency { manifest: "package.blood", name: "http", version: "v1.2.0" }
+        fallow.audit.snapshot.Dependency { manifest: "package.blood", name: "beta", version: "0.2.0" }
+    ]
+
+    let head = empty_snap()
+    head.boundary_edges = [
+        fallow.audit.snapshot.BoundaryEdge { from_zone: "ui", to_zone: "db", from_file: "src/ui.blood" }
+        fallow.audit.snapshot.BoundaryEdge { from_zone: "ui", to_zone: "db", from_file: "src/ui2.blood" }
+        fallow.audit.snapshot.BoundaryEdge { from_zone: "api", to_zone: "db", from_file: "src/api.blood" }
+    ]
+    head.cycles = ["app.a,app.b", "app.x,app.y"]
+    head.public_api = [
+        fallow.audit.snapshot.PublicSymbol { symbol: "app.keep", file: "src/lib.blood", consumers: [] }
+        fallow.audit.snapshot.PublicSymbol { symbol: "app.added", file: "src/lib.blood", consumers: [] }
+    ]
+    head.dependencies = [
+        fallow.audit.snapshot.Dependency { manifest: "package.blood", name: "http", version: "v2.0.0" }
+        fallow.audit.snapshot.Dependency { manifest: "package.blood", name: "beta", version: "0.3.0" }
+        fallow.audit.snapshot.Dependency { manifest: "package.blood", name: "json", version: "1.0.0" }
+    ]
+
+    let d = compute(.Some(base), head)
+    assert d.boundary_introduced == ["api->db"]
+    assert d.boundary_files == ["src/api.blood"]
+    assert d.boundaries_touched == ["api", "db", "ui"]
+    assert d.cycle_introduced == ["app.x,app.y"]
+    assert d.public_api_added == ["app.added"]
+    assert d.public_api_added_files == ["src/lib.blood"]
+    assert d.public_api_removed == [PublicApiRemoval { symbol: "app.old", consumers: ["src/caller.blood"] }]
+    assert d.dependency_added == ["package.blood::json"]
+    assert d.dependency_major_bumped == ["package.blood::beta@0.2.0->0.3.0", "package.blood::http@v1.2.0->v2.0.0"]
+    assert d.json().contains("\"boundary_introduced\":[\"api->db\"]")
+}
+
+test "cleared_complexity tracks reduced cognitive score, expanded cognitive, new helpers, and not_compared" {
+    let base = empty_snap()
+    base.functions = [
+        fn_snap("src/parse.blood", "parse", 10, 22, 30, 30, true, 1, [])
+        fn_snap("src/parse.blood", "gone", 50, 25, 28, 28, true, 1, [])
+    ]
+    let head = empty_snap()
+    head.functions = [
+        fn_snap("src/parse.blood", "parse", 10, 8, 12, 29, false, 1, ["read_header"])
+        fn_snap("src/parse.blood", "read_header", 40, 10, 17, 17, false, 1, [])
+    ]
+
+    let .Some(cc) = cleared_complexity(.Some(base), head, Map.new()) else { assert false; return }
+    assert cc.not_compared == 1
+    assert cc.functions.len() == 1
+    let f = cc.functions[0]
+    assert f.path == "src/parse.blood" && f.name == "parse" && f.line == 10
+    assert f.cognitive == MetricPair { previous: 30, current: 12 }
+    assert f.expanded_cognitive == MetricPair { previous: 30, current: 29 }
+    assert f.new_helpers == [NewHelper { name: "read_header", line: 40, call_sites: 1 }]
+}
+
+test "worsened_counts counts over-limit functions whose complexity grew against base" {
+    let base = empty_snap()
+    base.functions = [
+        fn_snap("src/a.blood", "work", 1, 21, 15, 15, true, 1, [])
+        fn_snap("src/a.blood", "steady", 30, 22, 15, 15, true, 1, [])
+    ]
+    let head = empty_snap()
+    head.functions = [
+        fn_snap("src/a.blood", "work", 1, 25, 18, 18, true, 1, [])
+        fn_snap("src/a.blood", "steady", 30, 22, 15, 15, true, 1, [])
+    ]
+    let counts = worsened_counts(.Some(base), head, Map.new())
+    assert counts.get_cloned("src/a.blood") == .Some(1)
+}
+
+test "compute returns empty deltas without a base snapshot and parses single-number major tags" {
+    let base = empty_snap()
+    base.dependencies = [fallow.audit.snapshot.Dependency { manifest: "package.blood", name: "kit", version: "v2" }]
+    let head = empty_snap()
+    head.public_api = [fallow.audit.snapshot.PublicSymbol { symbol: "app.fn_a", file: "src/a.blood", consumers: [] }]
+    head.boundary_edges = [fallow.audit.snapshot.BoundaryEdge { from_zone: "ui", to_zone: "db", from_file: "src/ui.blood" }]
+    head.dependencies = [fallow.audit.snapshot.Dependency { manifest: "package.blood", name: "kit", version: "v3" }]
+
+    let no_base = compute(.None, head)
+    assert no_base.public_api_added.is_empty() && no_base.boundary_introduced.is_empty() && no_base.dependency_added.is_empty()
+    assert no_base.boundaries_touched == ["db", "ui"]
+
+    let bumped = compute(.Some(base), head)
+    assert bumped.dependency_major_bumped == ["package.blood::kit@v2->v3"]
+}
+
+test "cleared_complexity skips duplicate names that remain over limit in head" {
+    let base = empty_snap()
+    base.functions = [
+        fn_snap("src/a.blood", "dup", 1, 25, 30, 30, true, 1, [])
+        fn_snap("src/a.blood", "dup", 20, 25, 30, 30, true, 1, [])
+    ]
+    let head = empty_snap()
+    head.functions = [
+        fn_snap("src/a.blood", "dup", 1, 25, 30, 30, true, 1, [])
+        fn_snap("src/a.blood", "dup", 20, 25, 30, 30, true, 1, [])
+    ]
+    assert cleared_complexity(.Some(base), head, Map.new()).is_none()
+}

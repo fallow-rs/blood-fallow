@@ -67,6 +67,9 @@ struct Options {
     type_aware: bool = false
     candidates: bool = false
     weakening: WeakeningFlag = .Unset
+    brief: bool = false
+    mutation_report: str = ""
+    mutation_report_set: bool = false
 }
 
 priv const LOOKUP_HELP: str = """
@@ -82,6 +85,8 @@ priv const LOOKUP_HELP: str = """
 
 priv const AUDIT_HELP: str = """
     audit options:
+          --brief                       render a review-ready audit brief (always exits 0 unless invalid input)
+          --mutation-report FILE        saved mutation JSON report for audit --brief focus scoring and survivors
           --fail-on-weakening [=KINDS]  fail when the change weakens tests, thresholds, suppressions, or CI checks (bare means all)
           --no-fail-on-weakening        turn off audit.failOnWeakening from blood-fallow.json for this run
     """
@@ -395,7 +400,18 @@ priv fn merge_weakening_kinds(current: WeakeningFlag, added: Vec<str>) -> Weaken
     .Kinds(out)
 }
 
-priv fn parse_audit_flag(a: str, inline: Option<str>, _args: Vec<str>, mut _i: u64, mut o: Options) -> bool fails { fallow.project.Problem } {
+priv fn parse_audit_flag(a: str, inline: Option<str>, args: Vec<str>, mut i: u64, mut o: Options) -> bool fails { fallow.project.Problem } {
+    if a == "--brief" {
+        forbid_value(a, inline)?
+        o.brief = true
+        return true
+    }
+    if a == "--mutation-report" {
+        set_once(a, o.mutation_report_set)?
+        o.mutation_report = take_value(a, inline, args, mut i, false)?
+        o.mutation_report_set = true
+        return true
+    }
     if a == "--fail-on-weakening" {
         if o.weakening is .Off { fail problem("`--no-fail-on-weakening` cannot be combined with `--fail-on-weakening`") }
         let added = if inline is .Some(raw) { fallow.audit.weakening.parse_kinds(raw)? } else { [k.clone() for k in fallow.audit.weakening.KINDS] }
@@ -966,6 +982,9 @@ priv fn protect_inputs(o: Options) needs { std.sys.Fs, std.sys.Env } fails { fal
     if o.command == "project" {
         for path in o.project.files { inputs.push(from_root(o.root, path)) }
     }
+    if o.command == "audit" && !o.mutation_report.is_empty() {
+        inputs.push(from_root(o.root, o.mutation_report))
+    }
     let baselines: Vec<str> = [o.baseline.clone()]
     if o.command != "report" {
         // The command itself reports an invalid configuration.
@@ -1125,17 +1144,26 @@ priv fn apply_base_findings(base: fallow.audit.Base, unread: Vec<fallow.project.
     r.near_clone_groups = fallow.dupes.introduced(r.near_clone_groups, base.near_clone_groups)
 }
 
+priv fn build_audit_scope(place: ConfigPlace, changes: fallow.audit.changes.Changes, include_tests: bool, include_ci: bool, delta_config: Option<fallow.config.Config>) -> fallow.audit.snapshot.Scope {
+    let config_rel = if place is .InRoot(rel) { rel.clone() } else { "" }
+    fallow.audit.snapshot.Scope {
+        test_paths: .Some(fallow.audit.changes.changed_blood_paths(changes))
+        changed_ci_paths: .Some(fallow.audit.changes.changed_ci_paths(changes))
+        config_rel, include_tests, include_ci, include_deltas: delta_config.is_some(), delta_config: delta_config.clone()
+    }
+}
+
+priv fn take_head_snapshot(root: str, input: fallow.analysis.Input, scope: fallow.audit.snapshot.Scope) -> fallow.audit.snapshot.Snapshot needs { std.sys.Fs } {
+    let (head_cfg, _, head_cfg_err) = fallow.audit.snapshot.load_config(root, scope.config_rel)
+    let head_snap = fallow.audit.snapshot.take(root, input, head_cfg, scope)
+    if head_cfg_err is .Some(err) { head_snap.incomplete.push(err) }
+    head_snap
+}
+
 priv fn audit_with_weakening(o: Options, c: fallow.config.Config, input: fallow.analysis.Input, mut r: fallow.analysis.Report, gate: fallow.audit.weakening.Gate) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     let changes = fallow.audit.changes.read(o.root, o.changed_since, false)?
     let place = config_place(o, changes.git_root)
-    let config_rel = if place is .InRoot(rel) { rel.clone() } else { "" }
-    let scope = fallow.audit.snapshot.Scope {
-        test_paths: .Some(fallow.audit.changes.changed_blood_paths(changes))
-        changed_ci_paths: .Some(fallow.audit.changes.changed_ci_paths(changes))
-        config_rel
-        include_tests: gate.arms("test-weakened")
-        include_ci: gate.arms("security-check-removed")
-    }
+    let scope = build_audit_scope(place, changes, gate.arms("test-weakened"), gate.arms("security-check-removed"), .None)
     let .Some(base) = fallow.audit.base_report(o.root, o.changed_since, changes.commit, .Some(changes.prefix.clone()), c, r.checks, r.findings, .Some(scope.clone()))? else {
         return finish_audit_report(o, input, r, .Some(fallow.audit.weakening.skipped_result(gate)))?
     }
@@ -1144,21 +1172,131 @@ priv fn audit_with_weakening(o: Options, c: fallow.config.Config, input: fallow.
         let reason = base.incomplete ?? "base project could not be loaded"
         return finish_audit_report(o, input, r, .Some(fallow.audit.weakening.incomplete_result(gate, reason)))?
     }
-    let (head_cfg, _, head_cfg_err) = fallow.audit.snapshot.load_config(o.root, scope.config_rel)
-    let head_snap = fallow.audit.snapshot.take(o.root, input, head_cfg, scope)
-    if head_cfg_err is .Some(err) { head_snap.incomplete.push(err) }
+    let head_snap = take_head_snapshot(o.root, input, scope)
     apply_external_config(o, place, changes, mut base_snap, mut head_snap)
     if gate.arms("security-check-removed") { attach_repo_ci_files(changes, mut base_snap, mut head_snap) }
     let res = fallow.audit.weakening.evaluate(gate, base_snap, head_snap, changes)
     finish_audit_report(o, input, r, .Some(res))?
 }
 
+priv fn check_audit_brief_outputs(o: Options) fails { fallow.project.Problem } {
+    if !(o.format is .Human | .Json) {
+        fail problem("`audit --brief` supports only the formats human and json")
+    }
+    if o.files.lean { fail problem("`--lean` cannot be combined with `audit --brief`") }
+    if !o.files.sarif.is_empty() { fail problem("`--sarif-file` cannot be combined with `audit --brief`") }
+    if o.files.prefix.is_some() { fail problem("`--report-path-prefix` cannot be combined with `audit --brief`") }
+}
+
+priv fn check_audit_brief_gates(o: Options) fails { fallow.project.Problem } {
+    if !(o.weakening is .Unset) {
+        fail problem("`--brief` cannot be combined with `--fail-on-weakening` or `--no-fail-on-weakening`")
+    }
+    if o.ci { fail problem("`--ci` cannot be combined with `audit --brief`") }
+    if o.fail_on_findings { fail problem("`--fail-on-findings` cannot be combined with `audit --brief`") }
+}
+
+priv fn check_audit_brief_options(o: Options) fails { fallow.project.Problem } {
+    if o.mutation_report_set && !o.brief {
+        fail problem("`--mutation-report` has no effect on `blood-fallow audit` without --brief. Add --brief or remove --mutation-report")
+    }
+    if !o.brief { return }
+    check_audit_brief_gates(o)?
+    if o.only_analyses_set || o.skip_analyses_set {
+        fail problem("`--brief` cannot be combined with `--only-analyses` or `--skip-analyses`")
+    }
+    check_audit_brief_outputs(o)?
+}
+
+priv fn write_brief_json_file(files: fallow.report.Output, json_text: str) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    if files.json.is_empty() { return }
+    let content = if files.pretty {
+        let formatted = std.json.format_pretty(json_text) ?? json_text.clone()
+        "${formatted.trim()}\n"
+    } else {
+        json_text.clone()
+    }
+    fallow.report.write(files.json, content)?
+}
+
+priv fn brief_weakening(o: Options, place: ConfigPlace, changes: fallow.audit.changes.Changes, mut base_snap: Option<fallow.audit.snapshot.Snapshot>, mut head_snap: fallow.audit.snapshot.Snapshot) -> (Vec<fallow.audit.weakening.Signal>, Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(raw_bs) = base_snap else { return ([], head_snap.incomplete.clone()) }
+    let bs = raw_bs.clone()
+    apply_external_config(o, place, changes, mut bs, mut head_snap)
+    attach_repo_ci_files(changes, mut bs, mut head_snap)
+    let all_gate = fallow.audit.weakening.Gate.from_kinds([k.clone() for k in fallow.audit.weakening.KINDS])
+    let eval = fallow.audit.weakening.evaluate(all_gate, bs, head_snap, changes)
+    base_snap = .Some(bs)
+    (eval.signals, eval.incomplete)
+}
+
+priv fn collect_brief_unread(input: fallow.analysis.Input, base_incomplete: Option<str>, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in input.project.unread { out.push(u.failure()) }
+    for f in 0..input.facts.len() {
+        if input.facts[f].failure is .Some(line) { out.push("${input.sources[f].path}:$line: parse error") }
+    }
+    if base_incomplete is .Some(msg) && !msg.is_empty() { out.push(msg.clone()) }
+    for m in extra { if !m.is_empty() { out.push(m.clone()) } }
+    out.sort()
+    out.dedup()
+    out
+}
+
+struct BriefGitAux {
+    diffs: Result<Vec<fallow.audit.changes.FileDiff>, fallow.project.Problem>
+    head_sha: str
+    churn: Map<str, fallow.audit.brief.ChurnInfo>
+}
+
+priv fn read_brief_git_aux(root: str, commit: str, paths: Vec<str>) -> BriefGitAux needs { std.sys.Process } {
+    let diffs = try fallow.audit.unified_diffs(root, commit)
+    let (head_sha, head_time) = fallow.audit.head_meta(root)
+    let churn = fallow.audit.brief.read_churn(root, head_time, paths)
+    BriefGitAux { diffs, head_sha, churn }
+}
+
+priv fn audit_brief(o: Options, move c: fallow.config.Config, move input: fallow.analysis.Input, move r: fallow.analysis.Report) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let changes = fallow.audit.changes.read(o.root, o.changed_since, false)?
+    let place = config_place(o, changes.git_root)
+    let scope = build_audit_scope(place, changes, true, true, .Some(c.clone()))
+    let churn_paths = fallow.audit.brief.changed_non_test_paths(input.sources, changes)
+    let (base_res, aux) = scope {
+        let t_aux = fork { read_brief_git_aux(o.root.clone(), changes.commit.clone(), churn_paths.clone()) }
+        let base_r = try fallow.audit.base_report(o.root, o.changed_since, changes.commit, .Some(changes.prefix.clone()), c, r.checks, r.findings, .Some(scope.clone()))
+        (base_r, std.tasks.Task.join_ok(move t_aux))
+    }
+    let base_opt = base_res?
+    changes.diffs = aux.diffs?
+    let base_snap: Option<fallow.audit.snapshot.Snapshot> = .None
+    let base_incomplete: Option<str> = .None
+    if base_opt is .Some(base) {
+        apply_base_findings(base, input.project.unread, mut r)
+        base_snap = base.snapshot.clone()
+        base_incomplete = base.incomplete.clone()
+    }
+    let head_snap = take_head_snapshot(o.root, input, scope)
+    let (weakening, weak_incomplete) = brief_weakening(o, place, changes, mut base_snap, mut head_snap)
+    let unread_sources = collect_brief_unread(input, base_incomplete, weak_incomplete)
+    let req = fallow.audit.brief.Request {
+        root: o.root.clone(), base_ref: o.changed_since.clone(), head_sha: aux.head_sha
+        config: c, input, report: r, changes, base_snapshot: base_snap, head_snapshot: head_snap
+        weakening, churn: aux.churn, unread_sources, mutation_report: o.mutation_report.clone()
+    }
+    let mode: fallow.audit.brief.RenderMode = if o.format is .Json { .Json } else if !o.files.json.is_empty() { .HumanAndJson } else { .Human }
+    let (primary, json_text) = fallow.audit.brief.render(req, mode)?
+    write_brief_json_file(o.files, json_text)?
+    (primary, 0)
+}
+
 priv fn dispatch_audit(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
+    check_audit_brief_options(o)?
     let selected = run_analyses(o)
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
     fallow.options.check_selection(selected, o.flags)?
     let (c, input, r) = open_analysis(o, selected, o.skip_rules)?
+    if o.brief { return audit_brief(o, move c, move input, move r)? }
     let gate = resolve_weakening_gate(o, c)
     if gate.is_on() { return audit_with_weakening(o, c, input, mut r, gate)? }
     if fallow.audit.base_report(o.root, o.changed_since, "", .None, c, r.checks, r.findings, .None)? is .Some(base) {

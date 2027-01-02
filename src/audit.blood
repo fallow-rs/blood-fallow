@@ -90,6 +90,26 @@ pub fn merge_base(root: str, base: str) -> str needs { std.sys.Process } fails {
     }
 }
 
+/// The current HEAD commit SHA and committer timestamp, or `("", 0)` when unavailable.
+pub fn head_meta(root: str) -> (str, u64) needs { std.sys.Process } {
+    let raw = (try git(root, ["show", "-s", "--no-show-signature", "--format=%H\n%ct", "HEAD"])).ok() ?? ""
+    let lines = raw.split("\n")
+    if lines.is_empty() { return ("", 0) }
+    let sha = lines[0].trim().clone()
+    let ts = if lines.len() >= 2 { (try std.num.parse_u64(lines[1].trim())).ok() ?? 0 } else { 0 }
+    (sha, ts)
+}
+
+/// Reads unified zero-context diff hunks relative to `commit`.
+pub fn unified_diffs(root: str, commit: str) -> Vec<fallow.audit.changes.FileDiff> needs { std.sys.Process } fails { fallow.project.Problem } {
+    let args: Vec<str> = [
+        "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv"
+        "-M", "--src-prefix=a/", "--dst-prefix=b/", "--unified=0", "--inter-hunk-context=0", "--relative"
+        commit.clone(), "--"
+    ]
+    fallow.audit.changes.parse_diff(git_output(root, args)?)
+}
+
 /// Whether `tree` has a project. A change can add the first project of a folder.
 priv fn has_project(tree: str) -> bool needs { std.sys.Fs } fails { fallow.project.Problem } {
     let paths = fallow.project.walk(tree, mut [])?

@@ -1,0 +1,900 @@
+/// Deterministic review brief for `blood-fallow audit --brief`.
+namespace fallow.audit.brief
+
+priv const AFFECTED_SAMPLE_CAP: u64 = 10
+priv const AFFECTED_DIR_CAP: u64 = 25
+priv const FINDING_TOP_CAP: u64 = 10
+
+priv const RISK_HIGH_FILES: u64 = 20
+priv const RISK_HIGH_LINES: i64 = 500
+priv const RISK_MEDIUM_FILES: u64 = 5
+priv const RISK_MEDIUM_LINES: i64 = 100
+
+priv const REVIEW_HERE_THRESHOLD: u64 = 3
+priv const FAN_CAP: u64 = 5
+priv const FAN_IN_WEIGHT: u64 = 2
+priv const FAN_OUT_WEIGHT: u64 = 1
+priv const RISK_ZONE_WEIGHT: u64 = 2
+priv const CHANGE_SHAPE_WEIGHT: u64 = 2
+priv const WORSENED_WEIGHT: u64 = 2
+priv const WORSENED_CAP: u64 = 4
+priv const TEST_REACH_WEIGHT: u64 = 1
+priv const TEST_REACH_CAP: u64 = 3
+priv const MUTATION_WEIGHT: u64 = 1
+priv const MUTATION_CAP: u64 = 4
+
+priv const GAP_NOTE: str = "syntactic attention pointer, not a correctness proof"
+
+/// Recency-weighted Git commit history for one changed non-test file.
+@derive(Copy)
+pub struct ChurnInfo {
+    pub commits: u64
+    pub weighted_commits: f64
+}
+
+/// All inputs required to assemble and render an `audit --brief` output.
+pub struct Request {
+    pub root: str
+    pub base_ref: str
+    pub head_sha: str
+    pub config: fallow.config.Config
+    pub input: fallow.analysis.Input
+    pub report: fallow.analysis.Report
+    pub changes: fallow.audit.changes.Changes
+    pub base_snapshot: Option<fallow.audit.snapshot.Snapshot>
+    pub head_snapshot: fallow.audit.snapshot.Snapshot
+    pub weakening: Vec<fallow.audit.weakening.Signal>
+    pub churn: Map<str, ChurnInfo>
+    pub unread_sources: Vec<str>
+    pub mutation_report: str
+}
+
+/// Output rendering mode for `audit --brief`.
+@derive(Copy, Eq)
+pub enum RenderMode {
+    Human
+    Json
+    HumanAndJson
+}
+
+@derive(Copy, std.Json)
+struct BriefSummary {
+    dead_code_findings: u64
+    dead_code_has_errors: bool
+    duplication_clone_groups: u64
+    complexity_findings: u64
+    max_cyclomatic: Option<u64>
+}
+
+@derive(std.Json)
+struct Triage {
+    files: u64
+    hunks: u64
+    net_lines: i64
+    risk_class: str
+    review_effort: str
+}
+
+@derive(std.Json)
+struct GraphFacts {
+    exports_added: u64
+    exports_removed: u64
+    api_width_delta: i64
+    boundaries_touched: Vec<str>
+}
+
+@derive(std.Json)
+struct ReviewUnit {
+    module_dir: str
+    files: Vec<str>
+}
+
+@derive(std.Json)
+struct Partition {
+    units: Vec<ReviewUnit>
+    order: Vec<str>
+    independent_slices: Vec<Vec<str>>
+}
+
+@derive(std.Json)
+struct AffectedDir {
+    dir: str
+    count: u64
+}
+
+@derive(std.Json)
+struct CoordinationGap {
+    changed_file: str
+    consumer_file: str
+    consumed_symbols: Vec<str>
+    note: str
+}
+
+@derive(std.Json)
+struct ImpactClosure {
+    affected_count: u64
+    affected_not_shown: Vec<str>
+    affected_by_dir: Vec<AffectedDir>
+    affected_by_dir_omitted: u64
+    coordination_gap: Vec<CoordinationGap>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+struct FocusScore {
+    fan_io: u64
+    risk_zone: u64
+    change_shape: u64
+    churn: u64
+    worsened: u64
+    test_reach: u64
+    mutation: u64
+    total: u64
+}
+
+@derive(Eq, Show, std.Json)
+struct FocusUnit {
+    file: str
+    score: FocusScore
+    label: str
+    reason: str
+}
+
+@derive(std.Json)
+struct FocusMap {
+    review_here: Vec<FocusUnit>
+    deprioritized: Vec<FocusUnit>
+}
+
+@derive(std.Json)
+struct BriefFinding {
+    id: str
+    check: str
+    rule: str
+    severity: str
+    message: str
+    location: fallow.finding.Place
+}
+
+@derive(std.Json)
+struct FindingBucket {
+    introduced: u64
+    top: Vec<BriefFinding>
+}
+
+@derive(Eq, Show, std.Json)
+struct MutationSurvivor {
+    mutant_id: str
+    file: str
+    line: u64
+    operator: str
+}
+
+@derive(std.Json)
+struct MutationFocus {
+    report: str
+    survivors: Vec<MutationSurvivor>
+    skipped_files: Vec<str>
+}
+
+struct Brief {
+    verdict: str
+    changed_files_count: u64
+    base_ref: str
+    head_sha: str
+    summary: BriefSummary
+    triage: Triage
+    graph_facts: GraphFacts
+    partition: Partition
+    impact_closure: ImpactClosure
+    focus: FocusMap
+    deltas: fallow.audit.deltas.Deltas
+    weakening: Vec<fallow.audit.weakening.Signal>
+    dead_code: FindingBucket
+    duplication: FindingBucket
+    complexity: FindingBucket
+    cleared_complexity: Option<fallow.audit.deltas.ClearedComplexity>
+    mutation_focus: Option<MutationFocus>
+    unread_sources: Vec<str>
+}
+
+struct FocusInputs {
+    index: fallow.graph.index.Index
+    changed_ids: Vec<u64>
+    boundary_files: Set<str>
+    public_api_files: Set<str>
+    coord_files: Set<str>
+    churn: Map<str, ChurnInfo>
+    worsened: Map<str, u64>
+    weak_reach: Map<str, u64>
+    survivors: Map<str, u64>
+}
+
+@derive(std.Json)
+struct SavedTasksReport { path: str }
+
+@derive(std.Json)
+struct SavedTaskRow {
+    mutant_id: str
+    status: str
+    state: str
+    file: str
+    line: u64
+    operator: str
+}
+
+@derive(std.Json)
+struct SavedTasksDoc {
+    report: SavedTasksReport
+    tasks: Vec<SavedTaskRow>
+}
+
+priv fn plural_s(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+priv fn abs_i64(n: i64) -> i64 { if n < 0 { 0 - n } else { n } }
+
+priv fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return path[0..i].clone() }
+    }
+    ""
+}
+
+priv fn classify_risk(files: u64, net_lines: i64) -> str {
+    let lines = abs_i64(net_lines)
+    if files >= RISK_HIGH_FILES || lines >= RISK_HIGH_LINES {
+        "high"
+    } else if files >= RISK_MEDIUM_FILES || lines >= RISK_MEDIUM_LINES {
+        "medium"
+    } else {
+        "low"
+    }
+}
+
+priv fn review_effort(risk: str) -> str {
+    match risk {
+        "high" => "deep_dive"
+        "medium" => "review"
+        _ => "glance"
+    }
+}
+
+priv fn untracked_lines(root: str, path: str) -> u64 needs { std.sys.Fs } {
+    let .Some(text) = (try fallow.text.read(fallow.project.join(root, path))).ok() else { return 0 }
+    if text.is_empty() { return 0 }
+    let count: u64 = 0
+    for _ in text.lines() { count += 1 }
+    count
+}
+
+priv fn build_triage(root: str, changes: fallow.audit.changes.Changes) -> Triage needs { std.sys.Fs } {
+    let hunks: u64 = 0
+    let added: u64 = 0
+    let removed: u64 = 0
+    let seen_diff: Set<str> = Set.new()
+    for d in changes.diffs {
+        let _ = seen_diff.insert(d.path.clone())
+        hunks += d.hunks.len()
+        for h in d.hunks {
+            added += h.added.len()
+            removed += h.removed.len()
+        }
+    }
+    for c in changes.files {
+        if c.status != "A" || seen_diff.contains(c.path) { continue }
+        let n = untracked_lines(root, c.path)
+        if n > 0 {
+            hunks += 1
+            added += n
+        }
+    }
+    let files = changes.files.len()
+    let net_lines = added.to_i64() - removed.to_i64()
+    let risk_class = classify_risk(files, net_lines)
+    Triage { files, hunks, net_lines, risk_class: risk_class.clone(), review_effort: review_effort(risk_class) }
+}
+
+priv fn rename_map(changes: fallow.audit.changes.Changes) -> Map<str, str> {
+    let map: Map<str, str> = Map.new()
+    for c in changes.files {
+        if c.status == "R" && !c.old_path.is_empty() && c.old_path != c.path {
+            map.insert(c.path.clone(), c.old_path.clone())
+        }
+    }
+    map
+}
+
+priv fn changed_file_ids(sources: Vec<fallow.facts.Source>, changes: fallow.audit.changes.Changes) -> Vec<u64> {
+    let changed: Set<str> = Set.new()
+    for c in changes.files {
+        if c.status != "D" && !c.path.is_empty() { let _ = changed.insert(c.path.clone()) }
+    }
+    let ids: Vec<u64> = []
+    for i in 0..sources.len() {
+        if changed.contains(sources[i].path) { ids.push(i) }
+    }
+    ids
+}
+
+/// Returns project-relative paths of changed non-test Blood source files.
+pub fn changed_non_test_paths(sources: Vec<fallow.facts.Source>, changes: fallow.audit.changes.Changes) -> Vec<str> {
+    let ids = changed_file_ids(sources, changes)
+    [sources[i].path.clone() for i in ids if !sources[i].in_test]
+}
+
+priv fn build_units(index: fallow.graph.index.Index, changed_ids: Vec<u64>) -> Vec<ReviewUnit> {
+    let by_dir: Map<str, Vec<str>> = Map.new()
+    for id in changed_ids {
+        let path = index.files[id]
+        let dir = parent_dir(path)
+        let files = by_dir.remove(dir) ?? []
+        files.push(path.clone())
+        by_dir.insert(dir, files)
+    }
+    let dirs: Vec<str> = [d.clone() for d in by_dir.keys_view()]
+    dirs.sort()
+    let units: Vec<ReviewUnit> = []
+    for dir in dirs {
+        let files = by_dir.get_cloned(dir) ?? []
+        files.sort()
+        units.push(ReviewUnit { module_dir: dir.clone(), files })
+    }
+    units
+}
+
+priv fn unit_deps(index: fallow.graph.index.Index, units: Vec<ReviewUnit>, changed_ids: Vec<u64>) -> Vec<Vec<u64>> {
+    let unit_of: Map<str, u64> = Map.new()
+    for u in 0..units.len() {
+        for f in units[u].files { unit_of.insert(f.clone(), u) }
+    }
+    let deps: Vec<Vec<u64>> = [[] for _ in 0..units.len()]
+    for id in changed_ids {
+        let .Some(consumer) = unit_of.get_cloned(index.files[id]) else { continue }
+        for edge in index.out[id] {
+            let .Some(target) = unit_of.get_cloned(index.files[edge.to]) else { continue }
+            if target != consumer && !deps[consumer].contains(target) { deps[consumer].push(target) }
+        }
+    }
+    deps
+}
+
+priv fn kahn_order(units: Vec<ReviewUnit>, deps: Vec<Vec<u64>>) -> Vec<str> {
+    let n = units.len()
+    let emitted = Vec.filled<bool>(n, false)
+    let order: Vec<str> = []
+    while order.len() < n {
+        let picked: Option<u64> = .None
+        for i in 0..n {
+            if emitted[i] { continue }
+            if deps[i].any({ d => !emitted[d] }) { continue }
+            picked = .Some(i)
+            break
+        }
+        if picked is .Some(idx) {
+            emitted[idx] = true
+            order.push(units[idx].module_dir.clone())
+        } else {
+            for i in 0..n {
+                if !emitted[i] {
+                    emitted[i] = true
+                    order.push(units[i].module_dir.clone())
+                }
+            }
+        }
+    }
+    order
+}
+
+priv fn undirected_adj(n: u64, deps: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let adj: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for u in 0..n {
+        for v in deps[u] {
+            adj[u].push(v)
+            adj[v].push(u)
+        }
+    }
+    adj
+}
+
+priv fn collect_component(adj: Vec<Vec<u64>>, units: Vec<ReviewUnit>, start: u64, mut seen: Vec<bool>) -> Vec<str> {
+    let stack: Vec<u64> = [start]
+    let members: Vec<str> = []
+    while (try stack.pop()).ok() is .Some(cur) {
+        if seen[cur] { continue }
+        seen[cur] = true
+        members.push(units[cur].module_dir.clone())
+        for nb in adj[cur] { if !seen[nb] { stack.push(nb) } }
+    }
+    members.sort()
+    members
+}
+
+priv fn compute_slices(units: Vec<ReviewUnit>, deps: Vec<Vec<u64>>) -> Vec<Vec<str>> {
+    let n = units.len()
+    let adj = undirected_adj(n, deps)
+    let seen = Vec.filled<bool>(n, false)
+    let slices: Vec<Vec<str>> = []
+    for start in 0..n {
+        if !seen[start] { slices.push(collect_component(adj, units, start, mut seen)) }
+    }
+    if slices.len() < 2 { return [] }
+    slices.sort_by { a, b => a[0].cmp(b[0]) }
+    slices
+}
+
+priv fn build_partition(index: fallow.graph.index.Index, changed_ids: Vec<u64>) -> Partition {
+    let units = build_units(index, changed_ids)
+    if units.is_empty() { return Partition { units: [], order: [], independent_slices: [] } }
+    let deps = unit_deps(index, units, changed_ids)
+    Partition {
+        units: units.clone()
+        order: kahn_order(units, deps)
+        independent_slices: compute_slices(units, deps)
+    }
+}
+
+priv fn roll_up_dirs(affected: Vec<str>) -> (Vec<AffectedDir>, u64) {
+    let counts: Map<str, u64> = Map.new()
+    for p in affected {
+        let dir = parent_dir(p)
+        counts.insert(dir.clone(), (counts.get_cloned(dir) ?? 0) + 1)
+    }
+    let rows: Vec<AffectedDir> = [AffectedDir { dir: d.clone(), count: counts.get_cloned(d) ?? 0 } for d in counts.keys_view()]
+    rows.sort_by { a, b => if a.count != b.count { b.count.cmp(a.count) } else { a.dir.cmp(b.dir) } }
+    let omitted = if rows.len() > AFFECTED_DIR_CAP { rows.len() - AFFECTED_DIR_CAP } else { 0 }
+    rows.truncate(AFFECTED_DIR_CAP)
+    (rows, omitted)
+}
+
+priv fn build_impact(index: fallow.graph.index.Index, changed_ids: Vec<u64>) -> ImpactClosure {
+    if changed_ids.is_empty() {
+        return ImpactClosure { affected_count: 0, affected_not_shown: [], affected_by_dir: [], affected_by_dir_omitted: 0, coordination_gap: [] }
+    }
+    let in_diff = Vec.filled<bool>(index.files.len(), false)
+    for id in changed_ids { in_diff[id] = true }
+    let affected_ids = fallow.graph.index.closure(index, changed_ids)
+    let affected = [index.files[i].clone() for i in affected_ids]
+    affected.sort()
+    let (by_dir, dir_omitted) = roll_up_dirs(affected)
+    let sample = affected.clone()
+    sample.truncate(AFFECTED_SAMPLE_CAP)
+    let gaps: Vec<CoordinationGap> = []
+    for seed in changed_ids {
+        for consumer in index.back[seed] {
+            if in_diff[consumer] || index.in_test[consumer] { continue }
+            let .Some(edge) = index.edge(consumer, seed) else { continue }
+            if edge.exported.is_empty() { continue }
+            gaps.push(CoordinationGap {
+                changed_file: index.files[seed].clone()
+                consumer_file: index.files[consumer].clone()
+                consumed_symbols: edge.exported
+                note: GAP_NOTE.clone()
+            })
+        }
+    }
+    gaps.sort_by { a, b => if a.changed_file != b.changed_file { a.changed_file.cmp(b.changed_file) } else { a.consumer_file.cmp(b.consumer_file) } }
+    ImpactClosure {
+        affected_count: affected.len()
+        affected_not_shown: sample
+        affected_by_dir: by_dir
+        affected_by_dir_omitted: dir_omitted
+        coordination_gap: gaps
+    }
+}
+
+priv fn churn_weight(weighted: f64) -> u64 {
+    let points: u64 = 0
+    if weighted >= 3.0 { points += 1 }
+    if weighted >= 8.0 { points += 1 }
+    if weighted >= 20.0 { points += 1 }
+    points
+}
+
+priv fn capped(count: u64, weight: u64, cap: u64) -> u64 {
+    std.num.min(count * weight, cap)
+}
+
+/// Reads recency-weighted Git churn for the given project-relative non-test paths.
+pub fn read_churn(root: str, now: u64, paths: Vec<str>) -> Map<str, ChurnInfo> needs { std.sys.Process } {
+    let out: Map<str, ChurnInfo> = Map.new()
+    if paths.is_empty() || now == 0 { return out }
+    let shallow = (try fallow.audit.git_output(root, ["rev-parse", "--is-shallow-repository"])).ok() ?? "true"
+    if shallow.trim() == "true" { return out }
+    let .Some(window) = (try fallow.health.churn.Window.parse(fallow.health.churn.DEFAULT_SINCE)).ok() else { return out }
+    let cutoff = window.cutoff(now)
+    let args: Vec<str> = [
+        "log", "--no-show-signature", "--no-color", "--no-ext-diff", "--no-textconv"
+        "--no-merges", "--no-renames", "--relative", "--numstat", "-z", "--format=%x1e%ct"
+    ]
+    let filtered = args.clone()
+    filtered.push("--since-as-filter=@$cutoff +0000")
+    args.push("--")
+    filtered.push("--")
+    for p in paths {
+        args.push(p.clone())
+        filtered.push(p.clone())
+    }
+    let raw = (try fallow.audit.git_fields(root, filtered)).ok() ?? ((try fallow.audit.git_fields(root, args)).ok() ?? "")
+    if raw.is_empty() { return out }
+    let parsed = fallow.health.churn.parse(raw, cutoff)
+    for path in paths {
+        let .Some(commits) = parsed.get_view(path) else { continue }
+        let c = fallow.health.churn.summarize(commits[0..commits.len()], now)
+        out.insert(path.clone(), ChurnInfo { commits: c.commits, weighted_commits: c.weighted_commits })
+    }
+    out
+}
+
+priv fn added_ranges_by_file(changes: fallow.audit.changes.Changes) -> (Map<str, Vec<(u64, u64)>>, Set<str>) {
+    let ranges: Map<str, Vec<(u64, u64)>> = Map.new()
+    let seen: Set<str> = Set.new()
+    for d in changes.diffs {
+        let _ = seen.insert(d.path.clone())
+        let list: Vec<(u64, u64)> = []
+        for h in d.hunks {
+            if h.new_count > 0 { list.push((h.new_start, h.new_start + h.new_count - 1)) }
+        }
+        ranges.insert(d.path.clone(), list)
+    }
+    let whole_added: Set<str> = Set.new()
+    for c in changes.files {
+        if c.status == "A" && !seen.contains(c.path) { let _ = whole_added.insert(c.path.clone()) }
+    }
+    (ranges, whole_added)
+}
+
+priv fn overlaps_added(ranges: Map<str, Vec<(u64, u64)>>, whole_added: Set<str>, path: str, start_line: u64, end_line: u64) -> bool {
+    if whole_added.contains(path) { return true }
+    let .Some(list) = ranges.get_view(path) else { return false }
+    for (lo, hi) in list {
+        if start_line <= hi && end_line >= lo { return true }
+    }
+    false
+}
+
+priv fn is_changed_prod_pub(d: fallow.graph.Def, in_changed: Vec<bool>, sources: [fallow.facts.Source]) -> bool {
+    in_changed[d.file] && (d.visibility is .Pub) && !d.in_test && !(d.kind is .Test) && !sources[d.file].in_test && fallow.graph.is_named(d.kind)
+}
+
+priv fn weak_test_reach_counts(input: fallow.analysis.Input, config: fallow.config.Config, changed_ids: Vec<u64>, ranges: Map<str, Vec<(u64, u64)>>, whole_added: Set<str>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let g: view fallow.graph.Graph = input.graph
+    if !g.defs.any({ d => d.in_test || d.kind is .Test }) { return out }
+    let api = fallow.partial.api(g, input.project, input.sources, input.facts, config.internalPackages)
+    let reach = fallow.dead.trace(g, input.types, api, input.project.packages)
+    let in_changed = Vec.filled<bool>(input.sources.len(), false)
+    for id in changed_ids { in_changed[id] = true }
+    for def_id in 0..g.defs.len() {
+        let d = g.defs[def_id]
+        if reach.by_tests[def_id] || !is_changed_prod_pub(d, in_changed, input.sources) { continue }
+        let path = input.sources[d.file].path
+        if overlaps_added(ranges, whole_added, path, d.line, d.end_line) {
+            out.insert(path.clone(), (out.get_cloned(path) ?? 0) + 1)
+        }
+    }
+    out
+}
+
+priv fn record_mutation_task(task: SavedTaskRow, in_diff: Set<str>, ranges: Map<str, Vec<(u64, u64)>>, whole_added: Set<str>, mut survivors: Vec<MutationSurvivor>, mut skipped: Vec<str>, mut counts: Map<str, u64>) {
+    if task.status != "survived" { return }
+    if task.state != "fresh" {
+        if in_diff.contains(task.file) && !skipped.contains(task.file) { skipped.push(task.file.clone()) }
+        return
+    }
+    if !overlaps_added(ranges, whole_added, task.file, task.line, task.line) { return }
+    survivors.push(MutationSurvivor {
+        mutant_id: task.mutant_id.clone(), file: task.file.clone(), line: task.line, operator: task.operator.clone()
+    })
+    counts.insert(task.file.clone(), (counts.get_cloned(task.file) ?? 0) + 1)
+}
+
+priv fn load_mutation_focus(root: str, report_arg: str, in_diff: Set<str>, ranges: Map<str, Vec<(u64, u64)>>, whole_added: Set<str>) -> (Option<MutationFocus>, Map<str, u64>) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let counts: Map<str, u64> = Map.new()
+    if report_arg.is_empty() { return (.None, counts) }
+    let raw = fallow.mutation.saved.tasks(root, report_arg, true)?
+    let doc = try { std.json.decode<SavedTasksDoc>(raw)? } catch {
+        std.json.Bad { .. } => fail fallow.project.Problem { message: "failed to parse saved mutation tasks for `$report_arg`" }
+    }
+    let survivors: Vec<MutationSurvivor> = []
+    let skipped: Vec<str> = []
+    for task in doc.tasks {
+        record_mutation_task(task, in_diff, ranges, whole_added, mut survivors, mut skipped, mut counts)
+    }
+    survivors.sort_by { a, b =>
+        if a.file != b.file { a.file.cmp(b.file) } else if a.line != b.line { a.line.cmp(b.line) } else { a.mutant_id.cmp(b.mutant_id) }
+    }
+    skipped.sort()
+    (.Some(MutationFocus { report: doc.report.path, survivors, skipped_files: skipped }), counts)
+}
+
+priv fn score_unit(file_id: u64, inputs: FocusInputs) -> FocusScore {
+    let path = inputs.index.files[file_id]
+    let fan_in = inputs.index.back[file_id].len()
+    let fan_out = inputs.index.out[file_id].len()
+    let fan_io = std.num.min(fan_in, FAN_CAP) * FAN_IN_WEIGHT + std.num.min(fan_out, FAN_CAP) * FAN_OUT_WEIGHT
+    let in_boundary = inputs.boundary_files.contains(path)
+    let in_api = inputs.public_api_files.contains(path)
+    let risk_zone = ((if in_boundary { 1u64 } else { 0 }) + (if in_api { 1u64 } else { 0 })) * RISK_ZONE_WEIGHT
+    let in_coord = inputs.coord_files.contains(path)
+    let change_shape = ((if in_api { 1u64 } else { 0 }) + (if in_coord { 1u64 } else { 0 })) * CHANGE_SHAPE_WEIGHT
+    let churn = if inputs.churn.get_view(path) is .Some(c) { churn_weight(c.weighted_commits) } else { 0 }
+    let worsened = capped(inputs.worsened.get_cloned(path) ?? 0, WORSENED_WEIGHT, WORSENED_CAP)
+    let test_reach = capped(inputs.weak_reach.get_cloned(path) ?? 0, TEST_REACH_WEIGHT, TEST_REACH_CAP)
+    let mutation = capped(inputs.survivors.get_cloned(path) ?? 0, MUTATION_WEIGHT, MUTATION_CAP)
+    let total = fan_io + risk_zone + change_shape + churn + worsened + test_reach + mutation
+    FocusScore { fan_io, risk_zone, change_shape, churn, worsened, test_reach, mutation, total }
+}
+
+priv fn append_evidence_reasons(mut parts: Vec<str>, path: str, score: FocusScore, inputs: FocusInputs) {
+    if score.churn > 0 && inputs.churn.get_view(path) is .Some(c) {
+        parts.push("changed often (${c.commits} recent commit${plural_s(c.commits)})")
+    }
+    if score.worsened > 0 {
+        let n = inputs.worsened.get_cloned(path) ?? 0
+        parts.push("makes $n function${plural_s(n)} more complex")
+    }
+    if score.test_reach > 0 {
+        let n = inputs.weak_reach.get_cloned(path) ?? 0
+        parts.push("$n changed export${plural_s(n)} with no real test run")
+    }
+    if score.mutation > 0 {
+        let n = inputs.survivors.get_cloned(path) ?? 0
+        parts.push("$n surviving mutant${plural_s(n)} on changed lines")
+    }
+}
+
+priv fn build_reason(file_id: u64, score: FocusScore, inputs: FocusInputs) -> str {
+    let path = inputs.index.files[file_id]
+    let fan_in = inputs.index.back[file_id].len()
+    let fan_out = inputs.index.out[file_id].len()
+    let parts: Vec<str> = []
+    if fan_in > 0 { parts.push("fan-in ($fan_in importer${plural_s(fan_in)})") }
+    if fan_out > 0 { parts.push("fan-out $fan_out") }
+    if inputs.boundary_files.contains(path) { parts.push("introduces a cross-zone edge") }
+    if inputs.public_api_files.contains(path) { parts.push("widens the public API") }
+    if inputs.coord_files.contains(path) { parts.push("changes a contract consumed outside the diff") }
+    append_evidence_reasons(mut parts, path, score, inputs)
+    if parts.is_empty() { "isolated change, no blast beyond the diff" } else { std.text.join(parts, ", ") }
+}
+
+priv fn build_focus(inputs: FocusInputs) -> FocusMap {
+    let review_here: Vec<FocusUnit> = []
+    let deprioritized: Vec<FocusUnit> = []
+    for id in inputs.changed_ids {
+        let score = score_unit(id, inputs)
+        let label = if score.total >= REVIEW_HERE_THRESHOLD { "review_here" } else { "not_prioritized" }
+        let unit = FocusUnit {
+            file: inputs.index.files[id].clone()
+            score
+            label: label.clone()
+            reason: build_reason(id, score, inputs)
+        }
+        if label == "review_here" { review_here.push(unit) } else { deprioritized.push(unit) }
+    }
+    review_here.sort_by { a, b => if a.score.total != b.score.total { b.score.total.cmp(a.score.total) } else { a.file.cmp(b.file) } }
+    deprioritized.sort_by { a, b => a.file.cmp(b.file) }
+    FocusMap { review_here, deprioritized }
+}
+
+priv fn rule_check(rule_name: str, rules: Vec<fallow.finding.Rule>) -> str {
+    for r in rules { if r.name == rule_name { return r.check.clone() } }
+    ""
+}
+
+priv fn to_brief_finding(f: fallow.finding.Finding, check: str) -> BriefFinding {
+    BriefFinding {
+        id: f.id.clone(), check: check.clone(), rule: f.rule.clone(), severity: fallow.report.level(f.severity)
+        message: f.message.clone(), location: f.place.clone()
+    }
+}
+
+priv fn push_capped(mut bucket: FindingBucket, move item: BriefFinding) {
+    bucket.introduced += 1
+    if bucket.top.len() < FINDING_TOP_CAP { bucket.top.push(move item) }
+}
+
+priv fn max_health_cyclomatic(findings: Vec<fallow.finding.Finding>, rules: Vec<fallow.finding.Rule>, code: fallow.health.files.Code) -> Option<u64> {
+    let by_loc: Map<str, u64> = Map.new()
+    for fn_score in code.functions { by_loc.insert("${fn_score.path}:${fn_score.line}", fn_score.cyclomatic) }
+    let best: Option<u64> = .None
+    for f in findings {
+        if rule_check(f.rule, rules) != "health" { continue }
+        let .Some(cyc) = by_loc.get_cloned("${f.place.path}:${f.place.line}") else { continue }
+        best = match best {
+            .Some(prev) => .Some(std.num.max(prev, cyc))
+            .None => .Some(cyc)
+        }
+    }
+    best
+}
+
+priv fn classify_findings(report: fallow.analysis.Report) -> (str, BriefSummary, FindingBucket, FindingBucket, FindingBucket) {
+    let rules = fallow.finding.rules()
+    let dead = FindingBucket { introduced: 0, top: [] }
+    let dupes = FindingBucket { introduced: 0, top: [] }
+    let comp = FindingBucket { introduced: 0, top: [] }
+    let (any_err, dead_err) = (false, false)
+    for f in report.findings {
+        let check = rule_check(f.rule, rules)
+        let is_err = f.severity is .Error
+        if is_err { any_err = true }
+        let item = to_brief_finding(f, check)
+        if check == "duplication" {
+            push_capped(mut dupes, move item)
+        } else if check == "health" {
+            push_capped(mut comp, move item)
+        } else {
+            if is_err { dead_err = true }
+            push_capped(mut dead, move item)
+        }
+    }
+    let verdict = if any_err { "fail" } else if !report.findings.is_empty() { "warn" } else { "pass" }
+    let summary = BriefSummary {
+        dead_code_findings: dead.introduced
+        dead_code_has_errors: dead_err
+        duplication_clone_groups: dupes.introduced
+        complexity_findings: comp.introduced
+        max_cyclomatic: max_health_cyclomatic(report.findings, rules, report.code)
+    }
+    (verdict, summary, dead, dupes, comp)
+}
+
+priv fn to_set(list: Vec<str>) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for item in list { let _ = s.insert(item.clone()) }
+    s
+}
+
+priv fn assemble(req: Request) -> Brief needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let triage = build_triage(req.root, req.changes)
+    let index = fallow.graph.index.build(req.input.graph, req.input.sources)
+    let changed_ids = changed_file_ids(req.input.sources, req.changes)
+    let partition = build_partition(index, changed_ids)
+    let impact_closure = build_impact(index, changed_ids)
+    let deltas = fallow.audit.deltas.compute(req.base_snapshot, req.head_snapshot)
+    let renames = rename_map(req.changes)
+    let cleared = fallow.audit.deltas.cleared_complexity(req.base_snapshot, req.head_snapshot, renames)
+    let worsened = fallow.audit.deltas.worsened_counts(req.base_snapshot, req.head_snapshot, renames)
+    let (ranges, whole_added) = added_ranges_by_file(req.changes)
+    let weak_reach = weak_test_reach_counts(req.input, req.config, changed_ids, ranges, whole_added)
+    let in_diff = to_set([c.path.clone() for c in req.changes.files if c.status != "D" && !c.path.is_empty()])
+    let (mutation_focus, survivors) = load_mutation_focus(req.root, req.mutation_report, in_diff, ranges, whole_added)?
+    let coord_files = to_set([g.changed_file.clone() for g in impact_closure.coordination_gap])
+    let focus = build_focus(FocusInputs {
+        index, changed_ids, boundary_files: to_set(deltas.boundary_files)
+        public_api_files: to_set(deltas.public_api_added_files), coord_files, churn: req.churn.clone(), worsened, weak_reach, survivors
+    })
+    let added_n = deltas.public_api_added.len()
+    let removed_n = deltas.public_api_removed.len()
+    let graph_facts = GraphFacts {
+        exports_added: added_n, exports_removed: removed_n
+        api_width_delta: added_n.to_i64() - removed_n.to_i64()
+        boundaries_touched: deltas.boundaries_touched.clone()
+    }
+    let (verdict, summary, dead_code, duplication, complexity) = classify_findings(req.report)
+    Brief {
+        verdict, changed_files_count: req.changes.files.len(), base_ref: req.base_ref.clone()
+        head_sha: req.head_sha.clone(), summary, triage, graph_facts, partition, impact_closure
+        focus, deltas, weakening: req.weakening.clone(), dead_code, duplication, complexity
+        cleared_complexity: cleared, mutation_focus, unread_sources: req.unread_sources.clone()
+    }
+}
+
+priv fn render_json(b: Brief) -> str {
+    let parts: Vec<str> = [
+        fallow.report.HEADER.clone()
+        "\"kind\":\"audit-brief\""
+        "\"exit_code\":0"
+        "\"verdict\":${std.json.encode(b.verdict)}"
+        "\"changed_files_count\":${b.changed_files_count}"
+        "\"base_ref\":${std.json.encode(b.base_ref)}"
+        "\"head_sha\":${std.json.encode(b.head_sha)}"
+        "\"summary\":${std.json.encode(b.summary)}"
+        "\"triage\":${std.json.encode(b.triage)}"
+        "\"graph_facts\":${std.json.encode(b.graph_facts)}"
+        "\"partition\":${std.json.encode(b.partition)}"
+        "\"impact_closure\":${std.json.encode(b.impact_closure)}"
+        "\"focus\":${std.json.encode(b.focus)}"
+        "\"deltas\":${b.deltas.json()}"
+        "\"weakening\":${std.json.encode(b.weakening)}"
+        "\"dead_code\":${std.json.encode(b.dead_code)}"
+        "\"duplication\":${std.json.encode(b.duplication)}"
+        "\"complexity\":${std.json.encode(b.complexity)}"
+    ]
+    if b.cleared_complexity is .Some(cc) { parts.push("\"cleared_complexity\":${std.json.encode(cc)}") }
+    if b.mutation_focus is .Some(mf) { parts.push("\"mutation_focus\":${std.json.encode(mf)}") }
+    if !b.unread_sources.is_empty() { parts.push("\"unread_sources\":${std.json.encode(b.unread_sources)}") }
+    parts.push("\"decisions\":[]")
+    "{${std.text.join(parts, ",")}}\n"
+}
+
+priv fn dir_label(dir: str) -> str { if dir.is_empty() { "<root>" } else { fallow.text.line(dir) } }
+
+priv fn signed_delta(n: i64) -> str { if n > 0 { "+$n" } else { "$n" } }
+
+priv fn clean_list(items: Vec<str>) -> str { std.text.join([fallow.text.line(x) for x in items], ", ") }
+
+priv fn push_human_deltas(mut out: str, d: fallow.audit.deltas.Deltas) {
+    if !d.boundary_introduced.is_empty() { out.push("  boundary introduced: ${clean_list(d.boundary_introduced)}\n") }
+    if !d.cycle_introduced.is_empty() { out.push("  cycle introduced: ${clean_list(d.cycle_introduced)}\n") }
+    if !d.public_api_added.is_empty() { out.push("  public API added (${d.public_api_added.len()}): ${clean_list(d.public_api_added)}\n") }
+    for rem in d.public_api_removed {
+        let who = if rem.consumers.is_empty() { "" } else { " (consumers: ${clean_list(rem.consumers)})" }
+        out.push("  public API removed: ${fallow.text.line(rem.symbol)}$who\n")
+    }
+    if !d.dependency_added.is_empty() { out.push("  dependency added: ${clean_list(d.dependency_added)}\n") }
+    if !d.dependency_major_bumped.is_empty() { out.push("  dependency major bumped: ${clean_list(d.dependency_major_bumped)}\n") }
+}
+
+priv fn push_human_focus_and_gaps(mut out: str, b: Brief) {
+    if !b.impact_closure.coordination_gap.is_empty() {
+        out.push("  coordination gaps (${b.impact_closure.coordination_gap.len()}):\n")
+        for g in b.impact_closure.coordination_gap {
+            out.push("    ${fallow.text.line(g.changed_file)} -> ${fallow.text.line(g.consumer_file)} (${clean_list(g.consumed_symbols)})\n")
+        }
+    }
+    if !b.focus.review_here.is_empty() || !b.focus.deprioritized.is_empty() {
+        out.push("  focus (review here: ${b.focus.review_here.len()}, deprioritized: ${b.focus.deprioritized.len()}):\n")
+        for u in b.focus.review_here {
+            out.push("    ${fallow.text.line(u.file)} [score ${u.score.total}] ${fallow.text.line(u.reason)}\n")
+        }
+    }
+}
+
+priv fn push_human_unread(mut out: str, unread: Vec<str>) {
+    if unread.is_empty() { return }
+    out.push("  unread sources (${unread.len()}):\n")
+    for u in unread { out.push("    ${fallow.text.line(u)}\n") }
+}
+
+priv fn push_human_extras(mut out: str, b: Brief) {
+    if !b.weakening.is_empty() {
+        out.push("  weakening signals (${b.weakening.len()}):\n")
+        for s in b.weakening { out.push("    ${fallow.text.line(s.file)}: ${s.kind}: ${fallow.text.line(s.evidence)}\n") }
+    }
+    if b.cleared_complexity is .Some(cc) && !cc.functions.is_empty() {
+        out.push("  cleared complexity (${cc.functions.len()}):\n")
+        for f in cc.functions {
+            out.push("    ${fallow.text.line(f.path)}:${f.line} ${fallow.text.line(f.name)}  cognitive ${f.cognitive.previous} -> ${f.cognitive.current} (expanded ${f.expanded_cognitive.previous} -> ${f.expanded_cognitive.current})\n")
+        }
+    }
+    if b.mutation_focus is .Some(mf) {
+        out.push("  mutation focus (${mf.survivors.len()} survivor${plural_s(mf.survivors.len())} on changed lines, report: ${fallow.text.line(mf.report)}):\n")
+        for s in mf.survivors { out.push("    ${fallow.text.line(s.file)}:${s.line} ${fallow.text.line(s.operator)} [${fallow.text.line(s.mutant_id)}]\n") }
+    }
+    push_human_unread(mut out, b.unread_sources)
+}
+
+priv fn render_human(b: Brief) -> str {
+    let out = "blood-fallow audit brief: ${b.changed_files_count} changed file${plural_s(b.changed_files_count)} vs ${fallow.text.line(b.base_ref)} (verdict: ${b.verdict}, risk: ${b.triage.risk_class}, effort: ${b.triage.review_effort})\n"
+    out.push("  diff: ${b.triage.hunks} hunk${plural_s(b.triage.hunks)}, ${signed_delta(b.triage.net_lines)} lines\n")
+    if b.graph_facts.exports_added > 0 || b.graph_facts.exports_removed > 0 {
+        out.push("  exports: +${b.graph_facts.exports_added}, -${b.graph_facts.exports_removed} (net ${signed_delta(b.graph_facts.api_width_delta)})\n")
+    }
+    if !b.graph_facts.boundaries_touched.is_empty() {
+        out.push("  boundaries touched: ${clean_list(b.graph_facts.boundaries_touched)}\n")
+    }
+    if !b.partition.units.is_empty() {
+        let order = [dir_label(d) for d in b.partition.order]
+        out.push("  partition: ${b.partition.units.len()} unit${plural_s(b.partition.units.len())} (review order: ${std.text.join(order, " -> ")})\n")
+    }
+    if b.impact_closure.affected_count > 0 {
+        let dirs = ["${dir_label(d.dir)}: ${d.count}" for d in b.impact_closure.affected_by_dir.slice(0, std.num.min(b.impact_closure.affected_by_dir.len(), 3))]
+        out.push("  impact: ${b.impact_closure.affected_count} affected file${plural_s(b.impact_closure.affected_count)} outside diff (${std.text.join(dirs, ", ")})\n")
+    }
+    push_human_focus_and_gaps(mut out, b)
+    push_human_deltas(mut out, b.deltas)
+    push_human_extras(mut out, b)
+    out.push("  findings: dead-code ${b.dead_code.introduced}, duplication ${b.duplication.introduced}, complexity ${b.complexity.introduced}\n")
+    out
+}
+
+/// Computes and renders `blood-fallow audit --brief` in JSON or compact human format.
+/// When `mode` is `.Json` or `.HumanAndJson`, the second element holds the JSON representation.
+pub fn render(req: Request, mode: RenderMode) -> (str, str) needs { std.sys.Fs } fails { fallow.project.Problem } {
+    let brief = assemble(req)?
+    let json_text = if mode is .Json | .HumanAndJson { render_json(brief) } else { "" }
+    let primary = if mode is .Json { json_text.clone() } else { render_human(brief) }
+    (primary, json_text)
+}

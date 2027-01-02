@@ -151,10 +151,12 @@ Find the first incorrect stage before editing:
 ### Audit
 
 - `src/audit.blood`: diff-scoped findings against `--changed-since` / `--base`.
-- `src/audit_snapshot.blood`: plain-data snapshot of suppressions, tests, config thresholds, and CI files captured from base and head trees.
+- `src/audit_snapshot.blood`: plain-data snapshot of suppressions, tests, config thresholds, CI files, public API symbols, boundary edges, cycles, dependencies, and function complexity captured from base and head trees.
 - `src/audit_changes.blood`: changed files, renames, and unified diff hunks against the Git merge base.
 - `src/audit_weakening.blood`: guardrail-weakening detectors (`suppression-added`, `test-weakened`, `threshold-lowered`, `security-check-removed`) and `--fail-on-weakening` gate evaluation.
-- `src/schema_audit.blood`: audit weakening signal and gate `$defs` for protocol v1 schema.
+- `src/audit_deltas.blood`: API, boundary, cycle, dependency, cleared-complexity, and worsened-complexity deltas between base and head snapshots.
+- `src/audit_brief.blood`: review brief (`audit --brief`) triage, graph facts, partition order, impact closure, weighted focus scoring, optional `--mutation-report` join, and human/JSON rendering.
+- `src/schema_audit.blood`: audit weakening signal, gate, and `audit-brief` `$defs` for protocol v1 schema.
 
 ### Mutation
 
