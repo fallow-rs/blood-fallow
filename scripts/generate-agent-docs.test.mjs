@@ -43,11 +43,15 @@ describe("generate-agent-docs tables phase", () => {
     assert.equal(main(["--schema-file", SCHEMA_V3_FIXTURE, "--root", REPO_ROOT, "--check"]), 0);
   });
 
-  it("renders subcommand_details rows inside the commands block", () => {
+  it("renders subcommand_details rows inside the commands block and routed kinds inside mcp-tools", () => {
     const manifest = JSON.parse(readFileSync(SCHEMA_V3_FIXTURE, "utf8"));
     const commandsTable = renderBlock("commands", manifest);
     assert.ok(commandsTable.includes("| `mutation tasks` |"));
     assert.ok(commandsTable.includes("| `mutation inspect` |"));
+    const mcpTable = renderBlock("mcp-tools", manifest);
+    assert.ok(mcpTable.includes("| Tool | Kinds |"));
+    assert.ok(mcpTable.includes("`dead-code`"));
+    assert.ok(mcpTable.includes("`tasks`"));
   });
 
   it("rewrites all 7 generated block types deterministically and detects deliberate drift", () => {

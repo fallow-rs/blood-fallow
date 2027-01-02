@@ -62,6 +62,7 @@ const KNOWN_MANIFEST_ROOT_KEYS = new Set([
   "rules",
   "rule_groups",
   "mcp_tools",
+  "mcp_tool_aliases",
   "mcp_resources",
   "task_matrix",
   "agent_rules",

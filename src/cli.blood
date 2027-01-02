@@ -999,7 +999,8 @@ priv fn answer(server: Options, root: str, call: fallow.tools.Call) -> fallow.rp
     let argv: Vec<str> = ["--root=$root", "--quiet"]
     // `explain` and saved mutation queries read no configuration.
     let saved_mutation = call.args.len() >= 2 && call.args[0] == "mutation" && (call.args[1] == "tasks" || call.args[1] == "inspect")
-    if server.config_set && !call.args.is_empty() && call.args[0] != "explain" && !saved_mutation { argv.push("--config=${server.config}") }
+    let no_config = !call.args.is_empty() && (call.args[0] == "explain" || saved_mutation)
+    if server.config_set && !no_config { argv.push("--config=${server.config}") }
     if !call.args.any({ a => a.starts_with("--format=") }) { argv.push("--format=json") }
     for a in call.args { argv.push(a.clone()) }
     try {
@@ -1012,7 +1013,7 @@ priv fn answer(server: Options, root: str, call: fallow.tools.Call) -> fallow.rp
             }
         }
         let (text, code) = run(o)?
-        fallow.rpc.Reply { ok: code == 0, text }
+        fallow.rpc.Reply { ok: code < 2, text }
     } catch {
         fallow.project.Problem { message } => fallow.rpc.Reply { ok: false, text: message }
         std.sys.IoError { kind, .. } => fallow.rpc.Reply { ok: false, text: kind.message() }

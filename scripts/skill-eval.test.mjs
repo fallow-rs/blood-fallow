@@ -364,6 +364,39 @@ if (argv[0] === "mcp") {
         return;
       }
       if (name === "mutation") {
+        const kind = args.kind ?? "plan";
+        if (kind === "tasks") {
+          if (args.report && !existsSync(join(workspaceDir, args.report))) {
+            reply(req.id, {
+              content: [{ type: "text", text: "cannot read report" }],
+              isError: true,
+            });
+            return;
+          }
+          const doc = makeMutationTasks();
+          reply(req.id, {
+            content: [{ type: "text", text: JSON.stringify(doc) }],
+            structuredContent: doc,
+            isError: false,
+          });
+          return;
+        }
+        if (kind === "inspect") {
+          if (!"1c46bb601e146b87".startsWith(String(args.mutant_id ?? ""))) {
+            reply(req.id, {
+              content: [{ type: "text", text: "no mutant matches" }],
+              isError: true,
+            });
+            return;
+          }
+          const doc = makeMutationInspect();
+          reply(req.id, {
+            content: [{ type: "text", text: JSON.stringify(doc) }],
+            structuredContent: doc,
+            isError: false,
+          });
+          return;
+        }
         const doc = makeMutationPlan();
         reply(req.id, {
           content: [{ type: "text", text: JSON.stringify(doc) }],

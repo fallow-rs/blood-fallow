@@ -2,9 +2,13 @@
 paths:
   - "src/mcp.blood"
   - "src/mcp_tests.blood"
+  - "src/nearest.blood"
+  - "src/nearest_tests.blood"
   - "src/resources.blood"
   - "src/rpc.blood"
   - "src/tools.blood"
+  - "src/tools_args.blood"
+  - "src/tools_args_tests.blood"
   - "src/tools_tests.blood"
   - "docs/editors.md"
 ---
@@ -12,18 +16,23 @@ paths:
 # MCP server rules
 
 - Keep `src/mcp.blood` a thin stdio adapter over `src/tools.blood`,
-  `src/resources.blood`, and shared analysis. Derive tool annotations from
-  `fallow.tools.Effect`: every `Reads` tool sets `readOnlyHint: true`,
-  `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false`.
+  `src/tools_args.blood`, `src/resources.blood`, and shared analysis. Derive
+  tool annotations from `fallow.tools.Effect`: every `Reads` tool sets
+  `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and
+  `openWorldHint: false`.
+- Keep every tool `inputSchema` flat (`additionalProperties: false`, no
+  top-level `oneOf`) and route multi-operation tools through `kind` with legacy
+  aliases (`check`, `flags`, `mutation_tasks`, `mutation_inspect`) callable on
+  `tools/call` and omitted from `tools/list`.
 - `fix_apply` is the single approved mutating MCP tool (`Effect.Writes`:
   `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`,
   `openWorldHint: false`). It must require an exact `plan_id` from
   `fix_preview`, fail with `isError: true` and modify no files on mismatch, and
   stay excluded from `src/lsp.blood` (`fallow.tools.reads()`).
-- Keep `mutation` restricted to `--plan`, `tasks`, or `inspect` in every MCP
-  form (`mutation`, `mutation_tasks`, `mutation_inspect`) so MCP never runs
-  arbitrary test suites, and keep `watch`, `lsp`, `mcp`, `init`, `setup`, and
-  `report` unreachable from MCP.
+- Keep `mutation` restricted to `--plan`, `tasks`, or `inspect` in every route
+  (`plan`, `tasks`, `inspect`, and legacy aliases `mutation_tasks`,
+  `mutation_inspect`) so MCP never runs arbitrary test suites, and keep `watch`,
+  `lsp`, `mcp`, `init`, `setup`, and `report` unreachable from MCP.
 - Serve `resources/list`, `resources/templates/list`, and `resources/read`
   without reading project files or running commands. Return JSON-RPC error
   `-32002` for unknown resource URIs.
@@ -32,8 +41,11 @@ paths:
   `initialize` or empty batches.
 - Handle a complete trailing message without a newline, and exit 1 with a
   stderr message on truncated trailing messages or frames over 64 MiB.
-- Return `isError: true` with actionable CLI error text for invalid arguments
-  or failed tool runs, and return both `content` and `structuredContent` on
-  success.
-- Cover MCP changes in `src/mcp_tests.blood` and `src/tools_tests.blood`, and
-  update `docs/editors.md` when tool or resource contracts change.
+- Return JSON-RPC `-32602` with nearest-name or replacement hints for unknown
+  tool names. Return `isError: true` with a protocol error JSON document for
+  invalid arguments or failed tool runs, and return both `content` and
+  `structuredContent` on JSON tool success (omitting `structuredContent` when
+  `Call.text` is true).
+- Cover MCP changes in `src/mcp_tests.blood`, `src/tools_tests.blood`, and
+  `src/tools_args_tests.blood`, and update `docs/editors.md` when tool or
+  resource contracts change.

@@ -3225,10 +3225,10 @@ test("an attribute that goes on past a definition gives a parse-error", (t) => {
   assert.equal(run(0, "-fcompact"), "");
 });
 
-test("schema manifest v3 derives commands, flags, tools, resources, and agent catalogs", (t) => {
+test("schema manifest v4 derives commands, flags, tools, aliases, resources, and agent catalogs", (t) => {
   const { run } = project(t);
   const schema = JSON.parse(run(0, "schema"));
-  assert.equal(schema.manifest_version, "3");
+  assert.equal(schema.manifest_version, "4");
   assert.ok(
     Array.isArray(schema.command_details) &&
       schema.command_details.length === schema.commands.length,
@@ -3272,7 +3272,14 @@ test("schema manifest v3 derives commands, flags, tools, resources, and agent ca
   assert.ok(Array.isArray(schema.task_matrix) && schema.task_matrix.length > 0);
   assert.ok(Array.isArray(schema.agent_rules) && schema.agent_rules.length > 0);
   assert.ok(typeof schema.agent_guide === "string" && schema.agent_guide.includes("fix_preview"));
-  assert.equal(schema.mcp_tools.length, 14);
+  assert.equal(schema.mcp_tools.length, 11);
+  assert.equal(schema.mcp_tool_aliases.length, 4);
+  assert.ok(
+    schema.mcp_tools.every(
+      (tool) => Array.isArray(tool.cli_commands) && tool.cli_commands.length > 0,
+    ),
+  );
+  assert.ok(schema.mcp_tools.every((tool) => !Object.hasOwn(tool.input_schema, "oneOf")));
   assert.ok(
     schema.subcommand_details.some((c) => c.name === "mutation tasks" && c.agent_use === "run"),
   );
@@ -3369,7 +3376,7 @@ test("mcp server exposes expanded tools, resources, and safe two-step fix_previe
 
   assert.equal(responses[0].result.capabilities.resources.subscribe, false);
   assert.ok(responses[0].result.instructions.includes("fix_preview"));
-  assert.equal(responses[1].result.tools.length, 14);
+  assert.equal(responses[1].result.tools.length, 11);
   assert.equal(responses[2].result.resources.length, 4);
   assert.equal(
     responses[3].result.resourceTemplates[0].uriTemplate,

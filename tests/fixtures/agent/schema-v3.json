@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "blood-fallow JSON output",
-  "manifest_version": "3",
+  "manifest_version": "4",
   "protocol_version": 1,
   "schema_version": 1,
   "version": "0.2.0",
@@ -1774,9 +1774,9 @@
     },
     {
       "task": "List environment variables, fixed switches, and feature flags",
-      "mcp_tool": "flags",
+      "mcp_tool": "analyze",
       "cli": "blood-fallow flags --format json --quiet",
-      "note": "Shows reachability and dead branches for each switch."
+      "note": "Pass kind = flags (or legacy alias flags). Shows reachability and dead branches for each switch."
     },
     {
       "task": "Preview autofix edits without modifying source files",
@@ -1794,19 +1794,19 @@
       "task": "Plan mutation tests without running the test suite",
       "mcp_tool": "mutation",
       "cli": "blood-fallow mutation --plan --format json --quiet",
-      "note": "Always runs with --plan in MCP; ask a person before running mutants against tests."
+      "note": "Pass kind = plan (default). Always runs with --plan in MCP; ask a person before running mutants against tests."
     },
     {
       "task": "List surviving and uncovered mutants from a saved mutation report",
-      "mcp_tool": "mutation_tasks",
+      "mcp_tool": "mutation",
       "cli": "blood-fallow mutation tasks --format json --quiet",
-      "note": "Reads .blood-fallow/cache/mutation/last.json (or --report FILE) without running tests."
+      "note": "Pass kind = tasks (or legacy alias mutation_tasks). Reads .blood-fallow/cache/mutation/last.json (or --report FILE) without running tests."
     },
     {
       "task": "Inspect one mutant and its source context from a saved mutation report",
-      "mcp_tool": "mutation_inspect",
+      "mcp_tool": "mutation",
       "cli": "blood-fallow mutation inspect MUTANT_ID --format json --quiet",
-      "note": "Accepts a full mutant_id or unique prefix of at least 6 characters without running tests."
+      "note": "Pass kind = inspect (or legacy alias mutation_inspect). Accepts a full mutant_id or unique prefix of at least 6 characters without running tests."
     },
     {
       "task": "Check project layout, configuration, hooks, CI, and Blood toolchain",
@@ -1822,31 +1822,64 @@
     "Pass the exact plan_id from fix_preview to fix_apply with the same rule filters.",
     "Run blood check and blood test after fix_apply, because autofix edits tokens without compiling.",
     "Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite.",
-    "Read surviving and uncovered mutants with mutation_tasks and mutation_inspect (or mutation tasks and mutation inspect) after a mutation run.",
+    "Read surviving and uncovered mutants with mutation (kind = tasks or inspect; legacy aliases mutation_tasks and mutation_inspect) or CLI mutation tasks and mutation inspect after a mutation run.",
     "Ask a person before running init, setup, mutation without --plan, or mutation verify-tests.",
     "Never run watch, lsp, or mcp inside a one-shot shell command."
   ],
-  "agent_guide": "# Blood project checks\n\nUse `blood-fallow` through its MCP server or CLI with `--format json --quiet`.\n\n## Safety rules\n\n- Pass --format json --quiet when running blood-fallow from a script or shell command.\n- Use --report-only when you want findings and gate verdicts with exit code 0.\n- Preview edits with fix_preview (or fix --dry-run --format json) before calling fix_apply (or fix --plan FILE).\n- Pass the exact plan_id from fix_preview to fix_apply with the same rule filters.\n- Run blood check and blood test after fix_apply, because autofix edits tokens without compiling.\n- Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite.\n- Read surviving and uncovered mutants with mutation_tasks and mutation_inspect (or mutation tasks and mutation inspect) after a mutation run.\n- Ask a person before running init, setup, mutation without --plan, or mutation verify-tests.\n- Never run watch, lsp, or mcp inside a one-shot shell command.\n\n## Task matrix\n\n| Task | MCP tool | CLI |\n| --- | --- | --- |\n| Run all default analyses without failing the exit code | `analyze` | `blood-fallow --format json --quiet --report-only` |\n| Audit findings introduced on the current branch | `audit` | `blood-fallow audit --base origin/main --format json --quiet --report-only` |\n| Trace callers, callees, namespace paths, dependencies, or clones | `trace` | `blood-fallow trace SYMBOL --format json --quiet` |\n| Inspect definitions, references, complexity, and findings of a file or symbol | `inspect` | `blood-fallow inspect --file PATH --format json --quiet` |\n| Check architecture boundary rules before editing files | `guard` | `blood-fallow guard FILE... --format json --quiet` |\n| Explain rules and their recommended fixes | `explain` | `blood-fallow explain RULE... --format json --quiet` |\n| Scan for security candidates | `security` | `blood-fallow security --format json --quiet --report-only` |\n| List environment variables, fixed switches, and feature flags | `flags` | `blood-fallow flags --format json --quiet` |\n| Preview autofix edits without modifying source files | `fix_preview` | `blood-fallow fix --dry-run --format json --quiet` |\n| Apply a reviewed autofix plan | `fix_apply` | `blood-fallow fix --plan FILE --format json --quiet` |\n| Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` |\n| List surviving and uncovered mutants from a saved mutation report | `mutation_tasks` | `blood-fallow mutation tasks --format json --quiet` |\n| Inspect one mutant and its source context from a saved mutation report | `mutation_inspect` | `blood-fallow mutation inspect MUTANT_ID --format json --quiet` |\n| Check project layout, configuration, hooks, CI, and Blood toolchain | `doctor` | `blood-fallow doctor --format json --quiet` |\n\n## Exit codes\n\n- `0`: pass\n- `1`: gate failed\n- `2`: invalid input or execution error\n\n## Rule groups\n\n- `unused-deps`: `unused-dependency`\n- `misplaced-deps`: `test-only-dependency`\n- `suppressions`: `stale-suppression`\n",
+  "agent_guide": "# Blood project checks\n\nUse `blood-fallow` through its MCP server or CLI with `--format json --quiet`.\n\n## Safety rules\n\n- Pass --format json --quiet when running blood-fallow from a script or shell command.\n- Use --report-only when you want findings and gate verdicts with exit code 0.\n- Preview edits with fix_preview (or fix --dry-run --format json) before calling fix_apply (or fix --plan FILE).\n- Pass the exact plan_id from fix_preview to fix_apply with the same rule filters.\n- Run blood check and blood test after fix_apply, because autofix edits tokens without compiling.\n- Use mutation --plan (or the mutation MCP tool) to inspect mutants without running the test suite.\n- Read surviving and uncovered mutants with mutation (kind = tasks or inspect; legacy aliases mutation_tasks and mutation_inspect) or CLI mutation tasks and mutation inspect after a mutation run.\n- Ask a person before running init, setup, mutation without --plan, or mutation verify-tests.\n- Never run watch, lsp, or mcp inside a one-shot shell command.\n\n## Task matrix\n\n| Task | MCP tool | CLI |\n| --- | --- | --- |\n| Run all default analyses without failing the exit code | `analyze` | `blood-fallow --format json --quiet --report-only` |\n| Audit findings introduced on the current branch | `audit` | `blood-fallow audit --base origin/main --format json --quiet --report-only` |\n| Trace callers, callees, namespace paths, dependencies, or clones | `trace` | `blood-fallow trace SYMBOL --format json --quiet` |\n| Inspect definitions, references, complexity, and findings of a file or symbol | `inspect` | `blood-fallow inspect --file PATH --format json --quiet` |\n| Check architecture boundary rules before editing files | `guard` | `blood-fallow guard FILE... --format json --quiet` |\n| Explain rules and their recommended fixes | `explain` | `blood-fallow explain RULE... --format json --quiet` |\n| Scan for security candidates | `security` | `blood-fallow security --format json --quiet --report-only` |\n| List environment variables, fixed switches, and feature flags | `analyze` | `blood-fallow flags --format json --quiet` |\n| Preview autofix edits without modifying source files | `fix_preview` | `blood-fallow fix --dry-run --format json --quiet` |\n| Apply a reviewed autofix plan | `fix_apply` | `blood-fallow fix --plan FILE --format json --quiet` |\n| Plan mutation tests without running the test suite | `mutation` | `blood-fallow mutation --plan --format json --quiet` |\n| List surviving and uncovered mutants from a saved mutation report | `mutation` | `blood-fallow mutation tasks --format json --quiet` |\n| Inspect one mutant and its source context from a saved mutation report | `mutation` | `blood-fallow mutation inspect MUTANT_ID --format json --quiet` |\n| Check project layout, configuration, hooks, CI, and Blood toolchain | `doctor` | `blood-fallow doctor --format json --quiet` |\n\n## Exit codes\n\n- `0`: pass\n- `1`: gate failed\n- `2`: invalid input or execution error\n\n## Rule groups\n\n- `unused-deps`: `unused-dependency`\n- `misplaced-deps`: `test-only-dependency`\n- `suppressions`: `stale-suppression`\n",
   "mcp_tools": [
     {
       "name": "analyze",
       "title": "Analyze Blood project",
-      "description": "Finds dead code, broken boundaries, repeated code, and complex functions in the project.",
+      "description": "Finds dead code, broken boundaries, repeated code, complex functions, and feature flags.",
       "read_only": true,
       "modifies_source": false,
-      "cli": "blood-fallow --report-only | blood-fallow {kind} --report-only",
+      "cli": "blood-fallow --report-only | blood-fallow dead-code --report-only | blood-fallow architecture --report-only | blood-fallow duplication --report-only | blood-fallow health --report-only | blood-fallow flags",
+      "cli_commands": [
+        {
+          "kind": "combined",
+          "cli": "blood-fallow --report-only"
+        },
+        {
+          "kind": "dead-code",
+          "cli": "blood-fallow dead-code --report-only"
+        },
+        {
+          "kind": "architecture",
+          "cli": "blood-fallow architecture --report-only"
+        },
+        {
+          "kind": "duplication",
+          "cli": "blood-fallow duplication --report-only"
+        },
+        {
+          "kind": "health",
+          "cli": "blood-fallow health --report-only"
+        },
+        {
+          "kind": "flags",
+          "cli": "blood-fallow flags"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "properties": {
           "kind": {
             "type": "string",
             "enum": [
+              "combined",
               "dead-code",
               "architecture",
               "duplication",
-              "health"
+              "health",
+              "flags"
             ],
-            "description": "Run only this analysis."
+            "default": "combined"
+          },
+          "report_only": {
+            "type": "boolean",
+            "default": true,
+            "description": "Report findings and gate verdicts without failing."
           },
           "only_rules": {
             "type": "array",
@@ -1914,22 +1947,22 @@
           },
           "skip_local": {
             "type": "boolean",
-            "description": "Show only clone groups that span directories."
+            "description": "Show only clone groups spanning directories."
           },
           "max_cyclomatic": {
             "type": "integer",
             "minimum": 0,
-            "description": "Maximum cyclomatic complexity before reporting."
+            "description": "Maximum cyclomatic complexity."
           },
           "max_cognitive": {
             "type": "integer",
             "minimum": 0,
-            "description": "Maximum cognitive complexity before reporting."
+            "description": "Maximum cognitive complexity."
           },
           "max_crap": {
             "type": "integer",
             "minimum": 0,
-            "description": "Maximum CRAP score before reporting."
+            "description": "Maximum CRAP score."
           },
           "coverage": {
             "type": "string",
@@ -1962,7 +1995,7 @@
           "top": {
             "type": "integer",
             "minimum": 0,
-            "description": "Show only the first N items per health section."
+            "description": "Show only the first N items per section."
           },
           "sort": {
             "type": "string",
@@ -1972,11 +2005,11 @@
               "lines",
               "severity"
             ],
-            "description": "Sort health complexity findings."
+            "description": "Sort complexity findings."
           },
           "since": {
             "type": "string",
-            "description": "Git history window for hotspots, for example 90d or 12m."
+            "description": "Git history window for hotspots, e.g. 90d or 12m."
           },
           "min_commits": {
             "type": "integer",
@@ -1998,12 +2031,30 @@
       "read_only": true,
       "modifies_source": false,
       "cli": "blood-fallow audit --report-only",
+      "cli_commands": [
+        {
+          "kind": "report",
+          "cli": "blood-fallow audit --report-only"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "report"
+            ],
+            "default": "report"
+          },
+          "report_only": {
+            "type": "boolean",
+            "default": true,
+            "description": "Report findings and gate verdicts without failing."
+          },
           "base": {
             "type": "string",
-            "description": "Git base ref to compare against (default: origin/main)."
+            "description": "Git base ref (default: origin/main)."
           },
           "only_analyses": {
             "type": "array",
@@ -2047,22 +2098,22 @@
           },
           "skip_local": {
             "type": "boolean",
-            "description": "Show only clone groups that span directories."
+            "description": "Show only clone groups spanning directories."
           },
           "max_cyclomatic": {
             "type": "integer",
             "minimum": 0,
-            "description": "Maximum cyclomatic complexity before reporting."
+            "description": "Maximum cyclomatic complexity."
           },
           "max_cognitive": {
             "type": "integer",
             "minimum": 0,
-            "description": "Maximum cognitive complexity before reporting."
+            "description": "Maximum cognitive complexity."
           },
           "max_crap": {
             "type": "integer",
             "minimum": 0,
-            "description": "Maximum CRAP score before reporting."
+            "description": "Maximum CRAP score."
           },
           "near": {
             "type": "boolean",
@@ -2077,18 +2128,105 @@
       }
     },
     {
-      "name": "trace",
-      "title": "Trace symbol, path, dependency, or clone",
-      "description": "Shows the callers, callees, and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group.",
+      "name": "inspect",
+      "title": "Inspect file or symbol",
+      "description": "Shows definitions, references, complexity, and findings of a file or symbol.",
       "read_only": true,
       "modifies_source": false,
-      "cli": "blood-fallow trace {symbol} | blood-fallow trace --path {from} {to} | blood-fallow trace --dependency {dependency} | blood-fallow duplication --trace {clone}",
+      "cli": "blood-fallow inspect --file {file} | blood-fallow inspect --symbol {symbol}",
+      "cli_commands": [
+        {
+          "kind": "target",
+          "cli": "blood-fallow inspect --file {file} | blood-fallow inspect --symbol {symbol}"
+        },
+        {
+          "kind": "file",
+          "cli": "blood-fallow inspect --file {file}"
+        },
+        {
+          "kind": "symbol",
+          "cli": "blood-fallow inspect --symbol {symbol}"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "target",
+              "file",
+              "symbol"
+            ]
+          },
+          "target": {
+            "type": "object",
+            "description": "Target object {type, file?, symbol?, export_name?}."
+          },
+          "file": {
+            "type": "string",
+            "description": "Source file."
+          },
           "symbol": {
             "type": "string",
             "description": "Full name, unique suffix, or FILE:SYMBOL."
+          },
+          "export_name": {
+            "type": "string",
+            "description": "Exported symbol name paired with file."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "trace",
+      "title": "Trace symbol, path, dependency, or clone",
+      "description": "Traces symbol callers/callees, namespace paths, dependency uses, or clone groups.",
+      "read_only": true,
+      "modifies_source": false,
+      "cli": "blood-fallow trace {symbol} | blood-fallow trace --path {from} {to} | blood-fallow trace --dependency {package_name} | blood-fallow duplication --trace {fingerprint}",
+      "cli_commands": [
+        {
+          "kind": "symbol",
+          "cli": "blood-fallow trace {symbol}"
+        },
+        {
+          "kind": "import-path",
+          "cli": "blood-fallow trace --path {from} {to}"
+        },
+        {
+          "kind": "dependency",
+          "cli": "blood-fallow trace --dependency {package_name}"
+        },
+        {
+          "kind": "clone",
+          "cli": "blood-fallow duplication --trace {fingerprint}"
+        }
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "symbol",
+              "import-path",
+              "dependency",
+              "clone"
+            ]
+          },
+          "symbol": {
+            "type": "string",
+            "description": "Full name, unique suffix, or FILE:SYMBOL."
+          },
+          "file": {
+            "type": "string",
+            "description": "Source file paired with export_name."
+          },
+          "export_name": {
+            "type": "string",
+            "description": "Exported symbol name paired with file."
           },
           "from": {
             "type": "string",
@@ -2098,183 +2236,31 @@
             "type": "string",
             "description": "Last namespace of a path."
           },
-          "dependency": {
+          "package_name": {
             "type": "string",
             "description": "Package name, or std."
           },
-          "clone": {
+          "fingerprint": {
             "type": "string",
-            "description": "Clone group, as dup:ID."
+            "description": "Clone group ID, as dup:ID."
           }
         },
-        "oneOf": [
-          {
-            "required": [
-              "symbol"
-            ],
-            "not": {
-              "anyOf": [
-                {
-                  "required": [
-                    "from"
-                  ]
-                },
-                {
-                  "required": [
-                    "to"
-                  ]
-                },
-                {
-                  "required": [
-                    "dependency"
-                  ]
-                },
-                {
-                  "required": [
-                    "clone"
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "required": [
-              "from",
-              "to"
-            ],
-            "not": {
-              "anyOf": [
-                {
-                  "required": [
-                    "symbol"
-                  ]
-                },
-                {
-                  "required": [
-                    "dependency"
-                  ]
-                },
-                {
-                  "required": [
-                    "clone"
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "required": [
-              "dependency"
-            ],
-            "not": {
-              "anyOf": [
-                {
-                  "required": [
-                    "symbol"
-                  ]
-                },
-                {
-                  "required": [
-                    "from"
-                  ]
-                },
-                {
-                  "required": [
-                    "to"
-                  ]
-                },
-                {
-                  "required": [
-                    "clone"
-                  ]
-                }
-              ]
-            }
-          },
-          {
-            "required": [
-              "clone"
-            ],
-            "not": {
-              "anyOf": [
-                {
-                  "required": [
-                    "symbol"
-                  ]
-                },
-                {
-                  "required": [
-                    "from"
-                  ]
-                },
-                {
-                  "required": [
-                    "to"
-                  ]
-                },
-                {
-                  "required": [
-                    "dependency"
-                  ]
-                }
-              ]
-            }
-          }
-        ],
-        "additionalProperties": false
-      }
-    },
-    {
-      "name": "inspect",
-      "title": "Inspect file or symbol",
-      "description": "Shows the definitions, references, complexity, and findings of a file or a symbol.",
-      "read_only": true,
-      "modifies_source": false,
-      "cli": "blood-fallow inspect --file {file} | blood-fallow inspect --symbol {symbol}",
-      "input_schema": {
-        "type": "object",
-        "properties": {
-          "file": {
-            "type": "string",
-            "description": "Source file."
-          },
-          "symbol": {
-            "type": "string",
-            "description": "Full name, unique suffix, or FILE:SYMBOL."
-          }
-        },
-        "oneOf": [
-          {
-            "required": [
-              "file"
-            ],
-            "not": {
-              "required": [
-                "symbol"
-              ]
-            }
-          },
-          {
-            "required": [
-              "symbol"
-            ],
-            "not": {
-              "required": [
-                "file"
-              ]
-            }
-          }
-        ],
         "additionalProperties": false
       }
     },
     {
       "name": "guard",
       "title": "Check architecture boundaries for files",
-      "description": "Shows the boundary rules and violations of source files. Use it before an edit.",
+      "description": "Shows boundary rules and violations of source files. Use before editing.",
       "read_only": true,
       "modifies_source": false,
       "cli": "blood-fallow guard {files}",
+      "cli_commands": [
+        {
+          "kind": "",
+          "cli": "blood-fallow guard {files}"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2300,6 +2286,12 @@
       "read_only": true,
       "modifies_source": false,
       "cli": "blood-fallow explain {rules}",
+      "cli_commands": [
+        {
+          "kind": "",
+          "cli": "blood-fallow explain {rules}"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2325,9 +2317,20 @@
       "read_only": true,
       "modifies_source": false,
       "cli": "blood-fallow security --report-only",
+      "cli_commands": [
+        {
+          "kind": "",
+          "cli": "blood-fallow security --report-only"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "properties": {
+          "report_only": {
+            "type": "boolean",
+            "default": true,
+            "description": "Report findings and gate verdicts without failing."
+          },
           "candidates": {
             "type": "boolean",
             "description": "Also run rules with lower confidence."
@@ -2353,28 +2356,38 @@
       }
     },
     {
-      "name": "flags",
-      "title": "List feature flags and switches",
-      "description": "Lists environment variables, fixed switches, and flag checks, with their reachability.",
-      "read_only": true,
-      "modifies_source": false,
-      "cli": "blood-fallow flags",
-      "input_schema": {
-        "type": "object",
-        "properties": {},
-        "additionalProperties": false
-      }
-    },
-    {
       "name": "mutation",
-      "title": "Plan mutation tests",
-      "description": "Plans mutation tests without running the test suite.",
+      "title": "Plan or inspect mutation tests",
+      "description": "Plans mutation tests or reads saved mutation reports without running tests.",
       "read_only": true,
       "modifies_source": false,
-      "cli": "blood-fallow mutation --plan | blood-fallow mutation --plan {paths}",
+      "cli": "blood-fallow mutation --plan | blood-fallow mutation --plan {paths} | blood-fallow mutation tasks | blood-fallow mutation inspect {mutant_id}",
+      "cli_commands": [
+        {
+          "kind": "plan",
+          "cli": "blood-fallow mutation --plan | blood-fallow mutation --plan {paths}"
+        },
+        {
+          "kind": "tasks",
+          "cli": "blood-fallow mutation tasks"
+        },
+        {
+          "kind": "inspect",
+          "cli": "blood-fallow mutation inspect {mutant_id}"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "plan",
+              "tasks",
+              "inspect"
+            ],
+            "default": "plan"
+          },
           "paths": {
             "type": "array",
             "minItems": 1,
@@ -2401,7 +2414,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Run only these mutation operators or groups (default, opt-in, all)."
+            "description": "Mutation operators or groups (default, opt-in, all)."
           },
           "exclude_operators": {
             "type": "array",
@@ -2409,56 +2422,21 @@
             "items": {
               "type": "string"
             },
-            "description": "Exclude these mutation operators or groups."
+            "description": "Exclude mutation operators or groups."
           },
           "mutants": {
             "type": "string",
             "description": "JSON file of authored mutants to plan."
-          }
-        },
-        "additionalProperties": false
-      }
-    },
-    {
-      "name": "mutation_tasks",
-      "title": "List open mutation tasks",
-      "description": "Lists surviving and uncovered mutants from a saved mutation report with source context without running tests.",
-      "read_only": true,
-      "modifies_source": false,
-      "cli": "blood-fallow mutation tasks",
-      "input_schema": {
-        "type": "object",
-        "properties": {
-          "report": {
-            "type": "string",
-            "description": "Saved mutation JSON report path (default: .blood-fallow/cache/mutation/last.json)."
-          }
-        },
-        "additionalProperties": false
-      }
-    },
-    {
-      "name": "mutation_inspect",
-      "title": "Inspect saved mutant",
-      "description": "Shows full details and source context for one mutant from a saved mutation report without running tests.",
-      "read_only": true,
-      "modifies_source": false,
-      "cli": "blood-fallow mutation inspect {mutant_id}",
-      "input_schema": {
-        "type": "object",
-        "properties": {
-          "mutant_id": {
-            "type": "string",
-            "description": "Full mutant_id or unique prefix of at least 6 characters."
           },
           "report": {
             "type": "string",
-            "description": "Saved mutation JSON report path (default: .blood-fallow/cache/mutation/last.json)."
+            "description": "Saved mutation JSON report path."
+          },
+          "mutant_id": {
+            "type": "string",
+            "description": "Full mutant_id or unique prefix (>= 6 chars)."
           }
         },
-        "required": [
-          "mutant_id"
-        ],
         "additionalProperties": false
       }
     },
@@ -2469,6 +2447,12 @@
       "read_only": true,
       "modifies_source": false,
       "cli": "blood-fallow fix --dry-run",
+      "cli_commands": [
+        {
+          "kind": "",
+          "cli": "blood-fallow fix --dry-run"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2499,6 +2483,12 @@
       "read_only": false,
       "modifies_source": true,
       "cli": "blood-fallow fix --plan FILE",
+      "cli_commands": [
+        {
+          "kind": "",
+          "cli": "blood-fallow fix --plan FILE"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2536,11 +2526,39 @@
       "read_only": true,
       "modifies_source": false,
       "cli": "blood-fallow doctor",
+      "cli_commands": [
+        {
+          "kind": "",
+          "cli": "blood-fallow doctor"
+        }
+      ],
       "input_schema": {
         "type": "object",
         "properties": {},
         "additionalProperties": false
       }
+    }
+  ],
+  "mcp_tool_aliases": [
+    {
+      "name": "check",
+      "tool": "analyze",
+      "kind": "combined"
+    },
+    {
+      "name": "flags",
+      "tool": "analyze",
+      "kind": "flags"
+    },
+    {
+      "name": "mutation_tasks",
+      "tool": "mutation",
+      "kind": "tasks"
+    },
+    {
+      "name": "mutation_inspect",
+      "tool": "mutation",
+      "kind": "inspect"
     }
   ],
   "mcp_resources": [

@@ -166,15 +166,20 @@ Find the first incorrect stage before editing:
 
 - `src/rpc.blood`: framed and line-delimited JSON-RPC 2.0 transport with 64 MiB
   size guard.
-- `src/tools.blood`: shared tool registry and argument validation for LSP and
-  MCP.
-- `src/resources.blood`: MCP resource catalog and schema-backed rule/tool JSON
-  arrays.
+- `src/nearest.blood`: word-aligned nearest-name scoring, edit-distance typo
+  fallback, and `camel_to_snake` normalization for MCP hints.
+- `src/tools.blood`: canonical kind-routed tool registry, legacy alias table,
+  and flat JSON Schema generation for LSP and MCP.
+- `src/tools_args.blood`: MCP/LSP argument validation, route inference, target
+  lifting, legacy key mapping, and actionable error hints.
+- `src/resources.blood`: MCP resource catalog and schema-backed rule, tool, and
+  alias JSON arrays.
 - `src/agent.blood`, `src/agents.blood`: coding-agent rules, task matrix,
   embedded guides, and host setup definitions.
-- `src/lsp.blood`: stdio LSP server (diagnostics, hover, `executeCommand`).
+- `src/lsp.blood`: stdio LSP server (diagnostics, hover, `executeCommand`
+  advertising canonical and legacy read-only tools).
 - `src/mcp.blood`: stdio MCP server (protocol versions `2025-11-25` down to
-  `2024-11-05`, read-only tools).
+  `2024-11-05`, kind-routed tools, protocol error documents).
 
 ## System invariants
 

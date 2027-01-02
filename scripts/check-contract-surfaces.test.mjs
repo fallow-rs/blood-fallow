@@ -9,6 +9,7 @@ import {
   checkGateWiring,
   checkHelpVsSchema,
   checkMcpParity,
+  checkMcpRoutes,
   checkMcpSafetyInvariants,
   checkServerJsonVersion,
   extractMarkdownSections,
@@ -234,6 +235,46 @@ describe("check-contract-surfaces", () => {
     const askSubResult = checkMcpSafetyInvariants({ manifest: askFirstMutationSub });
     assert.equal(askSubResult.passed, false);
     assert.ok(askSubResult.errors.some((e) => e.includes("must pass --plan")));
+  });
+
+  it("validates MCP kind routes, cli_commands parity, flat schemas, and legacy aliases", () => {
+    const manifest = loadFixtureManifest();
+    const okProbes = manifest.mcp_tool_aliases.map((a) => ({
+      name: a.name,
+      error: null,
+      result: { isError: false },
+    }));
+    assert.equal(checkMcpRoutes({ manifest, aliasProbes: okProbes }).passed, true);
+
+    const badAliasTool = structuredClone(manifest);
+    badAliasTool.mcp_tool_aliases[0].tool = "missing_tool";
+    const toolRes = checkMcpRoutes({ manifest: badAliasTool });
+    assert.equal(toolRes.passed, false);
+    assert.ok(toolRes.errors.some((e) => e.includes('unknown tool "missing_tool"')));
+
+    const badAliasKind = structuredClone(manifest);
+    badAliasKind.mcp_tool_aliases[0].kind = "missing-kind";
+    const kindRes = checkMcpRoutes({ manifest: badAliasKind });
+    assert.equal(kindRes.passed, false);
+    assert.ok(kindRes.errors.some((e) => e.includes('unknown kind "missing-kind"')));
+
+    const missingCliRow = structuredClone(manifest);
+    missingCliRow.mcp_tools[0].cli_commands.pop();
+    const cliRes = checkMcpRoutes({ manifest: missingCliRow });
+    assert.equal(cliRes.passed, false);
+    assert.ok(cliRes.errors.some((e) => e.includes("missing a cli_commands row")));
+
+    const oneOfSchema = structuredClone(manifest);
+    oneOfSchema.mcp_tools[0].input_schema.oneOf = [];
+    const oneOfRes = checkMcpRoutes({ manifest: oneOfSchema });
+    assert.equal(oneOfRes.passed, false);
+    assert.ok(oneOfRes.errors.some((e) => e.includes("no top-level oneOf")));
+
+    const failedProbe = structuredClone(okProbes);
+    failedProbe[0].error = { code: -32602, message: "Unknown tool" };
+    const probeRes = checkMcpRoutes({ manifest, aliasProbes: failedProbe });
+    assert.equal(probeRes.passed, false);
+    assert.ok(probeRes.errors.some((e) => e.includes("-32602")));
   });
 
   it("rejects unknown commands and flags in skill, README, and init --guide docs", () => {

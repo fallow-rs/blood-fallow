@@ -445,8 +445,26 @@ export const checkMcpSafetyInvariants = ({ manifest }) => {
       continue;
     }
 
-    const alternatives = tool.cli.split("|").map((part) => part.trim());
-    for (const alt of alternatives) {
+    const kindEnum = tool.input_schema?.properties?.kind?.enum;
+    if (tool.name !== "mutation" && Array.isArray(kindEnum) && kindEnum.includes("mutation")) {
+      errors.push(`MCP tool "${tool.name}" kind enum exposes mutation and must pass --plan`);
+    }
+
+    const cliCandidates = new Set();
+    for (const alt of tool.cli.split("|").map((part) => part.trim())) {
+      if (alt) cliCandidates.add(alt);
+    }
+    if (Array.isArray(tool.cli_commands)) {
+      for (const row of tool.cli_commands) {
+        if (typeof row?.cli === "string") {
+          for (const alt of row.cli.split("|").map((part) => part.trim())) {
+            if (alt) cliCandidates.add(alt);
+          }
+        }
+      }
+    }
+
+    for (const alt of cliCandidates) {
       const tokens = alt.split(/\s+/u).filter(Boolean);
       if (tokens[0] !== "blood-fallow") {
         errors.push(
@@ -553,6 +571,126 @@ export const checkMcpSafetyInvariants = ({ manifest }) => {
   }
 
   return { id: "mcp-safety-invariants", passed: errors.length === 0, errors };
+};
+
+/**
+ * Check 3b: Verify MCP kind routes, flat input schemas, `cli_commands` coverage,
+ * and legacy `mcp_tool_aliases` resolution (including live `tools/call` probe).
+ */
+export const checkMcpRoutes = ({ manifest, aliasProbes = null }) => {
+  const errors = [];
+  const tools = Array.isArray(manifest.mcp_tools) ? manifest.mcp_tools : [];
+  const aliases = Array.isArray(manifest.mcp_tool_aliases) ? manifest.mcp_tool_aliases : null;
+  const toolByName = new Map();
+
+  for (const tool of tools) {
+    toolByName.set(tool.name, tool);
+    if (tool.input_schema && Object.hasOwn(tool.input_schema, "oneOf")) {
+      errors.push(`MCP tool "${tool.name}" input_schema must be flat (no top-level oneOf)`);
+    }
+    const cliCommands = Array.isArray(tool.cli_commands) ? tool.cli_commands : null;
+    if (!cliCommands || cliCommands.length === 0) {
+      errors.push(`MCP tool "${tool.name}" is missing non-empty cli_commands`);
+      continue;
+    }
+    const seenKinds = new Set();
+    for (const row of cliCommands) {
+      if (
+        !row ||
+        typeof row.kind !== "string" ||
+        typeof row.cli !== "string" ||
+        row.cli.trim() === ""
+      ) {
+        errors.push(`MCP tool "${tool.name}" has malformed cli_commands entry`);
+        continue;
+      }
+      if (seenKinds.has(row.kind)) {
+        errors.push(`MCP tool "${tool.name}" has duplicate cli_commands kind "${row.kind}"`);
+      }
+      seenKinds.add(row.kind);
+    }
+    const kindProp = tool.input_schema?.properties?.kind;
+    if (kindProp) {
+      const enumValues = Array.isArray(kindProp.enum) ? kindProp.enum : [];
+      if (enumValues.length === 0) {
+        errors.push(`MCP tool "${tool.name}" kind property is missing a non-empty enum`);
+      }
+      for (const k of enumValues) {
+        if (!seenKinds.has(k)) {
+          errors.push(`MCP tool "${tool.name}" kind "${k}" is missing a cli_commands row`);
+        }
+      }
+      for (const k of seenKinds) {
+        if (!enumValues.includes(k)) {
+          errors.push(`MCP tool "${tool.name}" cli_commands kind "${k}" is not in kind enum`);
+        }
+      }
+    } else if (cliCommands.length !== 1 || cliCommands[0].kind !== "") {
+      errors.push(
+        `single-route MCP tool "${tool.name}" must have one cli_commands row with kind ""`,
+      );
+    }
+  }
+
+  if (aliases === null) {
+    errors.push("schema manifest is missing mcp_tool_aliases array");
+    return { id: "mcp-routes", passed: false, errors };
+  }
+
+  const seenAliases = new Set();
+  for (const alias of aliases) {
+    if (
+      !alias ||
+      typeof alias.name !== "string" ||
+      alias.name.trim() === "" ||
+      typeof alias.tool !== "string" ||
+      typeof alias.kind !== "string"
+    ) {
+      errors.push(`malformed mcp_tool_aliases entry: ${JSON.stringify(alias)}`);
+      continue;
+    }
+    if (seenAliases.has(alias.name)) {
+      errors.push(`duplicate MCP tool alias "${alias.name}"`);
+    }
+    seenAliases.add(alias.name);
+    if (toolByName.has(alias.name)) {
+      errors.push(`MCP tool alias "${alias.name}" collides with canonical tool name`);
+    }
+    const target = toolByName.get(alias.tool);
+    if (!target) {
+      errors.push(`MCP tool alias "${alias.name}" targets unknown tool "${alias.tool}"`);
+      continue;
+    }
+    const targetKinds = target.input_schema?.properties?.kind?.enum;
+    if (Array.isArray(targetKinds)) {
+      if (!targetKinds.includes(alias.kind)) {
+        errors.push(
+          `MCP tool alias "${alias.name}" targets unknown kind "${alias.kind}" on tool "${alias.tool}"`,
+        );
+      }
+    } else if (alias.kind !== "") {
+      errors.push(
+        `MCP tool alias "${alias.name}" specifies kind "${alias.kind}" for single-route tool "${alias.tool}"`,
+      );
+    }
+  }
+
+  if (Array.isArray(aliasProbes)) {
+    const probeByName = new Map(aliasProbes.map((p) => [p.name, p]));
+    for (const alias of aliases) {
+      if (typeof alias?.name !== "string") continue;
+      const probe = probeByName.get(alias.name);
+      if (!probe) {
+        errors.push(`missing live tools/call probe result for alias "${alias.name}"`);
+      } else if (probe.error?.code === -32602) {
+        errors.push(
+          `live tools/call for alias "${alias.name}" returned -32602 (${probe.error.message ?? "invalid params"})`,
+        );
+      }
+    }
+  }
+
+  return { id: "mcp-routes", passed: errors.length === 0, errors };
 };
 
 /**
@@ -913,7 +1051,8 @@ const listMarkdownFiles = (rootDir, relDir) => {
   return results;
 };
 
-const probeLiveMcp = (binPath, workspaceDir) => {
+const probeLiveMcp = (binPath, workspaceDir, manifest) => {
+  const aliases = Array.isArray(manifest.mcp_tool_aliases) ? manifest.mcp_tool_aliases : [];
   const requests = [
     {
       jsonrpc: "2.0",
@@ -929,12 +1068,35 @@ const probeLiveMcp = (binPath, workspaceDir) => {
     { jsonrpc: "2.0", id: 3, method: "resources/list", params: {} },
     { jsonrpc: "2.0", id: 4, method: "resources/templates/list", params: {} },
   ];
+  const aliasRequestIds = new Map();
+  let nextId = 5;
+  for (const alias of aliases) {
+    if (typeof alias?.name !== "string") continue;
+    const id = nextId;
+    nextId += 1;
+    aliasRequestIds.set(id, alias.name);
+    requests.push({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name: alias.name, arguments: {} },
+    });
+  }
   const input = `${requests.map((r) => JSON.stringify(r)).join("\n")}\n`;
   const stdout = runBinary(binPath, ["mcp", "--root", workspaceDir], { input });
   const responses = new Map();
+  const aliasProbes = [];
   for (const line of stdout.split(/\r?\n/u)) {
     if (line.trim() === "") continue;
     const message = JSON.parse(line);
+    if (aliasRequestIds.has(message.id)) {
+      aliasProbes.push({
+        name: aliasRequestIds.get(message.id),
+        error: message.error ?? null,
+        result: message.result ?? null,
+      });
+      continue;
+    }
     if (message.error) {
       throw new Error(`MCP request id=${message.id} failed: ${message.error.message}`);
     }
@@ -946,7 +1108,7 @@ const probeLiveMcp = (binPath, workspaceDir) => {
   if (!Array.isArray(tools) || !Array.isArray(resources) || !Array.isArray(templates)) {
     throw new Error("MCP server did not return tools, resources, and resourceTemplates arrays");
   }
-  return { liveTools: tools, liveResources: resources, liveTemplates: templates };
+  return { liveTools: tools, liveResources: resources, liveTemplates: templates, aliasProbes };
 };
 
 const probeInitGuide = (binPath, workspaceDir) => {
@@ -972,7 +1134,7 @@ export const runContractChecks = ({ binPath, rootDir = DEFAULT_ROOT }) => {
       "utf8",
     );
     writeFileSync(join(probeDir, "main.blood"), "namespace probe\npub fn main() {}\n", "utf8");
-    liveMcp = probeLiveMcp(binPath, probeDir);
+    liveMcp = probeLiveMcp(binPath, probeDir, manifest);
     initGuideOutput = probeInitGuide(binPath, probeDir);
   } finally {
     rmSync(probeDir, { recursive: true, force: true });
@@ -1009,6 +1171,7 @@ export const runContractChecks = ({ binPath, rootDir = DEFAULT_ROOT }) => {
     checkHelpVsSchema({ helpOutput, manifest }),
     checkMcpParity({ manifest, ...liveMcp }),
     checkMcpSafetyInvariants({ manifest }),
+    checkMcpRoutes({ manifest, aliasProbes: liveMcp.aliasProbes }),
     checkDocReferences({ manifest, docs }),
     checkGateWiring({ ciYml, hkPkl, verifyRepo }),
     checkServerJsonVersion({ packageBlood, serverJson }),

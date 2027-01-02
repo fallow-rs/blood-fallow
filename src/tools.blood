@@ -5,27 +5,46 @@ namespace fallow.tools
 @derive(Copy, Eq)
 pub enum Effect { Reads, Writes }
 
-pub enum Kind { Text, Flag, Count, Choice(Vec<str>), Texts }
+pub enum Kind { Text, Flag, Count, Choice(Vec<str>), Texts, Json }
 
-/// `option` is the CLI option that takes the value. "" means that a form places it.
+/// `option` is the CLI option that takes the value. "" means that a route places it.
 pub struct Arg { pub key: str, pub kind: Kind, pub about: str, pub option: str = "" }
 
-/// One allowed set of placed arguments. A word `{key}` in `argv` is the value of that argument.
-pub struct Form { pub needs: Vec<str>, pub argv: Vec<str> }
+/// A default parameter value filled by a route when the caller omits `key`.
+pub struct Fill { pub key: str, pub value: str }
+
+/// One routed operation of a tool. `kind` is "" for single-operation tools.
+pub struct Route {
+    pub kind: str
+    pub needs: Vec<str>
+    pub optional: Vec<str>
+    pub argv: Vec<str>
+    pub fills: Vec<Fill>
+    pub cli: str
+}
+
+/// Renames one input key for a legacy tool alias.
+pub struct KeyMap { pub from: str, pub to: str }
+
+/// A legacy tool name that routes to a canonical tool and optional fixed kind.
+pub struct Alias {
+    pub name: str
+    pub tool: str
+    pub kind: str
+    pub keys: Vec<KeyMap>
+}
 
 pub struct Tool {
     pub name: str
     pub title: str
     pub about: str
     pub effect: Effect
-    pub forms: Vec<Form>
+    pub default_kind: str
+    pub routes: Vec<Route>
     pub args: Vec<Arg>
-    pub alias: str = ""
 }
 
-pub struct Call { pub args: Vec<str>, pub approved: Option<str> }
-
-pub struct Invalid { pub message: str }
+pub struct Call { pub args: Vec<str>, pub approved: Option<str>, pub text: bool = false }
 
 priv fn placed(key: str, kind: Kind, about: str) -> Arg {
     Arg { key: key.clone(), kind: kind.clone(), about: about.clone(), option: "" }
@@ -38,6 +57,16 @@ priv fn opt(key: str, kind: Kind, option: str, about: str) -> Arg {
 priv fn push_all(mut dst: Vec<Arg>, src: Vec<Arg>) {
     for a in src { dst.push(a.clone()) }
 }
+
+priv fn push_keys(mut dst: Vec<str>, src: Vec<str>) {
+    for k in src { dst.push(k.clone()) }
+}
+
+priv fn report_only_arg() -> Arg {
+    opt("report_only", .Flag, "--report-only", "Report findings and gate verdicts without failing.")
+}
+
+priv fn report_only_fills() -> Vec<Fill> { [Fill { key: "report_only", value: "true" }] }
 
 priv fn rule_filter_args() -> Vec<Arg> {
     [
@@ -59,15 +88,15 @@ priv fn duplication_args() -> Vec<Arg> {
         opt("min_tokens", .Count, "--min-tokens", "Minimum token count for a clone group.")
         opt("min_lines", .Count, "--min-lines", "Minimum line count for a clone group.")
         opt("min_occurrences", .Count, "--min-occurrences", "Minimum copies per clone group.")
-        opt("skip_local", .Flag, "--skip-local", "Show only clone groups that span directories.")
+        opt("skip_local", .Flag, "--skip-local", "Show only clone groups spanning directories.")
     ]
 }
 
 priv fn complexity_args() -> Vec<Arg> {
     [
-        opt("max_cyclomatic", .Count, "--max-cyclomatic", "Maximum cyclomatic complexity before reporting.")
-        opt("max_cognitive", .Count, "--max-cognitive", "Maximum cognitive complexity before reporting.")
-        opt("max_crap", .Count, "--max-crap", "Maximum CRAP score before reporting.")
+        opt("max_cyclomatic", .Count, "--max-cyclomatic", "Maximum cyclomatic complexity.")
+        opt("max_cognitive", .Count, "--max-cognitive", "Maximum cognitive complexity.")
+        opt("max_crap", .Count, "--max-crap", "Maximum CRAP score.")
     ]
 }
 
@@ -79,16 +108,47 @@ priv fn health_section_args() -> Vec<Arg> {
         opt("hotspots", .Flag, "--hotspots", "Show only complex files with high Git churn.")
         opt("targets", .Flag, "--targets", "Show only ranked refactoring targets.")
         opt("coverage_gaps", .Flag, "--coverage-gaps", "Show only files and exports not reached by tests.")
-        opt("top", .Count, "--top", "Show only the first N items per health section.")
-        opt("sort", .Choice(["cyclomatic", "cognitive", "lines", "severity"]), "--sort", "Sort health complexity findings.")
-        opt("since", .Text, "--since", "Git history window for hotspots, for example 90d or 12m.")
+        opt("top", .Count, "--top", "Show only the first N items per section.")
+        opt("sort", .Choice(["cyclomatic", "cognitive", "lines", "severity"]), "--sort", "Sort complexity findings.")
+        opt("since", .Text, "--since", "Git history window for hotspots, e.g. 90d or 12m.")
         opt("min_commits", .Count, "--min-commits", "Minimum commits for a hotspot.")
     ]
 }
 
+priv fn dup_keys() -> Vec<str> { ["mode", "min_tokens", "min_lines", "min_occurrences", "skip_local"] }
+priv fn complexity_keys() -> Vec<str> { ["max_cyclomatic", "max_cognitive", "max_crap"] }
+priv fn health_keys() -> Vec<str> { ["score", "complexity", "file_scores", "hotspots", "targets", "coverage_gaps", "top", "sort", "since", "min_commits"] }
+
+priv fn analyze_routes() -> Vec<Route> {
+    let combined_opt: Vec<str> = ["report_only", "only_analyses", "skip_analyses", "type_aware", "near"]
+    push_keys(mut combined_opt, dup_keys())
+    push_keys(mut combined_opt, complexity_keys())
+    combined_opt.push("coverage")
+    combined_opt.push("lean")
+
+    let dup_opt: Vec<str> = ["report_only", "only_rules", "skip_rules", "near"]
+    push_keys(mut dup_opt, dup_keys())
+    dup_opt.push("lean")
+
+    let health_opt: Vec<str> = ["report_only", "only_rules", "skip_rules", "type_aware"]
+    push_keys(mut health_opt, dup_keys())
+    push_keys(mut health_opt, complexity_keys())
+    health_opt.push("coverage")
+    push_keys(mut health_opt, health_keys())
+    health_opt.push("lean")
+
+    [
+        Route { kind: "combined", needs: [], optional: combined_opt, argv: [], fills: report_only_fills(), cli: "blood-fallow --report-only" }
+        Route { kind: "dead-code", needs: [], optional: ["report_only", "only_rules", "skip_rules", "type_aware", "lean"], argv: ["dead-code"], fills: report_only_fills(), cli: "blood-fallow dead-code --report-only" }
+        Route { kind: "architecture", needs: [], optional: ["report_only", "only_rules", "skip_rules", "lean"], argv: ["architecture"], fills: report_only_fills(), cli: "blood-fallow architecture --report-only" }
+        Route { kind: "duplication", needs: [], optional: dup_opt, argv: ["duplication"], fills: report_only_fills(), cli: "blood-fallow duplication --report-only" }
+        Route { kind: "health", needs: [], optional: health_opt, argv: ["health"], fills: report_only_fills(), cli: "blood-fallow health --report-only" }
+        Route { kind: "flags", needs: [], optional: [], argv: ["flags"], fills: [], cli: "blood-fallow flags" }
+    ]
+}
+
 priv fn analyze_tool() -> Tool {
-    let analyses = [a.clone() for a in fallow.analysis.ANALYSES]
-    let args: Vec<Arg> = [placed("kind", .Choice(analyses), "Run only this analysis.")]
+    let args: Vec<Arg> = [report_only_arg()]
     push_all(mut args, rule_filter_args())
     push_all(mut args, analysis_filter_args())
     args.push(opt("type_aware", .Flag, "--type-aware", "Resolve method calls with the Blood compiler."))
@@ -100,62 +160,72 @@ priv fn analyze_tool() -> Tool {
     args.push(opt("lean", .Flag, "--lean", "Share repeated actions in _meta.actions."))
     Tool {
         name: "analyze", title: "Analyze Blood project"
-        about: "Finds dead code, broken boundaries, repeated code, and complex functions in the project."
-        effect: .Reads
-        forms: [Form { needs: [], argv: ["--report-only"] }, Form { needs: ["kind"], argv: ["{kind}", "--report-only"] }]
-        args, alias: "check"
+        about: "Finds dead code, broken boundaries, repeated code, complex functions, and feature flags."
+        effect: .Reads, default_kind: "combined", routes: analyze_routes(), args
     }
 }
 
 priv fn audit_tool() -> Tool {
-    let args: Vec<Arg> = [opt("base", .Text, "--changed-since", "Git base ref to compare against (default: origin/main).")]
+    let args: Vec<Arg> = [
+        report_only_arg()
+        opt("base", .Text, "--changed-since", "Git base ref (default: origin/main).")
+    ]
     push_all(mut args, analysis_filter_args())
     push_all(mut args, duplication_args())
     push_all(mut args, complexity_args())
     args.push(opt("near", .Flag, "--near", "Show similar functions as advisory near matches."))
     args.push(opt("lean", .Flag, "--lean", "Share repeated actions in _meta.actions."))
+    let optional: Vec<str> = ["report_only", "base", "only_analyses", "skip_analyses", "near"]
+    push_keys(mut optional, dup_keys())
+    push_keys(mut optional, complexity_keys())
+    optional.push("lean")
     Tool {
         name: "audit", title: "Audit changes since base ref"
         about: "Reports findings introduced since a Git base ref."
-        effect: .Reads
-        forms: [Form { needs: [], argv: ["audit", "--report-only"] }]
+        effect: .Reads, default_kind: "report"
+        routes: [Route { kind: "report", needs: [], optional, argv: ["audit"], fills: report_only_fills(), cli: "blood-fallow audit --report-only" }]
         args
-    }
-}
-
-priv fn trace_tool() -> Tool {
-    Tool {
-        name: "trace", title: "Trace symbol, path, dependency, or clone"
-        about: "Shows the callers, callees, and reachability of a symbol, a path between namespaces, the uses of a dependency, or a clone group."
-        effect: .Reads
-        forms: [
-            Form { needs: ["symbol"], argv: ["trace", "{symbol}"] }
-            Form { needs: ["from", "to"], argv: ["trace", "--path", "{from}", "{to}"] }
-            Form { needs: ["dependency"], argv: ["trace", "--dependency", "{dependency}"] }
-            Form { needs: ["clone"], argv: ["duplication", "--trace", "{clone}"] }
-        ]
-        args: [
-            placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
-            placed("from", .Text, "First namespace of a path.")
-            placed("to", .Text, "Last namespace of a path.")
-            placed("dependency", .Text, "Package name, or std.")
-            placed("clone", .Text, "Clone group, as dup:ID.")
-        ]
     }
 }
 
 priv fn inspect_tool() -> Tool {
     Tool {
         name: "inspect", title: "Inspect file or symbol"
-        about: "Shows the definitions, references, complexity, and findings of a file or a symbol."
-        effect: .Reads
-        forms: [
-            Form { needs: ["file"], argv: ["inspect", "--file", "{file}"] }
-            Form { needs: ["symbol"], argv: ["inspect", "--symbol", "{symbol}"] }
+        about: "Shows definitions, references, complexity, and findings of a file or symbol."
+        effect: .Reads, default_kind: ""
+        routes: [
+            Route { kind: "target", needs: ["target"], optional: [], argv: ["inspect"], fills: [], cli: "blood-fallow inspect --file {file} | blood-fallow inspect --symbol {symbol}" }
+            Route { kind: "file", needs: ["file"], optional: [], argv: ["inspect", "--file", "{file}"], fills: [], cli: "blood-fallow inspect --file {file}" }
+            Route { kind: "symbol", needs: ["symbol"], optional: ["file", "export_name"], argv: ["inspect", "--symbol", "{symbol}"], fills: [], cli: "blood-fallow inspect --symbol {symbol}" }
         ]
         args: [
+            placed("target", .Json, "Target object {type, file?, symbol?, export_name?}.")
             placed("file", .Text, "Source file.")
             placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
+            placed("export_name", .Text, "Exported symbol name paired with file.")
+        ]
+    }
+}
+
+priv fn trace_tool() -> Tool {
+    Tool {
+        name: "trace", title: "Trace symbol, path, dependency, or clone"
+        about: "Traces symbol callers/callees, namespace paths, dependency uses, or clone groups."
+        effect: .Reads, default_kind: ""
+        routes: [
+            Route { kind: "symbol", needs: ["symbol"], optional: ["file", "export_name"], argv: ["trace", "{symbol}"], fills: [], cli: "blood-fallow trace {symbol}" }
+            Route { kind: "import-path", needs: ["from", "to"], optional: [], argv: ["trace", "--path", "{from}", "{to}"], fills: [], cli: "blood-fallow trace --path {from} {to}" }
+            Route { kind: "dependency", needs: ["package_name"], optional: [], argv: ["trace", "--dependency", "{package_name}"], fills: [], cli: "blood-fallow trace --dependency {package_name}" }
+            Route { kind: "clone", needs: ["fingerprint"], optional: [], argv: ["duplication", "--trace", "{fingerprint}"], fills: [], cli: "blood-fallow duplication --trace {fingerprint}" }
+        ]
+        args: [
+            placed("symbol", .Text, "Full name, unique suffix, or FILE:SYMBOL.")
+            placed("file", .Text, "Source file paired with export_name.")
+            placed("export_name", .Text, "Exported symbol name paired with file.")
+            placed("from", .Text, "First namespace of a path.")
+            placed("to", .Text, "Last namespace of a path.")
+            placed("package_name", .Text, "Package name, or std.")
+            placed("fingerprint", .Text, "Clone group ID, as dup:ID.")
         ]
     }
 }
@@ -163,9 +233,9 @@ priv fn inspect_tool() -> Tool {
 priv fn guard_tool() -> Tool {
     Tool {
         name: "guard", title: "Check architecture boundaries for files"
-        about: "Shows the boundary rules and violations of source files. Use it before an edit."
-        effect: .Reads
-        forms: [Form { needs: ["files"], argv: ["guard", "{files}"] }]
+        about: "Shows boundary rules and violations of source files. Use before editing."
+        effect: .Reads, default_kind: ""
+        routes: [Route { kind: "", needs: ["files"], optional: [], argv: ["guard", "{files}"], fills: [], cli: "blood-fallow guard {files}" }]
         args: [placed("files", .Texts, "Source files.")]
     }
 }
@@ -174,83 +244,48 @@ priv fn explain_tool() -> Tool {
     Tool {
         name: "explain", title: "Explain rules and fixes"
         about: "Explains rules and their fixes."
-        effect: .Reads
-        forms: [Form { needs: ["rules"], argv: ["explain", "{rules}"] }]
+        effect: .Reads, default_kind: ""
+        routes: [Route { kind: "", needs: ["rules"], optional: [], argv: ["explain", "{rules}"], fills: [], cli: "blood-fallow explain {rules}" }]
         args: [placed("rules", .Texts, "Rule names or rule groups.")]
     }
 }
 
-priv fn lookup_tools() -> Vec<Tool> {
-    [trace_tool(), inspect_tool(), guard_tool(), explain_tool()]
+priv fn security_tool() -> Tool {
+    let args: Vec<Arg> = [
+        report_only_arg()
+        opt("candidates", .Flag, "--candidates", "Also run rules with lower confidence.")
+    ]
+    push_all(mut args, rule_filter_args())
+    Tool {
+        name: "security", title: "Find security candidates"
+        about: "Finds security candidates. A person must verify each one."
+        effect: .Reads, default_kind: ""
+        routes: [Route { kind: "", needs: [], optional: ["report_only", "candidates", "only_rules", "skip_rules"], argv: ["security"], fills: report_only_fills(), cli: "blood-fallow security --report-only" }]
+        args
+    }
 }
 
-priv fn mutation_plan_tool() -> Tool {
+priv fn mutation_tool() -> Tool {
     Tool {
-        name: "mutation", title: "Plan mutation tests"
-        about: "Plans mutation tests without running the test suite."
-        effect: .Reads
-        forms: [
-            Form { needs: [], argv: ["mutation", "--plan"] }
-            Form { needs: ["paths"], argv: ["mutation", "--plan", "{paths}"] }
+        name: "mutation", title: "Plan or inspect mutation tests"
+        about: "Plans mutation tests or reads saved mutation reports without running tests."
+        effect: .Reads, default_kind: "plan"
+        routes: [
+            Route { kind: "plan", needs: [], optional: ["paths", "base", "all", "skipped", "operators", "exclude_operators", "mutants"], argv: ["mutation", "--plan", "{paths}"], fills: [], cli: "blood-fallow mutation --plan | blood-fallow mutation --plan {paths}" }
+            Route { kind: "tasks", needs: [], optional: ["report"], argv: ["mutation", "tasks"], fills: [], cli: "blood-fallow mutation tasks" }
+            Route { kind: "inspect", needs: ["mutant_id"], optional: ["report"], argv: ["mutation", "inspect", "{mutant_id}"], fills: [], cli: "blood-fallow mutation inspect {mutant_id}" }
         ]
         args: [
             placed("paths", .Texts, "Files or folders to plan mutants for.")
             opt("base", .Text, "--changed-since", "Git base ref for changed functions.")
             opt("all", .Flag, "--all", "Plan mutants for all production code.")
             opt("skipped", .Flag, "--skipped", "Include equivalent skipped mutants.")
-            opt("operators", .Texts, "--operators", "Run only these mutation operators or groups (default, opt-in, all).")
-            opt("exclude_operators", .Texts, "--exclude-operators", "Exclude these mutation operators or groups.")
+            opt("operators", .Texts, "--operators", "Mutation operators or groups (default, opt-in, all).")
+            opt("exclude_operators", .Texts, "--exclude-operators", "Exclude mutation operators or groups.")
             opt("mutants", .Text, "--mutants", "JSON file of authored mutants to plan.")
+            opt("report", .Text, "--report", "Saved mutation JSON report path.")
+            placed("mutant_id", .Text, "Full mutant_id or unique prefix (>= 6 chars).")
         ]
-    }
-}
-
-priv fn mutation_tasks_tool() -> Tool {
-    Tool {
-        name: "mutation_tasks", title: "List open mutation tasks"
-        about: "Lists surviving and uncovered mutants from a saved mutation report with source context without running tests."
-        effect: .Reads
-        forms: [Form { needs: [], argv: ["mutation", "tasks"] }]
-        args: [opt("report", .Text, "--report", "Saved mutation JSON report path (default: .blood-fallow/cache/mutation/last.json).")]
-    }
-}
-
-priv fn mutation_inspect_tool() -> Tool {
-    Tool {
-        name: "mutation_inspect", title: "Inspect saved mutant"
-        about: "Shows full details and source context for one mutant from a saved mutation report without running tests."
-        effect: .Reads
-        forms: [Form { needs: ["mutant_id"], argv: ["mutation", "inspect", "{mutant_id}"] }]
-        args: [
-            placed("mutant_id", .Text, "Full mutant_id or unique prefix of at least 6 characters.")
-            opt("report", .Text, "--report", "Saved mutation JSON report path (default: .blood-fallow/cache/mutation/last.json).")
-        ]
-    }
-}
-
-priv fn mutation_tools() -> Vec<Tool> {
-    [mutation_plan_tool(), mutation_tasks_tool(), mutation_inspect_tool()]
-}
-
-priv fn security_tool() -> Tool {
-    let args: Vec<Arg> = [opt("candidates", .Flag, "--candidates", "Also run rules with lower confidence.")]
-    push_all(mut args, rule_filter_args())
-    Tool {
-        name: "security", title: "Find security candidates"
-        about: "Finds security candidates. A person must verify each one."
-        effect: .Reads
-        forms: [Form { needs: [], argv: ["security", "--report-only"] }]
-        args
-    }
-}
-
-priv fn flags_tool() -> Tool {
-    Tool {
-        name: "flags", title: "List feature flags and switches"
-        about: "Lists environment variables, fixed switches, and flag checks, with their reachability."
-        effect: .Reads
-        forms: [Form { needs: [], argv: ["flags"] }]
-        args: []
     }
 }
 
@@ -258,8 +293,8 @@ priv fn fix_preview_tool() -> Tool {
     Tool {
         name: "fix_preview", title: "Preview autofix edits"
         about: "Previews auto-fixable edits and returns a plan_id without modifying files."
-        effect: .Reads
-        forms: [Form { needs: [], argv: ["fix", "--dry-run"] }]
+        effect: .Reads, default_kind: ""
+        routes: [Route { kind: "", needs: [], optional: ["only_rules", "skip_rules"], argv: ["fix", "--dry-run"], fills: [], cli: "blood-fallow fix --dry-run" }]
         args: rule_filter_args()
     }
 }
@@ -270,8 +305,8 @@ priv fn fix_apply_tool() -> Tool {
     Tool {
         name: "fix_apply", title: "Apply approved autofix plan"
         about: "Applies the exact autofix plan identified by plan_id from fix_preview."
-        effect: .Writes
-        forms: [Form { needs: ["plan_id"], argv: ["fix"] }]
+        effect: .Writes, default_kind: ""
+        routes: [Route { kind: "", needs: ["plan_id"], optional: ["only_rules", "skip_rules"], argv: ["fix"], fills: [], cli: "blood-fallow fix --plan FILE" }]
         args
     }
 }
@@ -280,219 +315,126 @@ priv fn doctor_tool() -> Tool {
     Tool {
         name: "doctor", title: "Check project and toolchain setup"
         about: "Checks the project, configuration, hooks, CI, and Blood toolchain."
-        effect: .Reads
-        forms: [Form { needs: [], argv: ["doctor"] }]
+        effect: .Reads, default_kind: ""
+        routes: [Route { kind: "", needs: [], optional: [], argv: ["doctor"], fills: [], cli: "blood-fallow doctor" }]
         args: []
     }
+}
+
+priv fn lookup_tools() -> Vec<Tool> {
+    [inspect_tool(), trace_tool(), guard_tool(), explain_tool()]
 }
 
 priv fn extra_tools() -> Vec<Tool> {
     [fix_preview_tool(), fix_apply_tool(), doctor_tool()]
 }
 
-/// All registered tools in deterministic catalog order.
+/// All canonical MCP tools in deterministic catalog order.
 pub fn all() -> Vec<Tool> {
     let out: Vec<Tool> = [analyze_tool(), audit_tool()]
     for t in lookup_tools() { out.push(t.clone()) }
     out.push(security_tool())
-    out.push(flags_tool())
-    for t in mutation_tools() { out.push(t.clone()) }
+    out.push(mutation_tool())
     for t in extra_tools() { out.push(t.clone()) }
     out
 }
 
-/// Read-only tools only. LSP exposes these so mutating tools stay MCP-only.
+/// Legacy tool names accepted on `tools/call` and LSP, omitted from `tools/list`.
+pub fn aliases() -> Vec<Alias> {
+    [
+        Alias { name: "check", tool: "analyze", kind: "", keys: [KeyMap { from: "analysis", to: "kind" }] }
+        Alias { name: "flags", tool: "analyze", kind: "flags", keys: [] }
+        Alias { name: "mutation_tasks", tool: "mutation", kind: "tasks", keys: [] }
+        Alias { name: "mutation_inspect", tool: "mutation", kind: "inspect", keys: [] }
+    ]
+}
+
+/// Read-only canonical tools only.
 pub fn reads() -> Vec<Tool> { [t.clone() for t in all() if t.effect is .Reads] }
 
-/// Whether `name` matches a tool's canonical name or alias.
-pub fn matches_name(t: Tool, name: str) -> bool { t.name == name || (!t.alias.is_empty() && t.alias == name) }
-
-/// Finds a tool by canonical name or alias.
-pub fn find(name: str) -> Option<Tool> {
-    for t in all() { if matches_name(t, name) { return .Some(t.clone()) } }
+priv fn find_canonical(name: str) -> Option<Tool> {
+    for t in all() { if t.name == name { return .Some(t.clone()) } }
     .None
 }
 
-/// CLI command summary derived directly from the tool's forms.
+/// Finds a legacy alias by exact name.
+pub fn find_alias(name: str) -> Option<Alias> {
+    for a in aliases() { if a.name == name { return .Some(a.clone()) } }
+    .None
+}
+
+/// Finds a canonical tool by canonical name or legacy alias.
+pub fn find(name: str) -> Option<Tool> {
+    if find_canonical(name) is .Some(t) { return .Some(t) }
+    if find_alias(name) is .Some(a) { return find_canonical(a.tool) }
+    .None
+}
+
+/// Whether `t` exposes a `kind` selector in its input schema.
+pub fn has_kind(t: Tool) -> bool {
+    t.routes.len() > 1 || (t.routes.len() == 1 && !t.routes[0].kind.is_empty())
+}
+
+/// CLI command summary derived from the tool's routes, with duplicate alternatives removed.
 pub fn cli_summary(t: Tool) -> str {
     let rows: Vec<str> = []
-    for f in t.forms {
-        let base = "blood-fallow ${std.text.join(f.argv, " ")}"
-        rows.push(if f.needs.contains("plan_id") { "$base --plan FILE" } else { base })
+    for r in t.routes {
+        for part in r.cli.split(" | ") {
+            let trimmed = part.trim()
+            if !trimmed.is_empty() && !rows.contains(trimmed) { rows.push(trimmed.clone()) }
+        }
     }
     std.text.join(rows, " | ")
 }
 
-priv fn property_schema(a: Arg) -> str {
+/// Encodes `[{kind, cli}]` rows for `schema.mcp_tools[].cli_commands`.
+pub fn cli_commands_json(t: Tool) -> str {
+    let rows = ["{\"kind\":${std.json.encode(r.kind)},\"cli\":${std.json.encode(r.cli)}}" for r in t.routes]
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn default_bool_for(t: Tool, key: str) -> Option<bool> {
+    for r in t.routes {
+        for f in r.fills {
+            if f.key == key && f.value == "true" { return .Some(true) }
+            if f.key == key && f.value == "false" { return .Some(false) }
+        }
+    }
+    .None
+}
+
+priv fn property_schema(t: Tool, a: Arg) -> str {
     let desc = std.json.encode(a.about)
     let body = match a.kind {
         .Text => "{\"type\":\"string\",\"description\":$desc}"
-        .Flag => "{\"type\":\"boolean\",\"description\":$desc}"
+        .Flag => {
+            if default_bool_for(t, a.key) is .Some(val) {
+                "{\"type\":\"boolean\",\"default\":$val,\"description\":$desc}"
+            } else {
+                "{\"type\":\"boolean\",\"description\":$desc}"
+            }
+        }
         .Count => "{\"type\":\"integer\",\"minimum\":0,\"description\":$desc}"
         .Choice(values) => "{\"type\":\"string\",\"enum\":${std.json.encode(values)},\"description\":$desc}"
         .Texts => "{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"string\"},\"description\":$desc}"
+        .Json => "{\"type\":\"object\",\"description\":$desc}"
     }
     "${std.json.encode(a.key)}:$body"
 }
 
-priv fn form_branch(f: Form, placed_keys: Vec<str>) -> str {
-    let parts: Vec<str> = []
-    if !f.needs.is_empty() { parts.push("\"required\":${std.json.encode(f.needs)}") }
-    let forbidden = [k.clone() for k in placed_keys if !f.needs.contains(k)]
-    if forbidden.len() == 1 {
-        parts.push("\"not\":{\"required\":[${std.json.encode(forbidden[0])}]}")
-    } else if forbidden.len() > 1 {
-        let clauses = ["{\"required\":[${std.json.encode(k)}]}" for k in forbidden]
-        parts.push("\"not\":{\"anyOf\":[${std.text.join(clauses, ",")}]}")
-    }
-    "{${std.text.join(parts, ",")}}"
-}
-
-/// Derives a JSON Schema object for the tool's input directly from `t.args` and `t.forms`.
+/// Derives a flat JSON Schema object for the tool's input (no top-level `oneOf`).
 pub fn input_schema(t: Tool) -> str {
-    let props = [property_schema(a) for a in t.args]
-    let placed_keys = [a.key.clone() for a in t.args if a.option.is_empty()]
-    let constraint = if t.forms.len() == 1 {
-        if t.forms[0].needs.is_empty() { "" } else { ",\"required\":${std.json.encode(t.forms[0].needs)}" }
-    } else if placed_keys.len() <= 1 && t.forms.any({ f => f.needs.is_empty() }) {
-        ""
+    let props: Vec<str> = []
+    if has_kind(t) {
+        let choices = [r.kind.clone() for r in t.routes]
+        let def = if t.default_kind.is_empty() { "" } else { ",\"default\":${std.json.encode(t.default_kind)}" }
+        props.push("\"kind\":{\"type\":\"string\",\"enum\":${std.json.encode(choices)}$def}")
+    }
+    for a in t.args { props.push(property_schema(t, a)) }
+    let req = if !has_kind(t) && t.routes.len() == 1 && !t.routes[0].needs.is_empty() {
+        ",\"required\":${std.json.encode(t.routes[0].needs)}"
     } else {
-        let branches = [form_branch(f, placed_keys) for f in t.forms]
-        ",\"oneOf\":[${std.text.join(branches, ",")}]"
+        ""
     }
-    "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}}$constraint,\"additionalProperties\":false}"
-}
-
-/// An argument for the command line. A leading `-` would make it an option.
-priv fn operand(key: str, text: str) -> str fails { Invalid } {
-    if text.is_empty() || text.starts_with("-") { fail Invalid { message: "`$key` cannot be empty or start with `-`" } }
-    if !text.starts_with("file://") { return text.clone() }
-    fallow.rpc.file_path(text) ?? { fail Invalid { message: "`$key` is not a valid URI of a local file" } }
-}
-
-priv fn parse_texts(key: str, v: std.json.Value, forbid_comma: bool) -> Vec<str> fails { Invalid } {
-    if !v.is_array() || v.len() == 0 { fail Invalid { message: "`$key` must be a non-empty list of strings" } }
-    let out: Vec<str> = []
-    for i in 0..v.len() {
-        let text: Option<str> = if v.at_view(i) is .Some(item) { item.as_str() } else { .None }
-        let .Some(word) = text else { fail Invalid { message: "`$key` must be a non-empty list of strings" } }
-        let clean = operand(key, word)?
-        if forbid_comma && clean.contains(",") { fail Invalid { message: "`$key` item `$word` cannot contain `,`" } }
-        out.push(clean)
-    }
-    out
-}
-
-priv fn parse_choice(key: str, v: std.json.Value, choices: Vec<str>) -> str fails { Invalid } {
-    let .Some(text) = v.as_str() else { fail Invalid { message: "`$key` must be a string" } }
-    let clean = operand(key, text)?
-    if !choices.contains(clean) {
-        fail Invalid { message: "there is no `$key` `$clean`; use ${std.text.join(choices, ", ")}" }
-    }
-    clean
-}
-
-priv fn parse_option(a: Arg, v: std.json.Value) -> Option<str> fails { Invalid } {
-    match a.kind {
-        .Flag => {
-            let .Some(on) = v.as_bool() else { fail Invalid { message: "`${a.key}` must be a boolean" } }
-            if on { .Some(a.option.clone()) } else { .None }
-        }
-        .Count => {
-            let .Some(n) = v.as_u64() else { fail Invalid { message: "`${a.key}` must be a non-negative integer" } }
-            .Some("${a.option}=$n")
-        }
-        .Text => {
-            let .Some(text) = v.as_str() else { fail Invalid { message: "`${a.key}` must be a string" } }
-            .Some("${a.option}=${operand(a.key, text)?}")
-        }
-        .Choice(choices) => .Some("${a.option}=${parse_choice(a.key, v, choices)?}")
-        .Texts => {
-            let items = parse_texts(a.key, v, true)?
-            .Some("${a.option}=${std.text.join(items, ",")}")
-        }
-    }
-}
-
-priv fn parse_placed(a: Arg, v: std.json.Value) -> Vec<str> fails { Invalid } {
-    match a.kind {
-        .Text => {
-            let .Some(text) = v.as_str() else { fail Invalid { message: "`${a.key}` must be a string" } }
-            [operand(a.key, text)?]
-        }
-        .Choice(choices) => [parse_choice(a.key, v, choices)?]
-        .Texts => parse_texts(a.key, v, false)?
-        _ => fail Invalid { message: "`${a.key}` is not a valid placed argument" }
-    }
-}
-
-priv fn arg_of(t: Tool, key: str) -> Option<Arg> {
-    for a in t.args { if a.key == key { return .Some(a.clone()) } }
-    .None
-}
-
-priv fn extract_entries(tool: str, t: Tool, input: std.json.Value) -> Map<str, std.json.Value> fails { Invalid } {
-    let out: Map<str, std.json.Value> = Map.new()
-    if input.is_null() { return out }
-    let .Object { keys, values } = input else { fail Invalid { message: "the arguments must be an object" } }
-    let legacy_check = !t.alias.is_empty() && tool == t.alias && t.name == "analyze"
-    for i in 0..keys.len() {
-        let raw_key = keys[i]
-        let key = if legacy_check && raw_key == "analysis" { "kind" } else { raw_key.clone() }
-        if out.contains(key) { fail Invalid { message: "duplicate argument `$raw_key`" } }
-        if arg_of(t, key).is_none() {
-            let allowed = [a.key.clone() for a in t.args]
-            if allowed.is_empty() { fail Invalid { message: "`$tool` accepts no arguments, got `$raw_key`" } }
-            fail Invalid { message: "`$tool` does not accept `$raw_key`; allowed: ${std.text.join(allowed, ", ")}" }
-        }
-        out.insert(key, values[i].clone())
-    }
-    out
-}
-
-priv fn match_form(tool: str, t: Tool, placed_keys: Vec<str>) -> Form fails { Invalid } {
-    let sorted = placed_keys.clone()
-    sorted.sort()
-    for f in t.forms {
-        let needs = f.needs.clone()
-        needs.sort()
-        if needs == sorted { return f.clone() }
-    }
-    let given = if sorted.is_empty() { "none" } else { std.text.join(sorted, ", ") }
-    let expected = [if f.needs.is_empty() { "none" } else { std.text.join(f.needs, " + ") } for f in t.forms]
-    fail Invalid { message: "`$tool` does not accept these arguments ($given); expected one of: ${std.text.join(expected, "; ")}" }
-}
-
-/// Validates JSON arguments for a tool and translates them into a CLI `Call`.
-pub fn arguments(tool: str, input: std.json.Value) -> Call fails { Invalid } {
-    let .Some(t) = find(tool) else { fail Invalid { message: "there is no tool `$tool`" } }
-    let entries = extract_entries(tool, t, input)?
-    let placed_keys: Vec<str> = []
-    let placed_vals: Map<str, Vec<str>> = Map.new()
-    let opt_vals: Map<str, str> = Map.new()
-    let approved: Option<str> = .None
-    for a in t.args {
-        let .Some(v) = entries.get_cloned(a.key) else { continue }
-        if a.option.is_empty() {
-            placed_keys.push(a.key.clone())
-            let vals = parse_placed(a, v)?
-            if a.key == "plan_id" { approved = .Some(vals[0].clone()) } else { placed_vals.insert(a.key.clone(), vals) }
-        } else if parse_option(a, v)? is .Some(word) {
-            opt_vals.insert(a.key.clone(), word)
-        }
-    }
-    let form = match_form(tool, t, placed_keys)?
-    let args: Vec<str> = []
-    for word in form.argv {
-        if word.len() > 2 && word.starts_with("{") && word.ends_with("}") {
-            let key = word[1..word.len() - 1]
-            for item in placed_vals.get_cloned(key) ?? [] { args.push(item.clone()) }
-        } else {
-            args.push(word.clone())
-        }
-    }
-    for a in t.args {
-        if !a.option.is_empty() && opt_vals.get_cloned(a.key) is .Some(word) { args.push(word) }
-    }
-    Call { args, approved }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}}$req,\"additionalProperties\":false}"
 }

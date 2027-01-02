@@ -65,8 +65,18 @@ priv fn root_field(v: std.json.Value, key: str) -> Option<str> fails { Remote } 
     .Some(text)
 }
 
+priv fn read_tool_names() -> Vec<str> {
+    let names = [t.name.clone() for t in fallow.tools.reads()]
+    for a in fallow.tools.aliases() {
+        if fallow.tools.find(a.tool) is .Some(t) && (t.effect is .Reads) && !names.contains(a.name) {
+            names.push(a.name.clone())
+        }
+    }
+    names
+}
+
 priv fn capabilities() -> str {
-    let names = ["\"blood-fallow.${t.name}\"" for t in fallow.tools.reads()]
+    let names = ["\"blood-fallow.$n\"" for n in read_tool_names()]
     "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":0,\"save\":{\"includeText\":false}},\"hoverProvider\":true,\"executeCommandProvider\":{\"commands\":[${std.text.join(names, ",")}]}},\"serverInfo\":{\"name\":\"blood-fallow\",\"version\":\"${fallow.report.VERSION}\"}}"
 }
 
@@ -126,22 +136,29 @@ priv fn hover(s: Session, params: std.json.Value, run: (str, Vec<str>) -> fallow
     "{\"contents\":{\"kind\":\"plaintext\",\"value\":${std.json.encode(reply.text.trim())}}}"
 }
 
+priv fn command_input(params: std.json.Value) -> Result<std.json.Value, str> {
+    let .Some(list) = params.get_view("arguments") else { return .Ok(.Null) }
+    if !list.is_array() && !list.is_null() { return .Err("`arguments` must be a list") }
+    if list.at_view(1).is_some() { return .Err("`arguments` must have one object") }
+    if list.at_view(0) is .Some(first) { return .Ok(first.to_owned()) }
+    .Ok(.Null)
+}
+
 /// `workspace/executeCommand` takes the same arguments as the MCP tool, in one object.
 priv fn execute(s: Session, id: str, params: std.json.Value, run: (str, Vec<str>) -> fallow.rpc.Reply) -> str {
     let command = fallow.rpc.text_field(params, "command") ?? ""
     let name = if command.starts_with("blood-fallow.") { command[13..command.len()].clone() } else { "" }
-    if !fallow.tools.reads().any({ t => fallow.tools.matches_name(t, name) }) { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "there is no command `$command`") }
-    let input: std.json.Value = .Null
-    if params.get_view("arguments") is .Some(list) {
-        if !list.is_array() && !list.is_null() { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "`arguments` must be a list") }
-        if list.at_view(1).is_some() { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "`arguments` must have one object") }
-        if list.at_view(0) is .Some(first) { input = first.to_owned() }
+    if !read_tool_names().contains(name) { return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, "there is no command `$command`") }
+    let input = match command_input(params) {
+        .Ok(val) => val
+        .Err(msg) => return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, msg)
     }
-    let call = try { fallow.tools.arguments(name, input)? } catch {
-        fallow.tools.Invalid { message } => return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, message)
+    let call = try { fallow.tools.args.arguments(name, input)? } catch {
+        fallow.tools.args.Invalid { message, .. } => return fallow.rpc.failure(id, fallow.rpc.INVALID_PARAMS, message)
     }
     let reply = run(s.root, call.args)
-    if reply.ok { fallow.rpc.result(id, reply.text.trim()) } else { fallow.rpc.failure(id, REQUEST_FAILED, reply.text.trim()) }
+    if !reply.ok { return fallow.rpc.failure(id, REQUEST_FAILED, reply.text.trim()) }
+    fallow.rpc.result(id, if call.text { std.json.encode(reply.text) } else { reply.text.trim() })
 }
 
 priv const REQUEST_FAILED: i64 = -32803
