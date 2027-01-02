@@ -132,9 +132,16 @@ Find the first incorrect stage before editing:
 ### Lookup
 
 - `src/graph_index.blood`: file-level dependency index with forward edges,
-  reverse edges, referenced symbols, and transitive closure.
+  reverse edges, referenced symbols, transitive closure, shortest file paths,
+  and directed file cycles.
 - `src/impact.blood`: impact closure, multi-hop symbol call chains, and symbol
   impact lookups with JSON and human renderers.
+- `src/query.blood`: `graph-query` op catalog, batch JSON validation with
+  nearest-name and rename hints, and single-`Input` batch execution.
+- `src/query_ops.blood`: execution of the 12 `graph.*` and `facts.*` read-only
+  query operations.
+- `src/inspect_compact.blood`: compact `inspect --format compact` plain-text
+  renderer bounded to 1,024 UTF-8 bytes with exact truncation counts.
 - `src/lookup_base.blood`: shared lookup helpers for file resolution, symbol
   resolution, definition metadata, shortest paths, reference visits, and
   protocol v1 envelopes.

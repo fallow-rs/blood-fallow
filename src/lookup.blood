@@ -10,6 +10,7 @@ pub enum Query {
     File(str)
     Symbol(str)
     Impact(str)
+    Batch(str)
     Guard(Vec<str>)
 }
 
@@ -20,7 +21,7 @@ pub fn request(command: str, args: Vec<str>, option: Option<Query>, chain: fallo
         let expected = match q {
             .Trace(_, _) | .SymbolImpact(_) | .Path(_, _) | .Dependency(_) => "trace"
             .Clone(_) => "duplication"
-            .File(_) | .Symbol(_) | .Impact(_) => "inspect"
+            .File(_) | .Symbol(_) | .Impact(_) | .Batch(_) => "inspect"
             .Guard(_) => "guard"
         }
         if command != expected { fail problem("use this option with `$expected`") }
@@ -33,7 +34,7 @@ pub fn request(command: str, args: Vec<str>, option: Option<Query>, chain: fallo
             if chain.limit.is_some() && chain.callers && !chain.callees { fail problem("`--limit` only limits callees and has no effect with `--callers` alone") }
             .Some(.Trace(args[0].clone(), chain))
         }
-        "inspect" => fail problem("`inspect` needs `--file PATH`, `--symbol SYMBOL`, or `--impact-closure PATH`")
+        "inspect" => fail problem("`inspect` needs `--file PATH`, `--symbol SYMBOL`, `--impact-closure PATH`, or `--query JSON`")
         "guard" => {
             if args.is_empty() { fail problem("`guard` needs at least one source file") }
             .Some(.Guard(args.clone()))
@@ -52,13 +53,14 @@ pub fn Query.command(q: Query) -> str {
         .Clone(_) => "duplication --trace"
         .File(_) | .Symbol(_) => "inspect"
         .Impact(_) => "inspect --impact-closure"
+        .Batch(_) => "inspect --query"
         .Guard(_) => "guard"
     }
 }
 
 pub fn Query.checks(q: Query) -> Vec<str> {
     match q {
-        .Trace(_, _) | .SymbolImpact(_) | .Path(_, _) | .Dependency(_) | .Impact(_) => []
+        .Trace(_, _) | .SymbolImpact(_) | .Path(_, _) | .Dependency(_) | .Impact(_) | .Batch(_) => []
         .File(_) | .Symbol(_) => [a.clone() for a in fallow.analysis.ANALYSES]
         .Guard(_) => ["architecture"]
         .Clone(_) => ["duplication"]
@@ -200,7 +202,73 @@ priv fn show_findings(mut out: str, findings: Vec<fallow.finding.Finding>) {
     }
 }
 
-priv fn inspect(input: fallow.analysis.Input, findings: Vec<fallow.finding.Finding>, file: u64, symbol: Option<u64>, json: bool) -> str {
+priv fn dead_reason(input: fallow.analysis.Input, id: u64) -> str {
+    let tail = if fallow.unread.reachable(input.graph, input.project.unread, input.sources, input.facts)[id] {
+        " Code that blood-fallow could not read can use it."
+    } else {
+        ""
+    }
+    "No entry point, public API, external caller, or test reaches this definition.$tail"
+}
+
+priv fn reach_chain_reason(input: fallow.analysis.Input, api: Vec<bool>, roots: Vec<u64>, tests: Vec<u64>, id: u64) -> str {
+    let g: view fallow.graph.Graph = input.graph
+    let prod_route = fallow.lookup.base.shortest(g.edges, roots, id)
+    if !prod_route.is_empty() {
+        let head = g.defs[prod_route[0]]
+        let tag = if head.external { "External caller" } else if api[head.package] && !head.bencher && !fallow.dead.is_entry(input.project.packages, head) { "Public API" } else { "Entry point" }
+        return "$tag ${std.text.join([g.defs[i].path.clone() for i in prod_route], " -> ")}"
+    }
+    let test_route = fallow.lookup.base.shortest(g.edges, tests, id)
+    if !test_route.is_empty() {
+        return "Test ${std.text.join([g.defs[i].path.clone() for i in test_route], " -> ")}"
+    }
+    dead_reason(input, id)
+}
+
+priv fn file_identity_json(input: fallow.analysis.Input, reach: fallow.dead.Reach, roots: Vec<u64>, tests: Vec<u64>, file: u64) -> str {
+    let g: view fallow.graph.Graph = input.graph
+    let path = input.sources[file].path
+    let index = fallow.graph.index.build(g, input.sources)
+    let is_reachable = false
+    let export_count: u64 = 0
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if d.file != file { continue }
+        if reach.tested[id] { is_reachable = true }
+        if fallow.graph.is_named(d.kind) && !(d.visibility is .Priv) { export_count += 1 }
+    }
+    let is_entry = roots.any({ id => g.defs[id].file == file }) || tests.any({ id => g.defs[id].file == file })
+    "{\"file\":${std.json.encode(path)},\"is_reachable\":$is_reachable,\"is_entry_point\":$is_entry,\"export_count\":$export_count,\"import_count\":${index.out[file].len()},\"imported_by_count\":${index.back[file].len()}}"
+}
+
+priv fn symbol_identity_json(input: fallow.analysis.Input, api: Vec<bool>, reach: fallow.dead.Reach, roots: Vec<u64>, tests: Vec<u64>, file: u64, id: u64) -> str {
+    let g: view fallow.graph.Graph = input.graph
+    let file_reachable = for i in 0..g.defs.len() {
+        if g.defs[i].file == file && reach.tested[i] { break true }
+    } else {
+        false
+    }
+    let is_entry = roots.contains(id) || tests.contains(id)
+    let is_used = reach.tested[id]
+    let reason = reach_chain_reason(input, api, roots, tests, id)
+    "{\"symbol\":${std.json.encode(g.defs[id].path)},\"file_reachable\":$file_reachable,\"is_entry_point\":$is_entry,\"is_used\":$is_used,\"reason\":${std.json.encode(reason)}}"
+}
+
+priv fn inspect_target_identity(input: fallow.analysis.Input, c: fallow.config.Config, file: u64, symbol: Option<u64>) -> (str, str) {
+    let api = fallow.partial.api(input.graph, input.project, input.sources, input.facts, c.internalPackages)
+    let reach = fallow.unread.widen(
+        fallow.dead.trace(input.graph, input.types, api, input.project.packages)
+        input.graph, input.project.unread, input.sources, input.facts
+    )
+    let (roots, tests) = fallow.dead.roots(input.graph, api, input.project.packages)
+    if symbol is .Some(id) {
+        return ("{\"type\":\"symbol\",\"symbol\":${std.json.encode(input.graph.defs[id].path)}}", symbol_identity_json(input, api, reach, roots, tests, file, id))
+    }
+    ("{\"type\":\"file\",\"file\":${std.json.encode(input.sources[file].path)}}", file_identity_json(input, reach, roots, tests, file))
+}
+
+priv fn inspect(input: fallow.analysis.Input, c: fallow.config.Config, findings: Vec<fallow.finding.Finding>, file: u64, symbol: Option<u64>, format: fallow.report.Format) -> str {
     let g: view fallow.graph.Graph = input.graph
     let path = input.sources[file].path
     let selected = [if symbol is .Some(id) { i == id } else { g.defs[i].file == file } for i in 0..g.defs.len()]
@@ -221,8 +289,13 @@ priv fn inspect(input: fallow.analysis.Input, findings: Vec<fallow.finding.Findi
         metrics.push(f.clone())
     }
     let active = [f.clone() for f in findings if applies_to(f, path, symbol, g)]
-    if json {
-        let info = "\"file\":${std.json.encode(path)},\"definitions\":${std.json.encode(defs)},\"references\":${std.json.encode(refs)}"
+    if format is .Compact {
+        let sym_name: Option<str> = if symbol is .Some(id) { .Some(g.defs[id].path.clone()) } else { .None }
+        return fallow.inspect.compact.render(path, sym_name, active, metrics)
+    }
+    if format is .Json {
+        let (target, identity) = inspect_target_identity(input, c, file, symbol)
+        let info = "\"file\":${std.json.encode(path)},\"target\":$target,\"identity\":$identity,\"definitions\":${std.json.encode(defs)},\"references\":${std.json.encode(refs)}"
         return fallow.lookup.base.envelope("inspect-target", "$info,\"complexity\":${std.json.encode(metrics)},\"findings\":${fallow.report.findings_json(active, .None)}")
     }
     let out = "${fallow.text.line(path)}\nDefinitions (${defs.len()})\n"
@@ -264,21 +337,34 @@ priv fn guard(input: fallow.analysis.Input, c: fallow.config.Config, findings: V
     if json { fallow.lookup.base.envelope("guard", "\"files\":[${std.text.join(files, ",")}]") } else { out }
 }
 
-priv fn render_inspect_query(q: Query, input: fallow.analysis.Input, findings: Vec<fallow.finding.Finding>, json: bool) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+priv fn render_inspect_query(q: Query, input: fallow.analysis.Input, c: fallow.config.Config, findings: Vec<fallow.finding.Finding>, format: fallow.report.Format) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
     match q {
-        .File(file) => inspect(input, findings, fallow.lookup.base.file_id(input, file)?, .None, json)
+        .File(file) => inspect(input, c, findings, fallow.lookup.base.file_id(input, file)?, .None, format)
         .Symbol(name) => {
             let id = fallow.lookup.base.symbol_id(input, name)?
-            inspect(input, findings, input.graph.defs[id].file, .Some(id), json)
+            inspect(input, c, findings, input.graph.defs[id].file, .Some(id), format)
         }
-        .Impact(file) => fallow.impact.closure_report(input, fallow.lookup.base.file_id(input, file)?, json)
+        .Impact(file) => {
+            if !(format is .Human | .Json) { fail problem("use `--format human` or `--format json` for a lookup") }
+            fallow.impact.closure_report(input, fallow.lookup.base.file_id(input, file)?, format is .Json)
+        }
         _ => ""
     }
 }
 
+priv fn check_format(q: Query, format: fallow.report.Format) fails { fallow.project.Problem } {
+    if q is .File(_) | .Symbol(_) {
+        if !(format is .Human | .Json | .Compact) {
+            fail problem("use `--format human`, `--format json`, or `--format compact` for `inspect`")
+        }
+        return
+    }
+    if !(format is .Human | .Json) { fail problem("use `--format human` or `--format json` for a lookup") }
+}
+
 pub fn render(q: Query, input: fallow.analysis.Input, c: fallow.config.Config, findings: Vec<fallow.finding.Finding>, format: fallow.report.Format) -> str needs { std.sys.Fs } fails { fallow.project.Problem } {
+    check_format(q, format)?
     let json = format is .Json
-    if !json && !(format is .Human) { fail problem("use `--format human` or `--format json` for a lookup") }
     match q {
         .Trace(name, chain) => fallow.impact.trace_chain(input, c, name, chain, json)?
         .SymbolImpact(name) => fallow.impact.symbol_impact(input, name, json)?
@@ -286,6 +372,6 @@ pub fn render(q: Query, input: fallow.analysis.Input, c: fallow.config.Config, f
         .Dependency(name) => dependency(input, name, json)?
         .Clone(key) => clone_group(findings, key, json)?
         .Guard(paths) => guard(input, c, findings, paths, json)?
-        _ => render_inspect_query(q, input, findings, json)?
+        _ => render_inspect_query(q, input, c, findings, format)?
     }
 }

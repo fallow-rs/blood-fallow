@@ -1,0 +1,83 @@
+namespace fallow.inspect.compact.tests
+
+priv fn make_finding(rule: str, path: str, line: u64, end_line: u64, symbol: str, message: str) -> fallow.finding.Finding {
+    let f = fallow.finding.make(rule.clone(), "$rule:$path:$line:$symbol", message.clone(), fallow.finding.Place {
+        path: path.clone(), line, end_line
+    })
+    f.for_symbol(symbol)
+}
+
+test "render orders findings by category and formats complexity and duplication" {
+    let dup = make_finding("code-duplication", "src/a.blood", 40, 52, "", "duplicated tokens")
+    dup.related.push(fallow.finding.Place { path: "src/b.blood", line: 10, end_line: 22 })
+    let findings: Vec<fallow.finding.Finding> = [
+        make_finding("stale-suppression", "src/a.blood", 5, 5, "", "no finding matches")
+        dup
+        make_finding("complexity", "src/a.blood", 14, 45, "app.load", "high complexity")
+        make_finding("boundary-violation", "src/a.blood", 8, 9, "app.load", "must not use data")
+        make_finding("dead-public", "src/a.blood", 2, 3, "app.unused", "nothing uses function `app.unused`")
+    ]
+    let metrics: Vec<fallow.syntax.Function> = [
+        fallow.syntax.Function { name: "app.load", line: 14, end_line: 45, cyclomatic: 21, cognitive: 30 }
+    ]
+    let text = fallow.inspect.compact.render("src/a.blood", .None, findings, metrics)
+    assert text.len() <= fallow.inspect.compact.MAX_BYTES
+    assert text.ends_with("\n")
+    let lines = [line.clone() for line in text.lines()]
+    assert lines.len() == 6
+    assert lines[0] == "blood-fallow src/a.blood"
+    assert lines[1] == "finding dead-public src/a.blood:2 nothing uses function `app.unused`"
+    assert lines[2] == "finding boundary-violation src/a.blood:8 must not use data"
+    assert lines[3] == "finding complexity src/a.blood:14 app.load cyclomatic 21 cognitive 30"
+    assert lines[4] == "finding code-duplication src/a.blood:40 13 lines duplicated at src/b.blood:10"
+    assert lines[5] == "finding stale-suppression src/a.blood:5 no finding matches"
+}
+
+test "render anchors duplication on the inspected file when it is in related places" {
+    let dup = make_finding("code-duplication", "src/a.blood", 5, 15, "", "duplicated tokens")
+    dup.related.push(fallow.finding.Place { path: "src/b.blood", line: 8, end_line: 18 })
+    dup.related.push(fallow.finding.Place { path: "src/c.blood", line: 12, end_line: 22 })
+    let text = fallow.inspect.compact.render("src/c.blood", .None, [dup], [])
+    let lines = [line.clone() for line in text.lines()]
+    assert lines == [
+        "blood-fallow src/c.blood"
+        "finding code-duplication src/c.blood:12 11 lines duplicated at src/a.blood:5"
+    ]
+}
+
+test "render includes symbol in header when targeting a symbol" {
+    let text = fallow.inspect.compact.render("src/a.blood", .Some("app.run"), [], [])
+    assert text == "blood-fallow src/a.blood app.run\n"
+}
+
+test "render caps output at 1024 bytes with exact shown plus truncated accounting" {
+    let findings: Vec<fallow.finding.Finding> = []
+    for i in 1..=60 {
+        findings.push(make_finding("dead-private", "src/big.blood", i, i + 1, "app.f$i", "nothing uses function `app.f$i` in this module"))
+    }
+    let text = fallow.inspect.compact.render("src/big.blood", .None, findings, [])
+    assert text.len() <= fallow.inspect.compact.MAX_BYTES
+    assert text.ends_with("\n")
+    assert (try std.text.from_utf8_slice(std.bytes.of_str(text))).ok().is_some()
+    let lines = [line.clone() for line in text.lines()]
+    assert lines[0] == "blood-fallow src/big.blood"
+    let shown: u64 = 0
+    for line in lines { if line.starts_with("finding ") { shown += 1 } }
+    let last = lines[lines.len() - 1]
+    assert last == "truncated ${60 - shown} more"
+    assert shown > 0 && shown < 60
+}
+
+test "render truncates long UTF-8 paths cleanly without splitting multi-byte scalars" {
+    let long_dir = std.text.repeat("\u{00e9}/", 300)
+    let path = "${long_dir}mod.blood"
+    let findings: Vec<fallow.finding.Finding> = [
+        make_finding("dead-public", path, 1, 2, "app.f", std.text.repeat("\u{2603}", 150))
+    ]
+    let text = fallow.inspect.compact.render(path, .None, findings, [])
+    assert text.len() <= fallow.inspect.compact.MAX_BYTES
+    assert text.ends_with("\n")
+    assert (try std.text.from_utf8_slice(std.bytes.of_str(text))).ok().is_some()
+    assert text.starts_with("blood-fallow ")
+    assert text.contains("...")
+}

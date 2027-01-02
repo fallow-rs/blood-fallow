@@ -52,9 +52,14 @@ describe("generate-agent-docs tables phase", () => {
     assert.ok(mcpTable.includes("| Tool | Kinds |"));
     assert.ok(mcpTable.includes("`dead-code`"));
     assert.ok(mcpTable.includes("`tasks`"));
+    const queryOpsTable = renderBlock("query-ops", manifest);
+    assert.ok(queryOpsTable.includes("| Op | Parameters | Result |"));
+    assert.ok(queryOpsTable.includes("| `graph.modules` |"));
+    assert.ok(queryOpsTable.includes("| `graph.affectedPackages` |"));
+    assert.ok(queryOpsTable.includes("| `facts.complexity` |"));
   });
 
-  it("rewrites all 7 generated block types deterministically and detects deliberate drift", () => {
+  it("rewrites all 8 generated block types deterministically and detects deliberate drift", () => {
     const manifest = JSON.parse(readFileSync(SCHEMA_V3_FIXTURE, "utf8"));
     withTempDir((rootDir) => {
       cpSync(join(REPO_ROOT, "skills"), join(rootDir, "skills"), { recursive: true });
@@ -179,7 +184,15 @@ describe("generate-agent-docs tables phase", () => {
       const jsonDoc = join(rootDir, "skills", "blood-fallow", "references", "json.md");
       writeFileSync(
         jsonDoc,
-        "<!-- generated:exit-codes:start -->\noutdated\n<!-- generated:exit-codes:end -->\n",
+        [
+          "<!-- generated:query-ops:start -->",
+          "outdated",
+          "<!-- generated:query-ops:end -->",
+          "<!-- generated:exit-codes:start -->",
+          "outdated",
+          "<!-- generated:exit-codes:end -->",
+          "",
+        ].join("\n"),
         "utf8",
       );
       assert.equal(main(["--schema-file", SCHEMA_V3_FIXTURE, "--root", rootDir, "--check"]), 1);

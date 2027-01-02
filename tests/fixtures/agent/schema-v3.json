@@ -100,8 +100,8 @@
     },
     {
       "name": "inspect",
-      "usage": "blood-fallow inspect --file PATH | --symbol SYMBOL | --impact-closure PATH",
-      "summary": "Show definitions, references, complexity, findings, or transitive impact closure.",
+      "usage": "blood-fallow inspect --file PATH | --symbol SYMBOL | --impact-closure PATH | --query JSON",
+      "summary": "Show definitions, references, complexity, findings, impact closure, or batch graph queries.",
       "agent_use": "run"
     },
     {
@@ -245,6 +245,7 @@
     "--file",
     "--symbol",
     "--impact-closure",
+    "--query",
     "--symbol-impact",
     "--callers",
     "--callees",
@@ -314,6 +315,7 @@
         "duplication --trace",
         "inspect",
         "inspect --impact-closure",
+        "inspect --query",
         "guard",
         "project",
         "project info",
@@ -358,6 +360,7 @@
         "duplication --trace",
         "inspect",
         "inspect --impact-closure",
+        "inspect --query",
         "guard",
         "project",
         "project info",
@@ -396,6 +399,7 @@
         "duplication --trace",
         "inspect",
         "inspect --impact-closure",
+        "inspect --query",
         "guard",
         "project",
         "project info",
@@ -440,6 +444,7 @@
         "duplication --trace",
         "inspect",
         "inspect --impact-closure",
+        "inspect --query",
         "guard",
         "project",
         "project info",
@@ -482,6 +487,7 @@
         "duplication --trace",
         "inspect",
         "inspect --impact-closure",
+        "inspect --query",
         "guard",
         "project",
         "project info",
@@ -522,6 +528,7 @@
         "duplication --trace",
         "inspect",
         "inspect --impact-closure",
+        "inspect --query",
         "guard",
         "project",
         "project info",
@@ -1093,6 +1100,16 @@
         "inspect --impact-closure"
       ],
       "description": "Show files transitively affected by changes to PATH."
+    },
+    {
+      "name": "--query",
+      "aliases": [],
+      "value": "JSON",
+      "commands": [
+        "inspect",
+        "inspect --query"
+      ],
+      "description": "Run 1 to 32 graph or fact queries in one batch."
     },
     {
       "name": "--symbol-impact",
@@ -1701,6 +1718,115 @@
     "error",
     "warn",
     "off"
+  ],
+  "query_ops": [
+    {
+      "op": "graph.modules",
+      "params": [
+        "files[]",
+        "exclude[]",
+        "package[]",
+        "reachable?",
+        "entry?",
+        "minFanIn?",
+        "minFanOut?"
+      ],
+      "result": "[{path, package, namespace, isEntry, isReachable, isTestReachable, fanIn, fanOut, importCount, exportCount}]"
+    },
+    {
+      "op": "graph.importers",
+      "params": [
+        "path",
+        "files[]",
+        "exclude[]"
+      ],
+      "result": "[path]"
+    },
+    {
+      "op": "graph.imports",
+      "params": [
+        "path",
+        "files[]",
+        "exclude[]"
+      ],
+      "result": "[path]"
+    },
+    {
+      "op": "graph.cycles",
+      "params": [
+        "files[]"
+      ],
+      "result": "[[path, ...]]"
+    },
+    {
+      "op": "graph.shortestPath",
+      "params": [
+        "from",
+        "to"
+      ],
+      "result": "{reachable, hops, path[], edges[{from, to}], unresolved[]}"
+    },
+    {
+      "op": "graph.impactClosure",
+      "params": [
+        "files[]"
+      ],
+      "result": "{inDiff[], affected[], affectedPackages[], coordinationGaps[{changedFile, consumerFile, symbols[]}], unresolved[]}"
+    },
+    {
+      "op": "graph.affectedPackages",
+      "params": [
+        "files[]"
+      ],
+      "result": "{packages[], unresolved[]}"
+    },
+    {
+      "op": "facts.imports",
+      "params": [
+        "files[]",
+        "exclude[]",
+        "source[]"
+      ],
+      "result": "[{path, line, source, packageName, resolvedPath, names[]}]"
+    },
+    {
+      "op": "facts.exports",
+      "params": [
+        "files[]",
+        "exclude[]",
+        "name[]"
+      ],
+      "result": "[{path, line, name, symbol, kind}]"
+    },
+    {
+      "op": "facts.callees",
+      "params": [
+        "files[]",
+        "exclude[]",
+        "name[]"
+      ],
+      "result": "[{path, line, name}]"
+    },
+    {
+      "op": "facts.dependencies",
+      "params": [
+        "files[]",
+        "exclude[]",
+        "package[]"
+      ],
+      "result": "[{packageName, package, files[], importCount}]"
+    },
+    {
+      "op": "facts.complexity",
+      "params": [
+        "files[]",
+        "exclude[]",
+        "minCyclomatic?",
+        "minCognitive?",
+        "minLines?"
+      ],
+      "result": "[{path, name, line, cyclomatic, cognitive, lineCount}]"
+    }
   ],
   "rules": [
     {
@@ -2825,6 +2951,9 @@
               "$ref": "#/$defs/symbol-impact"
             },
             {
+              "$ref": "#/$defs/graph-query"
+            },
+            {
               "$ref": "#/$defs/guard"
             },
             {
@@ -2987,6 +3116,15 @@
         },
         "exit_code": {
           "const": 2
+        },
+        "code": {
+          "type": "string"
+        },
+        "help": {
+          "type": "string"
+        },
+        "context": {
+          "$ref": "#/$defs/strings"
         }
       }
     },
@@ -3977,6 +4115,102 @@
         "file": {
           "type": "string"
         },
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "type",
+                "file"
+              ],
+              "properties": {
+                "type": {
+                  "const": "file"
+                },
+                "file": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "type",
+                "symbol"
+              ],
+              "properties": {
+                "type": {
+                  "const": "symbol"
+                },
+                "symbol": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
+        "identity": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "file",
+                "is_reachable",
+                "is_entry_point",
+                "export_count",
+                "import_count",
+                "imported_by_count"
+              ],
+              "properties": {
+                "file": {
+                  "type": "string"
+                },
+                "is_reachable": {
+                  "type": "boolean"
+                },
+                "is_entry_point": {
+                  "type": "boolean"
+                },
+                "export_count": {
+                  "$ref": "#/$defs/count"
+                },
+                "import_count": {
+                  "$ref": "#/$defs/count"
+                },
+                "imported_by_count": {
+                  "$ref": "#/$defs/count"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": [
+                "symbol",
+                "file_reachable",
+                "is_entry_point",
+                "is_used",
+                "reason"
+              ],
+              "properties": {
+                "symbol": {
+                  "type": "string"
+                },
+                "file_reachable": {
+                  "type": "boolean"
+                },
+                "is_entry_point": {
+                  "type": "boolean"
+                },
+                "is_used": {
+                  "type": "boolean"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        },
         "definitions": {
           "$ref": "#/$defs/definitions"
         },
@@ -4180,6 +4414,52 @@
             "bounded",
             "unavailable"
           ]
+        }
+      }
+    },
+    "graph-query": {
+      "required": [
+        "kind",
+        "exit_code",
+        "results"
+      ],
+      "properties": {
+        "kind": {
+          "const": "graph-query"
+        },
+        "exit_code": {
+          "const": 0
+        },
+        "results": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "required": [
+              "op",
+              "data"
+            ],
+            "properties": {
+              "op": {
+                "enum": [
+                  "graph.modules",
+                  "graph.importers",
+                  "graph.imports",
+                  "graph.cycles",
+                  "graph.shortestPath",
+                  "graph.impactClosure",
+                  "graph.affectedPackages",
+                  "facts.imports",
+                  "facts.exports",
+                  "facts.callees",
+                  "facts.dependencies",
+                  "facts.complexity"
+                ]
+              },
+              "data": {}
+            }
+          }
         }
       }
     },

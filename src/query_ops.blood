@@ -1,0 +1,934 @@
+/// Read-only execution of all 12 `graph.*` and `facts.*` batch query operations.
+namespace fallow.query.ops
+
+/// Which pre-indexed tables a query batch requires.
+@derive(Copy)
+pub struct Needs {
+    pub modules: bool = false
+    pub imports: bool = false
+    pub callees: bool = false
+}
+
+/// Pre-indexed read-only view built once per batch for O(matched) query execution.
+pub struct Context {
+    pub index: fallow.graph.index.Index
+    id_by_rel: Map<str, u64>
+    canonical_root: str
+    file_entry: Vec<bool>
+    file_reachable: Vec<bool>
+    file_test_reachable: Vec<bool>
+    file_import_count: Vec<u64>
+    file_export_count: Vec<u64>
+    file_namespace: Vec<str>
+    imports_by_file: Vec<Vec<ImportGroup>>
+    callees_by_file: Vec<Vec<CalleeRow>>
+}
+
+priv fn build_file_maps(input: fallow.analysis.Input, internal_packages: Vec<str>, mut entry: Vec<bool>, mut reachable: Vec<bool>, mut test_reach: Vec<bool>) {
+    let g: view fallow.graph.Graph = input.graph
+    let api = fallow.partial.api(g, input.project, input.sources, input.facts, internal_packages)
+    let (prod_roots, test_roots) = fallow.dead.roots(g, api, input.project.packages)
+    for id in prod_roots { entry[g.defs[id].file] = true }
+    for id in test_roots { entry[g.defs[id].file] = true }
+    let raw_reach = fallow.dead.trace(g, input.types, api, input.project.packages)
+    let reach = fallow.unread.widen(raw_reach, g, input.project.unread, input.sources, input.facts)
+    for id in 0..g.defs.len() {
+        let f = g.defs[id].file
+        if reach.tested[id] { reachable[f] = true }
+        if reach.by_tests[id] { test_reach[f] = true }
+    }
+}
+
+priv fn count_file_metrics(input: fallow.analysis.Input, n: u64) -> (Vec<u64>, Vec<u64>, Vec<str>) {
+    let g: view fallow.graph.Graph = input.graph
+    let imports = Vec.filled<u64>(n, 0)
+    let exports = Vec.filled<u64>(n, 0)
+    for id in 0..g.defs.len() {
+        let d = g.defs[id]
+        if fallow.graph.is_named(d.kind) && !(d.visibility is .Priv) { exports[d.file] += 1 }
+        for e in g.resolved(id) {
+            if g.defs[e].file != d.file { imports[d.file] += 1 }
+        }
+    }
+    let namespaces: Vec<str> = []
+    for f in 0..n {
+        let ns = ""
+        for cand in input.facts[f].namespaces {
+            if !cand.is_empty() {
+                ns = cand.clone()
+                break
+            }
+        }
+        namespaces.push(ns)
+    }
+    (imports, exports, namespaces)
+}
+
+/// Builds the shared per-batch query index from one `Input`.
+pub fn prepare_context(input: fallow.analysis.Input, internal_packages: Vec<str>, needs: Needs) -> Context needs { std.sys.Fs } {
+    let index = fallow.graph.index.build(input.graph, input.sources)
+    let n = index.files.len()
+    let id_by_rel: Map<str, u64> = Map.new()
+    for i in 0..n { id_by_rel.insert(index.files[i].clone(), i) }
+    let canonical_root = std.sys.Fs.resolve(input.project.root) ?? ""
+    let file_entry = Vec.filled<bool>(n, false)
+    let file_reachable = Vec.filled<bool>(n, false)
+    let file_test_reachable = Vec.filled<bool>(n, false)
+    let (file_import_count, file_export_count, file_namespace) = if needs.modules {
+        build_file_maps(input, internal_packages, mut file_entry, mut file_reachable, mut file_test_reachable)
+        count_file_metrics(input, n)
+    } else {
+        (Vec.new<u64>(), Vec.new<u64>(), Vec.new<str>())
+    }
+    let imports_by_file: Vec<Vec<ImportGroup>> = if needs.imports { build_all_imports(input) } else { [] }
+    let callees_by_file: Vec<Vec<CalleeRow>> = if needs.callees { build_all_callees(input) } else { [] }
+    Context {
+        index, id_by_rel, canonical_root
+        file_entry, file_reachable, file_test_reachable
+        file_import_count, file_export_count, file_namespace
+        imports_by_file, callees_by_file
+    }
+}
+
+priv fn normalize_rel(raw: str) -> Option<str> {
+    let clean = raw.replace("\\", "/")
+    if clean.starts_with("/") { return .None }
+    let parts: Vec<str> = []
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            let _ = (try parts.pop()).ok() ?? { return .None }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "/")) }
+}
+
+priv fn strip_prefix_path(path: str, prefix: str) -> Option<str> {
+    if prefix.is_empty() { return .None }
+    let p = if prefix.ends_with("/") { prefix[0..prefix.len() - 1] } else { prefix }
+    if path.starts_with("$p/") { return .Some(path[p.len() + 1..path.len()].clone()) }
+    .None
+}
+
+priv fn resolve_file(ctx: Context, root: str, raw: str) -> Option<u64> needs { std.sys.Fs } {
+    if !raw.starts_with("/") {
+        let .Some(rel) = normalize_rel(raw) else { return .None }
+        return ctx.id_by_rel.get_cloned(rel)
+    }
+    if strip_prefix_path(raw, root) is .Some(rel_raw) {
+        if normalize_rel(rel_raw) is .Some(rel) {
+            if ctx.id_by_rel.get_cloned(rel) is .Some(id) { return .Some(id) }
+        }
+    }
+    if strip_prefix_path(raw, ctx.canonical_root) is .Some(rel_raw) {
+        if normalize_rel(rel_raw) is .Some(rel) {
+            if ctx.id_by_rel.get_cloned(rel) is .Some(id) { return .Some(id) }
+        }
+    }
+    let resolved = std.sys.Fs.resolve(raw) ?? { return .None }
+    let .Some(rel_raw) = strip_prefix_path(resolved, ctx.canonical_root) else { return .None }
+    let .Some(rel) = normalize_rel(rel_raw) else { return .None }
+    ctx.id_by_rel.get_cloned(rel)
+}
+
+priv fn strip_leading_dots(pattern: str) -> str {
+    let at: u64 = 0
+    while pattern[at..pattern.len()].starts_with("./") { at += 2 }
+    pattern[at..pattern.len()].clone()
+}
+
+priv fn glob_doublestar_dir(text: str, dp: Vec<bool>) -> Vec<bool> {
+    let n = text.len()
+    let next = Vec.filled<bool>(n + 1, false)
+    let seen = false
+    for i in 0..=n {
+        if dp[i] { seen = true }
+        if dp[i] || (seen && i > 0 && text.byte(i - 1) == '/') { next[i] = true }
+    }
+    next
+}
+
+priv fn glob_any(text: str, dp: Vec<bool>, slash_blocks: bool) -> Vec<bool> {
+    let n = text.len()
+    let next = Vec.filled<bool>(n + 1, false)
+    let active = false
+    for i in 0..=n {
+        if dp[i] { active = true }
+        if active { next[i] = true }
+        if slash_blocks && i < n && text.byte(i) == '/' { active = false }
+    }
+    next
+}
+
+priv fn glob_single(ch: u8, text: str, dp: Vec<bool>, slash_blocks: bool) -> Vec<bool> {
+    let n = text.len()
+    let next = Vec.filled<bool>(n + 1, false)
+    for i in 0..n {
+        if !dp[i] { continue }
+        let c = text.byte(i)
+        if (ch == '?' && (!slash_blocks || c != '/')) || c == ch { next[i + 1] = true }
+    }
+    next
+}
+
+priv fn glob_step(pat: str, k: u64, text: str, slash_blocks: bool, dp: Vec<bool>) -> (Vec<bool>, u64) {
+    let tail = pat[k..pat.len()]
+    if slash_blocks && tail.starts_with("**/") { return (glob_doublestar_dir(text, dp), k + 3) }
+    if tail.starts_with("**") { return (glob_any(text, dp, false), k + 2) }
+    let ch = pat.byte(k)
+    if ch == '*' { return (glob_any(text, dp, slash_blocks), k + 1) }
+    (glob_single(ch, text, dp, slash_blocks), k + 1)
+}
+
+priv fn match_glob_dp(pat: str, text: str, slash_blocks: bool) -> bool {
+    let dp = Vec.filled<bool>(text.len() + 1, false)
+    dp[0] = true
+    let k: u64 = 0
+    while k < pat.len() {
+        let (next, advance) = glob_step(pat, k, text, slash_blocks, dp)
+        dp = next
+        k = advance
+    }
+    dp[text.len()]
+}
+
+priv fn matches_path_glob(pattern: str, path: str) -> bool {
+    let pat = strip_leading_dots(pattern)
+    if !pat.contains("*") && !pat.contains("?") {
+        let clean = if pat.ends_with("/") { pat[0..pat.len() - 1].clone() } else { pat.clone() }
+        return path == clean || path.starts_with("$clean/")
+    }
+    match_glob_dp(pat, path, true)
+}
+
+priv fn matches_name_glob(pattern: str, text: str) -> bool {
+    if !pattern.contains("*") && !pattern.contains("?") { return text == pattern }
+    match_glob_dp(pattern, text, false)
+}
+
+priv fn str_list(params: std.json.Value, key: str) -> Vec<str> {
+    let .Some(val) = params.get_view(key) else { return [] }
+    let out: Vec<str> = []
+    for i in 0..val.len() {
+        if val.at_view(i) is .Some(item) && item.as_str() is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn opt_bool(params: std.json.Value, key: str) -> Option<bool> {
+    let .Some(val) = params.get_view(key) else { return .None }
+    val.as_bool()
+}
+
+priv fn opt_u64(params: std.json.Value, key: str) -> Option<u64> {
+    let .Some(val) = params.get_view(key) else { return .None }
+    val.as_u64()
+}
+
+priv fn req_str(params: std.json.Value, key: str) -> str {
+    let .Some(val) = params.get_view(key) else { return "" }
+    val.as_str() ?? ""
+}
+
+priv fn path_allowed(path: str, files: Vec<str>, exclude: Vec<str>) -> bool {
+    if !files.is_empty() && !files.any({ p => matches_path_glob(p, path) }) { return false }
+    !exclude.any({ p => matches_path_glob(p, path) })
+}
+
+priv fn any_name_glob(patterns: Vec<str>, text: str) -> bool {
+    patterns.is_empty() || patterns.any({ p => matches_name_glob(p, text) })
+}
+
+struct ModuleRow {
+    path: str
+    package: str
+    ns: str
+    is_entry: bool
+    is_reachable: bool
+    is_test_reachable: bool
+    fan_in: u64
+    fan_out: u64
+    import_count: u64
+    export_count: u64
+}
+
+priv fn encode_module_row(m: ModuleRow) -> str {
+    "{\"path\":${std.json.encode(m.path)},\"package\":${std.json.encode(m.package)},\"namespace\":${std.json.encode(m.ns)},\"isEntry\":${m.is_entry},\"isReachable\":${m.is_reachable},\"isTestReachable\":${m.is_test_reachable},\"fanIn\":${m.fan_in},\"fanOut\":${m.fan_out},\"importCount\":${m.import_count},\"exportCount\":${m.export_count}}"
+}
+
+priv fn module_passes_flags(ctx: Context, f: u64, params: std.json.Value) -> bool {
+    if opt_bool(params, "reachable") is .Some(want) && ctx.file_reachable[f] != want { return false }
+    if opt_bool(params, "entry") is .Some(want) && ctx.file_entry[f] != want { return false }
+    if opt_u64(params, "minFanIn") is .Some(min_in) && ctx.index.back[f].len() < min_in { return false }
+    if opt_u64(params, "minFanOut") is .Some(min_out) && ctx.index.out[f].len() < min_out { return false }
+    true
+}
+
+priv fn op_modules(input: fallow.analysis.Input, ctx: Context, params: std.json.Value) -> Result<str, str> {
+    let files = str_list(params, "files")
+    let exclude = str_list(params, "exclude")
+    let pkgs = str_list(params, "package")
+    let rows: Vec<ModuleRow> = []
+    for f in 0..ctx.index.files.len() {
+        let path = ctx.index.files[f]
+        if !path_allowed(path, files, exclude) { continue }
+        let pkg = input.project.packages[ctx.index.packages[f]].name
+        if !any_name_glob(pkgs, pkg) { continue }
+        if !module_passes_flags(ctx, f, params) { continue }
+        rows.push(ModuleRow {
+            path: path.clone()
+            package: pkg.clone()
+            ns: ctx.file_namespace[f].clone()
+            is_entry: ctx.file_entry[f]
+            is_reachable: ctx.file_reachable[f]
+            is_test_reachable: ctx.file_test_reachable[f]
+            fan_in: ctx.index.back[f].len()
+            fan_out: ctx.index.out[f].len()
+            import_count: ctx.file_import_count[f]
+            export_count: ctx.file_export_count[f]
+        })
+    }
+    rows.sort_by { a, b => a.path.cmp(b.path) }
+    let encoded = [encode_module_row(r) for r in rows]
+    .Ok("[${std.text.join(encoded, ",")}]")
+}
+
+priv fn unread_failure(input: fallow.analysis.Input, raw: str) -> Option<str> {
+    let rel = if !raw.starts_with("/") { normalize_rel(raw) } else { strip_prefix_path(raw, input.project.root) }
+    let .Some(path) = rel else { return .None }
+    for u in input.project.unread {
+        if u.path == path { return .Some(u.failure()) }
+    }
+    .None
+}
+
+priv fn missing_module_error(input: fallow.analysis.Input, raw: str, op: str) -> str {
+    if unread_failure(input, raw) is .Some(msg) { return msg }
+    "unknown module path '$raw' in $op"
+}
+
+priv fn op_importers(input: fallow.analysis.Input, ctx: Context, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = req_str(params, "path")
+    let .Some(id) = resolve_file(ctx, input.project.root, raw) else {
+        return .Err(missing_module_error(input, raw, "graph.importers"))
+    }
+    let files = str_list(params, "files")
+    let exclude = str_list(params, "exclude")
+    let out: Vec<str> = []
+    for imp in ctx.index.back[id] {
+        let p = ctx.index.files[imp]
+        if path_allowed(p, files, exclude) { out.push(p.clone()) }
+    }
+    out.sort()
+    out.dedup()
+    .Ok(std.json.encode(out))
+}
+
+priv fn op_imports(input: fallow.analysis.Input, ctx: Context, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = req_str(params, "path")
+    let .Some(id) = resolve_file(ctx, input.project.root, raw) else {
+        return .Err(missing_module_error(input, raw, "graph.imports"))
+    }
+    let files = str_list(params, "files")
+    let exclude = str_list(params, "exclude")
+    let out: Vec<str> = []
+    for edge in ctx.index.out[id] {
+        let p = ctx.index.files[edge.to]
+        if path_allowed(p, files, exclude) { out.push(p.clone()) }
+    }
+    out.sort()
+    out.dedup()
+    .Ok(std.json.encode(out))
+}
+
+priv fn op_cycles(ctx: Context, params: std.json.Value) -> Result<str, str> {
+    let files = str_list(params, "files")
+    let raw_cycles = if files.is_empty() {
+        fallow.graph.index.cycles(ctx.index)
+    } else {
+        let allowed = [files.any({ g => matches_path_glob(g, p) }) for p in ctx.index.files]
+        fallow.graph.index.cycles_in(ctx.index, allowed)
+    }
+    let out: Vec<Vec<str>> = []
+    for cyc in raw_cycles {
+        if cyc.len() < 2 { continue }
+        out.push([ctx.index.files[u].clone() for u in cyc])
+    }
+    .Ok(std.json.encode(out))
+}
+
+@derive(std.Json)
+struct PathEdge { from: str, to: str }
+
+@derive(std.Json)
+struct ShortestResult {
+    reachable: bool
+    hops: u64
+    path: Vec<str>
+    edges: Vec<PathEdge>
+    unresolved: Vec<str>
+}
+
+priv fn op_shortest_path(input: fallow.analysis.Input, ctx: Context, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let from_raw = req_str(params, "from")
+    let to_raw = req_str(params, "to")
+    let from_id = resolve_file(ctx, input.project.root, from_raw)
+    let to_id = resolve_file(ctx, input.project.root, to_raw)
+    let unresolved: Vec<str> = []
+    if from_id.is_none() { unresolved.push(from_raw.clone()) }
+    if to_id.is_none() && to_raw != from_raw { unresolved.push(to_raw.clone()) }
+    let (.Some(f_id), .Some(t_id)) = (from_id, to_id) else {
+        return .Ok(std.json.encode(ShortestResult { reachable: false, hops: 0, path: [], edges: [], unresolved }))
+    }
+    let route = fallow.graph.index.shortest(ctx.index, f_id, t_id)
+    if route.is_empty() {
+        return .Ok(std.json.encode(ShortestResult { reachable: false, hops: 0, path: [], edges: [], unresolved: [] }))
+    }
+    let path = [ctx.index.files[u].clone() for u in route]
+    let edges: Vec<PathEdge> = []
+    for i in 1..path.len() { edges.push(PathEdge { from: path[i - 1].clone(), to: path[i].clone() }) }
+    .Ok(std.json.encode(ShortestResult { reachable: true, hops: edges.len(), path, edges, unresolved: [] }))
+}
+
+priv fn resolve_seeds(input: fallow.analysis.Input, ctx: Context, raw_files: Vec<str>) -> (Vec<u64>, Vec<str>) needs { std.sys.Fs } {
+    let ids: Vec<u64> = []
+    let unresolved: Vec<str> = []
+    for raw in raw_files {
+        if resolve_file(ctx, input.project.root, raw) is .Some(id) {
+            ids.push(id)
+        } else {
+            unresolved.push(raw.clone())
+        }
+    }
+    ids.sort()
+    ids.dedup()
+    unresolved.sort()
+    unresolved.dedup()
+    (ids, unresolved)
+}
+
+priv fn packages_for(input: fallow.analysis.Input, ctx: Context, seeds: Vec<u64>, affected: Vec<u64>) -> Vec<str> {
+    let names: Vec<str> = []
+    for s in seeds { names.push(input.project.packages[ctx.index.packages[s]].name.clone()) }
+    for a in affected { names.push(input.project.packages[ctx.index.packages[a]].name.clone()) }
+    names.sort()
+    names.dedup()
+    names
+}
+
+@derive(std.Json)
+struct QueryGap { changedFile: str, consumerFile: str, symbols: Vec<str> }
+
+@derive(std.Json)
+struct ImpactResult {
+    inDiff: Vec<str>
+    affected: Vec<str>
+    affectedPackages: Vec<str>
+    coordinationGaps: Vec<QueryGap>
+    unresolved: Vec<str>
+}
+
+priv fn collect_query_gaps(ctx: Context, seeds: Vec<u64>) -> Vec<QueryGap> {
+    let in_seed = Vec.filled<bool>(ctx.index.files.len(), false)
+    for s in seeds { in_seed[s] = true }
+    let gaps: Vec<QueryGap> = []
+    for s in seeds {
+        for consumer in ctx.index.back[s] {
+            if in_seed[consumer] || ctx.index.in_test[consumer] { continue }
+            let .Some(edge) = ctx.index.edge(consumer, s) else { continue }
+            if edge.exported.is_empty() { continue }
+            gaps.push(QueryGap {
+                changedFile: ctx.index.files[s].clone()
+                consumerFile: ctx.index.files[consumer].clone()
+                symbols: edge.exported
+            })
+        }
+    }
+    gaps.sort_by { a, b =>
+        if a.changedFile != b.changedFile { a.changedFile.cmp(b.changedFile) } else { a.consumerFile.cmp(b.consumerFile) }
+    }
+    gaps
+}
+
+priv fn op_impact_closure(input: fallow.analysis.Input, ctx: Context, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let (seeds, unresolved) = resolve_seeds(input, ctx, str_list(params, "files"))
+    let affected_ids = fallow.graph.index.closure(ctx.index, seeds)
+    let in_diff = [ctx.index.files[s].clone() for s in seeds]
+    in_diff.sort()
+    let affected = [ctx.index.files[a].clone() for a in affected_ids]
+    affected.sort()
+    let affected_packages = packages_for(input, ctx, seeds, affected_ids)
+    let gaps = collect_query_gaps(ctx, seeds)
+    .Ok(std.json.encode(ImpactResult {
+        inDiff: in_diff, affected, affectedPackages: affected_packages, coordinationGaps: gaps, unresolved
+    }))
+}
+
+@derive(std.Json)
+struct AffectedPackagesResult { packages: Vec<str>, unresolved: Vec<str> }
+
+priv fn op_affected_packages(input: fallow.analysis.Input, ctx: Context, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let (seeds, unresolved) = resolve_seeds(input, ctx, str_list(params, "files"))
+    let affected_ids = fallow.graph.index.closure(ctx.index, seeds)
+    let packages = packages_for(input, ctx, seeds, affected_ids)
+    .Ok(std.json.encode(AffectedPackagesResult { packages, unresolved }))
+}
+
+struct ImportGroup {
+    path: str
+    line: u64
+    source: str
+    package_name: Option<str>
+    resolved_path: Option<str>
+    names: Vec<str>
+}
+
+priv fn has_word_prefix(word: [u8], prefix: str) -> bool {
+    if word.len() < prefix.len() { return false }
+    if word.len() > prefix.len() && word[prefix.len()] != '.' { return false }
+    for i in 0..prefix.len() { if word[i] != prefix.byte(i) { return false } }
+    true
+}
+
+priv fn match_declared_dep(pkg: fallow.project.Package, word: [u8]) -> Option<str> {
+    if has_word_prefix(word, "std") { return .Some("std") }
+    for d in pkg.deps {
+        if has_word_prefix(word, d.name) || has_word_prefix(word, d.name.replace("-", "_")) {
+            return .Some(d.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn split_source_and_name(word_str: str, fallback_ns: str) -> (str, str) {
+    let at = word_str.len()
+    while at > 0 && word_str.byte(at - 1) != '.' { at -= 1 }
+    if at <= 1 { (fallback_ns.clone(), word_str.clone()) } else { (word_str[0..at - 1].clone(), word_str[at..word_str.len()].clone()) }
+}
+
+priv fn add_import_entry(mut groups: Map<str, ImportGroup>, path: str, line: u64, source: str, pkg_name: Option<str>, resolved_path: Option<str>, name: str) {
+    let pkg_key = pkg_name ?? ""
+    let res_key = resolved_path ?? ""
+    let key = "$path\0$line\0$source\0$pkg_key\0$res_key"
+    if groups.get_cloned(key) is .Some(existing) {
+        if !name.is_empty() && !existing.names.contains(name) { existing.names.push(name.clone()) }
+        groups.insert(key, existing)
+        return
+    }
+    let names: Vec<str> = if name.is_empty() { [] } else { [name.clone()] }
+    groups.insert(key, ImportGroup { path: path.clone(), line, source: source.clone(), package_name: pkg_name.clone(), resolved_path: resolved_path.clone(), names })
+}
+
+priv fn record_resolved_imports(input: fallow.analysis.Input, f: u64, line: u64, targets: [u64], sure: u64, mut groups: Map<str, ImportGroup>) {
+    let g: view fallow.graph.Graph = input.graph
+    let s: view fallow.facts.Source = input.sources[f]
+    for k in 0..sure {
+        let t = g.defs[targets[k]]
+        if t.file == f { continue }
+        let ns = if t.ns.is_empty() { input.project.packages[t.package].name.clone() } else { t.ns.clone() }
+        let pkg_name: Option<str> = if t.package != s.package { .Some(input.project.packages[t.package].name.clone()) } else { .None }
+        let name = if fallow.graph.is_named(t.kind) { fallow.graph.last_name(t.path).clone() } else { "" }
+        add_import_entry(mut groups, s.path, line, ns, pkg_name, .Some(input.sources[t.file].path.clone()), name)
+    }
+}
+
+priv fn record_unresolved_import(pkg: fallow.project.Package, path: str, line: u64, word: [u8], mut groups: Map<str, ImportGroup>) {
+    let .Some(dep_name) = match_declared_dep(pkg, word) else { return }
+    let (src_ns, short_name) = split_source_and_name(std.text.from_utf8_lossy(word), dep_name)
+    add_import_entry(mut groups, path, line, src_ns, .Some(dep_name), .None, short_name)
+}
+
+priv fn build_file_imports(input: fallow.analysis.Input, f: u64) -> Vec<ImportGroup> {
+    let groups: Map<str, ImportGroup> = Map.new()
+    let pkg: view fallow.project.Package = input.project.packages[input.sources[f].package]
+    let path = input.sources[f].path
+    let owners = fallow.graph.Owners {}
+    for n in 0..input.facts[f].items.len() {
+        let item = input.facts[f].items[n]
+        fallow.graph.names(input.graph, input.sources[f].package, input.refs[f], n, item, mut owners) { index, word, targets, unresolved, sure =>
+            let site = input.refs[f].sites[input.refs[f].first[n] + index]
+            if site.at == item.name_at && fallow.graph.is_named(item.kind) { return }
+            if sure > 0 {
+                record_resolved_imports(input, f, site.line, targets, sure, mut groups)
+            } else if unresolved {
+                record_unresolved_import(pkg, path, site.line, word, mut groups)
+            }
+        }
+    }
+    let out: Vec<ImportGroup> = [v.clone() for (_, v) in groups.entries()]
+    out.sort_by { a, b => compare_imports(a, b) }
+    out
+}
+
+priv fn build_all_imports(input: fallow.analysis.Input) -> Vec<Vec<ImportGroup>> {
+    [build_file_imports(input, f) for f in 0..input.sources.len()]
+}
+
+priv fn encode_opt_str(val: Option<str>) -> str {
+    if val is .Some(s) { std.json.encode(s) } else { "null" }
+}
+
+priv fn encode_import_group(g: ImportGroup) -> str {
+    let names = g.names.clone()
+    names.sort()
+    names.dedup()
+    "{\"path\":${std.json.encode(g.path)},\"line\":${g.line},\"source\":${std.json.encode(g.source)},\"packageName\":${encode_opt_str(g.package_name)},\"resolvedPath\":${encode_opt_str(g.resolved_path)},\"names\":${std.json.encode(names)}}"
+}
+
+priv fn compare_imports(a: ImportGroup, b: ImportGroup) -> std.Ordering {
+    if a.path != b.path { return a.path.cmp(b.path) }
+    if a.line != b.line { return a.line.cmp(b.line) }
+    if a.source != b.source { return a.source.cmp(b.source) }
+    (a.resolved_path ?? "").cmp(b.resolved_path ?? "")
+}
+
+priv fn op_fact_imports(input: fallow.analysis.Input, ctx: Context, params: std.json.Value) -> Result<str, str> {
+    let files = str_list(params, "files")
+    let exclude = str_list(params, "exclude")
+    let sources_glob = str_list(params, "source")
+    let list: Vec<ImportGroup> = []
+    for f in 0..input.sources.len() {
+        if !path_allowed(input.sources[f].path, files, exclude) { continue }
+        for item in ctx.imports_by_file[f] {
+            if any_name_glob(sources_glob, item.source) { list.push(item.clone()) }
+        }
+    }
+    list.sort_by { a, b => compare_imports(a, b) }
+    let encoded = [encode_import_group(item) for item in list]
+    .Ok("[${std.text.join(encoded, ",")}]")
+}
+
+@derive(std.Json)
+struct ExportRow {
+    path: str
+    line: u64
+    name: str
+    symbol: str
+    kind: str
+}
+
+priv fn local_export_name(item: fallow.syntax.Item) -> str {
+    if !item.ns.is_empty() && item.path.starts_with("${item.ns}.") {
+        return item.path[item.ns.len() + 1..item.path.len()].clone()
+    }
+    item.path.clone()
+}
+
+priv fn compare_exports(a: ExportRow, b: ExportRow) -> std.Ordering {
+    if a.path != b.path { return a.path.cmp(b.path) }
+    if a.line != b.line { return a.line.cmp(b.line) }
+    if a.name != b.name { return a.name.cmp(b.name) }
+    a.symbol.cmp(b.symbol)
+}
+
+priv fn op_fact_exports(input: fallow.analysis.Input, params: std.json.Value) -> Result<str, str> {
+    let files = str_list(params, "files")
+    let exclude = str_list(params, "exclude")
+    let names = str_list(params, "name")
+    let rows: Vec<ExportRow> = []
+    for f in 0..input.sources.len() {
+        let path = input.sources[f].path
+        if !path_allowed(path, files, exclude) { continue }
+        for item in input.facts[f].items {
+            if !fallow.graph.is_named(item.kind) || item.visibility is .Priv { continue }
+            let short = local_export_name(item)
+            if !any_name_glob(names, short) { continue }
+            rows.push(ExportRow {
+                path: path.clone(), line: item.line, name: short
+                symbol: item.path.clone(), kind: item.kind.label()
+            })
+        }
+    }
+    rows.sort_by { a, b => compare_exports(a, b) }
+    .Ok(std.json.encode(rows))
+}
+
+@derive(std.Json)
+struct CalleeRow { path: str, line: u64, name: str }
+
+priv fn next_after_type_args(tokens: [fallow.lex.Token], start: u64, bound: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let pos = start
+    let cap = std.num.min(bound, start + 64)
+    while pos < cap {
+        let sign = tokens[pos].sign
+        if sign == .Less { depth += 1 } else if sign == .More {
+            depth -= 1
+            if depth == 0 { return .Some(pos + 1) }
+        } else if sign is .Semicolon | .Brace | .BraceEnd || fallow.sign.is_close(sign) {
+            return .None
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn has_single_case(tokens: [fallow.lex.Token], open: u64, bound: u64) -> bool {
+    let close = std.num.min(fallow.syntax.skip_brackets(tokens, open), bound)
+    let found: u64 = 0
+    let cursor = open + 1
+    while cursor + 1 < close {
+        if tokens[cursor].sign == .Case {
+            found += 1
+            if found > 1 { return false }
+        }
+        cursor = fallow.syntax.skip_brackets(tokens, cursor)
+    }
+    found == 1
+}
+
+priv fn is_skippable_site(tokens: [fallow.lex.Token], item: fallow.syntax.Item, at: u64) -> bool {
+    at >= tokens.len() || at == item.name_at || fallow.sign.is_keyword(tokens[at].sign) || (at > 0 && fallow.sign.at(tokens, at - 1) == .At)
+}
+
+priv fn is_call_site(text: str, tokens: [fallow.lex.Token], item: fallow.syntax.Item, at: u64) -> bool {
+    if is_skippable_site(tokens, item, at) { return false }
+    let bound = std.num.min(item.end, tokens.len())
+    let after = std.num.min(fallow.syntax.chain_end(text, tokens, at), bound)
+    let check_at = if after < bound && fallow.sign.at(tokens, after) == .Less {
+        next_after_type_args(tokens, after, bound) ?? bound
+    } else {
+        after
+    }
+    if check_at >= bound { return false }
+    let next_sign = fallow.sign.at(tokens, check_at)
+    next_sign == .Paren || (next_sign == .Brace && has_single_case(tokens, check_at, bound))
+}
+
+priv fn push_callee(path: str, line: u64, name: str, mut seen: Set<str>, mut rows: Vec<CalleeRow>) {
+    if seen.insert("$path\0$line\0$name") {
+        rows.push(CalleeRow { path: path.clone(), line, name: name.clone() })
+    }
+}
+
+priv fn record_callee_site(g: fallow.graph.Graph, path: str, line: u64, word: [u8], targets: [u64], mut seen: Set<str>, mut rows: Vec<CalleeRow>) {
+    let matched = false
+    for id in targets {
+        if !(g.defs[id].kind is .Fn) { continue }
+        matched = true
+        push_callee(path, line, g.defs[id].path, mut seen, mut rows)
+    }
+    if matched { return }
+    let raw = std.text.from_utf8_lossy(word)
+    if !raw.is_empty() && !fallow.syntax.is_upper(fallow.graph.last_name(raw)) {
+        push_callee(path, line, raw, mut seen, mut rows)
+    }
+}
+
+priv fn build_file_callees(input: fallow.analysis.Input, f: u64) -> Vec<CalleeRow> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let rows: Vec<CalleeRow> = []
+    let source_path = input.sources[f].path
+    let text = (try fallow.text.read_lossy(fallow.project.join(input.project.root, source_path))).ok() ?? ""
+    let tokens = fallow.lex.lex(text).tokens
+    let owners = fallow.graph.Owners {}
+    for n in 0..input.facts[f].items.len() {
+        let item = input.facts[f].items[n]
+        fallow.graph.names(input.graph, input.sources[f].package, input.refs[f], n, item, mut owners) { index, word, targets, _, _ =>
+            let site = input.refs[f].sites[input.refs[f].first[n] + index]
+            if is_call_site(text, tokens, item, site.at) {
+                record_callee_site(input.graph, source_path, site.line, word, targets, mut seen, mut rows)
+            }
+        }
+    }
+    rows
+}
+
+priv fn build_all_callees(input: fallow.analysis.Input) -> Vec<Vec<CalleeRow>> needs { std.sys.Fs } {
+    [build_file_callees(input, f) for f in 0..input.sources.len()]
+}
+
+priv fn op_fact_callees(input: fallow.analysis.Input, ctx: Context, params: std.json.Value) -> Result<str, str> {
+    let files = str_list(params, "files")
+    let exclude = str_list(params, "exclude")
+    let names_glob = str_list(params, "name")
+    let rows: Vec<CalleeRow> = []
+    for f in 0..input.sources.len() {
+        if !path_allowed(input.sources[f].path, files, exclude) { continue }
+        for item in ctx.callees_by_file[f] {
+            if any_name_glob(names_glob, item.name) { rows.push(item.clone()) }
+        }
+    }
+    rows.sort_by { a, b =>
+        if a.path != b.path { a.path.cmp(b.path) } else if a.line != b.line { a.line.cmp(b.line) } else { a.name.cmp(b.name) }
+    }
+    .Ok(std.json.encode(rows))
+}
+
+@derive(std.Json)
+struct DependencyRow {
+    packageName: str
+    package: str
+    files: Vec<str>
+    importCount: u64
+}
+
+priv fn dep_used_in_pkg(g: fallow.graph.Graph, pkg: u64, dep_name: str) -> bool {
+    let h1 = fallow.graph.hash_name(dep_name)
+    let h2 = fallow.graph.hash_name(dep_name.replace("-", "_"))
+    g.unknown[pkg].contains(h1) || g.unknown[pkg].contains(h2) || g.unknown_test[pkg].contains(h1) || g.unknown_test[pkg].contains(h2)
+}
+
+priv fn count_external_dep_with_refs(input: fallow.analysis.Input, f: u64, refs: fallow.graph.Names, dep_name: str, prefix: str) -> u64 {
+    let count: u64 = 0
+    let owners = fallow.graph.Owners {}
+    for n in 0..input.facts[f].items.len() {
+        fallow.graph.names(input.graph, input.sources[f].package, refs, n, input.facts[f].items[n], mut owners) { _, word, _, unresolved, _ =>
+            if unresolved && (has_word_prefix(word, dep_name) || has_word_prefix(word, prefix)) { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn count_external_dep_captured(input: fallow.analysis.Input, f: u64, dep_name: str, prefix: str) -> u64 needs { std.sys.Fs } {
+    let text = (try fallow.text.read_lossy(fallow.project.join(input.project.root, input.sources[f].path))).ok() ?? ""
+    let lexed = fallow.lex.lex(text)
+    let refs = fallow.graph.capture(text, lexed.tokens, input.facts[f].items, true, fallow.partial.unsure_from(input.facts[f]))
+    count_external_dep_with_refs(input, f, refs, dep_name, prefix)
+}
+
+priv fn build_local_dep_matrix(input: fallow.analysis.Input) -> Vec<u64> {
+    let num_files = input.sources.len()
+    let num_pkgs = input.project.packages.len()
+    let matrix = Vec.filled<u64>(num_files * num_pkgs, 0)
+    let g: view fallow.graph.Graph = input.graph
+    for id in 0..g.defs.len() {
+        let f = g.defs[id].file
+        let src_pkg = g.defs[id].package
+        for e in g.resolved(id) {
+            let dst_pkg = g.defs[e].package
+            if dst_pkg != src_pkg { matrix[f * num_pkgs + dst_pkg] += 1 }
+        }
+    }
+    matrix
+}
+
+priv fn dep_file_count(input: fallow.analysis.Input, local_matrix: Vec<u64>, f: u64, d: fallow.project.Dep) -> u64 needs { std.sys.Fs } {
+    let pkg_id = input.sources[f].package
+    if d.package(input.project.packages) is .Some(target_pkg) {
+        return if target_pkg == pkg_id { 0 } else { local_matrix[f * input.project.packages.len() + target_pkg] }
+    }
+    if !dep_used_in_pkg(input.graph, pkg_id, d.name) { return 0 }
+    let prefix = d.name.replace("-", "_")
+    if f < input.refs.len() {
+        count_external_dep_with_refs(input, f, input.refs[f], d.name, prefix)
+    } else {
+        count_external_dep_captured(input, f, d.name, prefix)
+    }
+}
+
+priv fn add_dep_agg(mut slots: Map<str, u64>, mut rows: Vec<DependencyRow>, dep_name: str, pkg_name: str, file_path: str, count: u64) {
+    if count == 0 { return }
+    let key = "$dep_name\0$pkg_name"
+    if slots.get_cloned(key) is .Some(idx) {
+        if !rows[idx].files.contains(file_path) { rows[idx].files.push(file_path.clone()) }
+        rows[idx].importCount += count
+        return
+    }
+    slots.insert(key, rows.len())
+    rows.push(DependencyRow { packageName: dep_name.clone(), package: pkg_name.clone(), files: [file_path.clone()], importCount: count })
+}
+
+priv fn op_fact_dependencies(input: fallow.analysis.Input, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    let files = str_list(params, "files")
+    let exclude = str_list(params, "exclude")
+    let pkg_globs = str_list(params, "package")
+    let local_matrix = build_local_dep_matrix(input)
+    let slots: Map<str, u64> = Map.new()
+    let rows: Vec<DependencyRow> = []
+    for f in 0..input.sources.len() {
+        let s: view fallow.facts.Source = input.sources[f]
+        if !path_allowed(s.path, files, exclude) { continue }
+        let pkg: view fallow.project.Package = input.project.packages[s.package]
+        for d in pkg.deps {
+            if any_name_glob(pkg_globs, d.name) {
+                add_dep_agg(mut slots, mut rows, d.name, pkg.name, s.path, dep_file_count(input, local_matrix, f, d))
+            }
+        }
+    }
+    for i in 0..rows.len() {
+        rows[i].files.sort()
+        rows[i].files.dedup()
+    }
+    rows.sort_by { a, b =>
+        if a.packageName != b.packageName { a.packageName.cmp(b.packageName) } else { a.package.cmp(b.package) }
+    }
+    .Ok(std.json.encode(rows))
+}
+
+@derive(std.Json)
+struct ComplexityRow {
+    path: str
+    name: str
+    line: u64
+    cyclomatic: u64
+    cognitive: u64
+    lineCount: u64
+}
+
+priv fn complexity_passes(func: fallow.syntax.Function, line_count: u64, min_cyc: Option<u64>, min_cog: Option<u64>, min_lines: Option<u64>) -> bool {
+    if min_cyc is .Some(m) && func.cyclomatic < m { return false }
+    if min_cog is .Some(m) && func.cognitive < m { return false }
+    if min_lines is .Some(m) && line_count < m { return false }
+    true
+}
+
+priv fn compare_complexity(a: ComplexityRow, b: ComplexityRow) -> std.Ordering {
+    if a.cyclomatic != b.cyclomatic { return b.cyclomatic.cmp(a.cyclomatic) }
+    if a.cognitive != b.cognitive { return b.cognitive.cmp(a.cognitive) }
+    if a.path != b.path { return a.path.cmp(b.path) }
+    if a.line != b.line { return a.line.cmp(b.line) }
+    a.name.cmp(b.name)
+}
+
+priv fn op_fact_complexity(input: fallow.analysis.Input, params: std.json.Value) -> Result<str, str> {
+    let files = str_list(params, "files")
+    let exclude = str_list(params, "exclude")
+    let (min_cyc, min_cog, min_lines) = (opt_u64(params, "minCyclomatic"), opt_u64(params, "minCognitive"), opt_u64(params, "minLines"))
+    let rows: Vec<ComplexityRow> = []
+    for f in 0..input.sources.len() {
+        let path = input.sources[f].path
+        if !path_allowed(path, files, exclude) { continue }
+        for func in input.facts[f].functions {
+            let line_count = if func.end_line >= func.line { func.end_line - func.line + 1 } else { 1 }
+            if !complexity_passes(func, line_count, min_cyc, min_cog, min_lines) { continue }
+            rows.push(ComplexityRow {
+                path: path.clone(), name: func.name.clone(), line: func.line
+                cyclomatic: func.cyclomatic, cognitive: func.cognitive, lineCount: line_count
+            })
+        }
+    }
+    rows.sort_by { a, b => compare_complexity(a, b) }
+    .Ok(std.json.encode(rows))
+}
+
+priv fn execute_graph(input: fallow.analysis.Input, ctx: Context, op: str, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    match op {
+        "graph.modules" => op_modules(input, ctx, params)
+        "graph.importers" => op_importers(input, ctx, params)
+        "graph.imports" => op_imports(input, ctx, params)
+        "graph.cycles" => op_cycles(ctx, params)
+        "graph.shortestPath" => op_shortest_path(input, ctx, params)
+        "graph.impactClosure" => op_impact_closure(input, ctx, params)
+        "graph.affectedPackages" => op_affected_packages(input, ctx, params)
+        _ => .Err("unsupported query op '$op'")
+    }
+}
+
+priv fn execute_facts(input: fallow.analysis.Input, ctx: Context, op: str, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    match op {
+        "facts.imports" => op_fact_imports(input, ctx, params)
+        "facts.exports" => op_fact_exports(input, params)
+        "facts.callees" => op_fact_callees(input, ctx, params)
+        "facts.dependencies" => op_fact_dependencies(input, params)
+        "facts.complexity" => op_fact_complexity(input, params)
+        _ => .Err("unsupported query op '$op'")
+    }
+}
+
+/// Dispatches one validated query operation against the shared batch `Context`.
+pub fn execute(input: fallow.analysis.Input, ctx: Context, op: str, params: std.json.Value) -> Result<str, str> needs { std.sys.Fs } {
+    if op.starts_with("graph.") { execute_graph(input, ctx, op, params) } else { execute_facts(input, ctx, op, params) }
+}

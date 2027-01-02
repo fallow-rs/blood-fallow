@@ -1,0 +1,127 @@
+/// Compact plain-text renderer for `inspect --format compact` (at most 1,024 bytes).
+namespace fallow.inspect.compact
+
+/// Maximum byte length of compact inspect output.
+pub const MAX_BYTES: u64 = 1024
+
+priv const HEADER_PATH_MAX_BYTES: u64 = 500
+priv const HEADER_SYMBOL_MAX_BYTES: u64 = 200
+priv const FINDING_TEXT_MAX_BYTES: u64 = 240
+
+/// Cuts `text` to at most `max` bytes on a valid UTF-8 character boundary, appending `...` when cut.
+priv fn cut_text(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    if max < 3 { return "" }
+    let end = max - 3
+    while end > 0 && (text.byte(end) & 0xC0) == 0x80 { end -= 1 }
+    "${text[0..end]}..."
+}
+
+priv fn group_rank(check: str) -> u64 {
+    match check {
+        "parse" => 0
+        "dead-code" => 1
+        "architecture" => 2
+        "health" => 3
+        "duplication" => 4
+        "suppressions" => 5
+        _ => 6
+    }
+}
+
+priv fn rule_ranks() -> Map<str, (u64, u64)> {
+    let ranks: Map<str, (u64, u64)> = Map.new()
+    let rules = fallow.finding.rules()
+    for i in 0..rules.len() {
+        ranks.insert(rules[i].name.clone(), (group_rank(rules[i].check), i))
+    }
+    ranks
+}
+
+priv fn complexity_text(f: fallow.finding.Finding, metrics: Vec<fallow.syntax.Function>) -> str {
+    for m in metrics {
+        if m.line == f.place.line && (f.symbol.is_empty() || m.name == f.symbol) {
+            return "${fallow.text.line(m.name)} cyclomatic ${m.cyclomatic} cognitive ${m.cognitive}"
+        }
+    }
+    fallow.text.line(f.message)
+}
+
+priv fn duplication_places(f: fallow.finding.Finding, target_path: str) -> (fallow.finding.Place, Option<fallow.finding.Place>) {
+    let places: Vec<fallow.finding.Place> = [f.place.clone()]
+    for p in f.related { places.push(p.clone()) }
+    let own_idx: u64 = 0
+    for i in 0..places.len() {
+        if places[i].path == target_path {
+            own_idx = i
+            break
+        }
+    }
+    let other: Option<fallow.finding.Place> = for i in 0..places.len() {
+        if i != own_idx { break .Some(places[i].clone()) }
+    } else {
+        .None
+    }
+    (places[own_idx].clone(), other)
+}
+
+priv fn duplication_text(own: fallow.finding.Place, other: Option<fallow.finding.Place>) -> str {
+    let span = if own.end_line >= own.line { own.end_line - own.line + 1 } else { 1 }
+    if other is .Some(peer) {
+        return "$span lines duplicated at ${fallow.text.line(peer.path)}:${peer.line}"
+    }
+    "$span lines duplicated"
+}
+
+priv fn format_item(f: fallow.finding.Finding, target_path: str, metrics: Vec<fallow.syntax.Function>) -> str {
+    if f.rule == "code-duplication" {
+        let (own, other) = duplication_places(f, target_path)
+        let path = cut_text(fallow.text.line(own.path), HEADER_PATH_MAX_BYTES)
+        return "finding code-duplication $path:${own.line} ${cut_text(duplication_text(own, other), FINDING_TEXT_MAX_BYTES)}"
+    }
+    let raw = if f.rule == "complexity" { complexity_text(f, metrics) } else { fallow.text.line(f.message) }
+    let path = cut_text(fallow.text.line(f.place.path), HEADER_PATH_MAX_BYTES)
+    "finding ${fallow.text.line(f.rule)} $path:${f.place.line} ${cut_text(raw, FINDING_TEXT_MAX_BYTES)}"
+}
+
+priv fn footer_bytes(remaining: u64) -> u64 {
+    if remaining == 0 { 0 } else { "truncated $remaining more\n".len() }
+}
+
+priv fn compare_findings(ranks: Map<str, (u64, u64)>, a: fallow.finding.Finding, b: fallow.finding.Finding) -> std.Ordering {
+    let ra = ranks.get_cloned(a.rule) ?? (6, 999)
+    let rb = ranks.get_cloned(b.rule) ?? (6, 999)
+    if ra.0 != rb.0 { return ra.0.cmp(rb.0) }
+    if ra.1 != rb.1 { return ra.1.cmp(rb.1) }
+    if a.place.path != b.place.path { return a.place.path.cmp(b.place.path) }
+    if a.place.line != b.place.line { return a.place.line.cmp(b.place.line) }
+    a.message.cmp(b.message)
+}
+
+/// Renders an `inspect` target and its active findings in compact form within `MAX_BYTES`.
+pub fn render(path: str, symbol: Option<str>, findings: Vec<fallow.finding.Finding>, metrics: Vec<fallow.syntax.Function>) -> str {
+    let safe_path = cut_text(fallow.text.line(path), HEADER_PATH_MAX_BYTES)
+    let header = if symbol is .Some(sym) {
+        "blood-fallow $safe_path ${cut_text(fallow.text.line(sym), HEADER_SYMBOL_MAX_BYTES)}"
+    } else {
+        "blood-fallow $safe_path"
+    }
+    let ordered = findings.clone()
+    let ranks = rule_ranks()
+    ordered.sort_by { a, b => compare_findings(ranks, a, b) }
+    let lines = [format_item(f, path, metrics) for f in ordered]
+
+    let out = "$header\n"
+    let written: u64 = 0
+    for i in 0..lines.len() {
+        let rem = lines.len() - (i + 1)
+        if out.len() + lines[i].len() + 1 + footer_bytes(rem) > MAX_BYTES { break }
+        out.push(lines[i])
+        out.push("\n")
+        written += 1
+    }
+    if written < lines.len() {
+        out.push("truncated ${lines.len() - written} more\n")
+    }
+    out
+}

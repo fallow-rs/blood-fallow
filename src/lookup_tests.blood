@@ -364,3 +364,53 @@ test "a run without a graph still plans comments" {
         assert text.contains("\"auto_fixable\":true")
     }
 }
+
+test "inspect emits target and identity fields and supports compact format" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let file_json = invoke(["inspect", "--file", "view.blood"], "json", 0)?
+        let fdoc = std.json.Cursor.new(file_json)
+        assert fdoc.field("target")?.field("type")?.as_str()? == "file"
+        assert fdoc.field("target")?.field("file")?.as_str()? == "view.blood"
+        assert fdoc.field("identity")?.field("is_reachable")?.as_bool()?
+        assert fdoc.field("identity")?.field("export_count")?.as_u64()? == 1
+        assert fdoc.field("identity")?.field("import_count")?.as_u64()? == 1
+        assert fdoc.field("identity")?.field("imported_by_count")?.as_u64()? == 1
+
+        let sym_json = invoke(["inspect", "--symbol", "app.view.draw"], "json", 0)?
+        let sdoc = std.json.Cursor.new(sym_json)
+        assert sdoc.field("target")?.field("type")?.as_str()? == "symbol"
+        assert sdoc.field("target")?.field("symbol")?.as_str()? == "app.view.draw"
+        assert sdoc.field("identity")?.field("is_used")?.as_bool()?
+        assert sdoc.field("identity")?.field("reason")?.as_str()?.contains("app.main")
+
+        let compact = invoke(["inspect", "--file", "view.blood"], "compact", 0)?
+        assert compact.starts_with("blood-fallow view.blood\n")
+        assert compact.contains("finding dead-private view.blood:")
+        assert compact.contains("finding complexity view.blood:")
+        assert compact.len() <= 1024
+
+        let compact_sym = invoke(["inspect", "--symbol", "app.view.draw"], "compact", 0)?
+        assert compact_sym.starts_with("blood-fallow view.blood app.view.draw\n")
+        assert compact_sym.len() <= 1024
+    }
+}
+
+test "inspect --query runs batch ops and returns structured invalid query errors" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        fixture()?
+        let out = invoke(["inspect", "--query", "[{\"op\":\"graph.importers\",\"params\":{\"path\":\"data.blood\"}},{\"op\":\"facts.complexity\",\"params\":{\"minCyclomatic\":2}}]"], "json", 0)?
+        let doc = std.json.Cursor.new(out)
+        assert doc.field("kind")?.as_str()? == "graph-query"
+        assert doc.field("results")?.index(0)?.field("data")?.index(0)?.as_str()? == "view.blood"
+        assert doc.field("results")?.index(1)?.field("data")?.index(0)?.field("name")?.as_str()? == "app.view.draw"
+
+        let err = invoke(["inspect", "--query", "[]"], "json", 2)?
+        let edoc = std.json.Cursor.new(err)
+        assert edoc.field("error")?.as_bool()?
+        assert edoc.field("code")?.as_str()? == "BLOOD_FALLOW_INVALID_QUERY"
+        assert edoc.field("context")?.index(0)?.as_str()? == "graph_query"
+
+        assert invoke(["inspect", "--query", "[{\"op\":\"graph.modules\"}]"], "compact", 2)?.is_empty()
+    }
+}
