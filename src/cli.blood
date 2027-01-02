@@ -1,6 +1,12 @@
 /// The command line (aligned with fallow v4).
 namespace fallow.cli
 
+enum WeakeningFlag {
+    Unset
+    Off
+    Kinds(Vec<str>)
+}
+
 struct Options {
     command: str
     operands: Vec<str>
@@ -57,11 +63,16 @@ struct Options {
     project: fallow.cli.project.Options = fallow.cli.project.Options {}
     type_aware: bool = false
     candidates: bool = false
+    weakening: WeakeningFlag = .Unset
 }
 
 priv const LOOKUP_HELP: str = ""
 
-priv const AUDIT_HELP: str = ""
+priv const AUDIT_HELP: str = """
+    audit options:
+          --fail-on-weakening [=KINDS]  fail when the change weakens tests, thresholds, suppressions, or CI checks (bare means all)
+          --no-fail-on-weakening        turn off audit.failOnWeakening from blood-fallow.json for this run
+    """
 
 priv const PROJECT_HELP: str = """
     project options:
@@ -321,10 +332,27 @@ priv fn parse_lookup_flag(a: str, inline: Option<str>, args: Vec<str>, mut i: u6
     }
 }
 
-priv fn parse_audit_flag(a: str, _inline: Option<str>, _args: Vec<str>, mut _i: u64, mut _o: Options) -> bool {
-    match a {
-        _ => false
+priv fn merge_weakening_kinds(current: WeakeningFlag, added: Vec<str>) -> WeakeningFlag {
+    let .Kinds(prev) = current else { return .Kinds(added.clone()) }
+    let out = prev.clone()
+    for k in added { if !out.contains(k) { out.push(k.clone()) } }
+    .Kinds(out)
+}
+
+priv fn parse_audit_flag(a: str, inline: Option<str>, _args: Vec<str>, mut _i: u64, mut o: Options) -> bool fails { fallow.project.Problem } {
+    if a == "--fail-on-weakening" {
+        if o.weakening is .Off { fail problem("`--no-fail-on-weakening` cannot be combined with `--fail-on-weakening`") }
+        let added = if inline is .Some(raw) { fallow.audit.weakening.parse_kinds(raw)? } else { [k.clone() for k in fallow.audit.weakening.KINDS] }
+        o.weakening = merge_weakening_kinds(o.weakening, added)
+        return true
     }
+    if a == "--no-fail-on-weakening" {
+        forbid_value(a, inline)?
+        if o.weakening is .Kinds(_) { fail problem("`--no-fail-on-weakening` cannot be combined with `--fail-on-weakening`") }
+        o.weakening = .Off
+        return true
+    }
+    false
 }
 
 priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
@@ -367,7 +395,7 @@ priv fn parse(args: Vec<str>) -> Options fails { fallow.project.Problem } {
         }
         if parse_lookup_flag(a, inline, args, mut i, mut o)? { continue }
         if fallow.cli.project.parse_flag(a, inline, mut o.project)? { continue }
-        if parse_audit_flag(a, inline, args, mut i, mut o) { continue }
+        if parse_audit_flag(a, inline, args, mut i, mut o)? { continue }
         match a {
             "--guide" | "--agents" | "--hooks" | "--status" | "--check" | "--remove" => forbid_value(a, inline)?
             "--user" => {
@@ -919,16 +947,152 @@ priv fn finish_report(o: Options, input: fallow.analysis.Input, r: fallow.analys
     fallow.report.live(r, o.format, o.files, o.command, policy, o.all)?
 }
 
+priv fn resolve_weakening_gate(o: Options, c: fallow.config.Config) -> fallow.audit.weakening.Gate {
+    match o.weakening {
+        .Off => fallow.audit.weakening.Gate.none()
+        .Kinds(list) => fallow.audit.weakening.Gate.from_kinds(list)
+        .Unset => fallow.audit.weakening.Gate.from_kinds(c.audit.weakening_kinds())
+    }
+}
+
+enum ConfigPlace {
+    /// Default or explicit config inside `--root`, relative to `--root`.
+    InRoot(str)
+    /// Explicit `--config` outside `--root` but inside the Git repository, with repo-relative path.
+    InRepo(str)
+    /// Explicit `--config` outside the Git repository; cannot be compared against the base commit.
+    External
+}
+
+priv fn config_place(o: Options, git_root: str) -> ConfigPlace needs { std.sys.Fs } {
+    if !o.config_set { return .InRoot("") }
+    let root_abs = std.sys.Fs.resolve(if o.root.is_empty() { "." } else { o.root.clone() }) ?? ""
+    let cfg_abs = std.sys.Fs.resolve(o.config) ?? ""
+    if !root_abs.is_empty() && !cfg_abs.is_empty() && cfg_abs.starts_with("$root_abs/") {
+        return .InRoot(cfg_abs[root_abs.len() + 1..cfg_abs.len()].clone())
+    }
+    let git_abs = std.sys.Fs.resolve(git_root) ?? git_root.clone()
+    if !git_abs.is_empty() && !cfg_abs.is_empty() && cfg_abs.starts_with("$git_abs/") {
+        return .InRepo(cfg_abs[git_abs.len() + 1..cfg_abs.len()].clone())
+    }
+    .External
+}
+
+priv fn apply_external_config(o: Options, place: ConfigPlace, changes: fallow.audit.changes.Changes, mut base_snap: fallow.audit.snapshot.Snapshot, mut head_snap: fallow.audit.snapshot.Snapshot) needs { std.sys.Fs, std.sys.Process } {
+    match place {
+        .InRoot(_) => {}
+        .External => {
+            base_snap.incomplete.push("config ${o.config} is outside the Git repository, so base config cannot be compared")
+        }
+        .InRepo(git_rel) => {
+            let head_cfg = fallow.config.load(o.root, o.config) ?? fallow.config.Config {}
+            head_snap.config = fallow.audit.snapshot.config_snap(head_cfg, git_rel)
+            if fallow.audit.changes.base_file_text(changes.git_root, changes.commit, git_rel) is .Some(text) {
+                let (base_cfg, err) = fallow.audit.snapshot.parse_config_text(text, git_rel)
+                base_snap.config = fallow.audit.snapshot.config_snap(base_cfg, git_rel)
+                if err is .Some(msg) { base_snap.incomplete.push(msg) }
+            } else {
+                base_snap.config = fallow.audit.snapshot.config_snap(fallow.config.Config {}, git_rel)
+            }
+        }
+    }
+}
+
+priv fn prefix_ci_paths(prefix: str, mut files: Vec<fallow.audit.snapshot.CiFile>) {
+    if prefix.is_empty() { return }
+    for i in 0..files.len() {
+        files[i].path = fallow.project.join(prefix, files[i].path)
+    }
+}
+
+priv fn read_repo_ci_base(changes: fallow.audit.changes.Changes, mut seen: Set<str>, mut out: Vec<fallow.audit.snapshot.CiFile>, mut incomplete: Vec<str>) needs { std.sys.Process } {
+    for c in changes.ci_files {
+        if c.status == "A" || !fallow.audit.snapshot.is_ci_path(c.old_path) || !seen.insert(c.old_path.clone()) { continue }
+        if fallow.audit.changes.base_file_text(changes.git_root, changes.commit, c.old_path) is .Some(text) {
+            out.push(fallow.audit.snapshot.CiFile { path: c.old_path.clone(), lines: [line.clone() for line in text.lines()] })
+        } else {
+            incomplete.push("cannot read base CI file ${c.old_path}")
+        }
+    }
+}
+
+priv fn read_repo_ci_head(changes: fallow.audit.changes.Changes, mut seen: Set<str>, mut out: Vec<fallow.audit.snapshot.CiFile>, mut incomplete: Vec<str>) needs { std.sys.Fs } {
+    for c in changes.ci_files {
+        if c.status == "D" || !fallow.audit.snapshot.is_ci_path(c.path) || !seen.insert(c.path.clone()) { continue }
+        if (try fallow.text.read(fallow.project.join(changes.git_root, c.path))).ok() is .Some(text) {
+            out.push(fallow.audit.snapshot.CiFile { path: c.path.clone(), lines: [line.clone() for line in text.lines()] })
+        } else {
+            incomplete.push("cannot read CI file ${c.path}")
+        }
+    }
+}
+
+priv fn attach_repo_ci_files(changes: fallow.audit.changes.Changes, mut base_snap: fallow.audit.snapshot.Snapshot, mut head_snap: fallow.audit.snapshot.Snapshot) needs { std.sys.Fs, std.sys.Process } {
+    if changes.prefix.is_empty() { return }
+    prefix_ci_paths(changes.prefix, mut base_snap.ci_files)
+    prefix_ci_paths(changes.prefix, mut head_snap.ci_files)
+    let seen_base: Set<str> = Set.new()
+    let seen_head: Set<str> = Set.new()
+    for f in base_snap.ci_files { let _ = seen_base.insert(f.path.clone()) }
+    for f in head_snap.ci_files { let _ = seen_head.insert(f.path.clone()) }
+    read_repo_ci_base(changes, mut seen_base, mut base_snap.ci_files, mut base_snap.incomplete)
+    read_repo_ci_head(changes, mut seen_head, mut head_snap.ci_files, mut head_snap.incomplete)
+}
+
+priv fn finish_audit_report(o: Options, input: fallow.analysis.Input, r: fallow.analysis.Report, weakening: Option<fallow.audit.weakening.Result>) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio } fails { fallow.project.Problem } {
+    warn_partial(fallow.partial.unreported(input.sources, input.facts, r.findings))
+    let policy = fallow.report.Policy { enforced: !o.report_only, fail_on_findings: o.fail_on_findings }
+    let (out, code) = fallow.report.live_audit(r, o.format, o.files, o.command, policy, o.all, weakening)?
+    if policy.enforced && weakening is .Some(w) && w.fails() {
+        fallow.audit.weakening.print_failure(w)
+    }
+    (out, code)
+}
+
+priv fn apply_base_findings(base: fallow.audit.Base, unread: Vec<fallow.project.Unread>, mut r: fallow.analysis.Report) needs { std.sys.Stdio } {
+    subtract(mut r, fallow.unread.known(base.known, unread), false)
+    if !base.note.is_empty() { complain(base.note) }
+    r.near_clone_groups = fallow.dupes.introduced(r.near_clone_groups, base.near_clone_groups)
+}
+
+priv fn audit_with_weakening(o: Options, c: fallow.config.Config, input: fallow.analysis.Input, mut r: fallow.analysis.Report, gate: fallow.audit.weakening.Gate) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
+    let changes = fallow.audit.changes.read(o.root, o.changed_since, false)?
+    let place = config_place(o, changes.git_root)
+    let config_rel = if place is .InRoot(rel) { rel.clone() } else { "" }
+    let scope = fallow.audit.snapshot.Scope {
+        test_paths: .Some(fallow.audit.changes.changed_blood_paths(changes))
+        changed_ci_paths: .Some(fallow.audit.changes.changed_ci_paths(changes))
+        config_rel
+        include_tests: gate.arms("test-weakened")
+        include_ci: gate.arms("security-check-removed")
+    }
+    let .Some(base) = fallow.audit.base_report(o.root, o.changed_since, changes.commit, .Some(changes.prefix.clone()), c, r.checks, r.findings, .Some(scope.clone()))? else {
+        return finish_audit_report(o, input, r, .Some(fallow.audit.weakening.skipped_result(gate)))?
+    }
+    apply_base_findings(base, input.project.unread, mut r)
+    let .Some(base_snap) = base.snapshot else {
+        let reason = base.incomplete ?? "base project could not be loaded"
+        return finish_audit_report(o, input, r, .Some(fallow.audit.weakening.incomplete_result(gate, reason)))?
+    }
+    let (head_cfg, _, head_cfg_err) = fallow.audit.snapshot.load_config(o.root, scope.config_rel)
+    let head_snap = fallow.audit.snapshot.take(o.root, input, head_cfg, scope)
+    if head_cfg_err is .Some(err) { head_snap.incomplete.push(err) }
+    apply_external_config(o, place, changes, mut base_snap, mut head_snap)
+    if gate.arms("security-check-removed") { attach_repo_ci_files(changes, mut base_snap, mut head_snap) }
+    let res = fallow.audit.weakening.evaluate(gate, base_snap, head_snap, changes)
+    finish_audit_report(o, input, r, .Some(res))?
+}
+
 priv fn dispatch_audit(o: Options) -> (str, u8) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { fallow.project.Problem } {
     if !o.operands.is_empty() { fail problem("unexpected argument `${o.operands[0]}`") }
     let selected = run_analyses(o)
     if selected.is_empty() { fail problem("no analyses selected; adjust `--only-analyses` or `--skip-analyses`") }
     fallow.options.check_selection(selected, o.flags)?
     let (c, input, r) = open_analysis(o, selected, o.skip_rules)?
-    if fallow.audit.base_report(o.root, o.changed_since, c, r.checks, r.findings)? is .Some(base) {
-        subtract(mut r, fallow.unread.known(base.known, input.project.unread), false)
-        if !base.note.is_empty() { complain(base.note) }
-        r.near_clone_groups = fallow.dupes.introduced(r.near_clone_groups, base.near_clone_groups)
+    let gate = resolve_weakening_gate(o, c)
+    if gate.is_on() { return audit_with_weakening(o, c, input, mut r, gate)? }
+    if fallow.audit.base_report(o.root, o.changed_since, "", .None, c, r.checks, r.findings, .None)? is .Some(base) {
+        apply_base_findings(base, input.project.unread, mut r)
     }
     finish_report(o, input, r)?
 }

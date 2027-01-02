@@ -58,6 +58,7 @@ const KNOWN_MANIFEST_ROOT_KEYS = new Set([
   "exit_codes",
   "security_candidates",
   "mutation_operators",
+  "weakening_kinds",
   "severity_levels",
   "rules",
   "rule_groups",

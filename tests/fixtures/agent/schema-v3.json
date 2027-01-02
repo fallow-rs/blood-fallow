@@ -250,6 +250,8 @@
     "--files",
     "--entry-points",
     "--boundaries",
+    "--fail-on-weakening",
+    "--no-fail-on-weakening",
     "--dry-run",
     "--plan",
     "--skipped",
@@ -1122,6 +1124,24 @@
       "description": "Include boundary rules and namespaces in project info."
     },
     {
+      "name": "--fail-on-weakening",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "audit"
+      ],
+      "description": "Fail when the change weakens guardrails (optional =KINDS list; bare means all)."
+    },
+    {
+      "name": "--no-fail-on-weakening",
+      "aliases": [],
+      "value": "",
+      "commands": [
+        "audit"
+      ],
+      "description": "Disable audit.failOnWeakening from blood-fallow.json for this run."
+    },
+    {
       "name": "--dry-run",
       "aliases": [],
       "value": "",
@@ -1596,6 +1616,12 @@
       "tier": "opt-in",
       "summary": "Empty a void function body or remove a return, break, or continue statement."
     }
+  ],
+  "weakening_kinds": [
+    "suppression-added",
+    "test-weakened",
+    "threshold-lowered",
+    "security-check-removed"
   ],
   "severity_levels": [
     "error",
@@ -3019,8 +3045,16 @@
             }
           }
         },
+        "weakening": {
+          "$ref": "#/$defs/weakening_signals"
+        },
         "gate_outcomes": {
           "type": "object",
+          "properties": {
+            "guardrail-weakening": {
+              "$ref": "#/$defs/weakening_gate"
+            }
+          },
           "additionalProperties": {
             "$ref": "#/$defs/gate"
           }
@@ -4194,6 +4228,73 @@
         },
         "unread": {
           "$ref": "#/$defs/strings"
+        }
+      }
+    },
+    "weakening_kind": {
+      "enum": [
+        "suppression-added",
+        "test-weakened",
+        "threshold-lowered",
+        "security-check-removed"
+      ]
+    },
+    "weakening_signal": {
+      "type": "object",
+      "required": [
+        "kind",
+        "file",
+        "evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/weakening_kind"
+        },
+        "file": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        }
+      }
+    },
+    "weakening_signals": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/weakening_signal"
+      }
+    },
+    "weakening_gate": {
+      "type": "object",
+      "required": [
+        "status",
+        "enforced",
+        "observed",
+        "threshold",
+        "threshold_label"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "pass",
+            "fail",
+            "skipped"
+          ]
+        },
+        "enforced": {
+          "type": "boolean"
+        },
+        "observed": {
+          "$ref": "#/$defs/count"
+        },
+        "threshold": {
+          "const": 0
+        },
+        "threshold_label": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },

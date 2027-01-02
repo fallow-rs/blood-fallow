@@ -17,7 +17,7 @@ struct Row {
 }
 
 @derive(std.Json)
-struct Gate { status: str, enforced: bool, observed: u64, threshold: u64 }
+struct Gate { status: str, enforced: bool, observed: u64, threshold: u64, threshold_label: str = "" }
 
 @derive(std.Json)
 struct Saved {
@@ -52,6 +52,13 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
     let failed = false
     for key in saved.gate_outcomes.keys_view() {
         let .Some(gate) = saved.gate_outcomes.get_view(key) else { fail invalid() }
+        if key == "guardrail-weakening" {
+            if saved.kind != "audit" || gate.threshold != 0 || gate.threshold_label.is_empty() { fail invalid() }
+            if gate.status != "pass" && gate.status != "fail" && gate.status != "skipped" { fail invalid() }
+            if (gate.status == "pass" || gate.status == "skipped") && gate.observed != 0 { fail invalid() }
+            if gate.enforced && gate.status == "fail" { failed = true }
+            continue
+        }
         let status = if gate.observed == 0 { "pass" } else { "fail" }
         if gate.status != status || gate.threshold != 0 { fail invalid() }
         if gate.enforced && gate.observed > 0 { failed = true }
@@ -85,6 +92,7 @@ priv fn restore_rows(saved: Saved) -> Vec<fallow.finding.Finding> fails { fallow
     let left = saved.total_issues
     let (strict, all) = (true, true)
     for check in saved.gate_outcomes.keys_view() {
+        if check == "guardrail-weakening" { continue }
         let .Some(gate) = saved.gate_outcomes.get_view(check) else { fail invalid() }
         let (bad, every) = shown.get_cloned(check) ?? (0, 0)
         let unseen = if check == "health" { hidden } else { 0 }

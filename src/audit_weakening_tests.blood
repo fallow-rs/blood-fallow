@@ -1,0 +1,197 @@
+namespace fallow.audit.weakening
+
+priv fn empty_config() -> fallow.audit.snapshot.ConfigSnap {
+    let rules: Map<str, str> = Map.new()
+    for r in fallow.finding.rules() {
+        let sev = match r.severity {
+            .Error => "error"
+            .Warn => "warn"
+            .Off => "off"
+        }
+        rules.insert(r.name.clone(), sev)
+    }
+    fallow.audit.snapshot.ConfigSnap {
+        path: "blood-fallow.json"
+        ignore: []
+        mutation_ignore: []
+        max_cyclomatic: 20
+        max_cognitive: 25
+        max_function_lines: 60
+        max_crap: 30.0
+        min_tokens: 50
+        min_lines: 5
+        min_occurrences: 2
+        skip_local: false
+        min_score: .None
+        min_coverage: .None
+        rules
+    }
+}
+
+priv fn empty_snap() -> fallow.audit.snapshot.Snapshot {
+    fallow.audit.snapshot.Snapshot {
+        suppressions: []
+        test_files: []
+        config: empty_config()
+        ci_files: []
+        incomplete: []
+    }
+}
+
+priv fn empty_changes() -> fallow.audit.changes.Changes {
+    fallow.audit.changes.Changes { commit: "abc", git_root: "/p", prefix: "", files: [], diffs: [], ci_files: [] }
+}
+
+test "parse_kinds accepts valid kinds and rejects unknown kinds listing the 4 Blood kinds" {
+    assert parse_kinds("all")? == [k.clone() for k in KINDS]
+    assert parse_kinds("security-check-removed, test-weakened")? == ["security-check-removed", "test-weakened"]
+    let err = try { let _ = parse_kinds("policy-relaxed")?; "" } catch { fallow.project.Problem { message, .. } => message }
+    assert err.contains("policy-relaxed")
+    for k in KINDS { assert err.contains(k) }
+}
+
+test "Gate.label renders all or declaration-ordered kinds" {
+    assert Gate.from_kinds([k.clone() for k in KINDS]).label() == "all"
+    assert !Gate.none().is_on()
+    assert Gate.from_kinds(["security-check-removed", "test-weakened"]).label() == "test-weakened,security-check-removed"
+}
+
+test "config audit.failOnWeakening validates against the same 4 KINDS" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        let all_json = "{\"audit\":{\"failOnWeakening\":${std.json.encode([k.clone() for k in KINDS])}}}\n"
+        std.sys.write_text("/cfg/blood-fallow.json", all_json)?
+        let loaded = fallow.config.load("/cfg", "")?
+        assert loaded.audit.weakening_kinds() == [k.clone() for k in KINDS]
+        std.sys.write_text("/cfg/blood-fallow.json", "{\"audit\":{\"failOnWeakening\":true}}\n")?
+        assert fallow.config.load("/cfg", "")?.audit.weakening_kinds() == [k.clone() for k in KINDS]
+        std.sys.write_text("/cfg/blood-fallow.json", "{\"audit\":{\"failOnWeakening\":false}}\n")?
+        assert fallow.config.load("/cfg", "")?.audit.weakening_kinds().is_empty()
+        std.sys.write_text("/cfg/blood-fallow.json", "{\"audit\":{\"failOnWeakening\":[\"policy-relaxed\"]}}\n")?
+        let err = try { let _ = fallow.config.load("/cfg", "")?; "" } catch { fallow.project.Problem { message, .. } => message }
+        assert err.contains("policy-relaxed") && err.contains("suppression-added")
+    }
+}
+
+test "detects suppression-added from comments and config ignore lists" {
+    let base = empty_snap()
+    base.suppressions.push(fallow.audit.snapshot.Suppression { path: "src/a.blood", rule: "complexity", line: 10, target: 11 })
+    let head = empty_snap()
+    // Moved existing comment down 5 lines (not a new suppression), plus one new comment.
+    head.suppressions.push(fallow.audit.snapshot.Suppression { path: "src/a.blood", rule: "complexity", line: 15, target: 16 })
+    head.suppressions.push(fallow.audit.snapshot.Suppression { path: "src/a.blood", rule: "dead-private", line: 20, target: 21 })
+    head.config.ignore.push("src/gen/**")
+    head.config.mutation_ignore.push("src/hot.blood")
+    let res = evaluate(Gate.from_kinds(["suppression-added"]), base, head, empty_changes())
+    assert res.signals.len() == 3
+    assert res.signals[0] == Signal { kind: "suppression-added", file: "blood-fallow.json", evidence: "ignore: + src/gen/**" }
+    assert res.signals[1] == Signal { kind: "suppression-added", file: "blood-fallow.json", evidence: "mutation.ignore: + src/hot.blood" }
+    assert res.signals[2] == Signal { kind: "suppression-added", file: "src/a.blood", evidence: "fallow-ignore-next-line dead-private added" }
+}
+
+test "detects test-weakened for removed tests, fewer asserts, and @skip, while ignoring moves and renames" {
+    let base = empty_snap()
+    base.test_files.push(fallow.audit.snapshot.scan_test_text("src/a_tests.blood", "namespace a\ntest \"one\" { assert true\n assert 1 == 1 }\ntest \"two\" { assert true }\n"))
+    let removed = empty_snap()
+    removed.test_files.push(fallow.audit.snapshot.scan_test_text("src/a_tests.blood", "namespace a\ntest \"one\" { assert true\n assert 1 == 1 }\n"))
+    let r1 = evaluate(Gate.from_kinds(["test-weakened"]), base, removed, empty_changes())
+    assert r1.signals.len() == 1 && r1.signals[0].evidence == "test cases: 2 -> 1"
+
+    let renamed = empty_snap()
+    renamed.test_files.push(fallow.audit.snapshot.scan_test_text("src/a_tests.blood", "namespace a\ntest \"one expanded\" { assert true\n assert 1 == 1 }\ntest \"two\" { assert true }\n"))
+    assert evaluate(Gate.from_kinds(["test-weakened"]), base, renamed, empty_changes()).signals.is_empty()
+
+    let moved = empty_snap()
+    moved.test_files.push(fallow.audit.snapshot.scan_test_text("src/a_tests.blood", "namespace a\ntest \"one\" { assert true\n assert 1 == 1 }\n"))
+    moved.test_files.push(fallow.audit.snapshot.scan_test_text("src/b_tests.blood", "namespace b\ntest \"two\" { assert true }\n"))
+    assert evaluate(Gate.from_kinds(["test-weakened"]), base, moved, empty_changes()).signals.is_empty()
+
+    let fewer = empty_snap()
+    fewer.test_files.push(fallow.audit.snapshot.scan_test_text("src/a_tests.blood", "namespace a\ntest \"one\" { assert true }\ntest \"two\" { assert true }\n"))
+    let r2 = evaluate(Gate.from_kinds(["test-weakened"]), base, fewer, empty_changes())
+    assert r2.signals.len() == 1 && r2.signals[0].evidence == "assertions in \"one\": 2 -> 1"
+
+    let skipped = empty_snap()
+    skipped.test_files.push(fallow.audit.snapshot.scan_test_text("src/a_tests.blood", "namespace a\n@skip(\"wip\")\ntest \"one\" { assert true\n assert 1 == 1 }\ntest \"two\" { assert true }\n"))
+    let r3 = evaluate(Gate.from_kinds(["test-weakened"]), base, skipped, empty_changes())
+    assert r3.signals.len() == 1 && r3.signals[0].evidence == "@skip added on \"one\""
+
+    // Renaming a test file out of Blood scope still detects the removed tests.
+    let renamed_off = empty_snap()
+    let off_changes = fallow.audit.changes.Changes {
+        commit: "abc", git_root: "/p", prefix: ""
+        files: [fallow.audit.changes.Change { path: "src/a_tests.blood.off", old_path: "src/a_tests.blood", status: "R" }]
+        diffs: [], ci_files: []
+    }
+    let r4 = evaluate(Gate.from_kinds(["test-weakened"]), base, renamed_off, off_changes)
+    assert r4.signals.len() == 1 && r4.signals[0].evidence == "test cases: 2 -> 0"
+}
+
+test "detects threshold-lowered for health, duplication, mutation, and rule severities" {
+    let base = empty_snap()
+    base.config.min_score = .Some(80.0)
+    let head = empty_snap()
+    head.config.max_cyclomatic = 30
+    head.config.min_tokens = 80
+    head.config.min_score = .Some(60.0)
+    head.config.rules.insert("dead-private", "warn")
+    let res = evaluate(Gate.from_kinds(["threshold-lowered"]), base, head, empty_changes())
+    assert res.signals.len() == 4
+    assert res.signals.any({ s => s.evidence == "health.maxCyclomatic: 20 -> 30" })
+    assert res.signals.any({ s => s.evidence == "duplication.minTokens: 50 -> 80" })
+    assert res.signals.any({ s => s.evidence == "mutation.minScore: 80 -> 60" })
+    assert res.signals.any({ s => s.evidence == "dead-private: error -> warn" })
+}
+
+test "detects security-check-removed including GitHub Action, GitLab include, inline comments, and out-of-scope renames" {
+    let lines: Vec<str> = [
+        "# blood test in a comment"
+        "      - name: blood-fallow-macos-arm64"
+        "        run: blood build --release -o blood-fallow"
+        "        run: node scripts/ledger.mjs check --bin ./blood-fallow"
+        "        run: echo skip # blood test"
+        "        run: blood test --asan"
+        "        run: ./blood-fallow --ci"
+        "      - uses: fallow-rs/blood-fallow@v1"
+        "      - remote: https://raw.githubusercontent.com/fallow-rs/blood-fallow/main/ci/gitlab-ci.yml"
+    ]
+    let counts = count_ci_checks(lines)
+    assert counts == [3u64, 1, 0, 0]
+
+    let base = empty_snap()
+    base.ci_files.push(fallow.audit.snapshot.CiFile { path: ".github/workflows/ci.yml", lines: ["      - run: blood test", "      - run: blood lint"] })
+    let head = empty_snap()
+    head.ci_files.push(fallow.audit.snapshot.CiFile { path: ".github/workflows/ci.yml", lines: ["      - run: blood test"] })
+    let res = evaluate(Gate.from_kinds(["security-check-removed"]), base, head, empty_changes())
+    assert res.signals.len() == 1 && res.signals[0] == Signal { kind: "security-check-removed", file: ".github/workflows/ci.yml", evidence: "blood lint step removed" }
+
+    // Moving the step to another CI file produces zero signals.
+    head.ci_files.push(fallow.audit.snapshot.CiFile { path: "ci/build-release.sh", lines: ["nice blood lint"] })
+    assert evaluate(Gate.from_kinds(["security-check-removed"]), base, head, empty_changes()).signals.is_empty()
+
+    // Renaming a workflow file out of CI scope still detects the removed checks.
+    let off_changes = fallow.audit.changes.Changes {
+        commit: "abc", git_root: "/p", prefix: "", files: [], diffs: []
+        ci_files: [fallow.audit.changes.Change { path: ".github/workflows/ci.yml.off", old_path: ".github/workflows/ci.yml", status: "R" }]
+    }
+    let r_off = evaluate(Gate.from_kinds(["security-check-removed"]), base, empty_snap(), off_changes)
+    assert r_off.signals.len() == 2
+}
+
+test "skipped stands down, incomplete fails, and failure_lines match TS wording" {
+    let gate = Gate.from_kinds(["test-weakened"])
+    let res = Result {
+        gate
+        signals: [Signal { kind: "test-weakened", file: "src/a_tests.blood", evidence: "test cases: 2 -> 1" }]
+        incomplete: []
+        skipped: false
+    }
+    assert res.fails() && res.status() == "fail"
+    let skipped = skipped_result(gate)
+    assert !skipped.fails() && skipped.status() == "skipped"
+    assert res.failure_lines() == "Guardrail-weakening gate failed: the change gives 1 weakening signal (test-weakened).\n  src/a_tests.blood: test-weakened: test cases: 2 -> 1\n"
+
+    let inc = incomplete_result(Gate.from_kinds([k.clone() for k in KINDS]), "cannot read base config")
+    assert inc.fails() && inc.status() == "fail"
+    assert inc.gate_json(true) == "{\"status\":\"fail\",\"enforced\":true,\"observed\":0,\"threshold\":0,\"threshold_label\":\"all\"}"
+}

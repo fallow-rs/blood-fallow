@@ -1,0 +1,28 @@
+/// JSON Schema `$defs` for `audit` weakening signals and gate outcomes.
+namespace fallow.schema.audit
+
+/// Top-level document kinds owned by audit commands.
+pub fn kinds() -> Vec<str> {
+    []
+}
+
+/// Returns the `$defs` fragment for audit weakening signals and gates.
+pub fn defs() -> str {
+    let kinds = std.json.encode([k.clone() for k in fallow.audit.weakening.KINDS])
+    """
+    "weakening_kind":{"enum":$kinds},
+    "weakening_signal":{"type":"object","required":["kind","file","evidence"],"additionalProperties":false,"properties":{
+      "kind":{"$$ref":"#/$$defs/weakening_kind"},
+      "file":{"type":"string"},
+      "evidence":{"type":"string"}
+    }},
+    "weakening_signals":{"type":"array","items":{"$$ref":"#/$$defs/weakening_signal"}},
+    "weakening_gate":{"type":"object","required":["status","enforced","observed","threshold","threshold_label"],"additionalProperties":false,"properties":{
+      "status":{"enum":["pass","fail","skipped"]},
+      "enforced":{"type":"boolean"},
+      "observed":{"$$ref":"#/$$defs/count"},
+      "threshold":{"const":0},
+      "threshold_label":{"type":"string","minLength":1}
+    }}
+    """
+}

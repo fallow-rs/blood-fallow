@@ -1,0 +1,261 @@
+/// Reads changed files, renames, and unified diff hunks against a Git base ref.
+namespace fallow.audit.changes
+
+/// One changed path between the merge base and the working tree.
+pub struct Change {
+    pub path: str
+    /// Previous path for a rename or copy, otherwise identical to `path`.
+    pub old_path: str
+    /// Git status code: `A`, `D`, `M`, `R`, or `C`.
+    pub status: str
+}
+
+/// One unified diff hunk without context lines.
+pub struct Hunk {
+    pub old_start: u64
+    pub old_count: u64
+    pub new_start: u64
+    pub new_count: u64
+    pub added: Vec<str>
+    pub removed: Vec<str>
+}
+
+/// Diff hunks for one file.
+pub struct FileDiff {
+    pub path: str
+    pub old_path: str
+    pub hunks: Vec<Hunk>
+}
+
+/// Working-tree changes relative to the merge base of `HEAD` and `--base`.
+pub struct Changes {
+    pub commit: str
+    pub git_root: str
+    /// Relative prefix of the project root below `git_root` (no trailing `/`), or `""`.
+    pub prefix: str
+    /// Changed and untracked paths relative to the project root.
+    pub files: Vec<Change>
+    /// Unified diff hunks for tracked changed paths relative to the project root.
+    pub diffs: Vec<FileDiff>
+    /// Changed and untracked CI paths relative to the repository root.
+    pub ci_files: Vec<Change>
+}
+
+priv fn diff_args(more: [str]) -> Vec<str> {
+    let args: Vec<str> = [
+        "--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text"
+        "-M", "--src-prefix=a/", "--dst-prefix=b/"
+    ]
+    for a in more { args.push(a.clone()) }
+    args
+}
+
+/// Parses `git diff --name-status -z -M` output into `Change` entries.
+pub fn parse_status(text: str) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let fields = text.split("\0")
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let code = fields[i]
+        if code.is_empty() {
+            i += 1
+            continue
+        }
+        let kind = code[0..1].clone()
+        let moved = kind == "R" || kind == "C"
+        if moved && i + 2 < fields.len() {
+            let old_path = fields[i + 1].clone()
+            let path = fields[i + 2].clone()
+            if !path.is_empty() { out.push(Change { path, old_path, status: kind }) }
+            i += 3
+            continue
+        }
+        let path = fields[i + 1].clone()
+        if !path.is_empty() { out.push(Change { path: path.clone(), old_path: path, status: kind }) }
+        i += 2
+    }
+    out
+}
+
+priv fn parse_span(token: str) -> (u64, u64) {
+    if (try token.find(",")).ok() is .Some(at) {
+        return (std.num.parse_u64(token[0..at]) ?? 0, std.num.parse_u64(token[at + 1..token.len()]) ?? 1)
+    }
+    (std.num.parse_u64(token) ?? 0, 1)
+}
+
+priv fn strip_diff_prefix(line: str, prefix: str) -> str {
+    let raw = line[prefix.len()..line.len()].trim()
+    if raw == "/dev/null" { return "" }
+    if raw.starts_with("\"") && raw.ends_with("\"") && raw.len() >= 2 {
+        let inner = raw[1..raw.len() - 1]
+        if inner.starts_with("a/") || inner.starts_with("b/") { return inner[2..inner.len()].clone() }
+        return inner.clone()
+    }
+    if raw.starts_with("a/") || raw.starts_with("b/") { raw[2..raw.len()].clone() } else { raw.clone() }
+}
+
+priv fn parse_hunk_header(line: str) -> Option<Hunk> {
+    let words = line.split(" ")
+    if words.len() < 3 || !words[1].starts_with("-") || !words[2].starts_with("+") { return .None }
+    let (old_start, old_count) = parse_span(words[1][1..words[1].len()])
+    let (new_start, new_count) = parse_span(words[2][1..words[2].len()])
+    .Some(Hunk { old_start, old_count, new_start, new_count, added: [], removed: [] })
+}
+
+priv fn apply_diff_paths(line: str, mut d: FileDiff) -> bool {
+    if line.starts_with("--- ") {
+        let p = strip_diff_prefix(line, "--- ")
+        if !p.is_empty() && d.old_path.is_empty() { d.old_path = p }
+        return true
+    }
+    if line.starts_with("+++ ") {
+        let p = strip_diff_prefix(line, "+++ ")
+        if !p.is_empty() { d.path = p }
+        if d.path.is_empty() { d.path = d.old_path.clone() }
+        if d.old_path.is_empty() { d.old_path = d.path.clone() }
+        return true
+    }
+    false
+}
+
+priv fn apply_diff_header(line: str, mut d: FileDiff) -> bool {
+    if line.starts_with("rename from ") {
+        d.old_path = line[12..line.len()].clone()
+        return true
+    }
+    if line.starts_with("rename to ") {
+        d.path = line[10..line.len()].clone()
+        return true
+    }
+    apply_diff_paths(line, mut d)
+}
+
+priv fn apply_hunk_body_line(line: str, mut d: FileDiff, mut old_left: u64, mut new_left: u64) -> bool {
+    if old_left == 0 && new_left == 0 { return false }
+    if d.hunks.is_empty() { return false }
+    let last = d.hunks.len() - 1
+    if line.starts_with("-") && old_left > 0 {
+        d.hunks[last].removed.push(line[1..line.len()].clone())
+        old_left -= 1
+        return true
+    }
+    if line.starts_with("+") && new_left > 0 {
+        d.hunks[last].added.push(line[1..line.len()].clone())
+        new_left -= 1
+        return true
+    }
+    if line.starts_with("\\") { return true }
+    false
+}
+
+/// Parses `git diff --unified=0` output into per-file hunks with added and removed lines.
+pub fn parse_diff(text: str) -> Vec<FileDiff> {
+    let out: Vec<FileDiff> = []
+    let (old_left, new_left) = (0u64, 0u64)
+    for line in text.split("\n") {
+        if !out.is_empty() {
+            let last = out.len() - 1
+            if apply_hunk_body_line(line, mut out[last], mut old_left, mut new_left) { continue }
+        }
+        if line.starts_with("diff --git ") {
+            out.push(FileDiff { path: "", old_path: "", hunks: [] })
+            old_left = 0
+            new_left = 0
+            continue
+        }
+        if out.is_empty() { continue }
+        let last = out.len() - 1
+        if apply_diff_header(line, mut out[last]) { continue }
+        if line.starts_with("@@ ") && parse_hunk_header(line) is .Some(h) {
+            old_left = h.old_count
+            new_left = h.new_count
+            out[last].hunks.push(h)
+        }
+    }
+    out.retain { d => !d.path.is_empty() || !d.old_path.is_empty() }
+    out
+}
+
+priv fn append_untracked(root: str, mut list: Vec<Change>, only_ci: bool) needs { std.sys.Process } fails { fallow.project.Problem } {
+    let seen: Set<str> = Set.new()
+    for c in list { let _ = seen.insert(c.path.clone()) }
+    let raw = fallow.audit.git_fields(root, ["ls-files", "--others", "--exclude-standard", "-z"])?
+    for path in raw.split("\0") {
+        if path.is_empty() || seen.contains(path) { continue }
+        if only_ci && !fallow.audit.snapshot.is_ci_path(path) { continue }
+        let _ = seen.insert(path.clone())
+        list.push(Change { path: path.clone(), old_path: path.clone(), status: "A" })
+    }
+}
+
+/// Reads a file's text at `commit` from the repository root, or `.None` if absent.
+pub fn base_file_text(git_root: str, commit: str, path: str) -> Option<str> needs { std.sys.Process } {
+    (try fallow.audit.git_output(git_root, ["show", "$commit:$path"])).ok()
+}
+
+priv fn filter_ci_changes(list: Vec<Change>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for c in list {
+        if fallow.audit.snapshot.is_ci_path(c.path) || fallow.audit.snapshot.is_ci_path(c.old_path) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+priv fn repo_ci_changes(git_root: str, commit: str, files: Vec<Change>, at_root: bool) -> Vec<Change> needs { std.sys.Process } fails { fallow.project.Problem } {
+    if at_root { return filter_ci_changes(files) }
+    let repo_status = fallow.audit.git_fields(git_root, diff_args(["--name-status", "-z", commit.clone(), "--"]))?
+    let ci_files = filter_ci_changes(parse_status(repo_status))
+    append_untracked(git_root, mut ci_files, true)?
+    ci_files
+}
+
+/// Reads changed files, diff hunks, and repo-level CI changes against the merge base of `HEAD` and `base`.
+pub fn read(root: str, base: str, want_diffs: bool) -> Changes needs { std.sys.Process } fails { fallow.project.Problem } {
+    let commit = fallow.audit.merge_base(root, base)?
+    let meta = fallow.audit.git_output(root, ["rev-parse", "--show-toplevel", "--show-prefix"])?
+    let meta_lines = meta.split("\n")
+    let git_root = meta_lines[0].trim().clone()
+    let raw_prefix = if meta_lines.len() >= 2 { meta_lines[1].trim() } else { "" }
+    let prefix = if raw_prefix.ends_with("/") { raw_prefix[0..raw_prefix.len() - 1].clone() } else { raw_prefix.clone() }
+    let at_root = prefix.is_empty()
+    let status_raw = fallow.audit.git_fields(root, diff_args(["--name-status", "-z", "--relative", commit.clone(), "--"]))?
+    let files = parse_status(status_raw)
+    append_untracked(root, mut files, false)?
+    let diffs: Vec<FileDiff> = if want_diffs {
+        let diff_raw = fallow.audit.git_output(root, diff_args(["--unified=0", "--inter-hunk-context=0", "--relative", commit.clone(), "--"]))?
+        parse_diff(diff_raw)
+    } else {
+        []
+    }
+    let ci_files = repo_ci_changes(git_root, commit, files, at_root)?
+    Changes { commit, git_root, prefix, files, diffs, ci_files }
+}
+
+/// Collects all changed CI paths (both current and pre-rename) for focused CI error reporting.
+pub fn changed_ci_paths(changes: Changes) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    for c in changes.ci_files {
+        if !c.path.is_empty() && seen.insert(c.path.clone()) { paths.push(c.path.clone()) }
+        if !c.old_path.is_empty() && seen.insert(c.old_path.clone()) { paths.push(c.old_path.clone()) }
+    }
+    paths
+}
+
+/// Collects all changed Blood source paths (both current and pre-rename) for focused snapshot capture.
+pub fn changed_blood_paths(changes: Changes) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let paths: Vec<str> = []
+    for c in changes.files {
+        if c.path.ends_with(".blood") && seen.insert(c.path.clone()) { paths.push(c.path.clone()) }
+        if c.old_path.ends_with(".blood") && seen.insert(c.old_path.clone()) { paths.push(c.old_path.clone()) }
+    }
+    for d in changes.diffs {
+        if d.path.ends_with(".blood") && seen.insert(d.path.clone()) { paths.push(d.path.clone()) }
+        if d.old_path.ends_with(".blood") && seen.insert(d.old_path.clone()) { paths.push(d.old_path.clone()) }
+    }
+    paths
+}

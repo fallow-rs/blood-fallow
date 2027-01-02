@@ -1,0 +1,91 @@
+namespace fallow.audit.snapshot
+
+priv fn write_project(files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, text) in files {
+        let dir = std.path.parent(path) ?? ""
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(path, text)?
+    }
+}
+
+test "scan_test_text counts asserts and detects @skip on test and prop blocks" {
+    let src = """
+        namespace app
+
+        test "active check" {
+            assert 1 == 1
+            assert 2 == 2
+        }
+
+        @skip("flaky")
+        test "skipped check" {
+            assert true
+        }
+
+        @skip("slow")
+        prop "skipped prop" (x: i64) {
+            assert x == x
+        }
+
+        priv fn helper() {
+            assert true
+        }
+        """
+    let tf = scan_test_text("src/a_tests.blood", src)
+    assert tf.path == "src/a_tests.blood"
+    assert tf.cases.len() == 3
+    assert tf.cases[0].name == "active check" && !tf.cases[0].skipped && tf.cases[0].asserts == 2
+    assert tf.cases[1].name == "skipped check" && tf.cases[1].skipped && tf.cases[1].asserts == 1
+    assert tf.cases[2].name == "skipped prop" && tf.cases[2].skipped && tf.cases[2].asserts == 1
+    assert tf.total_asserts == 5
+}
+
+test "is_ci_path matches workflows, gitlab ci, hk.pkl, and ci scripts while skipping binaries and docs" {
+    assert is_ci_path(".github/workflows/ci.yml")
+    assert is_ci_path(".github/workflows/release.yaml")
+    assert is_ci_path(".gitlab-ci.yml")
+    assert is_ci_path(".gitlab-ci.yaml")
+    assert is_ci_path("hk.pkl")
+    assert is_ci_path("ci/build-release.sh")
+    assert is_ci_path("ci/gitlab-ci.yml")
+    assert !is_ci_path("ci/logo.png")
+    assert !is_ci_path("ci/README.md")
+    assert !is_ci_path("ci/blood-sha256.txt")
+    assert !is_ci_path("src/ci.blood")
+    assert !is_ci_path(".github/workflows/README.md")
+    assert !is_ci_path("docs/hk.pkl")
+}
+
+test "take captures suppressions, tests, config thresholds, and CI files" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        write_project([
+            ("/p/package.blood", "Package { name: \"app\", entry: \"app.main\" }\n")
+            ("/p/blood-fallow.json", "{\"ignore\":[\"gen/**\"],\"health\":{\"maxCyclomatic\":15},\"mutation\":{\"minScore\":80,\"ignore\":[\"m/**\"]},\"rules\":{\"complexity\":\"error\"}}\n")
+            ("/p/main.blood", "namespace app\npub fn main() {}\n// fallow-ignore-next-line dead-private\npriv fn kept() {}\ntest \"ok\" { assert 1 == 1 }\n")
+            ("/p/.github/workflows/ci.yml", "jobs:\n  test:\n    steps:\n      - run: blood test\n")
+            ("/p/hk.pkl", "check = \"blood check\"\n")
+        ])?
+        let (cfg, display, err) = load_config("/p", "")
+        assert display == "blood-fallow.json" && err.is_none()
+        let input = fallow.analysis.open("/p", cfg, ["dead-code"], false, [], [], false)?
+        let snap = take("/p", input, cfg, Scope {})
+        assert snap.incomplete.is_empty()
+        assert snap.suppressions.len() == 1 && snap.suppressions[0].rule == "dead-private"
+        assert snap.test_files.len() == 1 && snap.test_files[0].cases.len() == 1 && snap.test_files[0].cases[0].asserts == 1
+        assert snap.config.max_cyclomatic == 15 && snap.config.ignore == ["gen/**"] && snap.config.mutation_ignore == ["m/**"]
+        assert snap.config.min_score == .Some(80.0)
+        assert snap.config.rules.get_cloned("complexity") == .Some("error")
+        assert snap.config.rules.get_cloned("dead-private") == .Some("error")
+        assert snap.ci_files.len() == 2
+        assert snap.ci_files[0].path == ".github/workflows/ci.yml"
+        assert snap.ci_files[1].path == "hk.pkl"
+    }
+}
+
+test "load_config returns incomplete error when config exists but is invalid" {
+    provide { std.sys.MemFs } {
+        write_project([("/p/blood-fallow.json", "{\"audit\":{\"failOnWeakening\":\"bad\"}}\n")])?
+        let (_, _, err) = load_config("/p", "")
+        assert err.is_some()
+    }
+}

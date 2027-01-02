@@ -131,7 +131,7 @@ priv fn health_json(r: fallow.analysis.Report) -> str {
 
 /// The gate of each analysis. A gate fails on error findings, or on any finding when
 /// `fail_on_findings` is set.
-priv fn gates_json(r: fallow.analysis.Report, enforced: bool, fail_on_findings: bool) -> str {
+priv fn gates_json(r: fallow.analysis.Report, enforced: bool, fail_on_findings: bool, extra_gate: str) -> str {
     let rules = fallow.finding.rules()
     let out: Vec<str> = []
     let names: Vec<str> = ["parse"]
@@ -145,6 +145,7 @@ priv fn gates_json(r: fallow.analysis.Report, enforced: bool, fail_on_findings: 
         }
         out.push("\"$name\":{\"status\":\"${if n == 0 { "pass" } else { "fail" }}\",\"enforced\":$enforced,\"observed\":$n,\"threshold\":0}")
     }
+    if !extra_gate.is_empty() { out.push(extra_gate.clone()) }
     "{${std.text.join(out, ",")}}"
 }
 
@@ -167,13 +168,13 @@ pub fn findings_json(items: Vec<fallow.finding.Finding>, sections: Option<fallow
     "[${std.text.join(findings, ",")}]"
 }
 
-priv fn json(r: fallow.analysis.Report, c: Context, enforced: bool, fail_on_findings: bool) -> str {
+priv fn json(r: fallow.analysis.Report, c: Context, enforced: bool, fail_on_findings: bool, weakening_part: str, extra_gate: str) -> str {
     let checks = [quote(name) for name in r.checks]
     let prefix = if c.prefix.is_empty() { "" } else { ",\"report_path_prefix\":${quote(c.prefix)}" }
     let near = if r.near_clone_groups is .Some(groups) { ",\"near_clone_groups\":${std.json.encode(groups)}" } else { "" }
     let sections = if r.view is .Some(v) { v.json() } else { "" }
     let header = if c.types is .Some(t) { "$PROTOCOL${std.json.encode(t)}" } else { HEADER.clone() }
-    "{$header,\"kind\":${quote(c.kind)},\"exit_code\":${c.exit_code},\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${c.total},\"summary\":${std.json.encode(c.summary)}$prefix${health_json(r)}$sections,\"findings\":${findings_json(shown(r), r.view)}$near,\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings)}}\n"
+    "{$header,\"kind\":${quote(c.kind)},\"exit_code\":${c.exit_code},\"checks\":[${std.text.join(checks, ",")}],\"total_issues\":${c.total},\"summary\":${std.json.encode(c.summary)}$prefix${health_json(r)}$sections,\"findings\":${findings_json(shown(r), r.view)}$near$weakening_part,\"gate_outcomes\":${gates_json(r, enforced, fail_on_findings, extra_gate)}}\n"
 }
 
 pub fn failure(format: Format, message: str) -> str {
